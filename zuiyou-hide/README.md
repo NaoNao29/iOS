@@ -1,4 +1,7 @@
-# ZuiyouHide v1.0 — 最右隐藏控件
+# ZuiyouHide v1.1 — 最右隐藏控件
+
+## v1.1 修了什么
+- v1.0 的悬浮按钮打不开：最右用 UIScene（`ZYSceneDelegate`），v1.0 的悬浮窗是用 `initWithFrame` 建的、没挂到任何 `windowScene` 上，在 iOS 13+ 上根本显示不出来。v1.1 改成 `initWithWindowScene` 建窗，场景还没就绪就每 2 秒重试一次（最多 5 次），点选弹窗的窗也一样改了。
 
 只给最右用（Bundle `cn.xiaochuankeji.tieba`，7.5.6）。
 
