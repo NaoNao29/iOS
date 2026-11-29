@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.5 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.6 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
@@ -29,6 +29,10 @@
 // 类名文字路径都一样, 藏一个会把同页的同款一起藏掉; 帖子 Cell 的
 // 行高由布局对象算好, 移除 Cell 里的子 view 后那行仍可能留白,
 // 这是 v1 起的已知限制, 恢复后即回原样.
+// v1.6: 修 v1.5 的闪退: 自动重藏只藏不移 (不动层级、不动约束、
+// 不触发布局), 0.3 秒延迟 + 待处理去重 + 全局限流. 底部卡片按
+// Figma 玻璃样式重做 (深色磨砂 + 高光描边 + 柔和阴影). 工具条
+// 加「列表」按钮, 不用退出点选就能打开恢复列表.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -56,6 +60,8 @@ static NSString *ZYPathForView(UIView *v);
 static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark);
 static BOOL ZYRestoreItem(id item);
 static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target);
+static BOOL ZYApplyItemToViewAuto(ZYHiddenItem *item, UIView *target);
+static BOOL ZYAutoApplyAllowed(void);
 static void ZYApplyRulesToView(UIView *v);
 static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item);
 static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID);
@@ -79,6 +85,11 @@ static NSMutableArray *zyHiddenItems = nil;
 // 规则存到独立的偏好设置里 (不跟最右自己的设置混在一起).
 static NSString *ZYRulesAppID = @"com.naonao.zuiyouhide";
 static char ZYRuleAppliedKey;
+// 自动重藏的待处理集合 (防重复排队) 和全局限流.
+static NSMutableSet<NSValue *> *zyRuleApplyPending = nil;
+static NSInteger zyAutoApplyCount = 0;
+static NSTimeInterval zyAutoApplyWindowStart = 0;
+static NSTimeInterval zyAutoApplyPausedUntil = 0;
 static UILongPressGestureRecognizer *zyPickSheetLongPress = nil;
 static UILongPressGestureRecognizer *zyPickToolbarLongPress = nil;
 static BOOL zyPickModeOn = NO;
@@ -208,6 +219,11 @@ static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item) {
 // 一个 view 刚进窗口就检查: 有规则对上就自动再藏一次 (刷新 / 重启后靠这个).
 // 已经打过标记的 view 不重复处理; 复用后内容变了 (Cell 被复用到另一篇帖子),
 // 规则对不上了就把它放出来.
+// v1.6 修闪退: v1.5 的自动重藏会真的把 view 从层级里移掉 (改约束、挪兄弟、
+// 触发布局), 跟最右自己的布局打架, 页面一加载就卡住闪退. 现在自动重藏
+// 只藏不移 (hidden=YES, 不动层级、不动约束、不触发布局), 还加了 0.3 秒
+// 延迟 (等页面布局完再藏)、待处理去重和全局限流三道保险. 当时手动点
+// 的「移除」还是真的移除, 不受影响.
 static void ZYApplyRulesToView(UIView *v) {
     if (!v.window) return;
     if (v.window == zyFloatWindow || v.window == zyPopupWindow || v.window == zyPickWindow) return;
@@ -220,17 +236,26 @@ static void ZYApplyRulesToView(UIView *v) {
             objc_setAssociatedObject(v, &ZYRuleAppliedKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             if (applied.view == v) applied.view = nil;
             ZYPostItemsChanged();
+        } else if (applied && v.hidden == NO) {
+            // 规则还对得上, 但 App 自己又把它放出来了 (比如 Cell 复用时重置),
+            // 再藏一次 (只改 hidden, 安全).
+            v.hidden = YES;
         }
         return;
     }
     if (zyHiddenItems.count == 0) return;
     for (ZYHiddenItem *item in zyHiddenItems) {
         if (!ZYViewMatchesItem(v, item)) continue;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        NSValue *pendingKey = [NSValue valueWithNonretainedObject:v];
+        if ([zyRuleApplyPending containsObject:pendingKey]) return; // 已经在排队了
+        [zyRuleApplyPending addObject:pendingKey];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [zyRuleApplyPending removeObject:pendingKey];
             if (!v.window) return;
             if (objc_getAssociatedObject(v, &ZYRuleAppliedKey)) return;
             if (![zyHiddenItems containsObject:item]) return; // 规则已经被恢复删掉了
             if (!ZYViewMatchesItem(v, item)) return;
+            if (!ZYAutoApplyAllowed()) return; // 全局限流: 失控时先停 2 秒
             // 这条规则已经在管别的同款 view 了, 就克隆一条 item 来管这个.
             ZYHiddenItem *target = item;
             if (item.view && item.view != v) {
@@ -245,13 +270,31 @@ static void ZYApplyRulesToView(UIView *v) {
                 target.date = item.date;
                 [zyHiddenItems addObject:target];
             }
-            if (ZYApplyItemToView(target, v)) {
+            if (ZYApplyItemToViewAuto(target, v)) {
                 ZYSortHiddenItems();
                 ZYPostItemsChanged();
             }
         });
         return;
     }
+}
+
+// 全局限流: 5 秒内自动重藏超过 500 次就先停 2 秒, 防止失控循环把主线程拖死.
+// 正常滑动一页也就几十次, 不会误伤.
+static BOOL ZYAutoApplyAllowed(void) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now < zyAutoApplyPausedUntil) return NO;
+    if (now - zyAutoApplyWindowStart > 5) {
+        zyAutoApplyWindowStart = now;
+        zyAutoApplyCount = 0;
+    }
+    zyAutoApplyCount++;
+    if (zyAutoApplyCount > 500) {
+        zyAutoApplyPausedUntil = now + 2;
+        zyAutoApplyCount = 0;
+        return NO;
+    }
+    return YES;
 }
 
 static UIWindow *ZYKeyWindow(void) {
@@ -439,6 +482,21 @@ static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target) {
         [parent setNeedsLayout];
         [parent layoutIfNeeded];
     }
+    objc_setAssociatedObject(target, &ZYRuleAppliedKey, item.ruleID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return YES;
+}
+
+// 自动重藏专用: 只藏不移. 刷新 / 重启后新出现的同款控件靠这个藏起来,
+// 不动层级、不动约束、不触发布局, 就不会跟 App 自己的布局打架闪退.
+// 注意: 就算是「移除」规则, 自动重藏也只藏, 那一块会留空但看不见;
+// 当时手动点的「移除」还是真的移除. 恢复时照常放回来.
+static BOOL ZYApplyItemToViewAuto(ZYHiddenItem *item, UIView *target) {
+    if (!target || !target.superview) return NO;
+    item.view = target;
+    item.superview = target.superview;
+    item.indexInSuperview = [target.superview.subviews indexOfObject:target];
+    item.arrangedIndex = -1;
+    target.hidden = YES;
     objc_setAssociatedObject(target, &ZYRuleAppliedKey, item.ruleID, OBJC_ASSOCIATION_COPY_NONATOMIC);
     return YES;
 }
@@ -706,6 +764,7 @@ static BOOL ZYRestoreItem(id itemObj) {
 - (void)floatDragged:(UIPanGestureRecognizer *)pan;
 - (void)pickTapped:(UITapGestureRecognizer *)tap;
 - (void)pickDoneTapped;
+- (void)pickListTapped;
 - (void)pickHideTapped;
 - (void)pickRemoveTapped;
 - (void)pickCancelTapped;
@@ -767,6 +826,10 @@ static BOOL ZYRestoreItem(id itemObj) {
 }
 - (void)pickDoneTapped {
     ZYExitPickMode();
+}
+// 不退出点选, 直接打开恢复列表 (弹窗盖在点选上面, 关掉弹窗后点选还在).
+- (void)pickListTapped {
+    ZYShowPopup();
 }
 - (void)pickHideTapped {
     if (!zyPickSheetTarget) { ZYHidePickSheet(); return; }
@@ -907,7 +970,10 @@ static void ZYHidePopup(void) {
 
 // 底部操作卡片 (Flex3 式): 点中的控件信息 + 备注输入 + 隐藏 / 移除 / 取消,
 // 下面还有一层级行: 第 x / y 层 + 上层 / 下层按钮.
-// v1.5: 卡片是磨砂半透明 (UIVisualEffectView), 长按可上下拖动.
+// v1.6: 卡片按 Figma 玻璃样式 (图一那张卡片: Refraction 31 / Depth 20 /
+// Frost 100 / Light 45): 深色磨砂 (超薄深色材质 + 黑色遮罩), 后面的
+// 页面透出来但被磨砂糊住, 边缘一圈淡淡的高光描边, 再加柔和阴影.
+// 卡片本身是深色的, 所以里面的文字和按钮都用浅色. 长按可上下拖动.
 static void ZYShowPickSheet(void) {
     ZYHidePickSheet();
     if (!zyPickWindow) return;
@@ -919,27 +985,44 @@ static void ZYShowPickSheet(void) {
     UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
     sheet.backgroundColor = [UIColor clearColor];
     sheet.layer.cornerRadius = 16;
-    sheet.clipsToBounds = YES;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    sheet.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+    sheet.layer.borderWidth = 1;
+    sheet.layer.shadowColor = [UIColor blackColor].CGColor;
+    sheet.layer.shadowOpacity = 0.4;
+    sheet.layer.shadowRadius = 18;
+    sheet.layer.shadowOffset = CGSizeMake(0, 8);
+    sheet.clipsToBounds = NO; // 阴影要露出来, 圆角靠里面的磨砂层
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     blur.frame = sheet.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; // 再压暗一层, 像 Figma 卡片那样深
     blur.layer.cornerRadius = 16;
     blur.clipsToBounds = YES;
     [sheet addSubview:blur];
     UIView *content = blur.contentView;
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, W - 32, 22)];
     titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    titleLabel.textColor = [UIColor whiteColor];
     [content addSubview:titleLabel];
     zyPickSheetTitleLabel = titleLabel;
     UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, W - 32, 16)];
     subLabel.font = [UIFont systemFontOfSize:12];
-    subLabel.textColor = [UIColor secondaryLabelColor];
+    subLabel.textColor = [UIColor colorWithWhite:1 alpha:0.65];
     [content addSubview:subLabel];
     zyPickSheetSubLabel = subLabel;
     UITextField *remark = [[UITextField alloc] initWithFrame:CGRectMake(16, 64, W - 32, 38)];
-    remark.placeholder = @"备注：这是什么控件/按钮，例如：顶部广告条";
-    remark.borderStyle = UITextBorderStyleRoundedRect;
+    remark.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"备注：这是什么控件/按钮，例如：顶部广告条" attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.5]}];
+    remark.borderStyle = UITextBorderStyleNone;
+    remark.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    remark.textColor = [UIColor whiteColor];
     remark.font = [UIFont systemFontOfSize:14];
+    remark.layer.cornerRadius = 8;
+    remark.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+    remark.layer.borderWidth = 0.5;
+    remark.clipsToBounds = YES;
+    UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 38)];
+    remark.leftView = pad;
+    remark.leftViewMode = UITextFieldViewModeAlways;
     [content addSubview:remark];
     zyPickRemarkField = remark;
     CGFloat bw = (W - 32 - 16) / 3;
@@ -949,9 +1032,11 @@ static void ZYShowPickSheet(void) {
         b.frame = CGRectMake(16 + i * (bw + 8), 118, bw, 44);
         [b setTitle:titles[i] forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-        b.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
         b.layer.cornerRadius = 10;
+        if (i == 0) [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         if (i == 1) [b setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+        if (i == 2) [b setTitleColor:[UIColor colorWithWhite:1 alpha:0.75] forState:UIControlStateNormal];
         SEL sel = i == 0 ? @selector(pickHideTapped) : (i == 1 ? @selector(pickRemoveTapped) : @selector(pickCancelTapped));
         [b addTarget:zyHelper action:sel forControlEvents:UIControlEventTouchUpInside];
         [content addSubview:b];
@@ -959,18 +1044,19 @@ static void ZYShowPickSheet(void) {
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 172, W - 32, 16)];
     hint.text = @"隐藏：位置留空，随时恢复　·　移除：腾出位置　·　长按卡片可拖动";
     hint.font = [UIFont systemFontOfSize:11];
-    hint.textColor = [UIColor secondaryLabelColor];
+    hint.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     [content addSubview:hint];
     UILabel *layerLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 196, 170, 28)];
     layerLabel.font = [UIFont systemFontOfSize:13];
-    layerLabel.textColor = [UIColor secondaryLabelColor];
+    layerLabel.textColor = [UIColor colorWithWhite:1 alpha:0.65];
     [content addSubview:layerLabel];
     zyPickSheetLayerLabel = layerLabel;
     UIButton *up = [UIButton buttonWithType:UIButtonTypeSystem];
     up.frame = CGRectMake(W - 16 - 56 * 2 - 8, 196, 56, 28);
     [up setTitle:@"上层" forState:UIControlStateNormal];
     up.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    up.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    [up setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    up.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
     up.layer.cornerRadius = 8;
     [up addTarget:zyHelper action:@selector(pickLayerUpTapped) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:up];
@@ -979,7 +1065,8 @@ static void ZYShowPickSheet(void) {
     down.frame = CGRectMake(W - 16 - 56, 196, 56, 28);
     [down setTitle:@"下层" forState:UIControlStateNormal];
     down.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    down.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    [down setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    down.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
     down.layer.cornerRadius = 8;
     [down addTarget:zyHelper action:@selector(pickLayerDownTapped) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:down];
@@ -1094,19 +1181,29 @@ static void ZYEnterPickMode(void) {
     root.view.backgroundColor = [UIColor clearColor];
     zyPickWindow.rootViewController = root;
     // Flex3 式顶部工具条: 深色宽条, 贴在屏幕顶部, 一眼能看到;
-    // 长按可拖动, 挡住想选的就把它挪开.
+    // 长按可拖动, 挡住想选的就把它挪开; 玻璃描边跟底部卡片同一套.
     UIView *bar = [[UIView alloc] init];
     bar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
     bar.layer.cornerRadius = 12;
+    bar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.3].CGColor;
+    bar.layer.borderWidth = 0.75;
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     [root.view addSubview:bar];
     zyPickToolbar = bar;
     UILabel *label = [[UILabel alloc] init];
-    label.text = @"点选模式：点任意控件 · 长按可拖";
+    label.text = @"点选模式 · 长按可拖";
     label.textColor = [UIColor whiteColor];
     label.font = [UIFont boldSystemFontOfSize:14];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:label];
+    // 「列表」: 不用退出点选就能直接打开恢复列表, 关掉弹窗后点选还在.
+    UIButton *list = [UIButton buttonWithType:UIButtonTypeSystem];
+    [list setTitle:@"列表" forState:UIControlStateNormal];
+    [list setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    list.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    [list addTarget:zyHelper action:@selector(pickListTapped) forControlEvents:UIControlEventTouchUpInside];
+    list.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:list];
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
     [done setTitle:@"退出" forState:UIControlStateNormal];
     [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -1124,6 +1221,9 @@ static void ZYEnterPickMode(void) {
     [NSLayoutConstraint activateConstraints:@[
         [label.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
         [label.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [label.trailingAnchor constraintLessThanOrEqualToAnchor:list.leadingAnchor constant:-8],
+        [list.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [list.trailingAnchor constraintEqualToAnchor:done.leadingAnchor constant:-8],
         [done.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
         [done.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
     ]];
@@ -1194,6 +1294,7 @@ static void ZYSetupFloatButton(void) {
 
 %ctor {
     zyHiddenItems = [NSMutableArray array];
+    zyRuleApplyPending = [NSMutableSet set];
     zyHelper = [[ZYHideHelper alloc] init];
     ZYLoadRules(); // 上次的操作 (规则) 读回来, 恢复列表里还能看到
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
