@@ -2,10 +2,13 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.1 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.2 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
+// v1.2: 弹窗不再用 presentViewController 从 App 的 VC 里弹 (容易被 App 的
+// 层级挡住、看着像贴在悬浮窗上), 改成自己的独立弹窗 window (Alert+30),
+// 全屏半透明遮罩 + 屏幕正中间一张圆角卡片, 点遮罩或关闭都能收起.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -21,10 +24,10 @@
 // 但 Filter 只限定最右, 避免在别的 App 里出现悬浮按钮.
 
 // ---------- forward declarations ----------
-@class ZYHidePanelViewController;
+@class ZYHidePopupViewController;
 static UIWindow *ZYKeyWindow(void);
 static UIWindowScene *ZYWindowScene(void);
-static UIViewController *ZYTopViewController(void);
+// 注意: v1.2 起弹窗走自己的 window, 不再需要 TopViewController, 已删掉.
 static NSString *ZYTextForView(UIView *v);
 static UIView *ZYMeaningfulView(UIView *hit);
 static NSString *ZYPageNameForView(UIView *v);
@@ -33,7 +36,8 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark);
 static BOOL ZYRestoreItem(id item);
 static void ZYPostItemsChanged(void);
 static void ZYSetupFloatButton(void);
-static void ZYShowPanel(void);
+static void ZYShowPopup(void);
+static void ZYHidePopup(void);
 static void ZYEnterPickMode(void);
 static void ZYExitPickMode(void);
 
@@ -42,6 +46,7 @@ static NSMutableArray *zyHiddenItems = nil;
 static BOOL zyPickModeOn = NO;
 static UIWindow *zyFloatWindow = nil;
 static UIWindow *zyPickWindow = nil;
+static UIWindow *zyPopupWindow = nil;
 static UIView *zyHighlightView = nil;
 static id zyHelper = nil;
 static NSInteger zyFloatSetupRetries = 0;
@@ -100,15 +105,6 @@ static UIWindowScene *ZYWindowScene(void) {
         if ([scene isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)scene;
     }
     return nil;
-}
-
-static UIViewController *ZYTopViewController(void) {
-    UIViewController *vc = ZYKeyWindow().rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    if ([vc isKindOfClass:[UINavigationController class]]) {
-        vc = ((UINavigationController *)vc).visibleViewController;
-    }
-    return vc;
 }
 
 static NSString *ZYTextForView(UIView *v) {
@@ -310,31 +306,55 @@ static BOOL ZYRestoreItem(id itemObj) {
     return YES;
 }
 
-// ---------- panel view controller ----------
-@interface ZYHidePanelViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+// ---------- popup view controller ----------
+// 弹窗是独立的居中卡片: 自己占一个全屏 window (遮罩 + 正中间的卡片),
+// 不从 App 的 ViewController 里 present, 也不贴在 56x56 的悬浮窗上.
+@interface ZYHidePopupViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UIView *cardView;
 @property (nonatomic, strong) UISwitch *modeSwitch;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) UILabel *countLabel;
 @end
 
-@implementation ZYHidePanelViewController
+@implementation ZYHidePopupViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.title = @"隐藏控件";
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(zyClose)];
+    // 全屏半透明遮罩, 点遮罩空白处收起.
+    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    UITapGestureRecognizer *dimTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(zyDimTapped:)];
+    [self.view addGestureRecognizer:dimTap];
+    // 正中间的卡片.
+    self.cardView = [[UIView alloc] init];
+    self.cardView.backgroundColor = [UIColor systemBackgroundColor];
+    self.cardView.layer.cornerRadius = 16;
+    self.cardView.clipsToBounds = YES;
+    self.cardView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.cardView];
+    CGFloat cardH = MIN(520, [UIScreen mainScreen].bounds.size.height * 0.72);
+    [NSLayoutConstraint activateConstraints:@[
+        [self.cardView.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.cardView.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [self.cardView.widthAnchor constraintEqualToAnchor:self.view.widthAnchor constant:-48],
+        [self.cardView.heightAnchor constraintEqualToConstant:cardH],
+    ]];
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = @"隐藏控件";
     titleLabel.font = [UIFont boldSystemFontOfSize:17];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:titleLabel];
+    [self.cardView addSubview:titleLabel];
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [closeBtn setTitle:@"关闭" forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont systemFontOfSize:15];
+    [closeBtn addTarget:self action:@selector(zyClose) forControlEvents:UIControlEventTouchUpInside];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.cardView addSubview:closeBtn];
     // 开关行
     UIView *switchRow = [[UIView alloc] init];
     switchRow.backgroundColor = [UIColor secondarySystemBackgroundColor];
     switchRow.layer.cornerRadius = 12;
     switchRow.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:switchRow];
+    [self.cardView addSubview:switchRow];
     UILabel *switchLabel = [[UILabel alloc] init];
     switchLabel.text = @"点选隐藏模式";
     switchLabel.font = [UIFont systemFontOfSize:16];
@@ -356,7 +376,7 @@ static BOOL ZYRestoreItem(id itemObj) {
     self.countLabel = [[UILabel alloc] init];
     self.countLabel.font = [UIFont boldSystemFontOfSize:15];
     self.countLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.countLabel];
+    [self.cardView addSubview:self.countLabel];
     self.emptyLabel = [[UILabel alloc] init];
     self.emptyLabel.text = @"还没有隐藏的控件。\n打开上面的开关, 点一下页面上的控件就能藏起来。";
     self.emptyLabel.font = [UIFont systemFontOfSize:14];
@@ -364,18 +384,20 @@ static BOOL ZYRestoreItem(id itemObj) {
     self.emptyLabel.numberOfLines = 0;
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.emptyLabel];
+    [self.cardView addSubview:self.emptyLabel];
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.tableView];
+    [self.cardView addSubview:self.tableView];
     [NSLayoutConstraint activateConstraints:@[
-        [titleLabel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
-        [titleLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [titleLabel.topAnchor constraintEqualToAnchor:self.cardView.topAnchor constant:16],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:20],
+        [closeBtn.centerYAnchor constraintEqualToAnchor:titleLabel.centerYAnchor],
+        [closeBtn.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor constant:-16],
         [switchRow.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:12],
-        [switchRow.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
-        [switchRow.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [switchRow.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:16],
+        [switchRow.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor constant:-16],
         [switchLabel.topAnchor constraintEqualToAnchor:switchRow.topAnchor constant:12],
         [switchLabel.leadingAnchor constraintEqualToAnchor:switchRow.leadingAnchor constant:16],
         [switchHint.topAnchor constraintEqualToAnchor:switchLabel.bottomAnchor constant:4],
@@ -385,14 +407,14 @@ static BOOL ZYRestoreItem(id itemObj) {
         [self.modeSwitch.centerYAnchor constraintEqualToAnchor:switchRow.centerYAnchor],
         [self.modeSwitch.trailingAnchor constraintEqualToAnchor:switchRow.trailingAnchor constant:-16],
         [self.countLabel.topAnchor constraintEqualToAnchor:switchRow.bottomAnchor constant:20],
-        [self.countLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [self.countLabel.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:20],
         [self.emptyLabel.topAnchor constraintEqualToAnchor:self.countLabel.bottomAnchor constant:24],
-        [self.emptyLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:32],
-        [self.emptyLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-32],
+        [self.emptyLabel.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:32],
+        [self.emptyLabel.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor constant:-32],
         [self.tableView.topAnchor constraintEqualToAnchor:self.countLabel.bottomAnchor constant:8],
-        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.tableView.leadingAnchor constraintEqualToAnchor:self.cardView.leadingAnchor constant:8],
+        [self.tableView.trailingAnchor constraintEqualToAnchor:self.cardView.trailingAnchor constant:-8],
+        [self.tableView.bottomAnchor constraintEqualToAnchor:self.cardView.bottomAnchor constant:-16],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(zyItemsChanged) name:@"ZYHiddenItemsChanged" object:nil];
     [self zyItemsChanged];
@@ -402,6 +424,11 @@ static BOOL ZYRestoreItem(id itemObj) {
     self.modeSwitch.on = zyPickModeOn;
     [self zyItemsChanged];
 }
+- (void)zyDimTapped:(UITapGestureRecognizer *)tap {
+    CGPoint pt = [tap locationInView:self.view];
+    if (CGRectContainsPoint(self.cardView.frame, pt)) return; // 点在卡片里, 不收起
+    ZYHidePopup();
+}
 - (void)zyItemsChanged {
     NSUInteger n = zyHiddenItems.count;
     self.countLabel.text = n > 0 ? [NSString stringWithFormat:@"已隐藏 / 已移除 (%lu)", (unsigned long)n] : @"已隐藏 / 已移除";
@@ -409,12 +436,11 @@ static BOOL ZYRestoreItem(id itemObj) {
     self.tableView.hidden = n == 0;
     [self.tableView reloadData];
 }
-- (void)zyClose { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)zyClose { ZYHidePopup(); }
 - (void)zySwitchChanged:(UISwitch *)sw {
     if (sw.on) {
-        [self dismissViewControllerAnimated:YES completion:^{
-            ZYEnterPickMode();
-        }];
+        ZYHidePopup();
+        ZYEnterPickMode();
     } else {
         ZYExitPickMode();
     }
@@ -471,7 +497,7 @@ static BOOL ZYRestoreItem(id itemObj) {
 @implementation ZYHideHelper
 - (void)floatTapped {
     if (zyPickModeOn) { ZYExitPickMode(); return; }
-    ZYShowPanel();
+    ZYShowPopup();
 }
 - (void)floatDragged:(UIPanGestureRecognizer *)pan {
     // 拖的是整个悬浮窗, 不是窗里的按钮 (按钮只在 56x56 的窗里动是拖不走的).
@@ -532,13 +558,25 @@ static BOOL ZYRestoreItem(id itemObj) {
 @end
 
 // ---------- show / pick / float ----------
-static void ZYShowPanel(void) {
-    UIViewController *top = ZYTopViewController();
-    if (!top) return;
-    ZYHidePanelViewController *vc = [[ZYHidePanelViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [top presentViewController:nav animated:YES completion:nil];
+// 弹窗是自己的独立 window, 层级比悬浮窗还高 (Alert+30), 全屏遮罩,
+// 卡片居中, 跟 56x56 的悬浮窗没有任何从属关系.
+static void ZYShowPopup(void) {
+    if (zyPopupWindow) return;
+    UIWindowScene *scene = ZYWindowScene();
+    if (!scene) return;
+    CGRect frame = [UIScreen mainScreen].bounds;
+    zyPopupWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    zyPopupWindow.frame = frame;
+    zyPopupWindow.windowLevel = UIWindowLevelAlert + 30;
+    zyPopupWindow.backgroundColor = [UIColor clearColor];
+    ZYHidePopupViewController *vc = [[ZYHidePopupViewController alloc] init];
+    zyPopupWindow.rootViewController = vc;
+    zyPopupWindow.hidden = NO;
+}
+
+static void ZYHidePopup(void) {
+    zyPopupWindow.hidden = YES;
+    zyPopupWindow = nil;
 }
 
 static void ZYEnterPickMode(void) {
@@ -609,11 +647,15 @@ static void ZYSetupFloatButton(void) {
     zyFloatWindow.rootViewController = root;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.frame = CGRectMake(0, 0, 56, 56);
-    btn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    btn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.92];
     btn.layer.cornerRadius = 28;
+    btn.layer.borderColor = [UIColor whiteColor].CGColor;
+    btn.layer.borderWidth = 1.5;
+    btn.clipsToBounds = YES;
     [btn setTitle:@"隐藏" forState:UIControlStateNormal];
     [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
     [btn addTarget:zyHelper action:@selector(floatTapped) forControlEvents:UIControlEventTouchUpInside];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(floatDragged:)];
     [btn addGestureRecognizer:pan];
