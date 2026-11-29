@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.3 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.5 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
@@ -20,6 +20,15 @@
 // 排好, 第一次点中最上面那层, 同一个点再点就往下一层钻, 卡片里
 // 还有「上层 / 下层」按钮和「第 x / y 层」显示; ② 顶部工具条
 // 长按可拖动 (长按 0.35 秒后拖着走, 松手停住), 不会再挡住想选的.
+// v1.5: ① 每次隐藏 / 移除都存成一条规则 (CFPreferences, 独立的
+// com.naonao.zuiyouhide), App 重启、页面刷新后, 规则还在, 新出现
+// 的同款控件 (同一页面 + 同一类名 + 同一文字 + 同一层级路径) 会
+// 自动再藏一次; ② 底部卡片改成磨砂半透明, 长按可上下拖动;
+// ③ 恢复列表按操作时间倒序, 最新的一次排最上面.
+// 注意: 规则是按「同款控件」认的, 比如每篇帖子里的「关注」按钮
+// 类名文字路径都一样, 藏一个会把同页的同款一起藏掉; 帖子 Cell 的
+// 行高由布局对象算好, 移除 Cell 里的子 view 后那行仍可能留白,
+// 这是 v1 起的已知限制, 恢复后即回原样.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -36,6 +45,7 @@
 
 // ---------- forward declarations ----------
 @class ZYHidePopupViewController;
+@class ZYHiddenItem;
 static UIWindow *ZYKeyWindow(void);
 static UIWindowScene *ZYWindowScene(void);
 // 注意: v1.2 起弹窗走自己的 window, 不再需要 TopViewController, 已删掉.
@@ -45,6 +55,13 @@ static NSString *ZYPageNameForView(UIView *v);
 static NSString *ZYPathForView(UIView *v);
 static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark);
 static BOOL ZYRestoreItem(id item);
+static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target);
+static void ZYApplyRulesToView(UIView *v);
+static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item);
+static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID);
+static void ZYSaveRules(void);
+static void ZYLoadRules(void);
+static void ZYSortHiddenItems(void);
 static void ZYPostItemsChanged(void);
 static void ZYSetupFloatButton(void);
 static void ZYShowPopup(void);
@@ -59,6 +76,11 @@ static void ZYCollectViewsAtPoint(UIView *view, CGPoint pt, UIWindow *key, NSMut
 
 // ---------- state ----------
 static NSMutableArray *zyHiddenItems = nil;
+// 规则存到独立的偏好设置里 (不跟最右自己的设置混在一起).
+static NSString *ZYRulesAppID = @"com.naonao.zuiyouhide";
+static char ZYRuleAppliedKey;
+static UILongPressGestureRecognizer *zyPickSheetLongPress = nil;
+static UILongPressGestureRecognizer *zyPickToolbarLongPress = nil;
 static BOOL zyPickModeOn = NO;
 static UIWindow *zyFloatWindow = nil;
 static UIWindow *zyPickWindow = nil;
@@ -87,6 +109,7 @@ static NSInteger zyFloatSetupRetries = 0;
 
 // ---------- hidden item ----------
 @interface ZYHiddenItem : NSObject
+@property (nonatomic, copy) NSString *ruleID;
 @property (nonatomic, strong) UIView *view;
 @property (nonatomic, weak) UIView *superview;
 @property (nonatomic, weak) UIStackView *stackView;
@@ -111,6 +134,124 @@ static NSInteger zyFloatSetupRetries = 0;
 // ---------- helpers ----------
 static void ZYPostItemsChanged(void) {
     [[NSNotificationCenter defaultCenter] postNotificationName:@"ZYHiddenItemsChanged" object:nil];
+}
+
+// 恢复列表按操作时间倒序, 最新的一次排最上面.
+static void ZYSortHiddenItems(void) {
+    [zyHiddenItems sortUsingComparator:^NSComparisonResult(ZYHiddenItem *a, ZYHiddenItem *b) {
+        return [b.date compare:a.date];
+    }];
+}
+
+// 每次操作都立刻存盘: 一条规则 = 一次隐藏 / 移除 (按 ruleID 去重).
+static void ZYSaveRules(void) {
+    NSMutableArray *arr = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (ZYHiddenItem *item in zyHiddenItems) {
+        if (!item.ruleID || [seen containsObject:item.ruleID]) continue;
+        [seen addObject:item.ruleID];
+        [arr addObject:@{
+            @"ruleID": item.ruleID,
+            @"pageName": item.pageName ?: @"",
+            @"className": item.className ?: @"",
+            @"titleText": item.titleText ?: @"",
+            @"pathText": item.pathText ?: @"",
+            @"remark": item.remark ?: @"",
+            @"isRemoved": @(item.isRemoved),
+            @"date": @([item.date timeIntervalSince1970]),
+        }];
+    }
+    CFPreferencesSetAppValue((CFStringRef)@"rules", (CFPropertyListRef)arr, (CFStringRef)ZYRulesAppID);
+    CFPreferencesAppSynchronize((CFStringRef)ZYRulesAppID);
+}
+
+static void ZYLoadRules(void) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue((CFStringRef)@"rules", (CFStringRef)ZYRulesAppID);
+    NSArray *arr = (__bridge_transfer NSArray *)v;
+    if (![arr isKindOfClass:[NSArray class]]) return;
+    for (NSDictionary *d in arr) {
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        ZYHiddenItem *item = [[ZYHiddenItem alloc] init];
+        item.ruleID = d[@"ruleID"];
+        item.pageName = d[@"pageName"];
+        item.className = d[@"className"];
+        item.titleText = d[@"titleText"];
+        item.pathText = d[@"pathText"];
+        item.remark = d[@"remark"];
+        item.isRemoved = [d[@"isRemoved"] boolValue];
+        item.date = [NSDate dateWithTimeIntervalSince1970:[d[@"date"] doubleValue]];
+        if (!item.ruleID) continue;
+        [zyHiddenItems addObject:item];
+    }
+    ZYSortHiddenItems();
+}
+
+static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID) {
+    if (!ruleID) return nil;
+    for (ZYHiddenItem *item in zyHiddenItems) {
+        if ([item.ruleID isEqualToString:ruleID]) return item;
+    }
+    return nil;
+}
+
+// 同款控件的认法: 同一页面 + 同一类名 + 同一文字 + 同一层级路径.
+static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item) {
+    if (![NSStringFromClass([v class]) isEqualToString:item.className]) return NO;
+    if (![ZYPageNameForView(v) isEqualToString:item.pageName]) return NO;
+    NSString *text = ZYTextForView(v) ?: @"";
+    NSString *itemText = item.titleText ?: @"";
+    if (![text isEqualToString:itemText]) return NO;
+    if (![ZYPathForView(v) isEqualToString:item.pathText]) return NO;
+    return YES;
+}
+
+// 一个 view 刚进窗口就检查: 有规则对上就自动再藏一次 (刷新 / 重启后靠这个).
+// 已经打过标记的 view 不重复处理; 复用后内容变了 (Cell 被复用到另一篇帖子),
+// 规则对不上了就把它放出来.
+static void ZYApplyRulesToView(UIView *v) {
+    if (!v.window) return;
+    if (v.window == zyFloatWindow || v.window == zyPopupWindow || v.window == zyPickWindow) return;
+    if (zyPickModeOn) return;
+    NSString *appliedRuleID = objc_getAssociatedObject(v, &ZYRuleAppliedKey);
+    if (appliedRuleID) {
+        ZYHiddenItem *applied = ZYItemWithRuleID(appliedRuleID);
+        if (applied && !ZYViewMatchesItem(v, applied)) {
+            v.hidden = NO;
+            objc_setAssociatedObject(v, &ZYRuleAppliedKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            if (applied.view == v) applied.view = nil;
+            ZYPostItemsChanged();
+        }
+        return;
+    }
+    if (zyHiddenItems.count == 0) return;
+    for (ZYHiddenItem *item in zyHiddenItems) {
+        if (!ZYViewMatchesItem(v, item)) continue;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!v.window) return;
+            if (objc_getAssociatedObject(v, &ZYRuleAppliedKey)) return;
+            if (![zyHiddenItems containsObject:item]) return; // 规则已经被恢复删掉了
+            if (!ZYViewMatchesItem(v, item)) return;
+            // 这条规则已经在管别的同款 view 了, 就克隆一条 item 来管这个.
+            ZYHiddenItem *target = item;
+            if (item.view && item.view != v) {
+                target = [[ZYHiddenItem alloc] init];
+                target.ruleID = item.ruleID;
+                target.isRemoved = item.isRemoved;
+                target.remark = item.remark;
+                target.titleText = item.titleText;
+                target.className = item.className;
+                target.pageName = item.pageName;
+                target.pathText = item.pathText;
+                target.date = item.date;
+                [zyHiddenItems addObject:target];
+            }
+            if (ZYApplyItemToView(target, v)) {
+                ZYSortHiddenItems();
+                ZYPostItemsChanged();
+            }
+        });
+        return;
+    }
 }
 
 static UIWindow *ZYKeyWindow(void) {
@@ -237,24 +378,15 @@ static BOOL ZYIsInCell(UIView *v) {
     return NO;
 }
 
-static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
+// 把一条规则真正落到一个 view 上 (隐藏或移除), 顺便给 view 打上标记,
+// 免得 didMoveToWindow 又来重复处理它.
+static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target) {
     if (!target || !target.superview) return NO;
-    for (ZYHiddenItem *it in zyHiddenItems) {
-        if (it.view == target) return NO; // 已经在列表里了, 不重复加
-    }
-    ZYHiddenItem *item = [[ZYHiddenItem alloc] init];
     item.view = target;
     item.superview = target.superview;
     item.indexInSuperview = [target.superview.subviews indexOfObject:target];
-    item.isRemoved = isRemove;
-    item.remark = remark ?: @"";
-    item.titleText = ZYTextForView(target);
-    item.className = NSStringFromClass([target class]);
-    item.pageName = ZYPageNameForView(target);
-    item.pathText = ZYPathForView(target);
-    item.date = [NSDate date];
     item.arrangedIndex = -1;
-    if (!isRemove) {
+    if (!item.isRemoved) {
         target.hidden = YES;
     } else {
         UIView *parent = target.superview;
@@ -307,53 +439,87 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
         [parent setNeedsLayout];
         [parent layoutIfNeeded];
     }
+    objc_setAssociatedObject(target, &ZYRuleAppliedKey, item.ruleID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return YES;
+}
+
+// 用户在点选卡片里点「隐藏 / 移除」: 建一条新规则, 立刻落到这个 view 上并存盘.
+static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
+    if (!target || !target.superview) return NO;
+    for (ZYHiddenItem *it in zyHiddenItems) {
+        if (it.view == target) return NO; // 已经在列表里了, 不重复加
+    }
+    ZYHiddenItem *item = [[ZYHiddenItem alloc] init];
+    item.ruleID = [[NSUUID UUID] UUIDString];
+    item.isRemoved = isRemove;
+    item.remark = remark ?: @"";
+    item.titleText = ZYTextForView(target);
+    item.className = NSStringFromClass([target class]);
+    item.pageName = ZYPageNameForView(target);
+    item.pathText = ZYPathForView(target);
+    item.date = [NSDate date];
+    if (!ZYApplyItemToView(item, target)) return NO;
     [zyHiddenItems addObject:item];
+    ZYSortHiddenItems();
+    ZYSaveRules();
     ZYPostItemsChanged();
     return YES;
 }
 
+// 把一条 item 管的那个 view 原样放回去 (能放多少放多少).
+static void ZYRestoreOneItem(ZYHiddenItem *item) {
+    UIView *view = item.view;
+    if (!view) return;
+    objc_setAssociatedObject(view, &ZYRuleAppliedKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    UIView *parent = item.superview;
+    if (!item.isRemoved) {
+        view.hidden = NO;
+        return;
+    }
+    if (!parent) { view.hidden = NO; return; } // 所在的页面已经不在了, 只把 view 本身放出来
+    if (item.stackView) {
+        if (item.arrangedIndex >= 0 &&
+            item.arrangedIndex <= (NSInteger)item.stackView.arrangedSubviews.count) {
+            [item.stackView insertArrangedSubview:view atIndex:(NSUInteger)item.arrangedIndex];
+        } else {
+            [item.stackView addArrangedSubview:view];
+        }
+    } else {
+        if (item.indexInSuperview >= 0 &&
+            item.indexInSuperview <= (NSInteger)parent.subviews.count) {
+            [parent insertSubview:view atIndex:(NSUInteger)item.indexInSuperview];
+        } else {
+            [parent addSubview:view];
+        }
+    }
+    if (item.savedConstraints.count > 0) {
+        [NSLayoutConstraint activateConstraints:item.savedConstraints];
+    }
+    view.hidden = NO;
+    // 把第 3 步挪过的兄弟和父 view 高度原样放回去.
+    for (NSUInteger i = 0; i < item.shiftedViews.count && i < item.shiftedFrames.count; i++) {
+        item.shiftedViews[i].frame = [item.shiftedFrames[i] CGRectValue];
+    }
+    if (item.superviewHeightShrunk) {
+        CGRect f = parent.frame;
+        f.size.height = item.superviewOriginalHeight;
+        parent.frame = f;
+    }
+    [parent setNeedsLayout];
+    [parent layoutIfNeeded];
+}
+
+// 恢复是按规则来的: 同一条规则藏掉的所有同款 view 一起放回来, 规则删掉并存盘.
+// view 还没出现 (规则占位) 也能恢复, 就是删规则, 下次出现就不再藏了.
 static BOOL ZYRestoreItem(id itemObj) {
     if (![itemObj isKindOfClass:[ZYHiddenItem class]]) return NO;
     ZYHiddenItem *item = (ZYHiddenItem *)itemObj;
-    UIView *parent = item.superview;
-    if (!parent) return NO; // 所在的页面/Cell 已经不在了, 恢复不了
-    UIView *view = item.view;
-    if (!view) return NO;
-    if (!item.isRemoved) {
-        view.hidden = NO;
-    } else {
-        if (item.stackView) {
-            if (item.arrangedIndex >= 0 &&
-                item.arrangedIndex <= (NSInteger)item.stackView.arrangedSubviews.count) {
-                [item.stackView insertArrangedSubview:view atIndex:(NSUInteger)item.arrangedIndex];
-            } else {
-                [item.stackView addArrangedSubview:view];
-            }
-        } else {
-            if (item.indexInSuperview >= 0 &&
-                item.indexInSuperview <= (NSInteger)parent.subviews.count) {
-                [parent insertSubview:view atIndex:(NSUInteger)item.indexInSuperview];
-            } else {
-                [parent addSubview:view];
-            }
-        }
-        if (item.savedConstraints.count > 0) {
-            [NSLayoutConstraint activateConstraints:item.savedConstraints];
-        }
-        view.hidden = NO;
-        // 把第 3 步挪过的兄弟和父 view 高度原样放回去.
-        for (NSUInteger i = 0; i < item.shiftedViews.count && i < item.shiftedFrames.count; i++) {
-            item.shiftedViews[i].frame = [item.shiftedFrames[i] CGRectValue];
-        }
-        if (item.superviewHeightShrunk) {
-            CGRect f = parent.frame;
-            f.size.height = item.superviewOriginalHeight;
-            parent.frame = f;
-        }
-        [parent setNeedsLayout];
-        [parent layoutIfNeeded];
-    }
-    [zyHiddenItems removeObject:item];
+    if (!item.ruleID) return NO;
+    NSArray *same = [zyHiddenItems filteredArrayUsingPredicate:
+        [NSPredicate predicateWithFormat:@"ruleID == %@", item.ruleID]];
+    for (ZYHiddenItem *it in same) ZYRestoreOneItem(it);
+    [zyHiddenItems removeObjectsInArray:same];
+    ZYSaveRules();
     ZYPostItemsChanged();
     return YES;
 }
@@ -508,7 +674,9 @@ static BOOL ZYRestoreItem(id itemObj) {
     NSString *name = item.remark.length > 0 ? item.remark : (item.titleText.length > 0 ? item.titleText : item.className);
     cell.textLabel.text = name;
     cell.textLabel.font = [UIFont systemFontOfSize:15];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", item.isRemoved ? @"已移除" : @"已隐藏", item.className, item.pageName];
+    // view 还没出现 (重启后规则占位): 只显示规则已保存, 恢复就是删规则.
+    NSString *state = item.view ? (item.isRemoved ? @"已移除" : @"已隐藏") : @"规则已保存";
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", state, item.className, item.pageName];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 0;
@@ -525,13 +693,7 @@ static BOOL ZYRestoreItem(id itemObj) {
     NSInteger idx = sender.tag;
     if (idx < 0 || idx >= (NSInteger)zyHiddenItems.count) return;
     ZYHiddenItem *item = zyHiddenItems[idx];
-    if (!ZYRestoreItem(item)) {
-        [zyHiddenItems removeObject:item];
-        ZYPostItemsChanged();
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复不了" message:@"这个控件所在的页面已经不在了, 已从列表里移除。" preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-    }
+    ZYRestoreItem(item); // 按规则恢复: 同款全部放回来, 规则删掉并存盘
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -539,7 +701,7 @@ static BOOL ZYRestoreItem(id itemObj) {
 @end
 
 // ---------- helper: target for buttons / gestures ----------
-@interface ZYHideHelper : NSObject
+@interface ZYHideHelper : NSObject <UIGestureRecognizerDelegate>
 - (void)floatTapped;
 - (void)floatDragged:(UIPanGestureRecognizer *)pan;
 - (void)pickTapped:(UITapGestureRecognizer *)tap;
@@ -550,6 +712,7 @@ static BOOL ZYRestoreItem(id itemObj) {
 - (void)pickLayerUpTapped;
 - (void)pickLayerDownTapped;
 - (void)pickToolbarLongPressed:(UILongPressGestureRecognizer *)g;
+- (void)pickSheetLongPressed:(UILongPressGestureRecognizer *)g;
 - (void)pickKeyboardWillShow:(NSNotification *)n;
 - (void)pickKeyboardWillHide:(NSNotification *)n;
 @end
@@ -672,6 +835,33 @@ static BOOL ZYRestoreItem(id itemObj) {
         zyPickToolbar.alpha = 1.0;
     }
 }
+// 底部卡片长按可上下拖动: 长按住 0.35 秒后拖着走, 松手停住.
+- (void)pickSheetLongPressed:(UILongPressGestureRecognizer *)g {
+    if (!zyPickSheet || !zyPickWindow) return;
+    UIView *rootView = zyPickWindow.rootViewController.view;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        zyPickDragStartCenter = zyPickSheet.center;
+        zyPickDragStartPoint = [g locationInView:rootView];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGPoint p = [g locationInView:rootView];
+        CGFloat dy = p.y - zyPickDragStartPoint.y;
+        CGRect screen = [UIScreen mainScreen].bounds;
+        CGFloat h = zyPickSheet.frame.size.height;
+        CGFloat y = zyPickDragStartCenter.y + dy - h / 2; // 换算成 origin.y
+        y = MAX(40, MIN(screen.size.height - 140, y)); // 上下都至少留一点能拖回去
+        CGRect f = zyPickSheet.frame;
+        f.origin.y = y;
+        zyPickSheet.frame = f;
+        zyPickSheetBaseY = y; // 键盘收起时回到拖完的位置
+    }
+}
+// 长按拖动只认空白处 / 文字处, 不抢按钮和输入框的手势.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
+    if (gr == zyPickSheetLongPress || gr == zyPickToolbarLongPress) {
+        if ([touch.view isKindOfClass:[UIControl class]]) return NO;
+    }
+    return YES;
+}
 - (void)pickKeyboardWillShow:(NSNotification *)n {
     if (!zyPickSheet) return;
     CGRect kb = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
@@ -717,6 +907,7 @@ static void ZYHidePopup(void) {
 
 // 底部操作卡片 (Flex3 式): 点中的控件信息 + 备注输入 + 隐藏 / 移除 / 取消,
 // 下面还有一层级行: 第 x / y 层 + 上层 / 下层按钮.
+// v1.5: 卡片是磨砂半透明 (UIVisualEffectView), 长按可上下拖动.
 static void ZYShowPickSheet(void) {
     ZYHidePickSheet();
     if (!zyPickWindow) return;
@@ -726,23 +917,30 @@ static void ZYShowPickSheet(void) {
     CGFloat sheetH = 240;
     zyPickSheetBaseY = screen.size.height - sheetH;
     UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
-    sheet.backgroundColor = [UIColor systemBackgroundColor];
+    sheet.backgroundColor = [UIColor clearColor];
     sheet.layer.cornerRadius = 16;
     sheet.clipsToBounds = YES;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    blur.frame = sheet.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.layer.cornerRadius = 16;
+    blur.clipsToBounds = YES;
+    [sheet addSubview:blur];
+    UIView *content = blur.contentView;
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, W - 32, 22)];
     titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [sheet addSubview:titleLabel];
+    [content addSubview:titleLabel];
     zyPickSheetTitleLabel = titleLabel;
     UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, W - 32, 16)];
     subLabel.font = [UIFont systemFontOfSize:12];
     subLabel.textColor = [UIColor secondaryLabelColor];
-    [sheet addSubview:subLabel];
+    [content addSubview:subLabel];
     zyPickSheetSubLabel = subLabel;
     UITextField *remark = [[UITextField alloc] initWithFrame:CGRectMake(16, 64, W - 32, 38)];
     remark.placeholder = @"备注：这是什么控件/按钮，例如：顶部广告条";
     remark.borderStyle = UITextBorderStyleRoundedRect;
     remark.font = [UIFont systemFontOfSize:14];
-    [sheet addSubview:remark];
+    [content addSubview:remark];
     zyPickRemarkField = remark;
     CGFloat bw = (W - 32 - 16) / 3;
     NSArray<NSString *> *titles = @[@"隐藏", @"移除", @"取消"];
@@ -756,17 +954,17 @@ static void ZYShowPickSheet(void) {
         if (i == 1) [b setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
         SEL sel = i == 0 ? @selector(pickHideTapped) : (i == 1 ? @selector(pickRemoveTapped) : @selector(pickCancelTapped));
         [b addTarget:zyHelper action:sel forControlEvents:UIControlEventTouchUpInside];
-        [sheet addSubview:b];
+        [content addSubview:b];
     }
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 172, W - 32, 16)];
-    hint.text = @"隐藏：位置留空，随时恢复　·　移除：腾出位置，其余控件自动顶上";
+    hint.text = @"隐藏：位置留空，随时恢复　·　移除：腾出位置　·　长按卡片可拖动";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor secondaryLabelColor];
-    [sheet addSubview:hint];
+    [content addSubview:hint];
     UILabel *layerLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 196, 170, 28)];
     layerLabel.font = [UIFont systemFontOfSize:13];
     layerLabel.textColor = [UIColor secondaryLabelColor];
-    [sheet addSubview:layerLabel];
+    [content addSubview:layerLabel];
     zyPickSheetLayerLabel = layerLabel;
     UIButton *up = [UIButton buttonWithType:UIButtonTypeSystem];
     up.frame = CGRectMake(W - 16 - 56 * 2 - 8, 196, 56, 28);
@@ -775,7 +973,7 @@ static void ZYShowPickSheet(void) {
     up.backgroundColor = [UIColor secondarySystemBackgroundColor];
     up.layer.cornerRadius = 8;
     [up addTarget:zyHelper action:@selector(pickLayerUpTapped) forControlEvents:UIControlEventTouchUpInside];
-    [sheet addSubview:up];
+    [content addSubview:up];
     zyPickLayerUpButton = up;
     UIButton *down = [UIButton buttonWithType:UIButtonTypeSystem];
     down.frame = CGRectMake(W - 16 - 56, 196, 56, 28);
@@ -784,8 +982,13 @@ static void ZYShowPickSheet(void) {
     down.backgroundColor = [UIColor secondarySystemBackgroundColor];
     down.layer.cornerRadius = 8;
     [down addTarget:zyHelper action:@selector(pickLayerDownTapped) forControlEvents:UIControlEventTouchUpInside];
-    [sheet addSubview:down];
+    [content addSubview:down];
     zyPickLayerDownButton = down;
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickSheetLongPressed:)];
+    lp.minimumPressDuration = 0.35;
+    lp.delegate = (id<UIGestureRecognizerDelegate>)zyHelper;
+    [sheet addGestureRecognizer:lp];
+    zyPickSheetLongPress = lp;
     zyPickSheet = sheet;
     [rootView addSubview:sheet];
     [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
@@ -832,6 +1035,7 @@ static void ZYHidePickSheet(void) {
     [[NSNotificationCenter defaultCenter] removeObserver:zyHelper name:UIKeyboardWillHideNotification object:nil];
     [zyPickRemarkField resignFirstResponder];
     [zyPickSheet removeFromSuperview];
+    zyPickSheetLongPress = nil;
     zyPickSheet = nil;
     zyPickSheetTarget = nil;
     zyPickRemarkField = nil;
@@ -925,7 +1129,9 @@ static void ZYEnterPickMode(void) {
     ]];
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickToolbarLongPressed:)];
     lp.minimumPressDuration = 0.35;
+    lp.delegate = (id<UIGestureRecognizerDelegate>)zyHelper;
     [bar addGestureRecognizer:lp];
+    zyPickToolbarLongPress = lp;
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickTapped:)];
     [root.view addGestureRecognizer:tap];
     zyPickWindow.hidden = NO;
@@ -938,6 +1144,7 @@ static void ZYExitPickMode(void) {
     zyPickToast = nil;
     zyPickToolbar = nil;
     zyPickToolbarConstraints = nil;
+    zyPickToolbarLongPress = nil;
     zyPickCandidates = nil;
     zyPickCandidateIndex = 0;
     [zyHighlightView removeFromSuperview];
@@ -988,7 +1195,17 @@ static void ZYSetupFloatButton(void) {
 %ctor {
     zyHiddenItems = [NSMutableArray array];
     zyHelper = [[ZYHideHelper alloc] init];
+    ZYLoadRules(); // 上次的操作 (规则) 读回来, 恢复列表里还能看到
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         ZYSetupFloatButton();
     });
 }
+
+// 规则重藏的入口: 任何 view 刚进窗口就检查一次, 刷新 / 重启后新出现的
+// 同款控件靠这个自动再藏一次.
+%hook UIView
+- (void)didMoveToWindow {
+    %orig;
+    ZYApplyRulesToView(self);
+}
+%end
