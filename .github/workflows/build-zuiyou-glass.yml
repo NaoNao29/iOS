@@ -31,8 +31,13 @@ jobs:
         working-directory: zuiyou-glass
         run: |
           mkdir -p dist
-          cp $(find .theos -name "ZuiyouGlassTabBar.dylib" | head -n 1) dist/ZuiyouGlassTabBar.dylib
+          # .theos 里有两个同名文件: 真 dylib 和 .dSYM 调试包里的 DWARF 文件
+          # (filetype 是 MH_DSYM, 不是能加载的 dylib)。find 不加过滤会随
+          # 机抓到 DWARF 文件 (之前就是它, 导致产物不能用), 必须排除 .dSYM。
+          cp $(find .theos -name "ZuiyouGlassTabBar.dylib" -not -path "*.dSYM*" | head -n 1) dist/ZuiyouGlassTabBar.dylib
           cp *.deb dist/ 2>/dev/null || true
+          # 验一下: 必须是真正的动态库, 不是 dSYM 调试文件
+          file dist/ZuiyouGlassTabBar.dylib | grep -q "dynamically linked shared library"
           lipo -info dist/ZuiyouGlassTabBar.dylib
           ls -lh dist/
 
