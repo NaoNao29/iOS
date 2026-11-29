@@ -1,4 +1,7 @@
-# ZuiyouGlassTabBar v1.0.2 — 最右液态玻璃 TabBar
+# ZuiyouGlassTabBar v1.1 — 最右液态玻璃 TabBar
+
+## v1.1 改了什么（彻底重写 TabBar 部分）
+- 找到真原因了：最右的底部栏根本不是系统的 UITabBar / UITabBarController，是一个 NSObject（ZYTabBarController）管着一个自定义的 footerView（里面是 5 个 UIButton + UILabel）。之前三个版本钩的都是系统类，一个都没跑起来，所以 TabBar 一点没变（设置页开关是另一个钩子，所以是好的）。现在直接钩 ZYTabBarController：建 footer、布局、重新排位置的时候都上玻璃，选中的 tab 变了就移动高亮。按钮和文字不动（最右自己排位置），只把玻璃胶囊包在外面。
 
 ## v1.0.2 改了什么
 - 修 TabBar 不生效：之前只靠 keyWindow 去找主 TabBarController，最右的根控制器结构跟我想的不一样，找不到就一直不上玻璃（但设置页的开关是好的）。现在直接钩 UITabBarController（自己就是控制器，不用再找），再加 TabBar 沿响应链找控制器当兜底，两路都排队上玻璃。
