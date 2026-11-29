@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.7 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.8 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
@@ -41,6 +41,17 @@
 // 还是按老办法认, 如果发现旧规则串了, 点「恢复」删掉再重新藏一次.
 // 底部卡片再透一点 (黑色遮罩 0.45 -> 0.30); 顶部工具条改成跟
 // 卡片一样的玻璃背景.
+// v1.8 (重构规则身份): v1.7 的上下文还是不够, 同一篇帖子里的两个
+// 一模一样的控件 (比如同一个 Cell 里的两个相同按钮) 依然分不出来,
+// 上下文也可能在刷新时变掉 (帖子内容展开、标签还没加载完).
+// 现在规则改成「结构指纹」: 从控件自己一路向上到窗口, 每层记
+// 「类名[同类兄弟里的序号]」, Cell 那层不记行号 (行会变, 用上下
+// 文认那篇帖子). 指纹认的是控件在页面结构里的位置, 跟文字内容
+// 无关, 所以同一篇帖子里的两个相同控件也能分开.
+// 藏的时候多一个范围选择: 「只藏这一个」 (指纹 + 上下文都要对上,
+// 只认这一个控件) 或 「同款都藏」 (只认指纹, 同一页里长得一样的
+// 都藏掉, 比如所有广告位、所有「关注」按钮). 旧规则没有指纹,
+// 还是按老办法认, 串了的请恢复后重新藏一次.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -73,6 +84,7 @@ static BOOL ZYAutoApplyAllowed(void);
 static void ZYApplyRulesToView(UIView *v);
 static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item);
 static NSString *ZYContextTextForView(UIView *v);
+static NSString *ZYFingerprintForView(UIView *v);
 static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID);
 static void ZYSaveRules(void);
 static void ZYLoadRules(void);
@@ -114,6 +126,7 @@ static UIView *zyPickSheet = nil;
 static UIView *zyPickSheetTarget = nil;
 static UITextField *zyPickRemarkField = nil;
 static UILabel *zyPickSheetTitleLabel = nil;
+static UISegmentedControl *zyPickScopeSegmented = nil;
 static UILabel *zyPickSheetSubLabel = nil;
 static UILabel *zyPickSheetLayerLabel = nil;
 static UIButton *zyPickLayerUpButton = nil;
@@ -143,6 +156,8 @@ static NSInteger zyFloatSetupRetries = 0;
 @property (nonatomic, copy) NSString *pageName;
 @property (nonatomic, copy) NSString *pathText;
 @property (nonatomic, copy) NSString *contextText;
+@property (nonatomic, copy) NSString *fingerprint;
+@property (nonatomic, assign) BOOL isGlobal;
 @property (nonatomic, strong) NSArray<UIView *> *shiftedViews;
 @property (nonatomic, strong) NSArray<NSValue *> *shiftedFrames;
 @property (nonatomic, assign) CGFloat superviewOriginalHeight;
@@ -178,6 +193,8 @@ static void ZYSaveRules(void) {
             @"titleText": item.titleText ?: @"",
             @"pathText": item.pathText ?: @"",
             @"contextText": item.contextText ?: @"",
+            @"fingerprint": item.fingerprint ?: @"",
+            @"isGlobal": @(item.isGlobal),
             @"remark": item.remark ?: @"",
             @"isRemoved": @(item.isRemoved),
             @"date": @([item.date timeIntervalSince1970]),
@@ -200,6 +217,8 @@ static void ZYLoadRules(void) {
         item.titleText = d[@"titleText"];
         item.pathText = d[@"pathText"];
         item.contextText = d[@"contextText"];
+        item.fingerprint = d[@"fingerprint"];
+        item.isGlobal = [d[@"isGlobal"] boolValue];
         item.remark = d[@"remark"];
         item.isRemoved = [d[@"isRemoved"] boolValue];
         item.date = [NSDate dateWithTimeIntervalSince1970:[d[@"date"] doubleValue]];
@@ -217,6 +236,37 @@ static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID) {
     return nil;
 }
 
+// 结构指纹: 从这个 view 自己一路向上到窗口, 每层记
+// 「类名[同类兄弟里的序号]」. 同一个 Cell 里的两个一模一样的控件
+// (比如两个相同的按钮) 靠序号分开; Cell 那层不记行号 (刷新后行
+// 会变, 记 [*], 用上下文认那篇帖子). 指纹认的是控件在页面结构里
+// 的位置, 跟文字内容无关, 刷新后结构不变就一直对得上.
+static NSString *ZYFingerprintForView(UIView *v) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    UIView *cur = v;
+    for (NSInteger i = 0; i < 12 && cur; i++) {
+        NSString *cls = NSStringFromClass([cur class]);
+        NSString *part;
+        if ([cur isKindOfClass:[UITableViewCell class]] ||
+            [cur isKindOfClass:[UICollectionViewCell class]]) {
+            part = [NSString stringWithFormat:@"%@[*]", cls];
+        } else {
+            NSInteger idx = 0;
+            if (cur.superview) {
+                NSInteger n = 0;
+                for (UIView *sib in cur.superview.subviews) {
+                    if (sib == cur) { idx = n; break; }
+                    if ([sib class] == [cur class]) n++;
+                }
+            }
+            part = [NSString stringWithFormat:@"%@[%ld]", cls, (long)idx];
+        }
+        [parts addObject:part];
+        cur = cur.superview;
+    }
+    return [parts componentsJoinedByString:@" > "];
+}
+
 // 上下文: 这个 view 所在的帖子 Cell 里最长的那段文字 (一般是帖子
 // 标题/正文). 同一页里长得一样的控件 (比如每篇帖子都有一个「关注」
 // 按钮) 靠这个区分, 规则就不会串到别的帖子去. 不在 Cell 里的 view
@@ -224,7 +274,7 @@ static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID) {
 static NSString *ZYContextTextForView(UIView *v) {
     UIView *cell = nil;
     UIView *cur = v;
-    for (NSInteger i = 0; i < 6 && cur; i++) {
+    for (NSInteger i = 0; i < 12 && cur; i++) {
         if ([cur isKindOfClass:[UITableViewCell class]] ||
             [cur isKindOfClass:[UICollectionViewCell class]]) { cell = cur; break; }
         cur = cur.superview;
@@ -233,7 +283,7 @@ static NSString *ZYContextTextForView(UIView *v) {
     NSString *best = @"";
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:cell];
     NSInteger checked = 0;
-    while (stack.count > 0 && checked < 200) {
+    while (stack.count > 0 && checked < 400) {
         UIView *node = stack.lastObject;
         [stack removeLastObject];
         checked++;
@@ -247,17 +297,22 @@ static NSString *ZYContextTextForView(UIView *v) {
     return best;
 }
 
-// 同款控件的认法: 同一页面 + 同一类名 + 同一文字 + 同一层级路径,
-// 再加上上下文 (规则有上下文时必须对得上; v1.6 及之前存的旧规则
-// 没有上下文, 按老办法认).
+// 规则的认法 (v1.8): 同一页面 + 同一类名 + 同一文字, 再加上
+// 结构指纹 (有指纹时必须对得上; v1.7 及之前存的旧规则没有指纹,
+// 退回老办法: 层级路径). 「只藏这一个」还要上下文也对得上;
+// 「同款都藏」不看上下文, 同一页里指纹一样的都算.
 static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item) {
     if (![NSStringFromClass([v class]) isEqualToString:item.className]) return NO;
     if (![ZYPageNameForView(v) isEqualToString:item.pageName]) return NO;
     NSString *text = ZYTextForView(v) ?: @"";
     NSString *itemText = item.titleText ?: @"";
     if (![text isEqualToString:itemText]) return NO;
-    if (![ZYPathForView(v) isEqualToString:item.pathText]) return NO;
-    if (item.contextText.length > 0) {
+    if (item.fingerprint.length > 0) {
+        if (![ZYFingerprintForView(v) isEqualToString:item.fingerprint]) return NO;
+    } else {
+        if (![ZYPathForView(v) isEqualToString:item.pathText]) return NO;
+    }
+    if (!item.isGlobal && item.contextText.length > 0) {
         if (![ZYContextTextForView(v) isEqualToString:item.contextText]) return NO;
     }
     return YES;
@@ -315,6 +370,8 @@ static void ZYApplyRulesToView(UIView *v) {
                 target.pageName = item.pageName;
                 target.pathText = item.pathText;
                 target.contextText = item.contextText;
+                target.fingerprint = item.fingerprint;
+                target.isGlobal = item.isGlobal;
                 target.date = item.date;
                 [zyHiddenItems addObject:target];
             }
@@ -563,7 +620,11 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
     item.className = NSStringFromClass([target class]);
     item.pageName = ZYPageNameForView(target);
     item.pathText = ZYPathForView(target);
-    item.contextText = ZYContextTextForView(target);
+    item.fingerprint = ZYFingerprintForView(target);
+    // 范围选择: 卡片里「同款都藏」就只认指纹, 不看上下文;
+    // 「只藏这一个」还要上下文也对得上.
+    item.isGlobal = (zyPickScopeSegmented && zyPickScopeSegmented.selectedSegmentIndex == 1);
+    item.contextText = item.isGlobal ? @"" : ZYContextTextForView(target);
     item.date = [NSDate date];
     if (!ZYApplyItemToView(item, target)) return NO;
     [zyHiddenItems addObject:item];
@@ -783,7 +844,7 @@ static BOOL ZYRestoreItem(id itemObj) {
     cell.textLabel.font = [UIFont systemFontOfSize:15];
     // view 还没出现 (重启后规则占位): 只显示规则已保存, 恢复就是删规则.
     NSString *state = item.view ? (item.isRemoved ? @"已移除" : @"已隐藏") : @"规则已保存";
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", state, item.className, item.pageName];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@%@", state, item.className, item.pageName, item.isGlobal ? @" · 同款都藏" : @""];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 0;
@@ -1029,7 +1090,7 @@ static void ZYShowPickSheet(void) {
     UIView *rootView = zyPickWindow.rootViewController.view;
     CGRect screen = [UIScreen mainScreen].bounds;
     CGFloat W = screen.size.width;
-    CGFloat sheetH = 240;
+    CGFloat sheetH = 268;
     zyPickSheetBaseY = screen.size.height - sheetH;
     UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
     sheet.backgroundColor = [UIColor clearColor];
@@ -1074,11 +1135,23 @@ static void ZYShowPickSheet(void) {
     remark.leftViewMode = UITextFieldViewModeAlways;
     [content addSubview:remark];
     zyPickRemarkField = remark;
+    // 范围选择: 「只藏这一个」只认这一个控件 (指纹 + 所在帖子的上下文
+    // 都要对上); 「同款都藏」只认指纹, 同一页里长得一样的都藏掉
+    // (比如所有广告位、所有「关注」按钮). 默认只藏这一个.
+    UISegmentedControl *scope = [[UISegmentedControl alloc] initWithItems:@[@"只藏这一个", @"同款都藏"]];
+    scope.frame = CGRectMake(16, 110, W - 32, 30);
+    scope.selectedSegmentIndex = 0;
+    scope.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    scope.selectedSegmentTintColor = [UIColor colorWithWhite:1 alpha:0.25];
+    [scope setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateNormal];
+    [scope setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]} forState:UIControlStateSelected];
+    [content addSubview:scope];
+    zyPickScopeSegmented = scope;
     CGFloat bw = (W - 32 - 16) / 3;
     NSArray<NSString *> *titles = @[@"隐藏", @"移除", @"取消"];
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(16 + i * (bw + 8), 118, bw, 44);
+        b.frame = CGRectMake(16 + i * (bw + 8), 148, bw, 44);
         [b setTitle:titles[i] forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont boldSystemFontOfSize:16];
         b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
@@ -1090,18 +1163,18 @@ static void ZYShowPickSheet(void) {
         [b addTarget:zyHelper action:sel forControlEvents:UIControlEventTouchUpInside];
         [content addSubview:b];
     }
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 172, W - 32, 16)];
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 200, W - 32, 16)];
     hint.text = @"隐藏：位置留空，随时恢复　·　移除：腾出位置　·　长按卡片可拖动";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     [content addSubview:hint];
-    UILabel *layerLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 196, 170, 28)];
+    UILabel *layerLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 224, 170, 28)];
     layerLabel.font = [UIFont systemFontOfSize:13];
     layerLabel.textColor = [UIColor colorWithWhite:1 alpha:0.65];
     [content addSubview:layerLabel];
     zyPickSheetLayerLabel = layerLabel;
     UIButton *up = [UIButton buttonWithType:UIButtonTypeSystem];
-    up.frame = CGRectMake(W - 16 - 56 * 2 - 8, 196, 56, 28);
+    up.frame = CGRectMake(W - 16 - 56 * 2 - 8, 224, 56, 28);
     [up setTitle:@"上层" forState:UIControlStateNormal];
     up.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [up setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -1111,7 +1184,7 @@ static void ZYShowPickSheet(void) {
     [content addSubview:up];
     zyPickLayerUpButton = up;
     UIButton *down = [UIButton buttonWithType:UIButtonTypeSystem];
-    down.frame = CGRectMake(W - 16 - 56, 196, 56, 28);
+    down.frame = CGRectMake(W - 16 - 56, 224, 56, 28);
     [down setTitle:@"下层" forState:UIControlStateNormal];
     down.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [down setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -1175,6 +1248,7 @@ static void ZYHidePickSheet(void) {
     zyPickSheet = nil;
     zyPickSheetTarget = nil;
     zyPickRemarkField = nil;
+    zyPickScopeSegmented = nil;
     zyPickSheetTitleLabel = nil;
     zyPickSheetSubLabel = nil;
     zyPickSheetLayerLabel = nil;
