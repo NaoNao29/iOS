@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.6 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.7 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
@@ -33,6 +33,14 @@
 // 不触发布局), 0.3 秒延迟 + 待处理去重 + 全局限流. 底部卡片按
 // Figma 玻璃样式重做 (深色磨砂 + 高光描边 + 柔和阴影). 工具条
 // 加「列表」按钮, 不用退出点选就能打开恢复列表.
+// v1.7: 修规则串位: v1.6 的规则只认 (页面 + 类名 + 文字 + 层级路径),
+// 每篇帖子里的同款控件 (比如每个「关注」按钮) 长得一模一样, 规则
+// 会串到别的帖子去 (移了 A, 刷新后 B 没了). 现在规则多记一条
+// 上下文: 所在帖子 Cell 里最长的那段文字 (一般是帖子标题/正文),
+// 自动重藏时必须上下文也对得上才认. 之前存的旧规则没有上下文,
+// 还是按老办法认, 如果发现旧规则串了, 点「恢复」删掉再重新藏一次.
+// 底部卡片再透一点 (黑色遮罩 0.45 -> 0.30); 顶部工具条改成跟
+// 卡片一样的玻璃背景.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -63,7 +71,8 @@ static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target);
 static BOOL ZYApplyItemToViewAuto(ZYHiddenItem *item, UIView *target);
 static BOOL ZYAutoApplyAllowed(void);
 static void ZYApplyRulesToView(UIView *v);
-static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item);
+static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item);
+static NSString *ZYContextTextForView(UIView *v);
 static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID);
 static void ZYSaveRules(void);
 static void ZYLoadRules(void);
@@ -133,6 +142,7 @@ static NSInteger zyFloatSetupRetries = 0;
 @property (nonatomic, copy) NSString *className;
 @property (nonatomic, copy) NSString *pageName;
 @property (nonatomic, copy) NSString *pathText;
+@property (nonatomic, copy) NSString *contextText;
 @property (nonatomic, strong) NSArray<UIView *> *shiftedViews;
 @property (nonatomic, strong) NSArray<NSValue *> *shiftedFrames;
 @property (nonatomic, assign) CGFloat superviewOriginalHeight;
@@ -167,6 +177,7 @@ static void ZYSaveRules(void) {
             @"className": item.className ?: @"",
             @"titleText": item.titleText ?: @"",
             @"pathText": item.pathText ?: @"",
+            @"contextText": item.contextText ?: @"",
             @"remark": item.remark ?: @"",
             @"isRemoved": @(item.isRemoved),
             @"date": @([item.date timeIntervalSince1970]),
@@ -188,6 +199,7 @@ static void ZYLoadRules(void) {
         item.className = d[@"className"];
         item.titleText = d[@"titleText"];
         item.pathText = d[@"pathText"];
+        item.contextText = d[@"contextText"];
         item.remark = d[@"remark"];
         item.isRemoved = [d[@"isRemoved"] boolValue];
         item.date = [NSDate dateWithTimeIntervalSince1970:[d[@"date"] doubleValue]];
@@ -205,14 +217,49 @@ static ZYHiddenItem *ZYItemWithRuleID(NSString *ruleID) {
     return nil;
 }
 
-// 同款控件的认法: 同一页面 + 同一类名 + 同一文字 + 同一层级路径.
-static BOOL ZYViewMatchesItem(UIView *v, ZYHiddenItem *item) {
+// 上下文: 这个 view 所在的帖子 Cell 里最长的那段文字 (一般是帖子
+// 标题/正文). 同一页里长得一样的控件 (比如每篇帖子都有一个「关注」
+// 按钮) 靠这个区分, 规则就不会串到别的帖子去. 不在 Cell 里的 view
+// 没有上下文, 返回空.
+static NSString *ZYContextTextForView(UIView *v) {
+    UIView *cell = nil;
+    UIView *cur = v;
+    for (NSInteger i = 0; i < 6 && cur; i++) {
+        if ([cur isKindOfClass:[UITableViewCell class]] ||
+            [cur isKindOfClass:[UICollectionViewCell class]]) { cell = cur; break; }
+        cur = cur.superview;
+    }
+    if (!cell) return @"";
+    NSString *best = @"";
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:cell];
+    NSInteger checked = 0;
+    while (stack.count > 0 && checked < 200) {
+        UIView *node = stack.lastObject;
+        [stack removeLastObject];
+        checked++;
+        if ([node isKindOfClass:[UILabel class]]) {
+            NSString *t = ((UILabel *)node).text ?: @"";
+            if (t.length > best.length) best = t;
+        }
+        for (UIView *sub in node.subviews) [stack addObject:sub];
+    }
+    if (best.length > 200) best = [best substringToIndex:200];
+    return best;
+}
+
+// 同款控件的认法: 同一页面 + 同一类名 + 同一文字 + 同一层级路径,
+// 再加上上下文 (规则有上下文时必须对得上; v1.6 及之前存的旧规则
+// 没有上下文, 按老办法认).
+static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item) {
     if (![NSStringFromClass([v class]) isEqualToString:item.className]) return NO;
     if (![ZYPageNameForView(v) isEqualToString:item.pageName]) return NO;
     NSString *text = ZYTextForView(v) ?: @"";
     NSString *itemText = item.titleText ?: @"";
     if (![text isEqualToString:itemText]) return NO;
     if (![ZYPathForView(v) isEqualToString:item.pathText]) return NO;
+    if (item.contextText.length > 0) {
+        if (![ZYContextTextForView(v) isEqualToString:item.contextText]) return NO;
+    }
     return YES;
 }
 
@@ -231,7 +278,7 @@ static void ZYApplyRulesToView(UIView *v) {
     NSString *appliedRuleID = objc_getAssociatedObject(v, &ZYRuleAppliedKey);
     if (appliedRuleID) {
         ZYHiddenItem *applied = ZYItemWithRuleID(appliedRuleID);
-        if (applied && !ZYViewMatchesItem(v, applied)) {
+        if (applied && !ZYViewMatchesRule(v, applied)) {
             v.hidden = NO;
             objc_setAssociatedObject(v, &ZYRuleAppliedKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             if (applied.view == v) applied.view = nil;
@@ -245,7 +292,7 @@ static void ZYApplyRulesToView(UIView *v) {
     }
     if (zyHiddenItems.count == 0) return;
     for (ZYHiddenItem *item in zyHiddenItems) {
-        if (!ZYViewMatchesItem(v, item)) continue;
+        if (!ZYViewMatchesRule(v, item)) continue;
         NSValue *pendingKey = [NSValue valueWithNonretainedObject:v];
         if ([zyRuleApplyPending containsObject:pendingKey]) return; // 已经在排队了
         [zyRuleApplyPending addObject:pendingKey];
@@ -254,7 +301,7 @@ static void ZYApplyRulesToView(UIView *v) {
             if (!v.window) return;
             if (objc_getAssociatedObject(v, &ZYRuleAppliedKey)) return;
             if (![zyHiddenItems containsObject:item]) return; // 规则已经被恢复删掉了
-            if (!ZYViewMatchesItem(v, item)) return;
+            if (!ZYViewMatchesRule(v, item)) return;
             if (!ZYAutoApplyAllowed()) return; // 全局限流: 失控时先停 2 秒
             // 这条规则已经在管别的同款 view 了, 就克隆一条 item 来管这个.
             ZYHiddenItem *target = item;
@@ -267,6 +314,7 @@ static void ZYApplyRulesToView(UIView *v) {
                 target.className = item.className;
                 target.pageName = item.pageName;
                 target.pathText = item.pathText;
+                target.contextText = item.contextText;
                 target.date = item.date;
                 [zyHiddenItems addObject:target];
             }
@@ -515,6 +563,7 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
     item.className = NSStringFromClass([target class]);
     item.pageName = ZYPageNameForView(target);
     item.pathText = ZYPathForView(target);
+    item.contextText = ZYContextTextForView(target);
     item.date = [NSDate date];
     if (!ZYApplyItemToView(item, target)) return NO;
     [zyHiddenItems addObject:item];
@@ -995,7 +1044,7 @@ static void ZYShowPickSheet(void) {
     UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     blur.frame = sheet.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    blur.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; // 再压暗一层, 像 Figma 卡片那样深
+    blur.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30]; // 再压暗一层, 像 Figma 卡片那样深; v1.7 再透一点
     blur.layer.cornerRadius = 16;
     blur.clipsToBounds = YES;
     [sheet addSubview:blur];
@@ -1181,15 +1230,28 @@ static void ZYEnterPickMode(void) {
     root.view.backgroundColor = [UIColor clearColor];
     zyPickWindow.rootViewController = root;
     // Flex3 式顶部工具条: 深色宽条, 贴在屏幕顶部, 一眼能看到;
-    // 长按可拖动, 挡住想选的就把它挪开; 玻璃描边跟底部卡片同一套.
+    // 长按可拖动, 挡住想选的就把它挪开; 背景跟底部卡片同一套玻璃
+    // (超薄深色磨砂 + 黑色遮罩 + 高光描边).
     UIView *bar = [[UIView alloc] init];
-    bar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
+    bar.backgroundColor = [UIColor clearColor];
     bar.layer.cornerRadius = 12;
-    bar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.3].CGColor;
-    bar.layer.borderWidth = 0.75;
+    bar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+    bar.layer.borderWidth = 1;
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     [root.view addSubview:bar];
     zyPickToolbar = bar;
+    UIVisualEffectView *barBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    barBlur.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
+    barBlur.layer.cornerRadius = 12;
+    barBlur.clipsToBounds = YES;
+    barBlur.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:barBlur];
+    [NSLayoutConstraint activateConstraints:@[
+        [barBlur.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [barBlur.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [barBlur.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [barBlur.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+    ]];
     UILabel *label = [[UILabel alloc] init];
     label.text = @"点选模式 · 长按可拖";
     label.textColor = [UIColor whiteColor];
