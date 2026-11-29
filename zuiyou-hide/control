@@ -1,6 +1,6 @@
 Package: com.naonao.zuiyouhide
 Name: ZuiyouHide
-Version: 1.8.0
+Version: 1.9.0
 Architecture: iphoneos-arm64
 Description: 最右隐藏控件：悬浮按钮，点选任意控件隐藏/移除，可备注、可逐个恢复
 Maintainer: Carolina
