@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.8 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.9 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
@@ -52,6 +52,15 @@
 // 只认这一个控件) 或 「同款都藏」 (只认指纹, 同一页里长得一样的
 // 都藏掉, 比如所有广告位、所有「关注」按钮). 旧规则没有指纹,
 // 还是按老办法认, 串了的请恢复后重新藏一次.
+// v1.9: ① 切换页面闪一下: v1.6 的 0.3 秒延迟让控件先露出来闪一下
+// 才藏. 现在 view 一进窗口就立刻试一次 (只改 hidden, 安全), 已经
+// 配好的直接藏, 不闪; 没对上的可能是内容还没配好, 再等 0.3 秒复查
+// 一次兜底. ② TabBar 占位 (比如底部的「右友」): TabBar 是按
+// items / viewControllers 排布的, 只移掉按钮 view 槽位还在. 移除
+// TabBar 里的控件时, 把对应的那一页从 TabBarController 的
+// viewControllers 里拿掉, 槽位才真的收掉, 恢复时再插回去. 自动重藏
+// 时这一步只在 0.3 秒后的复查里做 (布局中途改 viewControllers 有
+// 闪退风险). ③ 点选卡片不再从底部滑上来, 点中直接出现.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -80,6 +89,9 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark);
 static BOOL ZYRestoreItem(id item);
 static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target);
 static BOOL ZYApplyItemToViewAuto(ZYHiddenItem *item, UIView *target);
+static BOOL ZYTryApplyRulesNow(UIView *v, BOOL allowTabBar);
+static BOOL ZYIsInTabBar(UIView *v);
+static BOOL ZYRemoveTabBarItemForView(ZYHiddenItem *item, UIView *target);
 static BOOL ZYAutoApplyAllowed(void);
 static void ZYApplyRulesToView(UIView *v);
 static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item);
@@ -158,6 +170,11 @@ static NSInteger zyFloatSetupRetries = 0;
 @property (nonatomic, copy) NSString *contextText;
 @property (nonatomic, copy) NSString *fingerprint;
 @property (nonatomic, assign) BOOL isGlobal;
+// TabBar 专用 (只在内存里, 不存盘): 被拿掉的那一页和它在
+// viewControllers 里的位置, 恢复时插回去.
+@property (nonatomic, strong) UIViewController *tabBarVC;
+@property (nonatomic, assign) NSInteger tabBarIndex;
+@property (nonatomic, weak) UITabBarController *tabBarController;
 @property (nonatomic, strong) NSArray<UIView *> *shiftedViews;
 @property (nonatomic, strong) NSArray<NSValue *> *shiftedFrames;
 @property (nonatomic, assign) CGFloat superviewOriginalHeight;
@@ -318,14 +335,53 @@ static BOOL ZYViewMatchesRule(UIView *v, ZYHiddenItem *item) {
     return YES;
 }
 
+// 立刻试一次 (同步): 有规则对上就藏, 返回 YES. 只藏不移, 安全,
+// view 一进窗口就能藏, 切换页面不闪. TabBar 的移除要改
+// viewControllers, 不能在布局中途做, 立刻那次先跳过 (allowTabBar=NO),
+// 等 0.3 秒后的复查再做.
+static BOOL ZYTryApplyRulesNow(UIView *v, BOOL allowTabBar) {
+    ZYHiddenItem *matched = nil;
+    for (ZYHiddenItem *item in [zyHiddenItems copy]) {
+        if (ZYViewMatchesRule(v, item)) { matched = item; break; }
+    }
+    if (!matched) return NO;
+    if (![zyHiddenItems containsObject:matched]) return NO; // 规则已经被恢复删掉了
+    if (!allowTabBar && matched.isRemoved && ZYIsInTabBar(v)) return NO;
+    // 这条规则已经在管别的同款 view 了, 就克隆一条 item 来管这个.
+    ZYHiddenItem *target = matched;
+    if (matched.view && matched.view != v) {
+        target = [[ZYHiddenItem alloc] init];
+        target.ruleID = matched.ruleID;
+        target.isRemoved = matched.isRemoved;
+        target.remark = matched.remark;
+        target.titleText = matched.titleText;
+        target.className = matched.className;
+        target.pageName = matched.pageName;
+        target.pathText = matched.pathText;
+        target.contextText = matched.contextText;
+        target.fingerprint = matched.fingerprint;
+        target.isGlobal = matched.isGlobal;
+        target.date = matched.date;
+        [zyHiddenItems addObject:target];
+    }
+    if (ZYApplyItemToViewAuto(target, v)) {
+        ZYSortHiddenItems();
+        ZYPostItemsChanged();
+        return YES;
+    }
+    return NO;
+}
+
 // 一个 view 刚进窗口就检查: 有规则对上就自动再藏一次 (刷新 / 重启后靠这个).
 // 已经打过标记的 view 不重复处理; 复用后内容变了 (Cell 被复用到另一篇帖子),
 // 规则对不上了就把它放出来.
 // v1.6 修闪退: v1.5 的自动重藏会真的把 view 从层级里移掉 (改约束、挪兄弟、
 // 触发布局), 跟最右自己的布局打架, 页面一加载就卡住闪退. 现在自动重藏
-// 只藏不移 (hidden=YES, 不动层级、不动约束、不触发布局), 还加了 0.3 秒
-// 延迟 (等页面布局完再藏)、待处理去重和全局限流三道保险. 当时手动点
-// 的「移除」还是真的移除, 不受影响.
+// 只藏不移 (hidden=YES, 不动层级、不动约束、不触发布局), 不会跟 App 打架.
+// v1.9 修闪一下: v1.6 的 0.3 秒延迟让控件先露出来闪一下才藏. 现在
+// view 一进窗口就立刻试一次, 已经配好的直接藏, 切换页面不闪; 没对上
+// 的可能是内容还没配好 (Cell 刚进窗口标签还没填), 再等 0.3 秒复查
+// 一次兜底. 当时手动点的「移除」还是真的移除, 不受影响.
 static void ZYApplyRulesToView(UIView *v) {
     if (!v.window) return;
     if (v.window == zyFloatWindow || v.window == zyPopupWindow || v.window == zyPickWindow) return;
@@ -346,42 +402,26 @@ static void ZYApplyRulesToView(UIView *v) {
         return;
     }
     if (zyHiddenItems.count == 0) return;
+    // 立刻试一次: 已经配好的直接藏, 切换页面不闪.
+    if (ZYTryApplyRulesNow(v, NO)) return;
+    // 没对上: 可能是内容还没配好. 只有类名 + 页面对得上的候选才排队
+    // 0.3 秒后复查一次, 避免给每个 view 都排队.
+    BOOL candidate = NO;
     for (ZYHiddenItem *item in zyHiddenItems) {
-        if (!ZYViewMatchesRule(v, item)) continue;
-        NSValue *pendingKey = [NSValue valueWithNonretainedObject:v];
-        if ([zyRuleApplyPending containsObject:pendingKey]) return; // 已经在排队了
-        [zyRuleApplyPending addObject:pendingKey];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [zyRuleApplyPending removeObject:pendingKey];
-            if (!v.window) return;
-            if (objc_getAssociatedObject(v, &ZYRuleAppliedKey)) return;
-            if (![zyHiddenItems containsObject:item]) return; // 规则已经被恢复删掉了
-            if (!ZYViewMatchesRule(v, item)) return;
-            if (!ZYAutoApplyAllowed()) return; // 全局限流: 失控时先停 2 秒
-            // 这条规则已经在管别的同款 view 了, 就克隆一条 item 来管这个.
-            ZYHiddenItem *target = item;
-            if (item.view && item.view != v) {
-                target = [[ZYHiddenItem alloc] init];
-                target.ruleID = item.ruleID;
-                target.isRemoved = item.isRemoved;
-                target.remark = item.remark;
-                target.titleText = item.titleText;
-                target.className = item.className;
-                target.pageName = item.pageName;
-                target.pathText = item.pathText;
-                target.contextText = item.contextText;
-                target.fingerprint = item.fingerprint;
-                target.isGlobal = item.isGlobal;
-                target.date = item.date;
-                [zyHiddenItems addObject:target];
-            }
-            if (ZYApplyItemToViewAuto(target, v)) {
-                ZYSortHiddenItems();
-                ZYPostItemsChanged();
-            }
-        });
-        return;
+        if ([NSStringFromClass([v class]) isEqualToString:item.className] &&
+            [ZYPageNameForView(v) isEqualToString:item.pageName]) { candidate = YES; break; }
     }
+    if (!candidate) return;
+    NSValue *pendingKey = [NSValue valueWithNonretainedObject:v];
+    if ([zyRuleApplyPending containsObject:pendingKey]) return; // 已经在排队了
+    [zyRuleApplyPending addObject:pendingKey];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [zyRuleApplyPending removeObject:pendingKey];
+        if (!v.window) return;
+        if (objc_getAssociatedObject(v, &ZYRuleAppliedKey)) return;
+        if (!ZYAutoApplyAllowed()) return; // 全局限流: 失控时先停 2 秒
+        ZYTryApplyRulesNow(v, YES);
+    });
 }
 
 // 全局限流: 5 秒内自动重藏超过 500 次就先停 2 秒, 防止失控循环把主线程拖死.
@@ -526,6 +566,66 @@ static BOOL ZYIsInCell(UIView *v) {
     return NO;
 }
 
+static BOOL ZYIsInTabBar(UIView *v) {
+    UIView *cur = v;
+    while (cur) {
+        if ([cur isKindOfClass:[UITabBar class]]) return YES;
+        cur = cur.superview;
+    }
+    return NO;
+}
+
+// 如果目标在 TabBar 里 (比如底部的「右友」), 只移掉按钮 view 没用:
+// TabBar 是按 items / viewControllers 排布的, 按钮没了槽位还在.
+// 要把对应的那一页从 TabBarController 的 viewControllers 里拿掉,
+// 槽位才会真的收掉; 恢复时再把那一页插回去. 成功返回 YES.
+static BOOL ZYRemoveTabBarItemForView(ZYHiddenItem *item, UIView *target) {
+    UITabBar *tabBar = nil;
+    UIView *button = nil; // TabBar 的直接子 view (那个 tab 按钮)
+    UIView *cur = target;
+    while (cur) {
+        if ([cur isKindOfClass:[UITabBar class]]) { tabBar = (UITabBar *)cur; break; }
+        button = cur;
+        cur = cur.superview;
+    }
+    if (!tabBar || !button) return NO;
+    // 按 x 排一下 TabBar 里的按钮, 得到这个按钮是第几个 tab
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
+    for (UIView *sub in tabBar.subviews) {
+        NSString *cn = NSStringFromClass([sub class]);
+        if ([cn containsString:@"TabBarButton"] || [sub isKindOfClass:[UIControl class]]) {
+            [buttons addObject:sub];
+        }
+    }
+    [buttons sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
+        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSInteger index = [buttons indexOfObject:button];
+    if (index == NSNotFound) return NO;
+    // 找到 TabBarController (沿响应链找, 找不到再试 delegate)
+    UITabBarController *tbc = nil;
+    UIResponder *r = tabBar.nextResponder;
+    while (r) {
+        if ([r isKindOfClass:[UITabBarController class]]) { tbc = (UITabBarController *)r; break; }
+        r = r.nextResponder;
+    }
+    if (!tbc && [tabBar.delegate isKindOfClass:[UITabBarController class]]) {
+        tbc = (UITabBarController *)tabBar.delegate;
+    }
+    if (!tbc) return NO;
+    if (index < 0 || index >= (NSInteger)tbc.viewControllers.count) return NO;
+    // 记住被拿掉的那一页和位置, 恢复时插回去
+    item.tabBarVC = tbc.viewControllers[index];
+    item.tabBarIndex = index;
+    item.tabBarController = tbc;
+    NSMutableArray *vcs = [tbc.viewControllers mutableCopy];
+    [vcs removeObjectAtIndex:(NSUInteger)index];
+    [tbc setViewControllers:vcs animated:NO];
+    return YES;
+}
+
 // 把一条规则真正落到一个 view 上 (隐藏或移除), 顺便给 view 打上标记,
 // 免得 didMoveToWindow 又来重复处理它.
 static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target) {
@@ -538,6 +638,11 @@ static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target) {
         target.hidden = YES;
     } else {
         UIView *parent = target.superview;
+        // 在 TabBar 里: 按 TabBar 的办法整页拿掉, 槽位才会收掉.
+        if (ZYRemoveTabBarItemForView(item, target)) {
+            objc_setAssociatedObject(target, &ZYRuleAppliedKey, item.ruleID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            return YES;
+        }
         // 1) 存下并停掉所有牵涉到这个 view 的约束, 恢复时再打开.
         NSMutableArray<NSLayoutConstraint *> *cons = [NSMutableArray array];
         for (NSLayoutConstraint *c in parent.constraints) {
@@ -597,6 +702,12 @@ static BOOL ZYApplyItemToView(ZYHiddenItem *item, UIView *target) {
 // 当时手动点的「移除」还是真的移除. 恢复时照常放回来.
 static BOOL ZYApplyItemToViewAuto(ZYHiddenItem *item, UIView *target) {
     if (!target || !target.superview) return NO;
+    // 「移除」规则 + 目标在 TabBar 里: 把那一页从 viewControllers 拿掉,
+    // 槽位才会收掉. 只在 0.3 秒后的复查里走这条路 (调用方保证).
+    if (item.isRemoved && ZYRemoveTabBarItemForView(item, target)) {
+        objc_setAssociatedObject(target, &ZYRuleAppliedKey, item.ruleID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return YES;
+    }
     item.view = target;
     item.superview = target.superview;
     item.indexInSuperview = [target.superview.subviews indexOfObject:target];
@@ -636,6 +747,19 @@ static BOOL ZYHideOrRemove(UIView *target, BOOL isRemove, NSString *remark) {
 
 // 把一条 item 管的那个 view 原样放回去 (能放多少放多少).
 static void ZYRestoreOneItem(ZYHiddenItem *item) {
+    // TabBar 的页: 把那一页插回 viewControllers, tab 就回来了.
+    if (item.tabBarVC && item.tabBarController) {
+        UITabBarController *tbc = item.tabBarController;
+        NSMutableArray *vcs = [tbc.viewControllers mutableCopy] ?: [NSMutableArray array];
+        NSInteger idx = item.tabBarIndex;
+        if (idx < 0) idx = 0;
+        if (idx > (NSInteger)vcs.count) idx = (NSInteger)vcs.count;
+        [vcs insertObject:item.tabBarVC atIndex:(NSUInteger)idx];
+        [tbc setViewControllers:vcs animated:NO];
+        item.tabBarVC = nil;
+        item.tabBarController = nil;
+        return;
+    }
     UIView *view = item.view;
     if (!view) return;
     objc_setAssociatedObject(view, &ZYRuleAppliedKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
@@ -1092,7 +1216,8 @@ static void ZYShowPickSheet(void) {
     CGFloat W = screen.size.width;
     CGFloat sheetH = 268;
     zyPickSheetBaseY = screen.size.height - sheetH;
-    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
+    // v1.9: 卡片点中直接出现在最终位置, 不再从底部滑上来.
+    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, zyPickSheetBaseY, W, sheetH + 40)];
     sheet.backgroundColor = [UIColor clearColor];
     sheet.layer.cornerRadius = 16;
     sheet.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
@@ -1202,9 +1327,6 @@ static void ZYShowPickSheet(void) {
     [rootView addSubview:sheet];
     [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
-    [UIView animateWithDuration:0.25 animations:^{
-        sheet.frame = CGRectMake(0, zyPickSheetBaseY, W, sheetH + 40);
-    }];
     ZYRefreshPickSelection();
 }
 
