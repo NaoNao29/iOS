@@ -180,7 +180,9 @@ static void ZYGlassTabBarApply(UITabBar *tabBar) {
         UITabBarAppearance *app = [[UITabBarAppearance alloc] init];
         [app configureWithTransparentBackground];
         tabBar.standardAppearance = app;
-        tabBar.scrollEdgeAppearance = app;
+        if (@available(iOS 15.0, *)) {
+            tabBar.scrollEdgeAppearance = app;
+        }
     }
     // 胶囊尺寸: 左右各留 16, 高 64, 底部留 8 (在 Home Indicator 上面)
     CGFloat safeBottom = tabBar.safeAreaInsets.bottom;
@@ -260,7 +262,9 @@ static void ZYGlassTabBarRemove(UITabBar *tabBar) {
         UITabBarAppearance *app = objc_getAssociatedObject(tabBar, &ZYGlassSavedAppearanceKey);
         if (app) {
             tabBar.standardAppearance = app;
-            tabBar.scrollEdgeAppearance = app;
+            if (@available(iOS 15.0, *)) {
+                tabBar.scrollEdgeAppearance = app;
+            }
         }
     }
     NSNumber *trans = objc_getAssociatedObject(tabBar, &ZYGlassSavedTranslucentKey);
