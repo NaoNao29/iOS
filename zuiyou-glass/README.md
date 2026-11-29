@@ -1,4 +1,7 @@
-# ZuiyouGlassTabBar v1.0.1 — 最右液态玻璃 TabBar
+# ZuiyouGlassTabBar v1.0.2 — 最右液态玻璃 TabBar
+
+## v1.0.2 改了什么
+- 修 TabBar 不生效：之前只靠 keyWindow 去找主 TabBarController，最右的根控制器结构跟我想的不一样，找不到就一直不上玻璃（但设置页的开关是好的）。现在直接钩 UITabBarController（自己就是控制器，不用再找），再加 TabBar 沿响应链找控制器当兜底，两路都排队上玻璃。
 
 ## v1.0.1 改了什么
 - 修启动闪退：v1.0 在 layoutSubviews 里直接改 TabBar 的外观和加子 view，启动时 TabBar 正在布局，直接改会跟它打架，卡在启动界面然后闪退。现在 layoutSubviews 里只排队，等布局结束后的下一轮主线程再真正上玻璃；开关切换也走排队。
