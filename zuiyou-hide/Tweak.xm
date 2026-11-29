@@ -16,6 +16,10 @@
 // 顶部是一条深色宽工具条, 点中立刻红框标出、底部弹出操作卡片
 // (类名 + 备注输入 + 隐藏 / 移除 / 取消), 点到空白会给一句提示,
 // 不再悄悄没反应.
+// v1.4: ① 点选支持选底层: 点一个位置会把这个点上所有图层按前后
+// 排好, 第一次点中最上面那层, 同一个点再点就往下一层钻, 卡片里
+// 还有「上层 / 下层」按钮和「第 x / y 层」显示; ② 顶部工具条
+// 长按可拖动 (长按 0.35 秒后拖着走, 松手停住), 不会再挡住想选的.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -47,9 +51,11 @@ static void ZYShowPopup(void);
 static void ZYHidePopup(void);
 static void ZYEnterPickMode(void);
 static void ZYExitPickMode(void);
-static void ZYShowPickSheetForTarget(UIView *target);
+static void ZYShowPickSheet(void);
 static void ZYHidePickSheet(void);
 static void ZYShowPickToast(NSString *text);
+static void ZYRefreshPickSelection(void);
+static void ZYCollectViewsAtPoint(UIView *view, CGPoint pt, UIWindow *key, NSMutableArray<UIView *> *out);
 
 // ---------- state ----------
 static NSMutableArray *zyHiddenItems = nil;
@@ -59,11 +65,23 @@ static UIWindow *zyPickWindow = nil;
 static UIWindow *zyPopupWindow = nil;
 static UIView *zyHighlightView = nil;
 static UIView *zyPickToolbar = nil;
+static NSArray<NSLayoutConstraint *> *zyPickToolbarConstraints = nil;
+static CGPoint zyPickDragStartCenter = {0, 0};
+static CGPoint zyPickDragStartPoint = {0, 0};
 static UIView *zyPickSheet = nil;
 static UIView *zyPickSheetTarget = nil;
 static UITextField *zyPickRemarkField = nil;
+static UILabel *zyPickSheetTitleLabel = nil;
+static UILabel *zyPickSheetSubLabel = nil;
+static UILabel *zyPickSheetLayerLabel = nil;
+static UIButton *zyPickLayerUpButton = nil;
+static UIButton *zyPickLayerDownButton = nil;
 static UILabel *zyPickToast = nil;
 static CGFloat zyPickSheetBaseY = 0;
+// 同一个点上的所有可选图层 (从前到后), 点同一个点会一层层往下钻.
+static NSArray<UIView *> *zyPickCandidates = nil;
+static NSInteger zyPickCandidateIndex = 0;
+static CGPoint zyPickLastPoint = {0, 0};
 static id zyHelper = nil;
 static NSInteger zyFloatSetupRetries = 0;
 
@@ -178,6 +196,18 @@ static UIView *ZYMeaningfulView(UIView *hit) {
         return nil;
     }
     return v;
+}
+
+// 把这个点上所有可见的 view 按前后排好 (最前面在先): 先钻子 view,
+// 再把自己加进来, 这样底层图层也能一个个被选到.
+static void ZYCollectViewsAtPoint(UIView *view, CGPoint pt, UIWindow *key, NSMutableArray<UIView *> *out) {
+    for (UIView *sub in [view.subviews reverseObjectEnumerator]) {
+        if (sub.hidden || sub.alpha < 0.01) continue;
+        CGRect f = [key convertRect:sub.bounds fromView:sub];
+        if (!CGRectContainsPoint(f, pt)) continue;
+        ZYCollectViewsAtPoint(sub, pt, key, out);
+        [out addObject:sub];
+    }
 }
 
 static NSString *ZYPageNameForView(UIView *v) {
@@ -517,6 +547,9 @@ static BOOL ZYRestoreItem(id itemObj) {
 - (void)pickHideTapped;
 - (void)pickRemoveTapped;
 - (void)pickCancelTapped;
+- (void)pickLayerUpTapped;
+- (void)pickLayerDownTapped;
+- (void)pickToolbarLongPressed:(UILongPressGestureRecognizer *)g;
 - (void)pickKeyboardWillShow:(NSNotification *)n;
 - (void)pickKeyboardWillHide:(NSNotification *)n;
 @end
@@ -538,6 +571,7 @@ static BOOL ZYRestoreItem(id itemObj) {
     [pan setTranslation:CGPointZero inView:pan.view];
 }
 // Flex3 式点选: 点中立刻红框标出, 底部弹出操作卡片; 点到空白给一句提示.
+// 同一个点再点, 就往下一层钻 (底层的图层这样才能选到).
 - (void)pickTapped:(UITapGestureRecognizer *)tap {
     CGPoint pt = [tap locationInView:zyPickWindow];
     // 点在顶部工具条 / 底部操作卡片里, 不是点选页面.
@@ -546,20 +580,27 @@ static BOOL ZYRestoreItem(id itemObj) {
     UIWindow *key = ZYKeyWindow();
     if (!key) { ZYExitPickMode(); return; }
     CGPoint inKey = [key convertPoint:pt fromWindow:zyPickWindow];
-    UIView *hit = [key hitTest:inKey withEvent:nil];
-    UIView *target = ZYMeaningfulView(hit);
-    [zyHighlightView removeFromSuperview];
-    zyHighlightView = nil;
-    if (!target) {
+    BOOL sameSpot = zyPickCandidates != nil &&
+        hypot(inKey.x - zyPickLastPoint.x, inKey.y - zyPickLastPoint.y) < 24;
+    if (!sameSpot) {
+        NSMutableArray<UIView *> *raw = [NSMutableArray array];
+        ZYCollectViewsAtPoint(key, inKey, key, raw);
+        NSMutableArray<UIView *> *cands = [NSMutableArray array];
+        for (UIView *v in raw) {
+            UIView *m = ZYMeaningfulView(v);
+            if (m && ![cands containsObject:m]) [cands addObject:m];
+        }
+        zyPickCandidates = cands;
+        zyPickCandidateIndex = 0;
+        zyPickLastPoint = inKey;
+    } else {
+        zyPickCandidateIndex = (zyPickCandidateIndex + 1) % zyPickCandidates.count;
+    }
+    if (zyPickCandidates.count == 0) {
         ZYShowPickToast(@"这里没有可隐藏的控件，试试里面的按钮或文字");
         return;
     }
-    zyHighlightView = [[UIView alloc] initWithFrame:[key convertRect:target.bounds fromView:target]];
-    zyHighlightView.layer.borderColor = [UIColor systemRedColor].CGColor;
-    zyHighlightView.layer.borderWidth = 2;
-    zyHighlightView.userInteractionEnabled = NO;
-    [key addSubview:zyHighlightView];
-    ZYShowPickSheetForTarget(target);
+    ZYShowPickSheet();
 }
 - (void)pickDoneTapped {
     ZYExitPickMode();
@@ -588,6 +629,48 @@ static BOOL ZYRestoreItem(id itemObj) {
     [zyHighlightView removeFromSuperview];
     zyHighlightView = nil;
     ZYHidePickSheet();
+}
+// 上层 = 往前 (更上面那层), 下层 = 往后 (更底层那层).
+- (void)pickLayerUpTapped {
+    if (!zyPickCandidates || zyPickCandidates.count == 0) return;
+    if (zyPickCandidateIndex > 0) {
+        zyPickCandidateIndex -= 1;
+        ZYRefreshPickSelection();
+    }
+}
+- (void)pickLayerDownTapped {
+    if (!zyPickCandidates || zyPickCandidates.count == 0) return;
+    if (zyPickCandidateIndex < (NSInteger)zyPickCandidates.count - 1) {
+        zyPickCandidateIndex += 1;
+        ZYRefreshPickSelection();
+    }
+}
+// 顶部工具条长按可拖动: 长按住 0.35 秒后拖着走, 松手停住.
+- (void)pickToolbarLongPressed:(UILongPressGestureRecognizer *)g {
+    if (!zyPickToolbar || !zyPickWindow) return;
+    UIView *rootView = zyPickWindow.rootViewController.view;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        // 从 Auto Layout 切换到 frame, 才能拖着走.
+        [NSLayoutConstraint deactivateConstraints:zyPickToolbarConstraints];
+        zyPickToolbarConstraints = nil;
+        zyPickToolbar.translatesAutoresizingMaskIntoConstraints = YES;
+        zyPickDragStartCenter = zyPickToolbar.center;
+        zyPickDragStartPoint = [g locationInView:rootView];
+        zyPickToolbar.alpha = 0.85;
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGPoint p = [g locationInView:rootView];
+        CGPoint c = zyPickDragStartCenter;
+        c.x += p.x - zyPickDragStartPoint.x;
+        c.y += p.y - zyPickDragStartPoint.y;
+        CGRect screen = [UIScreen mainScreen].bounds;
+        CGFloat hw = zyPickToolbar.frame.size.width / 2;
+        CGFloat hh = zyPickToolbar.frame.size.height / 2;
+        c.x = MAX(hw, MIN(screen.size.width - hw, c.x));
+        c.y = MAX(hh, MIN(screen.size.height - hh, c.y));
+        zyPickToolbar.center = c;
+    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        zyPickToolbar.alpha = 1.0;
+    }
 }
 - (void)pickKeyboardWillShow:(NSNotification *)n {
     if (!zyPickSheet) return;
@@ -632,32 +715,29 @@ static void ZYHidePopup(void) {
     zyPopupWindow = nil;
 }
 
-// 底部操作卡片 (Flex3 式): 点中的控件信息 + 备注输入 + 隐藏 / 移除 / 取消.
-static void ZYShowPickSheetForTarget(UIView *target) {
+// 底部操作卡片 (Flex3 式): 点中的控件信息 + 备注输入 + 隐藏 / 移除 / 取消,
+// 下面还有一层级行: 第 x / y 层 + 上层 / 下层按钮.
+static void ZYShowPickSheet(void) {
     ZYHidePickSheet();
     if (!zyPickWindow) return;
     UIView *rootView = zyPickWindow.rootViewController.view;
     CGRect screen = [UIScreen mainScreen].bounds;
     CGFloat W = screen.size.width;
-    CGFloat sheetH = 250;
+    CGFloat sheetH = 240;
     zyPickSheetBaseY = screen.size.height - sheetH;
     UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
     sheet.backgroundColor = [UIColor systemBackgroundColor];
     sheet.layer.cornerRadius = 16;
     sheet.clipsToBounds = YES;
-    NSString *desc = ZYTextForView(target);
-    NSString *title = desc.length > 0
-        ? [NSString stringWithFormat:@"%@ (%@)", NSStringFromClass([target class]), desc]
-        : NSStringFromClass([target class]);
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, W - 32, 22)];
-    titleLabel.text = title;
     titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [sheet addSubview:titleLabel];
+    zyPickSheetTitleLabel = titleLabel;
     UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, W - 32, 16)];
-    subLabel.text = ZYPathForView(target);
     subLabel.font = [UIFont systemFontOfSize:12];
     subLabel.textColor = [UIColor secondaryLabelColor];
     [sheet addSubview:subLabel];
+    zyPickSheetSubLabel = subLabel;
     UITextField *remark = [[UITextField alloc] initWithFrame:CGRectMake(16, 64, W - 32, 38)];
     remark.placeholder = @"备注：这是什么控件/按钮，例如：顶部广告条";
     remark.borderStyle = UITextBorderStyleRoundedRect;
@@ -683,7 +763,29 @@ static void ZYShowPickSheetForTarget(UIView *target) {
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor secondaryLabelColor];
     [sheet addSubview:hint];
-    zyPickSheetTarget = target;
+    UILabel *layerLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 196, 170, 28)];
+    layerLabel.font = [UIFont systemFontOfSize:13];
+    layerLabel.textColor = [UIColor secondaryLabelColor];
+    [sheet addSubview:layerLabel];
+    zyPickSheetLayerLabel = layerLabel;
+    UIButton *up = [UIButton buttonWithType:UIButtonTypeSystem];
+    up.frame = CGRectMake(W - 16 - 56 * 2 - 8, 196, 56, 28);
+    [up setTitle:@"上层" forState:UIControlStateNormal];
+    up.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    up.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    up.layer.cornerRadius = 8;
+    [up addTarget:zyHelper action:@selector(pickLayerUpTapped) forControlEvents:UIControlEventTouchUpInside];
+    [sheet addSubview:up];
+    zyPickLayerUpButton = up;
+    UIButton *down = [UIButton buttonWithType:UIButtonTypeSystem];
+    down.frame = CGRectMake(W - 16 - 56, 196, 56, 28);
+    [down setTitle:@"下层" forState:UIControlStateNormal];
+    down.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    down.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    down.layer.cornerRadius = 8;
+    [down addTarget:zyHelper action:@selector(pickLayerDownTapped) forControlEvents:UIControlEventTouchUpInside];
+    [sheet addSubview:down];
+    zyPickLayerDownButton = down;
     zyPickSheet = sheet;
     [rootView addSubview:sheet];
     [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
@@ -691,6 +793,38 @@ static void ZYShowPickSheetForTarget(UIView *target) {
     [UIView animateWithDuration:0.25 animations:^{
         sheet.frame = CGRectMake(0, zyPickSheetBaseY, W, sheetH + 40);
     }];
+    ZYRefreshPickSelection();
+}
+
+// 按当前选中的层级刷新红框和卡片内容.
+static void ZYRefreshPickSelection(void) {
+    if (!zyPickCandidates || zyPickCandidates.count == 0) return;
+    if (zyPickCandidateIndex < 0) zyPickCandidateIndex = 0;
+    if (zyPickCandidateIndex >= (NSInteger)zyPickCandidates.count) zyPickCandidateIndex = (NSInteger)zyPickCandidates.count - 1;
+    UIView *target = zyPickCandidates[zyPickCandidateIndex];
+    UIWindow *key = ZYKeyWindow();
+    [zyHighlightView removeFromSuperview];
+    zyHighlightView = nil;
+    if (key) {
+        zyHighlightView = [[UIView alloc] initWithFrame:[key convertRect:target.bounds fromView:target]];
+        zyHighlightView.layer.borderColor = [UIColor systemRedColor].CGColor;
+        zyHighlightView.layer.borderWidth = 2;
+        zyHighlightView.userInteractionEnabled = NO;
+        [key addSubview:zyHighlightView];
+    }
+    zyPickSheetTarget = target;
+    if (zyPickSheetTitleLabel) {
+        NSString *desc = ZYTextForView(target);
+        zyPickSheetTitleLabel.text = desc.length > 0
+            ? [NSString stringWithFormat:@"%@ (%@)", NSStringFromClass([target class]), desc]
+            : NSStringFromClass([target class]);
+    }
+    if (zyPickSheetSubLabel) zyPickSheetSubLabel.text = ZYPathForView(target);
+    if (zyPickSheetLayerLabel) {
+        zyPickSheetLayerLabel.text = [NSString stringWithFormat:@"层级：第 %ld / %ld 层", (long)zyPickCandidateIndex + 1, (long)zyPickCandidates.count];
+    }
+    if (zyPickLayerUpButton) zyPickLayerUpButton.enabled = zyPickCandidateIndex > 0;
+    if (zyPickLayerDownButton) zyPickLayerDownButton.enabled = zyPickCandidateIndex < (NSInteger)zyPickCandidates.count - 1;
 }
 
 static void ZYHidePickSheet(void) {
@@ -701,6 +835,11 @@ static void ZYHidePickSheet(void) {
     zyPickSheet = nil;
     zyPickSheetTarget = nil;
     zyPickRemarkField = nil;
+    zyPickSheetTitleLabel = nil;
+    zyPickSheetSubLabel = nil;
+    zyPickSheetLayerLabel = nil;
+    zyPickLayerUpButton = nil;
+    zyPickLayerDownButton = nil;
 }
 
 static void ZYShowPickToast(NSString *text) {
@@ -750,7 +889,8 @@ static void ZYEnterPickMode(void) {
     UIViewController *root = [[UIViewController alloc] init];
     root.view.backgroundColor = [UIColor clearColor];
     zyPickWindow.rootViewController = root;
-    // Flex3 式顶部工具条: 深色宽条, 贴在屏幕顶部, 一眼能看到.
+    // Flex3 式顶部工具条: 深色宽条, 贴在屏幕顶部, 一眼能看到;
+    // 长按可拖动, 挡住想选的就把它挪开.
     UIView *bar = [[UIView alloc] init];
     bar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
     bar.layer.cornerRadius = 12;
@@ -758,7 +898,7 @@ static void ZYEnterPickMode(void) {
     [root.view addSubview:bar];
     zyPickToolbar = bar;
     UILabel *label = [[UILabel alloc] init];
-    label.text = @"点选模式：点任意控件";
+    label.text = @"点选模式：点任意控件 · 长按可拖";
     label.textColor = [UIColor whiteColor];
     label.font = [UIFont boldSystemFontOfSize:14];
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -770,16 +910,22 @@ static void ZYEnterPickMode(void) {
     [done addTarget:zyHelper action:@selector(pickDoneTapped) forControlEvents:UIControlEventTouchUpInside];
     done.translatesAutoresizingMaskIntoConstraints = NO;
     [bar addSubview:done];
-    [NSLayoutConstraint activateConstraints:@[
+    zyPickToolbarConstraints = @[
         [bar.topAnchor constraintEqualToAnchor:root.view.safeAreaLayoutGuide.topAnchor constant:8],
         [bar.leadingAnchor constraintEqualToAnchor:root.view.leadingAnchor constant:16],
         [bar.trailingAnchor constraintEqualToAnchor:root.view.trailingAnchor constant:-16],
         [bar.heightAnchor constraintEqualToConstant:48],
+    ];
+    [NSLayoutConstraint activateConstraints:zyPickToolbarConstraints];
+    [NSLayoutConstraint activateConstraints:@[
         [label.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
         [label.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
         [done.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
         [done.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
     ]];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickToolbarLongPressed:)];
+    lp.minimumPressDuration = 0.35;
+    [bar addGestureRecognizer:lp];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickTapped:)];
     [root.view addGestureRecognizer:tap];
     zyPickWindow.hidden = NO;
@@ -791,6 +937,9 @@ static void ZYExitPickMode(void) {
     [zyPickToast removeFromSuperview];
     zyPickToast = nil;
     zyPickToolbar = nil;
+    zyPickToolbarConstraints = nil;
+    zyPickCandidates = nil;
+    zyPickCandidateIndex = 0;
     [zyHighlightView removeFromSuperview];
     zyHighlightView = nil;
     zyPickWindow.hidden = YES;
