@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouGlassTabBar v1.2 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
+// ZuiyouGlassTabBar v1.3 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
 //
 // 底部 TabBar 变成悬浮的液态玻璃胶囊 (像 iOS 26 的 TabBar):
 // 圆角胶囊悬浮在内容上面, 深色磨砂 (超薄深色材质 + 黑色遮罩),
@@ -29,6 +29,13 @@
 // 稍微暗一点的软椭圆. 改法: 磨砂上的黑色遮罩去掉, 改成淡白提亮
 // (白 0.12), 描边白 0.4 -> 0.25, 阴影 0.35 -> 0.25, 高亮黑 0.30
 // -> 0.20, 胶囊上下收紧一点.
+// v1.3 换真液态玻璃: v1.2 只是把磨砂调透了, 还是没有液态玻璃的
+// 折射和玻璃光泽 (普通磨砂只能糊, 不能像水一样折). iOS 26+ 有
+// 真的液态玻璃 API (UIGlassEffect, UIVisualEffect 的子类), 用户
+// 是 iOS 27, 直接用它. 胶囊改成 UIGlassEffect, 老系统回退到磨砂.
+// 注意: 真玻璃不能用 layer.cornerRadius 裁形状 (iOS 26 上不生效),
+// 得套一层裁剪 view (clipsToBounds) 把它裁成胶囊; 外层要留阴影
+// 所以不能裁, 只能再套一层.
 
 // 最右设置页 (头文件里有, ZYViewController 的子类, 自带 tableView).
 @interface ZYSettingsViewController : UIViewController
@@ -202,7 +209,7 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         }
     }
     CGRect pillFrame = CGRectMake(16, pillY, bounds.size.width - 32, pillH);
-    // 玻璃胶囊: 外层负责圆角和阴影, 内层是磨砂, 再加一圈高光描边
+    // 玻璃胶囊: 外层负责阴影, 中间裁剪层把玻璃裁成胶囊, 内层是玻璃.
     UIView *container = [footer viewWithTag:ZYGlassPillTag];
     if (!container) {
         container = [[UIView alloc] init];
@@ -213,31 +220,54 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         container.layer.shadowRadius = 12;
         container.layer.shadowOffset = CGSizeMake(0, 4);
         container.userInteractionEnabled = NO;
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        // 别再压一层黑 (之前就是它把胶囊压成不透的黑色); 改成淡白提亮,
-        // 让胶囊变成透的灰玻璃, 后面内容糊着透出来
-        blur.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-        blur.clipsToBounds = YES;
-        blur.frame = container.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.tag = ZYGlassBlurTag;
-        [container addSubview:blur];
-        UIView *edge = [[UIView alloc] initWithFrame:container.bounds];
-        edge.backgroundColor = [UIColor clearColor];
-        edge.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
-        edge.layer.borderWidth = 1;
-        edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        edge.tag = ZYGlassEdgeTag;
-        [container addSubview:edge];
+        // 中间裁剪层: 把玻璃裁成胶囊 (真玻璃不能用 layer.cornerRadius
+        // 裁, iOS 26 上不生效, 得靠父 view 的 clipsToBounds 来裁;
+        // 外层要留阴影所以不能裁, 只能再套一层).
+        UIView *clipView = [[UIView alloc] initWithFrame:container.bounds];
+        clipView.backgroundColor = [UIColor clearColor];
+        clipView.clipsToBounds = YES;
+        clipView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [container addSubview:clipView];
+        UIVisualEffectView *glassView = nil;
+        BOOL useRealGlass = NO;
+        if (@available(iOS 26.0, *)) {
+            // iOS 26+ 真液态玻璃 (UIGlassEffect): 带折射和玻璃光泽,
+            // 不是普通磨砂. 用户是 iOS 27, 走这条.
+            UIGlassEffect *effect = [[UIGlassEffect alloc] init];
+            glassView = [[UIVisualEffectView alloc] initWithEffect:effect];
+            useRealGlass = YES;
+        } else {
+            // 老系统回退到普通磨砂
+            glassView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+            glassView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+        }
+        glassView.frame = clipView.bounds;
+        glassView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        glassView.tag = ZYGlassBlurTag;
+        [clipView addSubview:glassView];
+        if (!useRealGlass) {
+            // 老系统回退: 手动加一圈淡淡描边 (真玻璃自带边缘高光, 不用加)
+            UIView *edge = [[UIView alloc] initWithFrame:clipView.bounds];
+            edge.backgroundColor = [UIColor clearColor];
+            edge.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+            edge.layer.borderWidth = 1;
+            edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            edge.tag = ZYGlassEdgeTag;
+            [clipView addSubview:edge];
+        }
         // 放到最下面一层 (按钮上面, 背景下面), 别挡住按钮
         [footer insertSubview:container atIndex:0];
     }
     container.frame = pillFrame;
     container.layer.cornerRadius = pillH / 2;
-    UIVisualEffectView *blur = (UIVisualEffectView *)[container viewWithTag:ZYGlassBlurTag];
-    blur.layer.cornerRadius = pillH / 2;
+    UIVisualEffectView *glassView = (UIVisualEffectView *)[container viewWithTag:ZYGlassBlurTag];
+    if (glassView) {
+        UIView *clipView = glassView.superview;
+        clipView.layer.cornerRadius = pillH / 2;
+        glassView.layer.cornerRadius = pillH / 2;
+    }
     UIView *edge = [container viewWithTag:ZYGlassEdgeTag];
-    edge.layer.cornerRadius = pillH / 2;
+    if (edge) edge.layer.cornerRadius = pillH / 2;
     // 选中高亮 (只比玻璃稍微暗一点的软椭圆, 衬在选中的 tab 下面;
     // 之前黑 0.30 太重, 变成一团黑斑)
     UIView *highlight = [footer viewWithTag:ZYGlassHighlightTag];
