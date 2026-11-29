@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouGlassTabBar v1.0.2 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
+// ZuiyouGlassTabBar v1.1 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
 //
 // 底部 TabBar 变成悬浮的液态玻璃胶囊 (像 iOS 26 的 TabBar):
 // 圆角胶囊悬浮在内容上面, 深色磨砂 (超薄深色材质 + 黑色遮罩),
@@ -10,32 +10,39 @@
 // 高亮胶囊. 开关在最右「设置」页的最顶部 (一张卡片 + UISwitch),
 // 开关即时生效, 不用重启, 状态存在独立的偏好设置里.
 //
-// 实现: 只改主 TabBar (keyWindow 根上的 UITabBarController 的 tabBar),
-// 不动它的 frame (内容布局不跟着变), 只把 TabBar 自己的背景清掉,
-// 在它里面放一个玻璃胶囊, 再把按钮在胶囊里垂直居中.
-// 关掉时把原来存下的背景 (backgroundImage / barTintColor / appearance
-// 等) 原样恢复, 再把玻璃和高亮拿掉, 就回原样了.
-// v1.0.1 修启动闪退: v1.0 在 layoutSubviews 里直接改 TabBar 的外观
-// 和加子 view, 启动时 TabBar 正在布局, 直接改会跟它打架, 卡在启动
-// 界面然后闪退. 现在 layoutSubviews 里只排队, 等布局结束后的下一轮
-// 主线程再真正上玻璃 (跟之前 ZuiyouHide v1.5 布局中途改 view 会闪退
+// v1.1 彻底重写 TabBar 部分: 之前三个版本全都没打中. 最右的底部栏
+// 根本不是系统的 UITabBar / UITabBarController, 是一个 NSObject
+// (ZYTabBarController) 管着一个自定义的 footerView (里面是 5 个
+// UIButton + UILabel), 所以钩 UITabBar / UITabBarController 一个
+// 都没跑起来, TabBar 一点没变 (设置页开关是另一个钩子, 所以是好的).
+// 现在直接钩 ZYTabBarController: 在它建 footer 和布局的时候上玻璃,
+// 选中的 tab 变了就移动高亮.
+// (依据: 最右头文件 ZYTabBarController.h, : NSObject, ivar 有
+// _footerView / _footerBgView / _homeButton / _discoveryButton /
+// _publisherButton / _messageButton / _profileButton 等.)
+// v1.0.1 修启动闪退: 布局中途不要直接改 view, 要排队到布局结束后的
+// 下一轮主线程再做 (跟之前 ZuiyouHide v1.5 布局中途改 view 会闪退
 // 是同一个教训).
-// v1.0.2 修 TabBar 不生效: v1.0.1 只靠 keyWindow 去找主 TabBarController,
-// 最右的根控制器结构跟我想的不一样 (或者启动时窗口还没变成 keyWindow),
-// 找不到就一直不上玻璃, 但设置页的开关是好的 (那是另一个钩子). 现在
-// 直接钩 UITabBarController (自己就是控制器, 不用再找), 再加 TabBar
-// 沿响应链找控制器当兜底, 两路都排队上玻璃.
 
 // 最右设置页 (头文件里有, ZYViewController 的子类, 自带 tableView).
 @interface ZYSettingsViewController : UIViewController
 @property (nonatomic, strong) UITableView *tableView;
 @end
 
+// 最右真正的 TabBar 管理者 (头文件 ZYTabBarController.h).
+@interface ZYTabBarController : NSObject
+- (void)buildFooterView;
+- (void)viewDidLayoutSubviews;
+- (void)refreshAllPointFrame;
+- (void)setSelectedIndex:(NSUInteger)index;
+- (void)__setSelectedIndexStyleWithIndex:(NSInteger)index;
+@end
+
 // 开关存在独立的偏好设置里 (不跟最右自己的设置混在一起).
 static NSString *ZYGlassAppID = @"com.naonao.zuiyouglass";
 static NSString *ZYGlassEnabledKey = @"glassTabBarEnabled";
 
-// 玻璃胶囊 / 高亮的 tag (在 TabBar 的子 view 里找它们).
+// 玻璃胶囊 / 高亮的 tag (在 footerView 的子 view 里找它们).
 static const NSInteger ZYGlassPillTag = 9001;
 static const NSInteger ZYGlassHighlightTag = 9002;
 static const NSInteger ZYGlassBlurTag = 9003;
@@ -43,15 +50,11 @@ static const NSInteger ZYGlassEdgeTag = 9004;
 // 设置页表头的 tag.
 static const NSInteger ZYGlassHeaderTag = 9101;
 
-// 存在 TabBar 上的关联对象: 原来的背景 (关掉时恢复) 和原来的表头.
+// 存在 footerView 上的关联对象: 原来的背景 (关掉时恢复) 和排队标记.
 static char ZYGlassAppliedKey;
 static char ZYGlassApplyPendingKey;
-static char ZYGlassSavedBGKey;
-static char ZYGlassSavedShadowKey;
-static char ZYGlassSavedTintKey;
-static char ZYGlassSavedUnselectedKey;
-static char ZYGlassSavedAppearanceKey;
-static char ZYGlassSavedTranslucentKey;
+static char ZYGlassSavedBGHiddenKey;
+static char ZYGlassSavedBGColorKey;
 static char ZYGlassOrigHeaderKey;
 
 static BOOL ZYGlassEnabled(void) {
@@ -71,9 +74,10 @@ static void ZYSetGlassEnabled(BOOL on) {
 @end
 
 static ZYGlassHelper *zyGlassHelper = nil;
-// 记下主 TabBarController (UITabBarController 的钩子看到就记下来,
-// 开关切换的时候直接用它, 不用再去找).
-static __weak UITabBarController *zyMainTabBarController;
+// 记下最右的 TabBar 管理者 (钩子看到就记下来, 开关切换的时候直接用).
+static __weak ZYTabBarController *zyTabBarController;
+// 当前选中的 tab (0 首页 / 1 发现 / 2 发布 / 3 消息 / 4 我的), 默认 0.
+static NSInteger zySelectedTabIndex = 0;
 static void ZYGlassTabBarRefresh(void);
 
 @implementation ZYGlassHelper
@@ -83,78 +87,48 @@ static void ZYGlassTabBarRefresh(void);
 }
 @end
 
-// 沿响应链找 TabBar 自己的控制器 (TabBar 是控制器的 view 的子 view,
-// 响应链一路上去就是控制器). 比从 keyWindow 根上找更直接, 不怕
-// 最右的根控制器结构跟我想的不一样.
-static UITabBarController *ZYTabBarControllerForTabBar(UITabBar *tabBar) {
-    UIResponder *r = tabBar.nextResponder;
-    while (r) {
-        if ([r isKindOfClass:[UITabBarController class]]) return (UITabBarController *)r;
-        r = r.nextResponder;
-    }
-    return nil;
+// 读一个 ivar (不存在就返回 nil).
+static id ZYGlassIvar(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    return object_getIvar(obj, iv);
 }
 
-// 找到主 TabBarController (keyWindow 根上的那个).
-static UITabBarController *ZYMainTabBarController(void) {
-    UIWindow *keyWindow = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        for (UIWindow *w in ws.windows) {
-            if (w.isKeyWindow) { keyWindow = w; break; }
-        }
-        if (keyWindow) break;
-    }
-    if (!keyWindow) return nil;
-    UIViewController *root = keyWindow.rootViewController;
-    if (!root) return nil;
-    if ([root isKindOfClass:[UITabBarController class]]) return (UITabBarController *)root;
-    // 先找 child (主 TabBar 一般在根下面), 再找 presented 的
-    NSMutableArray<UIViewController *> *queue = [NSMutableArray arrayWithObject:root];
-    NSInteger checked = 0;
-    while (queue.count > 0 && checked < 50) {
-        UIViewController *vc = queue[0];
-        [queue removeObjectAtIndex:0];
-        checked++;
-        if ([vc isKindOfClass:[UITabBarController class]]) return (UITabBarController *)vc;
-        for (UIViewController *child in vc.childViewControllers) [queue addObject:child];
-        if (vc.presentedViewController) [queue addObject:vc.presentedViewController];
-    }
-    return nil;
+// 底部栏的容器 view.
+static UIView *ZYGlassFooterView(ZYTabBarController *tbc) {
+    if (!tbc) return nil;
+    return ZYGlassIvar(tbc, "_footerView");
 }
 
-static BOOL ZYIsTabBarButton(UIView *v) {
-    if (v.tag == ZYGlassPillTag || v.tag == ZYGlassHighlightTag) return NO;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn containsString:@"TabBarButton"]) return YES;
-    if ([v isKindOfClass:[UIControl class]] && [v.superview isKindOfClass:[UITabBar class]]) return YES;
-    return NO;
+// 第 index 个 tab 的范围 (按钮 + 文字并在一起, 换算到 footerView 的坐标里).
+// 顺序: 0 首页 / 1 发现 / 2 发布 (中间 + 号, 没有文字) / 3 消息 / 4 我的.
+static CGRect ZYGlassTabFrameInFooter(ZYTabBarController *tbc, UIView *footer, NSInteger index) {
+    NSArray *btnNames = @[@"_homeButton", @"_discoveryButton", @"_publisherButton", @"_messageButton", @"_profileButton"];
+    NSArray *lblNames = @[@"_homeLabel", @"_discoveryLabel", [NSNull null], @"_messageLabel", @"_profileLabel"];
+    if (index < 0 || index >= 5) return CGRectZero;
+    UIButton *b = ZYGlassIvar(tbc, [btnNames[index] UTF8String]);
+    if (!b || !b.superview) return CGRectZero;
+    CGRect f = [footer convertRect:b.frame fromView:b.superview];
+    id lblName = lblNames[index];
+    if ([lblName isKindOfClass:[NSString class]]) {
+        UILabel *l = ZYGlassIvar(tbc, [lblName UTF8String]);
+        if (l && l.superview) f = CGRectUnion(f, [footer convertRect:l.frame fromView:l.superview]);
+    }
+    return f;
 }
 
-// 高亮对准选中的按钮 (不做动画时布局直接到位, 切换 tab 时做动画).
-static void ZYGlassUpdateHighlight(UITabBar *tabBar, BOOL animated) {
-    UIView *highlight = [tabBar viewWithTag:ZYGlassHighlightTag];
+// 高亮对准选中的 tab (不做动画时直接到位, 切换 tab 时做动画).
+static void ZYGlassUpdateFooterHighlight(ZYTabBarController *tbc, BOOL animated) {
+    UIView *footer = ZYGlassFooterView(tbc);
+    if (!footer) return;
+    UIView *highlight = [footer viewWithTag:ZYGlassHighlightTag];
     if (!highlight) return;
-    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
-    for (UIView *sub in tabBar.subviews) {
-        if (ZYIsTabBarButton(sub)) [buttons addObject:sub];
-    }
-    [buttons sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
-        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    NSInteger index = [tabBar.items indexOfObject:tabBar.selectedItem];
-    if (index == NSNotFound || index < 0 || index >= (NSInteger)buttons.count) {
-        highlight.hidden = YES;
-        return;
-    }
+    CGRect f = ZYGlassTabFrameInFooter(tbc, footer, zySelectedTabIndex);
+    if (CGRectIsEmpty(f)) { highlight.hidden = YES; return; }
     highlight.hidden = NO;
-    UIView *btn = buttons[index];
-    CGRect f = btn.frame;
-    CGRect target = CGRectMake(f.origin.x - 10, f.origin.y - 2, f.size.width + 20, f.size.height + 4);
-    UIView *container = [tabBar viewWithTag:ZYGlassPillTag];
+    UIView *container = [footer viewWithTag:ZYGlassPillTag];
+    CGRect target = CGRectMake(f.origin.x - 10, f.origin.y - 4, f.size.width + 20, f.size.height + 8);
     if (container) {
         // 高亮别超出玻璃胶囊: 高度留 12 的边, 左右留 4 的边
         CGFloat maxH = container.frame.size.height - 12;
@@ -162,12 +136,8 @@ static void ZYGlassUpdateHighlight(UITabBar *tabBar, BOOL animated) {
             target.size.height = maxH;
             target.origin.y = CGRectGetMidY(container.frame) - maxH / 2;
         }
-        if (target.origin.x < container.frame.origin.x + 4) {
-            target.origin.x = container.frame.origin.x + 4;
-        }
-        if (CGRectGetMaxX(target) > CGRectGetMaxX(container.frame) - 4) {
-            target.origin.x = CGRectGetMaxX(container.frame) - 4 - target.size.width;
-        }
+        if (target.origin.x < container.frame.origin.x + 4) target.origin.x = container.frame.origin.x + 4;
+        if (CGRectGetMaxX(target) > CGRectGetMaxX(container.frame) - 4) target.origin.x = CGRectGetMaxX(container.frame) - 4 - target.size.width;
     }
     void (^apply)(void) = ^{
         highlight.frame = target;
@@ -180,46 +150,54 @@ static void ZYGlassUpdateHighlight(UITabBar *tabBar, BOOL animated) {
     }
 }
 
-// 给主 TabBar 上玻璃: 背景清掉, 放一个玻璃胶囊, 按钮在胶囊里垂直居中.
-static void ZYGlassTabBarApply(UITabBar *tabBar) {
-    if (!tabBar) return;
-    CGRect bounds = tabBar.bounds;
-    if (bounds.size.width < 100 || bounds.size.height < 60) return;
+// 给 footerView 上玻璃: 背景清掉, 放一个玻璃胶囊包住 5 个 tab.
+// 按钮和文字不动 (最右自己排位置, 我们不动它, 只把胶囊包在外面),
+// 这样不会跟最右的布局打架, 文字也不会错位.
+static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
+    UIView *footer = ZYGlassFooterView(tbc);
+    if (!footer) return;
+    CGRect bounds = footer.bounds;
+    if (bounds.size.width < 100 || bounds.size.height < 40) return;
     // 第一次: 存下原来的背景, 关掉时恢复
-    if (!objc_getAssociatedObject(tabBar, &ZYGlassAppliedKey)) {
-        objc_setAssociatedObject(tabBar, &ZYGlassSavedBGKey, tabBar.backgroundImage, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tabBar, &ZYGlassSavedShadowKey, tabBar.shadowImage, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tabBar, &ZYGlassSavedTintKey, tabBar.barTintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tabBar, &ZYGlassSavedUnselectedKey, tabBar.unselectedItemTintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (@available(iOS 13.0, *)) {
-            objc_setAssociatedObject(tabBar, &ZYGlassSavedAppearanceKey, tabBar.standardAppearance, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        objc_setAssociatedObject(tabBar, &ZYGlassSavedTranslucentKey, @(tabBar.translucent), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!objc_getAssociatedObject(footer, &ZYGlassAppliedKey)) {
+        UIImageView *bg = ZYGlassIvar(tbc, "_footerBgView");
+        objc_setAssociatedObject(footer, &ZYGlassSavedBGHiddenKey, @(bg ? bg.hidden : NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(footer, &ZYGlassSavedBGColorKey, footer.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    // 把 TabBar 自己的背景全清掉, 只留我们的玻璃胶囊; 外面透出下面的内容
-    tabBar.backgroundImage = [[UIImage alloc] init];
-    tabBar.shadowImage = [[UIImage alloc] init];
-    tabBar.barTintColor = [UIColor clearColor];
-    tabBar.translucent = YES;
-    tabBar.unselectedItemTintColor = [UIColor colorWithWhite:1 alpha:0.85];
-    if (@available(iOS 13.0, *)) {
-        UITabBarAppearance *app = [[UITabBarAppearance alloc] init];
-        [app configureWithTransparentBackground];
-        tabBar.standardAppearance = app;
-        if (@available(iOS 15.0, *)) {
-            tabBar.scrollEdgeAppearance = app;
-        }
+    // 把 footer 自己的背景清掉 (背景图藏起来, 底色清掉), 只留玻璃胶囊
+    UIImageView *bg = ZYGlassIvar(tbc, "_footerBgView");
+    if (bg) bg.hidden = YES;
+    footer.backgroundColor = [UIColor clearColor];
+    // 胶囊: 左右各留 16, 高度包住 5 个 tab (上下各留 8), 底部留 8
+    CGFloat minY = CGFLOAT_MAX, maxY = 0;
+    for (NSInteger i = 0; i < 5; i++) {
+        CGRect f = ZYGlassTabFrameInFooter(tbc, footer, i);
+        if (CGRectIsEmpty(f)) continue;
+        minY = MIN(minY, CGRectGetMinY(f));
+        maxY = MAX(maxY, CGRectGetMaxY(f));
     }
-    // 胶囊尺寸: 左右各留 16, 高 64, 底部留 8 (在 Home Indicator 上面)
-    CGFloat safeBottom = tabBar.safeAreaInsets.bottom;
-    CGFloat pillH = 64;
-    if (pillH > bounds.size.height - safeBottom - 16) pillH = bounds.size.height - safeBottom - 16;
+    CGFloat pillY, pillH;
+    if (minY == CGFLOAT_MAX) {
+        // 没找到按钮, 用固定尺寸
+        pillY = 8;
+        pillH = 64;
+    } else {
+        pillY = minY - 8;
+        pillH = (maxY - minY) + 16;
+    }
     if (pillH < 52) pillH = 52;
-    CGFloat pillY = bounds.size.height - safeBottom - 8 - pillH;
     if (pillY < 4) pillY = 4;
+    if (pillY + pillH > bounds.size.height - 8) {
+        pillH = bounds.size.height - 8 - pillY;
+        if (pillH < 48) {
+            pillH = 48;
+            pillY = bounds.size.height - 8 - pillH;
+            if (pillY < 4) pillY = 4;
+        }
+    }
     CGRect pillFrame = CGRectMake(16, pillY, bounds.size.width - 32, pillH);
     // 玻璃胶囊: 外层负责圆角和阴影, 内层是磨砂, 再加一圈高光描边
-    UIView *container = [tabBar viewWithTag:ZYGlassPillTag];
+    UIView *container = [footer viewWithTag:ZYGlassPillTag];
     if (!container) {
         container = [[UIView alloc] init];
         container.tag = ZYGlassPillTag;
@@ -243,7 +221,8 @@ static void ZYGlassTabBarApply(UITabBar *tabBar) {
         edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         edge.tag = ZYGlassEdgeTag;
         [container addSubview:edge];
-        [tabBar insertSubview:container atIndex:0];
+        // 放到最下面一层 (按钮上面, 背景下面), 别挡住按钮
+        [footer insertSubview:container atIndex:0];
     }
     container.frame = pillFrame;
     container.layer.cornerRadius = pillH / 2;
@@ -252,78 +231,61 @@ static void ZYGlassTabBarApply(UITabBar *tabBar) {
     UIView *edge = [container viewWithTag:ZYGlassEdgeTag];
     edge.layer.cornerRadius = pillH / 2;
     // 选中高亮 (比玻璃再暗一圈的胶囊, 衬在选中的 tab 下面)
-    UIView *highlight = [tabBar viewWithTag:ZYGlassHighlightTag];
+    UIView *highlight = [footer viewWithTag:ZYGlassHighlightTag];
     if (!highlight) {
         highlight = [[UIView alloc] init];
         highlight.tag = ZYGlassHighlightTag;
         highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
         highlight.userInteractionEnabled = NO;
-        [tabBar insertSubview:highlight aboveSubview:container];
+        [footer insertSubview:highlight aboveSubview:container];
     }
-    // 把按钮在胶囊里垂直居中
-    CGFloat pillCenterY = CGRectGetMidY(pillFrame);
-    for (UIView *sub in tabBar.subviews) {
-        if (ZYIsTabBarButton(sub)) {
-            CGPoint c = sub.center;
-            c.y = pillCenterY;
-            sub.center = c;
-        }
-    }
-    // 高亮对准选中的按钮 (布局时直接到位, 不做动画)
-    ZYGlassUpdateHighlight(tabBar, NO);
-    objc_setAssociatedObject(tabBar, &ZYGlassAppliedKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // 高亮对准选中的 tab (布局时直接到位, 不做动画)
+    ZYGlassUpdateFooterHighlight(tbc, NO);
+    objc_setAssociatedObject(footer, &ZYGlassAppliedKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 // 关掉玻璃: 把玻璃和高亮拿掉, 原来的背景原样恢复.
-static void ZYGlassTabBarRemove(UITabBar *tabBar) {
-    if (!tabBar) return;
-    if (!objc_getAssociatedObject(tabBar, &ZYGlassAppliedKey)) return; // 没应用过
-    [[tabBar viewWithTag:ZYGlassPillTag] removeFromSuperview];
-    [[tabBar viewWithTag:ZYGlassHighlightTag] removeFromSuperview];
-    tabBar.backgroundImage = objc_getAssociatedObject(tabBar, &ZYGlassSavedBGKey);
-    tabBar.shadowImage = objc_getAssociatedObject(tabBar, &ZYGlassSavedShadowKey);
-    tabBar.barTintColor = objc_getAssociatedObject(tabBar, &ZYGlassSavedTintKey);
-    tabBar.unselectedItemTintColor = objc_getAssociatedObject(tabBar, &ZYGlassSavedUnselectedKey);
-    if (@available(iOS 13.0, *)) {
-        UITabBarAppearance *app = objc_getAssociatedObject(tabBar, &ZYGlassSavedAppearanceKey);
-        if (app) {
-            tabBar.standardAppearance = app;
-            if (@available(iOS 15.0, *)) {
-                tabBar.scrollEdgeAppearance = app;
-            }
-        }
+static void ZYGlassRemoveFromFooter(ZYTabBarController *tbc) {
+    UIView *footer = ZYGlassFooterView(tbc);
+    if (!footer) return;
+    if (!objc_getAssociatedObject(footer, &ZYGlassAppliedKey)) return; // 没应用过
+    [[footer viewWithTag:ZYGlassPillTag] removeFromSuperview];
+    [[footer viewWithTag:ZYGlassHighlightTag] removeFromSuperview];
+    UIImageView *bg = ZYGlassIvar(tbc, "_footerBgView");
+    if (bg) {
+        NSNumber *hidden = objc_getAssociatedObject(footer, &ZYGlassSavedBGHiddenKey);
+        bg.hidden = hidden ? [hidden boolValue] : NO;
     }
-    NSNumber *trans = objc_getAssociatedObject(tabBar, &ZYGlassSavedTranslucentKey);
-    if (trans) tabBar.translucent = [trans boolValue];
-    objc_setAssociatedObject(tabBar, &ZYGlassAppliedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [tabBar setNeedsLayout];
+    footer.backgroundColor = objc_getAssociatedObject(footer, &ZYGlassSavedBGColorKey);
+    objc_setAssociatedObject(footer, &ZYGlassAppliedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-// 把上玻璃 / 拿掉玻璃推迟到布局结束后的下一轮主线程做, 别在
-// layoutSubviews 里直接改 (启动时 TabBar 正在布局, 直接改外观
-// 和加子 view 会跟它打架, 卡在启动界面然后闪退).
-static void ZYGlassScheduleApply(UITabBar *tabBar) {
-    if (objc_getAssociatedObject(tabBar, &ZYGlassApplyPendingKey)) return; // 已经排队了
-    objc_setAssociatedObject(tabBar, &ZYGlassApplyPendingKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+// 把上玻璃 / 拿掉玻璃推迟到布局结束后的下一轮主线程做, 别在布局中途
+// 直接改 (启动时正在布局, 直接改会跟它打架, 卡在启动界面然后闪退).
+static void ZYGlassScheduleFooterApply(ZYTabBarController *tbc) {
+    if (!tbc) return;
+    if (objc_getAssociatedObject(tbc, &ZYGlassApplyPendingKey)) return; // 已经排队了
+    objc_setAssociatedObject(tbc, &ZYGlassApplyPendingKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak ZYTabBarController *weakTbc = tbc;
     dispatch_async(dispatch_get_main_queue(), ^{
-        objc_setAssociatedObject(tabBar, &ZYGlassApplyPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!tabBar.window) return;
+        ZYTabBarController *strongTbc = weakTbc;
+        if (!strongTbc) return;
+        objc_setAssociatedObject(strongTbc, &ZYGlassApplyPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIView *footer = ZYGlassFooterView(strongTbc);
+        if (!footer || !footer.window) return;
         if (ZYGlassEnabled()) {
-            ZYGlassTabBarApply(tabBar);
+            ZYGlassApplyToFooter(strongTbc);
         } else {
-            ZYGlassTabBarRemove(tabBar);
+            ZYGlassRemoveFromFooter(strongTbc);
         }
     });
 }
 
-// 按开关状态给主 TabBar 上玻璃或拿掉 (开关在设置页里点, 不在布局中途,
-// 但也走排队, 稳一点). 优先用钩子记下来的主控制器, 找不到再去找.
+// 按开关状态给 footer 上玻璃或拿掉.
 static void ZYGlassTabBarRefresh(void) {
-    UITabBarController *tbc = zyMainTabBarController;
-    if (!tbc) tbc = ZYMainTabBarController();
-    if (!tbc || !tbc.tabBar) return;
-    ZYGlassScheduleApply(tbc.tabBar);
-    [tbc.tabBar setNeedsLayout];
+    ZYTabBarController *tbc = zyTabBarController;
+    if (!tbc) return;
+    ZYGlassScheduleFooterApply(tbc);
 }
 
 // 在设置页顶部放一张开关卡片: 「液态玻璃 TabBar」+ 副标题 + UISwitch.
@@ -389,45 +351,41 @@ static void ZYGlassInstallSettingsHeader(ZYSettingsViewController *vc) {
     tv.tableHeaderView = container;
 }
 
-%hook UITabBar
+// 直接钩最右真正的 TabBar 管理者. 建 footer / 布局 / 重新排位置的时候
+// 都排队上玻璃 (只排队, 不直接改); 选中的 tab 变了就移动高亮.
+%hook ZYTabBarController
 
-- (void)layoutSubviews {
+- (void)buildFooterView {
     %orig;
-    // 只改主 TabBar, 别的 TabBar (比如弹窗里的) 不动.
-    // v1.0.1: 这里只排队, 不直接改. 布局中途改外观 / 加子 view 会
-    // 跟 TabBar 自己的布局打架, 启动时卡在启动界面然后闪退.
-    // v1.0.2: 沿响应链找控制器 (不用再靠 keyWindow 去找).
-    UITabBarController *tbc = ZYTabBarControllerForTabBar(self);
-    if (!tbc) tbc = ZYMainTabBarController();
-    if (!tbc || tbc.tabBar != self) return;
-    ZYGlassScheduleApply(self);
+    zyTabBarController = self;
+    ZYGlassScheduleFooterApply(self);
 }
-
-- (void)setSelectedItem:(UITabBarItem *)selectedItem {
-    %orig;
-    UITabBarController *tbc = ZYMainTabBarController();
-    if (!tbc || tbc.tabBar != self) return;
-    if (!ZYGlassEnabled()) return;
-    // 切换 tab 时高亮滑过去
-    ZYGlassUpdateHighlight(self, YES);
-}
-
-%end
-
-// 直接钩 TabBarController: 自己就是控制器, 不用再去找主 TabBar.
-// 布局完和出现时都排队上玻璃 (只排队, 不直接改, 还是 v1.0.1 的规矩).
-%hook UITabBarController
 
 - (void)viewDidLayoutSubviews {
     %orig;
-    zyMainTabBarController = self;
-    if (self.tabBar) ZYGlassScheduleApply(self.tabBar);
+    zyTabBarController = self;
+    ZYGlassScheduleFooterApply(self);
 }
 
-- (void)viewWillAppear:(BOOL)animated {
+- (void)refreshAllPointFrame {
     %orig;
-    zyMainTabBarController = self;
-    if (self.tabBar) ZYGlassScheduleApply(self.tabBar);
+    zyTabBarController = self;
+    ZYGlassScheduleFooterApply(self);
+}
+
+- (void)setSelectedIndex:(NSUInteger)index {
+    %orig;
+    zySelectedTabIndex = (NSInteger)index;
+    zyTabBarController = self;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
+}
+
+- (void)__setSelectedIndexStyleWithIndex:(NSInteger)index {
+    %orig;
+    zySelectedTabIndex = index;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
 }
 
 %end
@@ -453,5 +411,5 @@ static void ZYGlassInstallSettingsHeader(ZYSettingsViewController *vc) {
 
 %ctor {
     zyGlassHelper = [[ZYGlassHelper alloc] init];
-    // 开关默认开, 装上就能看到玻璃 TabBar; 主 TabBar 一布局就上玻璃
+    // 开关默认开, 装上就能看到玻璃 TabBar; footer 一建好 / 一布局就上玻璃
 }
