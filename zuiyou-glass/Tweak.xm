@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouGlassTabBar v1.0 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
+// ZuiyouGlassTabBar v1.0.1 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
 //
 // 底部 TabBar 变成悬浮的液态玻璃胶囊 (像 iOS 26 的 TabBar):
 // 圆角胶囊悬浮在内容上面, 深色磨砂 (超薄深色材质 + 黑色遮罩),
@@ -15,6 +15,11 @@
 // 在它里面放一个玻璃胶囊, 再把按钮在胶囊里垂直居中.
 // 关掉时把原来存下的背景 (backgroundImage / barTintColor / appearance
 // 等) 原样恢复, 再把玻璃和高亮拿掉, 就回原样了.
+// v1.0.1 修启动闪退: v1.0 在 layoutSubviews 里直接改 TabBar 的外观
+// 和加子 view, 启动时 TabBar 正在布局, 直接改会跟它打架, 卡在启动
+// 界面然后闪退. 现在 layoutSubviews 里只排队, 等布局结束后的下一轮
+// 主线程再真正上玻璃 (跟之前 ZuiyouHide v1.5 布局中途改 view 会闪退
+// 是同一个教训).
 
 // 最右设置页 (头文件里有, ZYViewController 的子类, 自带 tableView).
 @interface ZYSettingsViewController : UIViewController
@@ -35,6 +40,7 @@ static const NSInteger ZYGlassHeaderTag = 9101;
 
 // 存在 TabBar 上的关联对象: 原来的背景 (关掉时恢复) 和原来的表头.
 static char ZYGlassAppliedKey;
+static char ZYGlassApplyPendingKey;
 static char ZYGlassSavedBGKey;
 static char ZYGlassSavedShadowKey;
 static char ZYGlassSavedTintKey;
@@ -273,15 +279,29 @@ static void ZYGlassTabBarRemove(UITabBar *tabBar) {
     [tabBar setNeedsLayout];
 }
 
-// 按开关状态给主 TabBar 上玻璃或拿掉.
+// 把上玻璃 / 拿掉玻璃推迟到布局结束后的下一轮主线程做, 别在
+// layoutSubviews 里直接改 (启动时 TabBar 正在布局, 直接改外观
+// 和加子 view 会跟它打架, 卡在启动界面然后闪退).
+static void ZYGlassScheduleApply(UITabBar *tabBar) {
+    if (objc_getAssociatedObject(tabBar, &ZYGlassApplyPendingKey)) return; // 已经排队了
+    objc_setAssociatedObject(tabBar, &ZYGlassApplyPendingKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        objc_setAssociatedObject(tabBar, &ZYGlassApplyPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!tabBar.window) return;
+        if (ZYGlassEnabled()) {
+            ZYGlassTabBarApply(tabBar);
+        } else {
+            ZYGlassTabBarRemove(tabBar);
+        }
+    });
+}
+
+// 按开关状态给主 TabBar 上玻璃或拿掉 (开关在设置页里点, 不在布局中途,
+// 但也走排队, 稳一点).
 static void ZYGlassTabBarRefresh(void) {
     UITabBarController *tbc = ZYMainTabBarController();
     if (!tbc || !tbc.tabBar) return;
-    if (ZYGlassEnabled()) {
-        ZYGlassTabBarApply(tbc.tabBar);
-    } else {
-        ZYGlassTabBarRemove(tbc.tabBar);
-    }
+    ZYGlassScheduleApply(tbc.tabBar);
     [tbc.tabBar setNeedsLayout];
 }
 
@@ -352,14 +372,12 @@ static void ZYGlassInstallSettingsHeader(ZYSettingsViewController *vc) {
 
 - (void)layoutSubviews {
     %orig;
-    // 只改主 TabBar, 别的 TabBar (比如弹窗里的) 不动
+    // 只改主 TabBar, 别的 TabBar (比如弹窗里的) 不动.
+    // v1.0.1: 这里只排队, 不直接改. 布局中途改外观 / 加子 view 会
+    // 跟 TabBar 自己的布局打架, 启动时卡在启动界面然后闪退.
     UITabBarController *tbc = ZYMainTabBarController();
     if (!tbc || tbc.tabBar != self) return;
-    if (ZYGlassEnabled()) {
-        ZYGlassTabBarApply(self);
-    } else {
-        ZYGlassTabBarRemove(self);
-    }
+    ZYGlassScheduleApply(self);
 }
 
 - (void)setSelectedItem:(UITabBarItem *)selectedItem {
