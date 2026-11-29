@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouGlassTabBar v1.1 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
+// ZuiyouGlassTabBar v1.2 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
 //
 // 底部 TabBar 变成悬浮的液态玻璃胶囊 (像 iOS 26 的 TabBar):
 // 圆角胶囊悬浮在内容上面, 深色磨砂 (超薄深色材质 + 黑色遮罩),
@@ -23,6 +23,12 @@
 // v1.0.1 修启动闪退: 布局中途不要直接改 view, 要排队到布局结束后的
 // 下一轮主线程再做 (跟之前 ZuiyouHide v1.5 布局中途改 view 会闪退
 // 是同一个教训).
+// v1.2 调质感 (用户发了两个视频对比): v1.1 的胶囊是不透的黑色,
+// 选中的高亮是一团黑斑, 跟 App Store 的 iOS 27 液态玻璃差太多.
+// 参考是透的灰玻璃 (能看到后面内容糊着透出来), 高亮只是比胶囊
+// 稍微暗一点的软椭圆. 改法: 磨砂上的黑色遮罩去掉, 改成淡白提亮
+// (白 0.12), 描边白 0.4 -> 0.25, 阴影 0.35 -> 0.25, 高亮黑 0.30
+// -> 0.20, 胶囊上下收紧一点.
 
 // 最右设置页 (头文件里有, ZYViewController 的子类, 自带 tableView).
 @interface ZYSettingsViewController : UIViewController
@@ -168,7 +174,7 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
     UIImageView *bg = ZYGlassIvar(tbc, "_footerBgView");
     if (bg) bg.hidden = YES;
     footer.backgroundColor = [UIColor clearColor];
-    // 胶囊: 左右各留 16, 高度包住 5 个 tab (上下各留 8), 底部留 8
+    // 胶囊: 左右各留 16, 高度包住 5 个 tab (上下各留 6), 底部留 8
     CGFloat minY = CGFLOAT_MAX, maxY = 0;
     for (NSInteger i = 0; i < 5; i++) {
         CGRect f = ZYGlassTabFrameInFooter(tbc, footer, i);
@@ -182,8 +188,8 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         pillY = 8;
         pillH = 64;
     } else {
-        pillY = minY - 8;
-        pillH = (maxY - minY) + 16;
+        pillY = minY - 6;
+        pillH = (maxY - minY) + 12;
     }
     if (pillH < 52) pillH = 52;
     if (pillY < 4) pillY = 4;
@@ -203,12 +209,14 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         container.tag = ZYGlassPillTag;
         container.backgroundColor = [UIColor clearColor];
         container.layer.shadowColor = [UIColor blackColor].CGColor;
-        container.layer.shadowOpacity = 0.35;
-        container.layer.shadowRadius = 16;
-        container.layer.shadowOffset = CGSizeMake(0, 6);
+        container.layer.shadowOpacity = 0.25;
+        container.layer.shadowRadius = 12;
+        container.layer.shadowOffset = CGSizeMake(0, 4);
         container.userInteractionEnabled = NO;
         UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        blur.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
+        // 别再压一层黑 (之前就是它把胶囊压成不透的黑色); 改成淡白提亮,
+        // 让胶囊变成透的灰玻璃, 后面内容糊着透出来
+        blur.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
         blur.clipsToBounds = YES;
         blur.frame = container.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -216,7 +224,7 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         [container addSubview:blur];
         UIView *edge = [[UIView alloc] initWithFrame:container.bounds];
         edge.backgroundColor = [UIColor clearColor];
-        edge.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+        edge.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
         edge.layer.borderWidth = 1;
         edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         edge.tag = ZYGlassEdgeTag;
@@ -230,14 +238,17 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
     blur.layer.cornerRadius = pillH / 2;
     UIView *edge = [container viewWithTag:ZYGlassEdgeTag];
     edge.layer.cornerRadius = pillH / 2;
-    // 选中高亮 (比玻璃再暗一圈的胶囊, 衬在选中的 tab 下面)
+    // 选中高亮 (只比玻璃稍微暗一点的软椭圆, 衬在选中的 tab 下面;
+    // 之前黑 0.30 太重, 变成一团黑斑)
     UIView *highlight = [footer viewWithTag:ZYGlassHighlightTag];
     if (!highlight) {
         highlight = [[UIView alloc] init];
         highlight.tag = ZYGlassHighlightTag;
-        highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
+        highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
         highlight.userInteractionEnabled = NO;
         [footer insertSubview:highlight aboveSubview:container];
+    } else {
+        highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
     }
     // 高亮对准选中的 tab (布局时直接到位, 不做动画)
     ZYGlassUpdateFooterHighlight(tbc, NO);
