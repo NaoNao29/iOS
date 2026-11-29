@@ -2,13 +2,20 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.2 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.3 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
 // v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
 // 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
 // v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
 // v1.2: 弹窗不再用 presentViewController 从 App 的 VC 里弹 (容易被 App 的
 // 层级挡住、看着像贴在悬浮窗上), 改成自己的独立弹窗 window (Alert+30),
 // 全屏半透明遮罩 + 屏幕正中间一张圆角卡片, 点遮罩或关闭都能收起.
+// v1.3: 点选模式按越狱插件 Flex3 的做法重做. v1.2 的点选有个取窗 bug:
+// 取 keyWindow 时可能取到 56x56 的悬浮窗自己, 提示条和退出按钮被压成
+// 左上角两个小药丸, 点按坐标换算也跟着错, 所以点页面没反应.
+// v1.3 修了取窗 (自家窗口一律排除), 点选窗直接用屏幕尺寸建,
+// 顶部是一条深色宽工具条, 点中立刻红框标出、底部弹出操作卡片
+// (类名 + 备注输入 + 隐藏 / 移除 / 取消), 点到空白会给一句提示,
+// 不再悄悄没反应.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -40,6 +47,9 @@ static void ZYShowPopup(void);
 static void ZYHidePopup(void);
 static void ZYEnterPickMode(void);
 static void ZYExitPickMode(void);
+static void ZYShowPickSheetForTarget(UIView *target);
+static void ZYHidePickSheet(void);
+static void ZYShowPickToast(NSString *text);
 
 // ---------- state ----------
 static NSMutableArray *zyHiddenItems = nil;
@@ -48,6 +58,12 @@ static UIWindow *zyFloatWindow = nil;
 static UIWindow *zyPickWindow = nil;
 static UIWindow *zyPopupWindow = nil;
 static UIView *zyHighlightView = nil;
+static UIView *zyPickToolbar = nil;
+static UIView *zyPickSheet = nil;
+static UIView *zyPickSheetTarget = nil;
+static UITextField *zyPickRemarkField = nil;
+static UILabel *zyPickToast = nil;
+static CGFloat zyPickSheetBaseY = 0;
 static id zyHelper = nil;
 static NSInteger zyFloatSetupRetries = 0;
 
@@ -80,16 +96,22 @@ static void ZYPostItemsChanged(void) {
 }
 
 static UIWindow *ZYKeyWindow(void) {
-    UIWindow *found = nil;
+    // 只认 App 自己的窗. 我们自己的悬浮窗 (56x56) / 弹窗 / 点选窗
+    // 绝不能当成 keyWindow: 一旦取到它们, 尺寸和点按坐标全错,
+    // 点选窗顶部的提示条会被压成左上角的小药丸, 点页面也没反应.
+    UIWindow *largest = nil;
+    CGFloat largestArea = 0;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *w in ws.windows) {
+            if (w == zyFloatWindow || w == zyPopupWindow || w == zyPickWindow) continue;
             if (w.isKeyWindow) return w;
-            if (!found) found = w;
+            CGFloat area = w.bounds.size.width * w.bounds.size.height;
+            if (area > largestArea) { largestArea = area; largest = w; }
         }
     }
-    return found;
+    return largest;
 }
 
 static UIWindowScene *ZYWindowScene(void) {
@@ -492,6 +514,11 @@ static BOOL ZYRestoreItem(id itemObj) {
 - (void)floatDragged:(UIPanGestureRecognizer *)pan;
 - (void)pickTapped:(UITapGestureRecognizer *)tap;
 - (void)pickDoneTapped;
+- (void)pickHideTapped;
+- (void)pickRemoveTapped;
+- (void)pickCancelTapped;
+- (void)pickKeyboardWillShow:(NSNotification *)n;
+- (void)pickKeyboardWillHide:(NSNotification *)n;
 @end
 
 @implementation ZYHideHelper
@@ -510,50 +537,76 @@ static BOOL ZYRestoreItem(id itemObj) {
     zyFloatWindow.frame = f;
     [pan setTranslation:CGPointZero inView:pan.view];
 }
+// Flex3 式点选: 点中立刻红框标出, 底部弹出操作卡片; 点到空白给一句提示.
 - (void)pickTapped:(UITapGestureRecognizer *)tap {
     CGPoint pt = [tap locationInView:zyPickWindow];
-    if (pt.y < 160) return; // 顶部提示条 / 退出按钮区域, 不当成点选
+    // 点在顶部工具条 / 底部操作卡片里, 不是点选页面.
+    if (zyPickToolbar && CGRectContainsPoint(zyPickToolbar.frame, pt)) return;
+    if (zyPickSheet && CGRectContainsPoint(zyPickSheet.frame, pt)) return;
     UIWindow *key = ZYKeyWindow();
     if (!key) { ZYExitPickMode(); return; }
     CGPoint inKey = [key convertPoint:pt fromWindow:zyPickWindow];
     UIView *hit = [key hitTest:inKey withEvent:nil];
     UIView *target = ZYMeaningfulView(hit);
-    if (!target) return;
     [zyHighlightView removeFromSuperview];
+    zyHighlightView = nil;
+    if (!target) {
+        ZYShowPickToast(@"这里没有可隐藏的控件，试试里面的按钮或文字");
+        return;
+    }
     zyHighlightView = [[UIView alloc] initWithFrame:[key convertRect:target.bounds fromView:target]];
     zyHighlightView.layer.borderColor = [UIColor systemRedColor].CGColor;
     zyHighlightView.layer.borderWidth = 2;
     zyHighlightView.userInteractionEnabled = NO;
     [key addSubview:zyHighlightView];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [zyHighlightView removeFromSuperview];
-        zyHighlightView = nil;
-    });
-    NSString *desc = ZYTextForView(target);
-    NSString *title = desc.length > 0
-        ? [NSString stringWithFormat:@"%@ (%@)", NSStringFromClass([target class]), desc]
-        : NSStringFromClass([target class]);
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:[NSString stringWithFormat:@"%@\n隐藏: 位置留空, 随时恢复\n移除: 腾出位置, 其余控件自动顶上", ZYPathForView(target)] preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"备注: 这是什么控件/按钮, 例如: 顶部广告条";
-    }];
-    UIAlertAction *hideAction = [UIAlertAction actionWithTitle:@"隐藏" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *remark = alert.textFields.firstObject.text ?: @"";
-        ZYHideOrRemove(target, NO, remark);
-    }];
-    UIAlertAction *removeAction = [UIAlertAction actionWithTitle:@"移除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        NSString *remark = alert.textFields.firstObject.text ?: @"";
-        ZYHideOrRemove(target, YES, remark);
-    }];
-    UIAlertAction *cancelAction = [UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil];
-    [alert addAction:hideAction];
-    [alert addAction:removeAction];
-    [alert addAction:cancelAction];
-    UIViewController *pickRoot = zyPickWindow.rootViewController;
-    [pickRoot presentViewController:alert animated:YES completion:nil];
+    ZYShowPickSheetForTarget(target);
 }
 - (void)pickDoneTapped {
     ZYExitPickMode();
+}
+- (void)pickHideTapped {
+    if (!zyPickSheetTarget) { ZYHidePickSheet(); return; }
+    NSString *remark = zyPickRemarkField.text ?: @"";
+    UIView *t = zyPickSheetTarget;
+    NSString *name = remark.length > 0 ? remark : ZYTextForView(t);
+    if (ZYHideOrRemove(t, NO, remark)) ZYShowPickToast([NSString stringWithFormat:@"已隐藏：%@", name]);
+    [zyHighlightView removeFromSuperview];
+    zyHighlightView = nil;
+    ZYHidePickSheet();
+}
+- (void)pickRemoveTapped {
+    if (!zyPickSheetTarget) { ZYHidePickSheet(); return; }
+    NSString *remark = zyPickRemarkField.text ?: @"";
+    UIView *t = zyPickSheetTarget;
+    NSString *name = remark.length > 0 ? remark : ZYTextForView(t);
+    if (ZYHideOrRemove(t, YES, remark)) ZYShowPickToast([NSString stringWithFormat:@"已移除：%@", name]);
+    [zyHighlightView removeFromSuperview];
+    zyHighlightView = nil;
+    ZYHidePickSheet();
+}
+- (void)pickCancelTapped {
+    [zyHighlightView removeFromSuperview];
+    zyHighlightView = nil;
+    ZYHidePickSheet();
+}
+- (void)pickKeyboardWillShow:(NSNotification *)n {
+    if (!zyPickSheet) return;
+    CGRect kb = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGFloat h = kb.size.height;
+    if (h <= 0) return;
+    CGRect f = zyPickSheet.frame;
+    f.origin.y = zyPickSheetBaseY - h;
+    [UIView animateWithDuration:0.25 animations:^{
+        zyPickSheet.frame = f;
+    }];
+}
+- (void)pickKeyboardWillHide:(NSNotification *)n {
+    if (!zyPickSheet) return;
+    CGRect f = zyPickSheet.frame;
+    f.origin.y = zyPickSheetBaseY;
+    [UIView animateWithDuration:0.25 animations:^{
+        zyPickSheet.frame = f;
+    }];
 }
 @end
 
@@ -579,38 +632,154 @@ static void ZYHidePopup(void) {
     zyPopupWindow = nil;
 }
 
+// 底部操作卡片 (Flex3 式): 点中的控件信息 + 备注输入 + 隐藏 / 移除 / 取消.
+static void ZYShowPickSheetForTarget(UIView *target) {
+    ZYHidePickSheet();
+    if (!zyPickWindow) return;
+    UIView *rootView = zyPickWindow.rootViewController.view;
+    CGRect screen = [UIScreen mainScreen].bounds;
+    CGFloat W = screen.size.width;
+    CGFloat sheetH = 250;
+    zyPickSheetBaseY = screen.size.height - sheetH;
+    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, screen.size.height, W, sheetH + 40)];
+    sheet.backgroundColor = [UIColor systemBackgroundColor];
+    sheet.layer.cornerRadius = 16;
+    sheet.clipsToBounds = YES;
+    NSString *desc = ZYTextForView(target);
+    NSString *title = desc.length > 0
+        ? [NSString stringWithFormat:@"%@ (%@)", NSStringFromClass([target class]), desc]
+        : NSStringFromClass([target class]);
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, W - 32, 22)];
+    titleLabel.text = title;
+    titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [sheet addSubview:titleLabel];
+    UILabel *subLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, W - 32, 16)];
+    subLabel.text = ZYPathForView(target);
+    subLabel.font = [UIFont systemFontOfSize:12];
+    subLabel.textColor = [UIColor secondaryLabelColor];
+    [sheet addSubview:subLabel];
+    UITextField *remark = [[UITextField alloc] initWithFrame:CGRectMake(16, 64, W - 32, 38)];
+    remark.placeholder = @"备注：这是什么控件/按钮，例如：顶部广告条";
+    remark.borderStyle = UITextBorderStyleRoundedRect;
+    remark.font = [UIFont systemFontOfSize:14];
+    [sheet addSubview:remark];
+    zyPickRemarkField = remark;
+    CGFloat bw = (W - 32 - 16) / 3;
+    NSArray<NSString *> *titles = @[@"隐藏", @"移除", @"取消"];
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.frame = CGRectMake(16 + i * (bw + 8), 118, bw, 44);
+        [b setTitle:titles[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+        b.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        b.layer.cornerRadius = 10;
+        if (i == 1) [b setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+        SEL sel = i == 0 ? @selector(pickHideTapped) : (i == 1 ? @selector(pickRemoveTapped) : @selector(pickCancelTapped));
+        [b addTarget:zyHelper action:sel forControlEvents:UIControlEventTouchUpInside];
+        [sheet addSubview:b];
+    }
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 172, W - 32, 16)];
+    hint.text = @"隐藏：位置留空，随时恢复　·　移除：腾出位置，其余控件自动顶上";
+    hint.font = [UIFont systemFontOfSize:11];
+    hint.textColor = [UIColor secondaryLabelColor];
+    [sheet addSubview:hint];
+    zyPickSheetTarget = target;
+    zyPickSheet = sheet;
+    [rootView addSubview:sheet];
+    [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:zyHelper selector:@selector(pickKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+    [UIView animateWithDuration:0.25 animations:^{
+        sheet.frame = CGRectMake(0, zyPickSheetBaseY, W, sheetH + 40);
+    }];
+}
+
+static void ZYHidePickSheet(void) {
+    [[NSNotificationCenter defaultCenter] removeObserver:zyHelper name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:zyHelper name:UIKeyboardWillHideNotification object:nil];
+    [zyPickRemarkField resignFirstResponder];
+    [zyPickSheet removeFromSuperview];
+    zyPickSheet = nil;
+    zyPickSheetTarget = nil;
+    zyPickRemarkField = nil;
+}
+
+static void ZYShowPickToast(NSString *text) {
+    if (!zyPickWindow) return;
+    [zyPickToast removeFromSuperview];
+    zyPickToast = nil;
+    UIView *rootView = zyPickWindow.rootViewController.view;
+    UILabel *toast = [[UILabel alloc] init];
+    toast.text = text;
+    toast.font = [UIFont boldSystemFontOfSize:14];
+    toast.textColor = [UIColor whiteColor];
+    toast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.layer.cornerRadius = 8;
+    toast.clipsToBounds = YES;
+    [toast sizeToFit];
+    CGRect screen = [UIScreen mainScreen].bounds;
+    CGFloat w = MIN(screen.size.width - 48, toast.frame.size.width + 32);
+    toast.frame = CGRectMake((screen.size.width - w) / 2, 120, w, 36);
+    [rootView addSubview:toast];
+    zyPickToast = toast;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 animations:^{
+            toast.alpha = 0;
+        } completion:^(BOOL finished) {
+            [toast removeFromSuperview];
+            if (zyPickToast == toast) zyPickToast = nil;
+        }];
+    });
+}
+
 static void ZYEnterPickMode(void) {
     if (zyPickWindow) return;
     zyPickModeOn = YES;
-    UIWindow *key = ZYKeyWindow();
-    CGRect frame = key ? key.bounds : [UIScreen mainScreen].bounds;
+    // 点选窗直接用屏幕尺寸建, 不再拿 keyWindow 的 bounds (之前拿错成
+    // 56x56 的悬浮窗, 顶条被压成左上角的小药丸, 点按也跟着错位).
+    CGRect screen = [UIScreen mainScreen].bounds;
     UIWindowScene *scene = ZYWindowScene();
     if (scene) {
         zyPickWindow = [[UIWindow alloc] initWithWindowScene:scene];
     } else {
-        zyPickWindow = [[UIWindow alloc] initWithFrame:frame];
+        zyPickWindow = [[UIWindow alloc] initWithFrame:screen];
     }
-    zyPickWindow.frame = frame;
+    zyPickWindow.frame = screen;
     zyPickWindow.windowLevel = UIWindowLevelAlert + 20;
-    zyPickWindow.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
+    zyPickWindow.backgroundColor = [UIColor clearColor];
     UIViewController *root = [[UIViewController alloc] init];
     root.view.backgroundColor = [UIColor clearColor];
     zyPickWindow.rootViewController = root;
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(20, 56, frame.size.width - 40, 36)];
-    hint.text = @"点选模式: 点任意控件即可隐藏 / 移除";
-    hint.textAlignment = NSTextAlignmentCenter;
-    hint.font = [UIFont boldSystemFontOfSize:14];
-    hint.backgroundColor = [UIColor systemBackgroundColor];
-    hint.layer.cornerRadius = 8;
-    hint.clipsToBounds = YES;
-    [root.view addSubview:hint];
+    // Flex3 式顶部工具条: 深色宽条, 贴在屏幕顶部, 一眼能看到.
+    UIView *bar = [[UIView alloc] init];
+    bar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
+    bar.layer.cornerRadius = 12;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    [root.view addSubview:bar];
+    zyPickToolbar = bar;
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"点选模式：点任意控件";
+    label.textColor = [UIColor whiteColor];
+    label.font = [UIFont boldSystemFontOfSize:14];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:label];
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
-    [done setTitle:@"退出点选" forState:UIControlStateNormal];
-    done.frame = CGRectMake(20, 100, frame.size.width - 40, 44);
-    done.backgroundColor = [UIColor systemBackgroundColor];
-    done.layer.cornerRadius = 8;
+    [done setTitle:@"退出" forState:UIControlStateNormal];
+    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    done.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [done addTarget:zyHelper action:@selector(pickDoneTapped) forControlEvents:UIControlEventTouchUpInside];
-    [root.view addSubview:done];
+    done.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:done];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:root.view.safeAreaLayoutGuide.topAnchor constant:8],
+        [bar.leadingAnchor constraintEqualToAnchor:root.view.leadingAnchor constant:16],
+        [bar.trailingAnchor constraintEqualToAnchor:root.view.trailingAnchor constant:-16],
+        [bar.heightAnchor constraintEqualToConstant:48],
+        [label.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [label.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [done.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [done.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+    ]];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:zyHelper action:@selector(pickTapped:)];
     [root.view addGestureRecognizer:tap];
     zyPickWindow.hidden = NO;
@@ -618,6 +787,10 @@ static void ZYEnterPickMode(void) {
 
 static void ZYExitPickMode(void) {
     zyPickModeOn = NO;
+    ZYHidePickSheet();
+    [zyPickToast removeFromSuperview];
+    zyPickToast = nil;
+    zyPickToolbar = nil;
     [zyHighlightView removeFromSuperview];
     zyHighlightView = nil;
     zyPickWindow.hidden = YES;
