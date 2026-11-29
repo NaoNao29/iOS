@@ -2,7 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouHide v1.0 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// ZuiyouHide v1.1 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 隐藏控件
+// v1.1: 最右用 UIScene (ZYSceneDelegate), v1.0 的悬浮窗是用 initWithFrame
+// 建的、没挂到任何 windowScene 上, 在 iOS 13+ 上根本显示不出来.
+// v1.1 改成 initWithWindowScene 建窗, 场景还没就绪就每 2 秒重试一次.
 //
 // 依据: ~/workspace/zuiyou/headers/ 12,329 个头文件.
 // 最右的帖子 Cell 如 ZYPostBriefCell 是手写 frame 布局
@@ -20,6 +23,7 @@
 // ---------- forward declarations ----------
 @class ZYHidePanelViewController;
 static UIWindow *ZYKeyWindow(void);
+static UIWindowScene *ZYWindowScene(void);
 static UIViewController *ZYTopViewController(void);
 static NSString *ZYTextForView(UIView *v);
 static UIView *ZYMeaningfulView(UIView *hit);
@@ -40,6 +44,7 @@ static UIWindow *zyFloatWindow = nil;
 static UIWindow *zyPickWindow = nil;
 static UIView *zyHighlightView = nil;
 static id zyHelper = nil;
+static NSInteger zyFloatSetupRetries = 0;
 
 // ---------- hidden item ----------
 @interface ZYHiddenItem : NSObject
@@ -80,6 +85,21 @@ static UIWindow *ZYKeyWindow(void) {
         }
     }
     return found;
+}
+
+static UIWindowScene *ZYWindowScene(void) {
+    UIWindow *key = ZYKeyWindow();
+    if (key.windowScene) return key.windowScene;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)scene;
+    }
+    return nil;
 }
 
 static UIViewController *ZYTopViewController(void) {
@@ -526,7 +546,13 @@ static void ZYEnterPickMode(void) {
     zyPickModeOn = YES;
     UIWindow *key = ZYKeyWindow();
     CGRect frame = key ? key.bounds : [UIScreen mainScreen].bounds;
-    zyPickWindow = [[UIWindow alloc] initWithFrame:frame];
+    UIWindowScene *scene = ZYWindowScene();
+    if (scene) {
+        zyPickWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    } else {
+        zyPickWindow = [[UIWindow alloc] initWithFrame:frame];
+    }
+    zyPickWindow.frame = frame;
     zyPickWindow.windowLevel = UIWindowLevelAlert + 20;
     zyPickWindow.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
     UIViewController *root = [[UIViewController alloc] init];
@@ -562,8 +588,20 @@ static void ZYExitPickMode(void) {
 
 static void ZYSetupFloatButton(void) {
     if (zyFloatWindow) return;
+    // 场景还没就绪 (App 刚启动) 就等 2 秒再试, 最多试 5 次.
+    UIWindowScene *scene = ZYWindowScene();
+    if (!scene) {
+        if (zyFloatSetupRetries < 5) {
+            zyFloatSetupRetries++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ZYSetupFloatButton();
+            });
+        }
+        return;
+    }
     CGRect screen = [UIScreen mainScreen].bounds;
-    zyFloatWindow = [[UIWindow alloc] initWithFrame:CGRectMake(screen.size.width - 68, screen.size.height * 0.4, 56, 56)];
+    zyFloatWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    zyFloatWindow.frame = CGRectMake(screen.size.width - 68, screen.size.height * 0.4, 56, 56);
     zyFloatWindow.windowLevel = UIWindowLevelAlert + 10;
     zyFloatWindow.backgroundColor = [UIColor clearColor];
     UIViewController *root = [[UIViewController alloc] init];
