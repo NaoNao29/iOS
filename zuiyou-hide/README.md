@@ -20,3 +20,5 @@
 
 ## 依据
 头文件在 `~/workspace/zuiyou/headers/`（最右 7.5.6，12,329 个类），代码本身不写死任何最右类名，只用 UIKit 通用接口点选当前界面的 view。
+
+构建由仓库根目录 `.github/workflows/build-zuiyou-hide.yml` 触发（GitHub 只认根目录的工作流）。
