@@ -1,4 +1,7 @@
-# ZuiyouGlassTabBar v1.1 — 最右液态玻璃 TabBar
+# ZuiyouGlassTabBar v1.2 — 最右液态玻璃 TabBar
+
+## v1.2 改了什么（调质感）
+- 用户发了两个视频对比：v1.1 的胶囊是不透的黑色，选中的高亮是一团黑斑，跟 App Store 的 iOS 27 液态玻璃差太多。参考是透的灰玻璃（能看到后面内容糊着透出来），高亮只是比胶囊稍微暗一点的软椭圆。改法：磨砂上的黑色遮罩去掉，改成淡白提亮（白 0.12）；描边白 0.4 → 0.25；阴影 0.35 → 0.25；高亮黑 0.30 → 0.20；胶囊上下收紧一点。
 
 ## v1.1 改了什么（彻底重写 TabBar 部分）
 - 找到真原因了：最右的底部栏根本不是系统的 UITabBar / UITabBarController，是一个 NSObject（ZYTabBarController）管着一个自定义的 footerView（里面是 5 个 UIButton + UILabel）。之前三个版本钩的都是系统类，一个都没跑起来，所以 TabBar 一点没变（设置页开关是另一个钩子，所以是好的）。现在直接钩 ZYTabBarController：建 footer、布局、重新排位置的时候都上玻璃，选中的 tab 变了就移动高亮。按钮和文字不动（最右自己排位置），只把玻璃胶囊包在外面。
