@@ -1,0 +1,44 @@
+name: Build ZuiyouGlassTabBar dylib
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'zuiyou-glass/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos deps
+        run: brew install ldid dpkg
+
+      - name: Install Theos
+        run: |
+          sudo git clone --recursive https://github.com/theos/theos.git /opt/theos
+          echo "THEOS=/opt/theos" >> $GITHUB_ENV
+
+      - name: Build
+        working-directory: zuiyou-glass
+        run: |
+          make clean
+          make package
+
+      - name: Collect dylib
+        working-directory: zuiyou-glass
+        run: |
+          mkdir -p dist
+          cp $(find .theos -name "ZuiyouGlassTabBar.dylib" | head -n 1) dist/ZuiyouGlassTabBar.dylib
+          cp *.deb dist/ 2>/dev/null || true
+          lipo -info dist/ZuiyouGlassTabBar.dylib
+          ls -lh dist/
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZuiyouGlassTabBar-dylib
+          path: zuiyou-glass/dist/
+          retention-days: 30
