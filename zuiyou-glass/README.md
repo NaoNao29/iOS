@@ -1,6 +1,10 @@
-# ZuiyouGlassTabBar v1.0 — 最右液态玻璃 TabBar
+# ZuiyouGlassTabBar v1.0.1 — 最右液态玻璃 TabBar
 
-构建：v1.0 首次构建。v1.0.1：修构建脚本误把 dSYM 调试文件当 dylib 打包的问题。
+## v1.0.1 改了什么
+- 修启动闪退：v1.0 在 layoutSubviews 里直接改 TabBar 的外观和加子 view，启动时 TabBar 正在布局，直接改会跟它打架，卡在启动界面然后闪退。现在 layoutSubviews 里只排队，等布局结束后的下一轮主线程再真正上玻璃；开关切换也走排队。
+- 修构建脚本误把 dSYM 调试文件当 dylib 打包的问题（find 要排除 .dSYM，打包后校验必须是真正的动态库）。
+
+构建：v1.0 首次构建。
 
 ## 是什么
 替代 ZuiyouHide（隐藏控件）的全新功能：把最右底部的 TabBar 变成悬浮的液态玻璃胶囊，像 iOS 26 的 TabBar 那样——圆角胶囊悬浮在内容上面，深色磨砂（超薄深色材质 + 黑色遮罩），边缘一圈淡淡的高光描边，柔和阴影；选中的 tab 下面有一圈更暗的高亮胶囊。
