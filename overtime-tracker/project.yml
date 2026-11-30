@@ -9,8 +9,26 @@ targets:
     platform: iOS
     sources:
       - OvertimeTracker
+    # 注意：XcodeGen 会按这里的 properties 生成 Info.plist（并覆盖
+    # OvertimeTracker/Info.plist），所以所有 plist 键必须写在这里，
+    # 只写一个 info.path 是不够的——之前 v2/v3 就是只写了 path，
+    # 生成出来的 plist 全是默认值（名字 OvertimeTracker、版本 1.0、
+    # 没有 UILaunchScreen），App 才一直黑边。
+    # 不要在 settings 里加 INFOPLIST_KEY_* 或 GENERATE_INFOPLIST_FILE，
+    # 那些会让 XcodeGen/Xcode 再生成一遍默认值把这里盖掉。
     info:
       path: OvertimeTracker/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDisplayName: 牛马日记
+        CFBundleName: 牛马日记
+        CFBundleShortVersionString: "3.0"
+        CFBundleVersion: "3"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.naonao.overtime
@@ -21,10 +39,3 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         CODE_SIGN_STYLE: Manual
-        # 关键：强制用我们自己的 Info.plist，禁止 XcodeGen/Xcode 生成默认 plist
-        # v2 的黑边就是因为生成的默认 plist 里没有 UILaunchScreen 和显示名
-        GENERATE_INFOPLIST_FILE: "NO"
-        INFOPLIST_FILE: OvertimeTracker/Info.plist
-        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
-        INFOPLIST_KEY_CFBundleDisplayName: 牛马日记
-        INFOPLIST_KEY_CFBundleName: 牛马日记
