@@ -21,3 +21,10 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         CODE_SIGN_STYLE: Manual
+        # 关键：强制用我们自己的 Info.plist，禁止 XcodeGen/Xcode 生成默认 plist
+        # v2 的黑边就是因为生成的默认 plist 里没有 UILaunchScreen 和显示名
+        GENERATE_INFOPLIST_FILE: "NO"
+        INFOPLIST_FILE: OvertimeTracker/Info.plist
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: 牛马日记
+        INFOPLIST_KEY_CFBundleName: 牛马日记
