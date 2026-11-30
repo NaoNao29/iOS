@@ -10,13 +10,7 @@ targets:
     sources:
       - OvertimeTracker
     info:
-      properties:
-        CFBundleDisplayName: 加班记录
-        CFBundleName: OvertimeTracker
-        UILaunchStoryboardName: ""
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        UIRequiresFullScreen: true
+      path: OvertimeTracker/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.naonao.overtime
