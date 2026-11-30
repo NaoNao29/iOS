@@ -1,9 +1,0 @@
-Package: com.naonao.zuiyouglasstabbar
-Name: ZuiyouGlassTabBar
-Version: 1.4.0
-Architecture: iphoneos-arm64
-Description: 最右液态玻璃 TabBar：底部 TabBar 变成悬浮磨砂玻璃胶囊，开关在设置页顶部
-Maintainer: Carolina
-Author: Carolina
-Section: Tweaks
-Depends: mobilesubstrate
