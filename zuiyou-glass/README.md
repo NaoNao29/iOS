@@ -1,4 +1,10 @@
-# ZuiyouGlassTabBar v1.3 — 最右液态玻璃 TabBar
+# ZuiyouGlassTabBar v1.4 — 最右液态玻璃 TabBar
+
+## v1.4 改了什么（修截图反馈的三点）
+- 底下背景清干净：除了 _footerBgView，footer 里可能还有别的背景图挡着（胶囊看着不透明就是底下还有一层白的），这回把 footer 直接子 view 里的图片全藏掉（按钮自己的图标是按钮的子 view，不会被藏掉）。
+- 胶囊和按钮整体往上 8pt：按钮和文字跟着一起上移，按钮还正好在胶囊正中间；用记下的原始位置算，不会越移越歪。
+- 高亮也做液态玻璃：选中的那块黑的改成 UIGlassEffect（带一点深色，比主胶囊暗一点），不再是一块黑色色块。
+- 高亮错位和动画：之前点的 tab 和高亮对不上、动画也没有，是因为 setSelectedIndex 不一定在点的时候调。这回直接钩点按钮的方法（clickHomeButton / clickDiscoveryButton / clickMessageButton / clickProfileButton），点哪个高亮就滑到哪个；发布那个 + 号不是 tab，高亮不动。
 
 ## v1.3 改了什么（换真液态玻璃）
 - v1.2 只是把磨砂调透了，还是没有液态玻璃的折射和玻璃光泽（普通磨砂只能糊，不能像水一样折）。iOS 26+ 有真的液态玻璃 API（UIGlassEffect，UIVisualEffect 的子类），用户是 iOS 27，直接用它。胶囊改成 UIGlassEffect，老系统回退到磨砂。注意：真玻璃不能用 layer.cornerRadius 裁形状（iOS 26 上不生效），得套一层裁剪 view（clipsToBounds）把它裁成胶囊；外层要留阴影所以不能裁，只能再套一层。
