@@ -87,6 +87,12 @@ final class OvertimeStore: ObservableObject {
         records.removeAll { $0.id == record.id }
     }
 
+    func removeAll(forMonthContaining date: Date) {
+        let start = monthStart(containing: date)
+        guard let end = calendar.date(byAdding: .month, value: 1, to: start) else { return }
+        records.removeAll { $0.date >= start && $0.date < end }
+    }
+
     // MARK: - Monthly stats
 
     func monthStart(containing date: Date) -> Date {
