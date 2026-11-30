@@ -55,6 +55,7 @@ extension View {
 
 struct ContentView: View {
     @EnvironmentObject private var store: OvertimeStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var viewedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
     @State private var daySheet: DayTarget? = nil
@@ -66,6 +67,12 @@ struct ContentView: View {
     @State private var showClearTodayConfirm: Bool = false
     @State private var showClearMonthConfirm: Bool = false
     @State private var selectedTab: Int = 0
+    @State private var exemptionText: String = "0"
+
+    // 3 -> "3"，3.5 -> "3.5"
+    private func formatNumber(_ hours: Double) -> String {
+        hours.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(hours))" : "\(hours)"
+    }
 
     private let calendar = Calendar.current
     private let quickHours: [Double] = [3, 8, 11]
@@ -108,20 +115,36 @@ struct ContentView: View {
     // 液态玻璃要有东西可折射：底层放柔和渐变 + 色块，玻璃卡片浮在上面
     // 注意：v4 把这层放在 TabView 外面，被 TabView 自带的不透明底色盖住了，
     // 背景就变成死灰色、玻璃也没东西可折。所以每页里面各放一份背景。
+    // 深色模式另外给一套深色渐变：浅色那套在深色下太亮，白字都糊在上面了。
     private var backgroundLayers: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.88, green: 0.96, blue: 0.90), Color(red: 0.88, green: 0.94, blue: 1.0), Color(red: 0.95, green: 0.90, blue: 0.96)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .ignoresSafeArea()
-            Circle()
-                .fill(Color.green.opacity(0.28))
-                .frame(width: 260, height: 260)
-                .blur(radius: 60)
-                .offset(x: -120, y: -260)
-            Circle()
-                .fill(Color.blue.opacity(0.25))
-                .frame(width: 240, height: 240)
-                .blur(radius: 60)
-                .offset(x: 140, y: 80)
+            if colorScheme == .dark {
+                LinearGradient(colors: [Color(red: 0.04, green: 0.13, blue: 0.10), Color(red: 0.04, green: 0.09, blue: 0.17), Color(red: 0.09, green: 0.06, blue: 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+                Circle()
+                    .fill(Color.green.opacity(0.32))
+                    .frame(width: 260, height: 260)
+                    .blur(radius: 60)
+                    .offset(x: -120, y: -260)
+                Circle()
+                    .fill(Color.blue.opacity(0.28))
+                    .frame(width: 240, height: 240)
+                    .blur(radius: 60)
+                    .offset(x: 140, y: 80)
+            } else {
+                LinearGradient(colors: [Color(red: 0.88, green: 0.96, blue: 0.90), Color(red: 0.88, green: 0.94, blue: 1.0), Color(red: 0.95, green: 0.90, blue: 0.96)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
+                Circle()
+                    .fill(Color.green.opacity(0.28))
+                    .frame(width: 260, height: 260)
+                    .blur(radius: 60)
+                    .offset(x: -120, y: -260)
+                Circle()
+                    .fill(Color.blue.opacity(0.25))
+                    .frame(width: 240, height: 240)
+                    .blur(radius: 60)
+                    .offset(x: 140, y: 80)
+            }
         }
     }
 
@@ -361,6 +384,34 @@ struct ContentView: View {
                         .cornerRadius(12)
                 }
             }
+            // 豁免时长：数字就是一行白字，点它直接改，没有框没有横线，
+            // 宽度跟着数字走；只显示，不从总时长里扣
+            HStack(spacing: 4) {
+                Text("豁免时长")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                TextField("0", text: $exemptionText)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.white)
+                    .keyboardType(.decimalPad)
+                    .textFieldStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .multilineTextAlignment(.center)
+                    .onChange(of: exemptionText) { _, newValue in
+                        if let v = Double(newValue) {
+                            store.setExemptionHours(min(99, max(0, v)), forMonthContaining: viewedMonth)
+                        }
+                    }
+                Text("小时")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.85))
+            }
+        }
+        .onAppear {
+            exemptionText = formatNumber(store.exemptionHours(forMonthContaining: viewedMonth))
+        }
+        .onChange(of: viewedMonth) { _, newValue in
+            exemptionText = formatNumber(store.exemptionHours(forMonthContaining: newValue))
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -419,7 +470,7 @@ struct ContentView: View {
 
     private var batchToolbar: some View {
         VStack(spacing: 10) {
-            Text("批量模式：点日历选多天，再统一记一个时长")
+            Text("批量模式：点日历选多天，再统一记一个时长；「全选本月」直接给工作日记 3小时、周末记 11小时")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -444,7 +495,16 @@ struct ContentView: View {
     }
 
     private func selectAllDays() {
-        batchSelected = Set(calendarDays(for: viewedMonth).compactMap { $0 })
+        // 全选本月：不用再选时长，直接记好——工作日 3小时，周末 11小时
+        let days = calendarDays(for: viewedMonth).compactMap { $0 }
+        let weekdays = days.filter { let w = calendar.component(.weekday, from: $0); return w >= 2 && w <= 6 }
+        let weekends = days.filter { let w = calendar.component(.weekday, from: $0); return w == 1 || w == 7 }
+        store.setHours(3, for: weekdays)
+        store.setHours(11, for: weekends)
+        batchSelected.removeAll()
+        batchMode = false
+        showToast("本月工作日已记 3小时，周末已记 11小时")
+        savedTrigger += 1
     }
 
     // MARK: - Calendar
@@ -480,8 +540,10 @@ struct ContentView: View {
         let isBatchSelected = batchSelected.contains(store.startOfDay(day))
         let bg: Color = {
             if isBatchSelected { return Color.blue }
-            if let r = rec { return hoursColor(r.hours).opacity(0.16) }
-            return Color(.secondarySystemBackground)
+            // 深色下色块要更亮一点才看得清；没记的格子用半透明主色，
+            // 不用 secondarySystemBackground，那个在深色下是一块死黑
+            if let r = rec { return hoursColor(r.hours).opacity(colorScheme == .dark ? 0.28 : 0.16) }
+            return Color.primary.opacity(0.07)
         }()
         return Button(action: {
             if batchMode {
@@ -645,7 +707,6 @@ private struct DaySheetView: View {
     @State private var customHours: Double = 3
     @State private var customText: String = "3"
     @State private var note: String = ""
-    @State private var showClearConfirm: Bool = false
 
     private let calendar = Calendar.current
 
@@ -740,19 +801,25 @@ private struct DaySheetView: View {
                     .liquidGlass(cornerRadius: 18)
 
                     if record != nil {
+                        // 点了直接清，不再二次提醒；按钮做高一点、底部留空，
+                        // 别贴着手机底部的横条，不然点着横条就没反应了
                         Button(role: .destructive) {
-                            showClearConfirm = true
+                            store.remove(for: date)
+                            onSaved("\(shortDate(date)) 已清零")
+                            onClose()
                         } label: {
                             Label("清零当天", systemImage: "trash")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 13)
+                                .padding(.vertical, 16)
+                                .contentShape(Rectangle())
                                 .liquidGlass(cornerRadius: 14)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(20)
+                .padding(.bottom, 36)
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -765,16 +832,6 @@ private struct DaySheetView: View {
                 note = record?.note ?? ""
                 customHours = record?.hours ?? 3
                 customText = formatCustom(customHours)
-            }
-            .alert("清零这天？", isPresented: $showClearConfirm) {
-                Button("清零", role: .destructive) {
-                    store.remove(for: date)
-                    onSaved("\(shortDate(date)) 已清零")
-                    onClose()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("这天的加班记录会被删掉，可以重新记。")
             }
         }
     }
@@ -849,43 +906,42 @@ private struct BatchSheetView: View {
                         .buttonStyle(.plain)
                     }
 
+                    // 自定义卡片跟点某天那个小窗里的一样：直接输数字 + 加减号都在外面，
+                    // 点卡片任意地方就是选自定义
                     VStack(alignment: .leading, spacing: 10) {
-                        Button(action: { useCustom = true }) {
-                            HStack {
-                                Text("自定义").font(.headline)
-                                Spacer()
-                                if useCustom { Image(systemName: "checkmark.circle.fill").foregroundColor(.blue) }
-                            }
+                        HStack {
+                            Text("自定义").font(.headline)
+                            Spacer()
+                            Image(systemName: useCustom ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(useCustom ? .blue : Color.secondary.opacity(0.4))
                         }
-                        .buttonStyle(.plain)
-                        if useCustom {
-                            HStack(spacing: 8) {
-                                TextField("直接输入小时数", text: $customText)
-                                    .keyboardType(.decimalPad)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 120)
-                                    .onChange(of: customText) { _, newValue in
-                                        if let v = Double(newValue), v > 0 {
-                                            customHours = min(16, max(0.5, v))
-                                        }
+                        HStack(spacing: 8) {
+                            TextField("直接输入小时数", text: $customText)
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 120)
+                                .onChange(of: customText) { _, newValue in
+                                    if let v = Double(newValue), v > 0 {
+                                        customHours = min(16, max(0.5, v))
                                     }
-                                Text("小时")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                            }
-                            Stepper(value: $customHours, in: 0.5...16, step: 0.5) {
-                                Text(OvertimeStore.formatHours(customHours)).font(.headline)
-                            }
-                            .onChange(of: customHours) { _, newValue in
-                                customText = newValue.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(newValue))" : "\(newValue)"
-                            }
+                                }
+                            Text("小时")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        Stepper(value: $customHours, in: 0.5...16, step: 0.5) {
+                            Text(OvertimeStore.formatHours(customHours)).font(.headline)
+                        }
+                        .onChange(of: customHours) { _, newValue in
+                            customText = newValue.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(newValue))" : "\(newValue)"
                         }
                         TextField("备注（可选，会写到每一天）", text: $note)
                             .textFieldStyle(.roundedBorder)
                     }
                     .padding(16)
-                    .background(Color(.secondarySystemBackground))
-                    .cornerRadius(18)
+                    .liquidGlass(cornerRadius: 18)
+                    .contentShape(Rectangle())
+                    .onTapGesture { useCustom = true }
 
                     Button(action: saveAll) {
                         Text("为 \(dates.count) 天保存")
