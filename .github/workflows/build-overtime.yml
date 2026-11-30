@@ -25,12 +25,32 @@ jobs:
 
       - name: Generate project
         working-directory: overtime-tracker
-        run: xcodegen generate
+        run: |
+          xcodegen generate
+          echo "--- INFOPLIST settings in generated project ---"
+          grep -n "INFOPLIST\|GENERATE_INFOPLIST" OvertimeTracker.xcodeproj/project.pbxproj || echo "no INFOPLIST setting found"
+          echo "--- source Info.plist ---"
+          plutil -p OvertimeTracker/Info.plist | grep -E "UILaunchScreen|CFBundleDisplayName|CFBundleName|CFBundleShortVersionString" || true
 
       - name: Build (unsigned)
         working-directory: overtime-tracker
         run: |
           xcodebuild -project OvertimeTracker.xcodeproj -scheme OvertimeTracker -sdk iphoneos -configuration Release -derivedDataPath build/derivedData CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+
+      - name: Verify built Info.plist (fail if launch screen missing)
+        working-directory: overtime-tracker
+        run: |
+          APP=$(find build/derivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "App: $APP"
+          plutil -p "$APP/Info.plist"
+          python3 -c "
+          import plistlib, sys
+          d = plistlib.load(open('$APP/Info.plist', 'rb'))
+          assert 'UILaunchScreen' in d, 'BUILT Info.plist MISSING UILaunchScreen - app will letterbox with black bars'
+          assert d.get('CFBundleDisplayName') == '牛马日记', f\"display name wrong: {d.get('CFBundleDisplayName')}\"
+          assert d.get('CFBundleName') == '牛马日记', f\"bundle name wrong: {d.get('CFBundleName')}\"
+          print('Info.plist OK: UILaunchScreen present, name = 牛马日记')
+          "
 
       - name: Package IPA
         working-directory: overtime-tracker
