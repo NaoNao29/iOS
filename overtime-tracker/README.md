@@ -1,24 +1,35 @@
-# 加班记录 OvertimeTracker v1.0
+# 牛马日记 v2.0
 
 iOS 记加班 App（SwiftUI，iOS 17+，无账号、无联网，数据只存在本机）。
+Bundle ID 保持 `com.naonao.overtime` 不变，所以 v1 记过的数据升级后还在。
 
-## 功能
+## 用法
 
-- 每天记一条加班：选日期，点 **3小时 / 8小时 / 11小时**，也可以点「自定义」用步进器调（0–16 小时，0.5 步进），可写备注，点「保存」。
-- 已记过的日期点开会显示原来的时长和备注，改完再保存就是修改；点「删除」可删掉当天。
-- 本月统计：顶部大字显示当月总时长和天数；下面分 3h / 8h / 11h 各有几天；日历格子里有记录的天会标小时数，点任意一天可以直接改那天。
-- 本月明细：按日期倒序列出，可点一条回到上面修改；「复制本月汇总」会把当月总时长、天数、按时长分类和逐日清单复制成文字。
-- 底部还有累计总加班时长。
+- 点日历上任意一天，就会弹一个底部小窗，点 **3小时 / 8小时 / 11小时** 立刻记上，不用再点保存；也可以自定义时长、写备注，或清除那天。
+- 日历格按时长着色：3h 绿色、8h 橙色、11h 红色；今天有蓝圈，左右滑可以换月。
+- 长按某天可以快速记/改/删，不用打开小窗。
+- 批量：点右上角「批量」，在日历上点多天（可一键选工作日 / 全选本月），底部点「去记录」，选一个时长一次保存到所有选中的天。
+- 顶部绿色卡片是当月总时长、天数、平均和 3h / 8h / 11h 各几天；下面是本月明细，点一条可以改，左滑可以删；「复制本月汇总」把当月清单复制成文字。
+
+## 满屏适配
+
+v1 在 iPhone 18 Pro Max 上上下有黑边，是因为没有启动屏，系统按旧尺寸兼容显示。v2 在 Info.plist 里加了 `UILaunchScreen`，并去掉 NavigationStack 大标题、改用全宽 ScrollView 布局，Pro Max 上就是满屏。
+
+## 图标和名字
+
+- 应用名：牛马日记（CFBundleDisplayName / CFBundleName）
+- 图标：用户发的奶牛图（`Assets.xcassets/AppIcon.appiconset`，1024px 原图生成全尺寸）
 
 ## 打包
 
-GitHub Actions 自动编（见 `.github/workflows/build-overtime.yml`）：XcodeGen 生成工程，`xcodebuild` 无签名编译，产物是未签名的 `OvertimeTracker.ipa`。
+GitHub Actions 自动编（见 `.github/workflows/build-overtime.yml`）：XcodeGen 生成工程，`xcodebuild` 无签名编译，产物是未签名的 IPA。
 
 装到手机上需要自己签名，例如用 AltStore / Sideloadly / ESign 导入 IPA 签名安装；签名后数据存在本机，不会丢（卸载 App 会清掉）。
 
 ## 文件
 
 - `OvertimeTracker/OvertimeTrackerApp.swift` — 入口
-- `OvertimeTracker/OvertimeStore.swift` — 记录模型 + UserDefaults 存储 + 月统计
-- `OvertimeTracker/ContentView.swift` — 全部界面
+- `OvertimeTracker/OvertimeStore.swift` — 记录模型 + UserDefaults 存储 + 月统计 + 批量保存
+- `OvertimeTracker/ContentView.swift` — 全部界面（日历、底部小窗、批量）
+- `OvertimeTracker/Assets.xcassets/AppIcon.appiconset/` — 奶牛图标
 - `project.yml` — XcodeGen 工程定义
