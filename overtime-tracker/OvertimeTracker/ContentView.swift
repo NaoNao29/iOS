@@ -65,6 +65,7 @@ struct ContentView: View {
     @State private var savedTrigger: Int = 0
     @State private var showClearTodayConfirm: Bool = false
     @State private var showClearMonthConfirm: Bool = false
+    @State private var selectedTab: Int = 0
 
     private let calendar = Calendar.current
     private let quickHours: [Double] = [3, 8, 11]
@@ -120,32 +121,52 @@ struct ContentView: View {
                 .blur(radius: 60)
                 .offset(x: 140, y: 80)
 
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 18) {
-                    header
-                    heroCard
-                    monthSwitcher
-                    if batchMode { batchToolbar }
-                    calendarCard
-                    detailCard
-                    copyButton
-                    if !monthRecords.isEmpty {
-                        Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
-                            showClearMonthConfirm = true
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.red)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .buttonStyle(.plain)
+            TabView(selection: $selectedTab) {
+                // 首页：只放记加班用的东西，内容刚好一屏，不用上下滑
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        header
+                        heroCard
+                        monthSwitcher
+                        if batchMode { batchToolbar }
+                        calendarCard
                     }
-                    Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .padding(.bottom, 24)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
+                .tabItem {
+                    Label("首页", systemImage: "house.fill")
+                }
+                .tag(0)
+
+                // 明细页：本月明细、复制汇总、清零本月、累计总时长
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 14) {
+                        detailCard
+                        copyButton
+                        if !monthRecords.isEmpty {
+                            Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
+                                showClearMonthConfirm = true
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.red)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .buttonStyle(.plain)
+                        }
+                        Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .padding(.bottom, 24)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                }
+                .tabItem {
+                    Label("明细", systemImage: "list.bullet")
+                }
+                .tag(1)
             }
             .sensoryFeedback(.success, trigger: savedTrigger)
 
@@ -239,7 +260,7 @@ struct ContentView: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                 Text("🐮 牛马日记")
-                    .font(.system(size: 34, weight: .bold))
+                    .font(.system(size: 30, weight: .bold))
             }
             Spacer()
             Button(action: {
@@ -263,7 +284,7 @@ struct ContentView: View {
     // MARK: - Hero
 
     private var heroCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(monthFormatter.string(from: viewedMonth))总加班")
                     .font(.subheadline.weight(.semibold))
@@ -294,7 +315,7 @@ struct ContentView: View {
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(OvertimeStore.formatHours(monthTotal))
-                    .font(.system(size: 52, weight: .bold))
+                    .font(.system(size: 46, weight: .bold))
                     .foregroundColor(.white)
                 Text("共 \(monthRecords.count) 天")
                     .font(.headline)
@@ -324,7 +345,7 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(20)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             LinearGradient(colors: [Color(red: 0.16, green: 0.62, blue: 0.35), Color(red: 0.10, green: 0.45, blue: 0.65)], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -340,7 +361,7 @@ struct ContentView: View {
             Button(action: { shiftMonth(by: -1) }) {
                 Image(systemName: "chevron.left")
                     .font(.headline)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                     .liquidGlassCapsule()
             }
             .buttonStyle(.plain)
@@ -361,7 +382,7 @@ struct ContentView: View {
             Button(action: { shiftMonth(by: 1) }) {
                 Image(systemName: "chevron.right")
                     .font(.headline)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                     .liquidGlassCapsule()
             }
             .buttonStyle(.plain)
@@ -412,26 +433,27 @@ struct ContentView: View {
     // MARK: - Calendar
 
     private var calendarCard: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             HStack {
-                ForEach(["日", "一", "二", "三", "四", "五", "六"], id: \.self) { w in
+                // 周一开头，周日放最后（周六右边）
+                ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { w in
                     Text(w)
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity)
                 }
             }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
                 ForEach(Array(calendarDays(for: viewedMonth).enumerated()), id: \.offset) { _, day in
                     if let day = day {
                         dayCell(day)
                     } else {
-                        Color.clear.frame(height: 64)
+                        Color.clear.frame(height: 48)
                     }
                 }
             }
         }
-        .padding(16)
+        .padding(14)
         .liquidGlass(cornerRadius: 24)
     }
 
@@ -454,23 +476,23 @@ struct ContentView: View {
                 daySheet = DayTarget(date: day)
             }
         }) {
-            VStack(spacing: 2) {
+            VStack(spacing: 1) {
                 Text("\(calendar.component(.day, from: day))")
-                    .font(.system(size: 17, weight: isToday ? .bold : .semibold))
+                    .font(.system(size: 16, weight: isToday ? .bold : .semibold))
                 if isBatchSelected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11, weight: .bold))
                 } else if let r = rec {
                     Text("\(Int(r.hours))h")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundColor(hoursColor(r.hours))
                 } else {
                     Text(" ")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11))
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 64)
+            .frame(height: 48)
             .foregroundColor(isBatchSelected ? .white : .primary)
             .background(bg)
             .cornerRadius(14)
@@ -499,8 +521,10 @@ struct ContentView: View {
               let first = calendar.date(from: calendar.dateComponents([.year, .month], from: month)) else {
             return []
         }
+        // 周一开头：周日(weekday=1)前面补 6 格，周一(weekday=2)补 0 格
         let firstWeekday = calendar.component(.weekday, from: first)
-        var days: [Date?] = Array(repeating: nil, count: firstWeekday - 1)
+        let leadingBlanks = (firstWeekday + 5) % 7
+        var days: [Date?] = Array(repeating: nil, count: leadingBlanks)
         for d in range {
             if let date = calendar.date(byAdding: .day, value: d - 1, to: first) {
                 days.append(date)
@@ -602,12 +626,18 @@ private struct DaySheetView: View {
     let onSaved: (String) -> Void
 
     @State private var customHours: Double = 3
+    @State private var customText: String = "3"
     @State private var note: String = ""
     @State private var showClearConfirm: Bool = false
 
     private let calendar = Calendar.current
 
     private var record: OvertimeRecord? { store.record(for: date) }
+
+    // 3 -> "3"，3.5 -> "3.5"，输入框里看着干净
+    private func formatCustom(_ hours: Double) -> String {
+        hours.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(hours))" : "\(hours)"
+    }
     private var title: String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
@@ -623,45 +653,58 @@ private struct DaySheetView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
 
-                    ForEach([3.0, 8.0, 11.0], id: \.self) { h in
-                        Button(action: { save(h, note: note) }) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                    // 3 个时长并排一排，不用每行占一整行
+                    HStack(spacing: 10) {
+                        ForEach([3.0, 8.0, 11.0], id: \.self) { h in
+                            Button(action: { save(h, note: note) }) {
+                                VStack(spacing: 3) {
                                     Text(OvertimeStore.formatHours(h))
-                                        .font(.title3.weight(.bold))
+                                        .font(.headline.weight(.bold))
                                     Text(hoursLabel(h))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Image(systemName: record?.hours == h ? "checkmark.circle.fill" : "circle")
                                         .font(.subheadline)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(record?.hours == h ? hoursColor(h) : Color.secondary.opacity(0.4))
                                 }
-                                Spacer()
-                                if record?.hours == h {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.title2)
-                                        .foregroundColor(hoursColor(h))
-                                } else {
-                                    Image(systemName: "chevron.right")
-                                        .foregroundColor(.secondary)
-                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(record?.hours == h ? hoursColor(h).opacity(0.14) : Color(.secondarySystemBackground))
+                                .cornerRadius(16)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16)
+                                        .stroke(record?.hours == h ? hoursColor(h) : Color.clear, lineWidth: 2)
+                                )
                             }
-                            .padding(18)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(record?.hours == h ? hoursColor(h).opacity(0.14) : Color(.secondarySystemBackground))
-                            .cornerRadius(18)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18)
-                                    .stroke(record?.hours == h ? hoursColor(h) : Color.clear, lineWidth: 2)
-                            )
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        .sensoryFeedback(.selection, trigger: record?.hours ?? 0)
                     }
+                    .sensoryFeedback(.selection, trigger: record?.hours ?? 0)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("自定义")
                             .font(.headline)
+                        // 直接输数字也行，加减号也留着，两种都管用
+                        HStack(spacing: 8) {
+                            TextField("直接输入小时数", text: $customText)
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 120)
+                                .onChange(of: customText) { _, newValue in
+                                    if let v = Double(newValue), v > 0 {
+                                        customHours = min(16, max(0.5, v))
+                                    }
+                                }
+                            Text("小时")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
                         Stepper(value: $customHours, in: 0.5...16, step: 0.5) {
                             Text(OvertimeStore.formatHours(customHours))
                                 .font(.headline)
+                        }
+                        .onChange(of: customHours) { _, newValue in
+                            customText = formatCustom(newValue)
                         }
                         TextField("备注（可选，例如：项目上线）", text: $note)
                             .textFieldStyle(.roundedBorder)
@@ -704,6 +747,7 @@ private struct DaySheetView: View {
             .onAppear {
                 note = record?.note ?? ""
                 customHours = record?.hours ?? 3
+                customText = formatCustom(customHours)
             }
             .alert("清零这天？", isPresented: $showClearConfirm) {
                 Button("清零", role: .destructive) {
@@ -742,6 +786,7 @@ private struct BatchSheetView: View {
 
     @State private var pickedHours: Double? = 3
     @State private var customHours: Double = 3
+    @State private var customText: String = "3"
     @State private var useCustom: Bool = false
     @State private var note: String = ""
 
@@ -797,8 +842,25 @@ private struct BatchSheetView: View {
                         }
                         .buttonStyle(.plain)
                         if useCustom {
+                            HStack(spacing: 8) {
+                                TextField("直接输入小时数", text: $customText)
+                                    .keyboardType(.decimalPad)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 120)
+                                    .onChange(of: customText) { _, newValue in
+                                        if let v = Double(newValue), v > 0 {
+                                            customHours = min(16, max(0.5, v))
+                                        }
+                                    }
+                                Text("小时")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            }
                             Stepper(value: $customHours, in: 0.5...16, step: 0.5) {
                                 Text(OvertimeStore.formatHours(customHours)).font(.headline)
+                            }
+                            .onChange(of: customHours) { _, newValue in
+                                customText = newValue.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(newValue))" : "\(newValue)"
                             }
                         }
                         TextField("备注（可选，会写到每一天）", text: $note)
