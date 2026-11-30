@@ -105,9 +105,11 @@ struct ContentView: View {
         return f.string(from: Date())
     }
 
-    var body: some View {
+    // 液态玻璃要有东西可折射：底层放柔和渐变 + 色块，玻璃卡片浮在上面
+    // 注意：v4 把这层放在 TabView 外面，被 TabView 自带的不透明底色盖住了，
+    // 背景就变成死灰色、玻璃也没东西可折。所以每页里面各放一份背景。
+    private var backgroundLayers: some View {
         ZStack {
-            // 液态玻璃要有东西可折射：底层放柔和渐变 + 色块，玻璃卡片浮在上面
             LinearGradient(colors: [Color(red: 0.88, green: 0.96, blue: 0.90), Color(red: 0.88, green: 0.94, blue: 1.0), Color(red: 0.95, green: 0.90, blue: 0.96)], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
             Circle()
@@ -120,20 +122,30 @@ struct ContentView: View {
                 .frame(width: 240, height: 240)
                 .blur(radius: 60)
                 .offset(x: 140, y: 80)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            backgroundLayers
 
             TabView(selection: $selectedTab) {
                 // 首页：只放记加班用的东西，内容刚好一屏，不用上下滑
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 12) {
-                        header
-                        heroCard
-                        monthSwitcher
-                        if batchMode { batchToolbar }
-                        calendarCard
+                ZStack {
+                    backgroundLayers
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 12) {
+                            header
+                            heroCard
+                            monthSwitcher
+                            if batchMode { batchToolbar }
+                            calendarCard
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
+                        .padding(.bottom, 12)
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    .scrollContentBackground(.hidden)
                 }
                 .tabItem {
                     Label("首页", systemImage: "house.fill")
@@ -141,33 +153,38 @@ struct ContentView: View {
                 .tag(0)
 
                 // 明细页：本月明细、复制汇总、清零本月、累计总时长
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 14) {
-                        detailCard
-                        copyButton
-                        if !monthRecords.isEmpty {
-                            Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
-                                showClearMonthConfirm = true
+                ZStack {
+                    backgroundLayers
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 14) {
+                            detailCard
+                            copyButton
+                            if !monthRecords.isEmpty {
+                                Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
+                                    showClearMonthConfirm = true
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.red)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .buttonStyle(.plain)
                             }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.red)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .buttonStyle(.plain)
+                            Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .padding(.bottom, 24)
                         }
-                        Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                            .padding(.bottom, 24)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
+                    .scrollContentBackground(.hidden)
                 }
                 .tabItem {
                     Label("明细", systemImage: "list.bullet")
                 }
                 .tag(1)
             }
+            .background(Color.clear)
             .sensoryFeedback(.success, trigger: savedTrigger)
 
             if let toast = toastText {
