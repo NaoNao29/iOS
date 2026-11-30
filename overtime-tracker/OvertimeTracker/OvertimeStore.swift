@@ -19,11 +19,18 @@ final class OvertimeStore: ObservableObject {
         didSet { save() }
     }
 
+    // 每月豁免时长（小时），按 "yyyy-MM" 存，只显示，不扣总时长
+    @Published var exemptionByMonth: [String: Double] = [:] {
+        didSet { saveExemption() }
+    }
+
     private let storageKey = "overtimeRecords.v1"
+    private let exemptionKey = "exemptionHoursByMonth.v1"
     private let calendar = Calendar.current
 
     init() {
         load()
+        loadExemption()
     }
 
     // MARK: - Persistence
@@ -41,6 +48,37 @@ final class OvertimeStore: ObservableObject {
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: storageKey)
         }
+    }
+
+    private func loadExemption() {
+        guard let data = UserDefaults.standard.data(forKey: exemptionKey),
+              let decoded = try? JSONDecoder().decode([String: Double].self, from: data) else {
+            exemptionByMonth = [:]
+            return
+        }
+        exemptionByMonth = decoded
+    }
+
+    private func saveExemption() {
+        if let data = try? JSONEncoder().encode(exemptionByMonth) {
+            UserDefaults.standard.set(data, forKey: exemptionKey)
+        }
+    }
+
+    // MARK: - Exemption hours (per month)
+
+    private func monthKey(for date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM"
+        return f.string(from: date)
+    }
+
+    func exemptionHours(forMonthContaining date: Date) -> Double {
+        exemptionByMonth[monthKey(for: date)] ?? 0
+    }
+
+    func setExemptionHours(_ hours: Double, forMonthContaining date: Date) {
+        exemptionByMonth[monthKey(for: date)] = max(0, hours)
     }
 
     // MARK: - Helpers
