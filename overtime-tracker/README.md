@@ -1,4 +1,12 @@
-# 牛马日记 v2.0
+# 牛马日记 v3.0
+
+## v3 改了什么
+
+- 满屏根因：v2 下载 IPA 亲手查过，内置 Info.plist 是 XcodeGen 生成的默认值，根本没有 UILaunchScreen 和「牛马日记」，所以 iOS 按兼容尺寸显示、上下黑边。v3 在 project.yml 里强制 `GENERATE_INFOPLIST_FILE=NO` + `INFOPLIST_FILE=OvertimeTracker/Info.plist`，并加了 `INFOPLIST_KEY_UILaunchScreen_Generation=YES` 兜底；workflow 在打包后校验内置 Info.plist，必须有 UILaunchScreen 且显示名是「牛马日记」，否则构建直接失败，不再悄悄出一个黑边的包。
+- 日历滑动：v2 日历卡上挂了一个 DragGesture 换月，把上下滑动都拦截了，所以在日历上滑不动。v3 把它删了，只留左右箭头换月，日历上上下滑就是页面滚动。
+- 液态玻璃（iOS 27）：底层放柔和渐变 + 模糊色块，日历、明细、批量条、复制按钮、月份箭头都用 `glassEffect(.regular)`（iOS 26+），低版本自动回退磨砂。
+- 每天清零：顶部「清零今天」（今天有记录时才出现）、点某天小窗里的「清零当天」、明细左滑「清零」、底部「清零本月」，都要二次确认才删。
+
 
 iOS 记加班 App（SwiftUI，iOS 17+，无账号、无联网，数据只存在本机）。
 Bundle ID 保持 `com.naonao.overtime` 不变，所以 v1 记过的数据升级后还在。
