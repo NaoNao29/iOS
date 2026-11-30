@@ -25,6 +25,34 @@ private func hoursLabel(_ hours: Double) -> String {
     }
 }
 
+// MARK: - Liquid Glass (iOS 26/27), older iOS falls back to frosted material
+
+extension View {
+    @ViewBuilder func liquidGlass(cornerRadius: CGFloat = 24) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
+        } else {
+            self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+        }
+    }
+
+    @ViewBuilder func liquidGlassCapsule() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: Capsule())
+        } else {
+            self.background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+
+    @ViewBuilder func liquidGlassTint(_ color: Color, cornerRadius: CGFloat = 18) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.tint(color.opacity(0.3)), in: RoundedRectangle(cornerRadius: cornerRadius))
+        } else {
+            self.background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: cornerRadius))
+        }
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var store: OvertimeStore
 
@@ -35,6 +63,8 @@ struct ContentView: View {
     @State private var batchSelected: Set<Date> = []
     @State private var toastText: String? = nil
     @State private var savedTrigger: Int = 0
+    @State private var showClearTodayConfirm: Bool = false
+    @State private var showClearMonthConfirm: Bool = false
 
     private let calendar = Calendar.current
     private let quickHours: [Double] = [3, 8, 11]
@@ -76,7 +106,19 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Color(.systemGroupedBackground).ignoresSafeArea()
+            // 液态玻璃要有东西可折射：底层放柔和渐变 + 色块，玻璃卡片浮在上面
+            LinearGradient(colors: [Color(red: 0.88, green: 0.96, blue: 0.90), Color(red: 0.88, green: 0.94, blue: 1.0), Color(red: 0.95, green: 0.90, blue: 0.96)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+            Circle()
+                .fill(Color.green.opacity(0.28))
+                .frame(width: 260, height: 260)
+                .blur(radius: 60)
+                .offset(x: -120, y: -260)
+            Circle()
+                .fill(Color.blue.opacity(0.25))
+                .frame(width: 240, height: 240)
+                .blur(radius: 60)
+                .offset(x: 140, y: 80)
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 18) {
@@ -87,6 +129,16 @@ struct ContentView: View {
                     calendarCard
                     detailCard
                     copyButton
+                    if !monthRecords.isEmpty {
+                        Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
+                            showClearMonthConfirm = true
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .buttonStyle(.plain)
+                    }
                     Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -153,8 +205,28 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
-                .background(.ultraThinMaterial)
+                .liquidGlass(cornerRadius: 20)
             }
+        }
+        .alert("清零今天？", isPresented: $showClearTodayConfirm) {
+            Button("清零", role: .destructive) {
+                store.remove(for: Date())
+                showToast("今天已清零")
+                savedTrigger += 1
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("今天的加班记录会被删掉，可以重新记。")
+        }
+        .alert("清零本月？", isPresented: $showClearMonthConfirm) {
+            Button("全部清零", role: .destructive) {
+                store.removeAll(forMonthContaining: viewedMonth)
+                showToast("\(monthFormatter.string(from: viewedMonth))已清零")
+                savedTrigger += 1
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这个月所有的加班记录都会被删掉，删了就找不回来了。")
         }
     }
 
@@ -197,6 +269,18 @@ struct ContentView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.white.opacity(0.85))
                 Spacer()
+                if store.record(for: Date()) != nil {
+                    Button("清零今天") {
+                        showClearTodayConfirm = true
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.25))
+                    .foregroundColor(.white)
+                    .cornerRadius(16)
+                    .buttonStyle(.plain)
+                }
                 Button("记今天") {
                     daySheet = DayTarget(date: Date())
                 }
@@ -230,8 +314,10 @@ struct ContentView: View {
                     let c = store.count(ofHours: h, forMonthContaining: viewedMonth)
                     Text("\(Int(h))h × \(c)天")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundColor(.white)
-                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
                         .background(Color.white.opacity(0.22))
                         .cornerRadius(12)
@@ -255,8 +341,7 @@ struct ContentView: View {
                 Image(systemName: "chevron.left")
                     .font(.headline)
                     .frame(width: 44, height: 44)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(Circle())
+                    .liquidGlassCapsule()
             }
             .buttonStyle(.plain)
             Spacer()
@@ -277,8 +362,7 @@ struct ContentView: View {
                 Image(systemName: "chevron.right")
                     .font(.headline)
                     .frame(width: 44, height: 44)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(Circle())
+                    .liquidGlassCapsule()
             }
             .buttonStyle(.plain)
         }
@@ -310,8 +394,7 @@ struct ContentView: View {
             .buttonStyle(.bordered)
         }
         .padding(14)
-        .background(Color(.secondarySystemBackground))
-        .cornerRadius(16)
+        .liquidGlass(cornerRadius: 16)
     }
 
     private func selectWeekdays() {
@@ -349,17 +432,7 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .background(Color(.systemBackground))
-        .cornerRadius(24)
-        .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
-        .gesture(
-            DragGesture()
-                .onEnded { value in
-                    if abs(value.translation.width) > 60 && abs(value.translation.width) > abs(value.translation.height) {
-                        shiftMonth(by: value.translation.width < 0 ? 1 : -1)
-                    }
-                }
-        )
+        .liquidGlass(cornerRadius: 24)
     }
 
     private func dayCell(_ day: Date) -> some View {
@@ -412,7 +485,7 @@ struct ContentView: View {
                 Button("改成 3小时") { store.setHours(3, for: day, note: r.note); showToast("\(dayFormatter.string(from: day)) 已改成 3小时") }
                 Button("改成 8小时") { store.setHours(8, for: day, note: r.note); showToast("\(dayFormatter.string(from: day)) 已改成 8小时") }
                 Button("改成 11小时") { store.setHours(11, for: day, note: r.note); showToast("\(dayFormatter.string(from: day)) 已改成 11小时") }
-                Button("删除记录", role: .destructive) { store.remove(for: day); showToast("\(dayFormatter.string(from: day)) 已删除") }
+                Button("清零这天", role: .destructive) { store.remove(for: day); showToast("\(dayFormatter.string(from: day)) 已清零") }
             } else {
                 Button("记 3小时") { store.setHours(3, for: day); showToast("\(dayFormatter.string(from: day)) · 3小时 已记"); savedTrigger += 1 }
                 Button("记 8小时") { store.setHours(8, for: day); showToast("\(dayFormatter.string(from: day)) · 8小时 已记"); savedTrigger += 1 }
@@ -481,9 +554,9 @@ struct ContentView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             store.remove(record: r)
-                            showToast("\(dayFormatter.string(from: r.date)) 已删除")
+                            showToast("\(dayFormatter.string(from: r.date)) 已清零")
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            Label("清零", systemImage: "trash")
                         }
                     }
                     if index < monthRecords.count - 1 {
@@ -493,9 +566,7 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .background(Color(.systemBackground))
-        .cornerRadius(24)
-        .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
+        .liquidGlass(cornerRadius: 24)
     }
 
     private var copyButton: some View {
@@ -507,8 +578,7 @@ struct ContentView: View {
                 .font(.headline)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
-                .background(Color(.secondarySystemBackground))
-                .cornerRadius(16)
+                .liquidGlass(cornerRadius: 16)
         }
         .buttonStyle(.plain)
     }
@@ -533,6 +603,7 @@ private struct DaySheetView: View {
 
     @State private var customHours: Double = 3
     @State private var note: String = ""
+    @State private var showClearConfirm: Bool = false
 
     private let calendar = Calendar.current
 
@@ -606,21 +677,17 @@ private struct DaySheetView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(16)
-                    .background(Color(.secondarySystemBackground))
-                    .cornerRadius(18)
+                    .liquidGlass(cornerRadius: 18)
 
                     if record != nil {
                         Button(role: .destructive) {
-                            store.remove(for: date)
-                            onSaved("\(shortDate(date)) 已删除")
-                            onClose()
+                            showClearConfirm = true
                         } label: {
-                            Text("清除这天记录")
+                            Label("清零当天", systemImage: "trash")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 13)
-                                .background(Color(.secondarySystemBackground))
-                                .cornerRadius(14)
+                                .liquidGlass(cornerRadius: 14)
                         }
                         .buttonStyle(.plain)
                     }
@@ -637,6 +704,16 @@ private struct DaySheetView: View {
             .onAppear {
                 note = record?.note ?? ""
                 customHours = record?.hours ?? 3
+            }
+            .alert("清零这天？", isPresented: $showClearConfirm) {
+                Button("清零", role: .destructive) {
+                    store.remove(for: date)
+                    onSaved("\(shortDate(date)) 已清零")
+                    onClose()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("这天的加班记录会被删掉，可以重新记。")
             }
         }
     }
