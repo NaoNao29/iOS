@@ -65,6 +65,19 @@ final class OvertimeStore: ObservableObject {
         records.sort { $0.date > $1.date }
     }
 
+    func setHours(_ hours: Double, for dates: [Date], note: String = "") {
+        for date in dates {
+            let day = startOfDay(date)
+            if let index = records.firstIndex(where: { startOfDay($0.date) == day }) {
+                records[index].hours = hours
+                records[index].note = note
+            } else {
+                records.append(OvertimeRecord(date: day, hours: hours, note: note))
+            }
+        }
+        records.sort { $0.date > $1.date }
+    }
+
     func remove(for date: Date) {
         let day = startOfDay(date)
         records.removeAll { startOfDay($0.date) == day }
