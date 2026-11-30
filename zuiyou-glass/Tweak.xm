@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ZuiyouGlassTabBar v1.3 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
+// ZuiyouGlassTabBar v1.4 - 最右 (cn.xiaochuankeji.tieba, 7.5.6) 液态玻璃 TabBar
 //
 // 底部 TabBar 变成悬浮的液态玻璃胶囊 (像 iOS 26 的 TabBar):
 // 圆角胶囊悬浮在内容上面, 深色磨砂 (超薄深色材质 + 黑色遮罩),
@@ -36,6 +36,15 @@
 // 注意: 真玻璃不能用 layer.cornerRadius 裁形状 (iOS 26 上不生效),
 // 得套一层裁剪 view (clipsToBounds) 把它裁成胶囊; 外层要留阴影
 // 所以不能裁, 只能再套一层.
+// v1.4 修用户截图反馈的三点: ① 胶囊是对的, 但底下还有背景挡着,
+// 看着不透明 (除了 _footerBgView, footer 里可能还有别的背景图,
+// 这回把 footer 里的背景图全藏掉); ② 胶囊位置偏低, 整体往上 8pt
+// (按钮和文字跟着一起上移, 用记下的原始位置算, 不会越移越歪);
+// ③ 高亮那块黑的也要做液态玻璃, 而且之前点的 tab 和高亮对不上
+// (setSelectedIndex 不一定在点的时候调, 这回直接钩点按钮的方法
+// clickHomeButton / clickDiscoveryButton / clickMessageButton /
+// clickProfileButton, 点哪个高亮就滑到哪个, 动画也回来了; 发布
+// 那个 + 号不是 tab, 高亮不动).
 
 // 最右设置页 (头文件里有, ZYViewController 的子类, 自带 tableView).
 @interface ZYSettingsViewController : UIViewController
@@ -49,6 +58,10 @@
 - (void)refreshAllPointFrame;
 - (void)setSelectedIndex:(NSUInteger)index;
 - (void)__setSelectedIndexStyleWithIndex:(NSInteger)index;
+- (void)clickHomeButton:(id)sender;
+- (void)clickDiscoveryButton:(id)sender;
+- (void)clickMessageButton:(id)sender;
+- (void)clickProfileButton:(id)sender;
 @end
 
 // 开关存在独立的偏好设置里 (不跟最右自己的设置混在一起).
@@ -69,6 +82,11 @@ static char ZYGlassApplyPendingKey;
 static char ZYGlassSavedBGHiddenKey;
 static char ZYGlassSavedBGColorKey;
 static char ZYGlassOrigHeaderKey;
+// 存在按钮 / 文字上的关联对象: 最右排好的原始中心 y (我们把按钮往上
+// 移的时候用它算, 每次都从原始位置算, 不会越移越歪).
+static char ZYGlassOrigCenterYKey;
+// 胶囊和按钮整体往上移多少 (用户说胶囊位置偏低, 应该再往上一点).
+static const CGFloat ZYGlassLiftUp = 8;
 
 static BOOL ZYGlassEnabled(void) {
     NSNumber *v = (__bridge NSNumber *)CFPreferencesCopyAppValue((CFStringRef)ZYGlassEnabledKey, (CFStringRef)ZYGlassAppID);
@@ -114,21 +132,54 @@ static UIView *ZYGlassFooterView(ZYTabBarController *tbc) {
     return ZYGlassIvar(tbc, "_footerView");
 }
 
+// 一个 view 最右排好的原始中心 y (第一次见它的时候记下来).
+// 我们把按钮往上移, 每次都从这个原始位置算, 不会越移越歪.
+static CGFloat ZYGlassOrigCenterY(UIView *v) {
+    NSNumber *orig = objc_getAssociatedObject(v, &ZYGlassOrigCenterYKey);
+    if (orig) return [orig doubleValue];
+    CGFloat cy = v.center.y;
+    objc_setAssociatedObject(v, &ZYGlassOrigCenterYKey, @(cy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return cy;
+}
+
+// 一个 view 的原始 frame (只把 y 换回原始中心 y, x / 宽 / 高不动).
+static CGRect ZYGlassOrigFrame(UIView *v) {
+    CGRect f = v.frame;
+    f.origin.y = ZYGlassOrigCenterY(v) - f.size.height / 2;
+    return f;
+}
+
 // 第 index 个 tab 的范围 (按钮 + 文字并在一起, 换算到 footerView 的坐标里).
 // 顺序: 0 首页 / 1 发现 / 2 发布 (中间 + 号, 没有文字) / 3 消息 / 4 我的.
-static CGRect ZYGlassTabFrameInFooter(ZYTabBarController *tbc, UIView *footer, NSInteger index) {
+// useOrig: 用原始位置算 (算胶囊的时候用, 不然胶囊越移越高); 不用原始
+// 位置 (高亮对准按钮现在实际的位置用).
+static CGRect ZYGlassTabFrameInFooterEx(ZYTabBarController *tbc, UIView *footer, NSInteger index, BOOL useOrig) {
     NSArray *btnNames = @[@"_homeButton", @"_discoveryButton", @"_publisherButton", @"_messageButton", @"_profileButton"];
     NSArray *lblNames = @[@"_homeLabel", @"_discoveryLabel", [NSNull null], @"_messageLabel", @"_profileLabel"];
     if (index < 0 || index >= 5) return CGRectZero;
     UIButton *b = ZYGlassIvar(tbc, [btnNames[index] UTF8String]);
     if (!b || !b.superview) return CGRectZero;
-    CGRect f = [footer convertRect:b.frame fromView:b.superview];
+    CGRect bf = useOrig ? ZYGlassOrigFrame(b) : b.frame;
+    CGRect f = [footer convertRect:bf fromView:b.superview];
     id lblName = lblNames[index];
     if ([lblName isKindOfClass:[NSString class]]) {
         UILabel *l = ZYGlassIvar(tbc, [lblName UTF8String]);
-        if (l && l.superview) f = CGRectUnion(f, [footer convertRect:l.frame fromView:l.superview]);
+        if (l && l.superview) {
+            CGRect lf = useOrig ? ZYGlassOrigFrame(l) : l.frame;
+            f = CGRectUnion(f, [footer convertRect:lf fromView:l.superview]);
+        }
     }
     return f;
+}
+
+// 现在实际的位置 (高亮对准按钮用).
+static CGRect ZYGlassTabFrameInFooter(ZYTabBarController *tbc, UIView *footer, NSInteger index) {
+    return ZYGlassTabFrameInFooterEx(tbc, footer, index, NO);
+}
+
+// 原始位置 (算胶囊用).
+static CGRect ZYGlassTabOrigFrameInFooter(ZYTabBarController *tbc, UIView *footer, NSInteger index) {
+    return ZYGlassTabFrameInFooterEx(tbc, footer, index, YES);
 }
 
 // 高亮对准选中的 tab (不做动画时直接到位, 切换 tab 时做动画).
@@ -155,6 +206,10 @@ static void ZYGlassUpdateFooterHighlight(ZYTabBarController *tbc, BOOL animated)
     void (^apply)(void) = ^{
         highlight.frame = target;
         highlight.layer.cornerRadius = target.size.height / 2;
+        // 高亮里的玻璃跟着填满 (刚建的时候是 0 尺寸, 靠这个撑开)
+        for (UIView *sub in highlight.subviews) {
+            if ([sub isKindOfClass:[UIVisualEffectView class]]) sub.frame = highlight.bounds;
+        }
     };
     if (animated) {
         [UIView animateWithDuration:0.25 animations:apply];
@@ -177,14 +232,25 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         objc_setAssociatedObject(footer, &ZYGlassSavedBGHiddenKey, @(bg ? bg.hidden : NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(footer, &ZYGlassSavedBGColorKey, footer.backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    // 把 footer 自己的背景清掉 (背景图藏起来, 底色清掉), 只留玻璃胶囊
+    // 把 footer 自己的背景清掉 (背景图藏起来, 底色清掉), 只留玻璃胶囊.
+    // 除了 _footerBgView 那一张, footer 里可能还有别的背景图挡着
+    // (用户截图里胶囊看着不透明, 就是底下还有一层白的), 所以把
+    // footer 直接子 view 里的图片全藏掉 (按钮自己的图标是按钮的子
+    // view, 不在这一层, 不会被藏掉).
     UIImageView *bg = ZYGlassIvar(tbc, "_footerBgView");
     if (bg) bg.hidden = YES;
+    for (UIView *sub in footer.subviews) {
+        if ([sub isKindOfClass:[UIImageView class]] && sub.tag != ZYGlassPillTag && sub.tag != ZYGlassHighlightTag) {
+            sub.hidden = YES;
+        }
+    }
     footer.backgroundColor = [UIColor clearColor];
-    // 胶囊: 左右各留 16, 高度包住 5 个 tab (上下各留 6), 底部留 8
+    // 胶囊: 左右各留 16, 高度包住 5 个 tab (上下各留 6), 底部留 8.
+    // 用按钮的原始位置算胶囊, 再整体往上移 (用户说胶囊位置偏低),
+    // 按钮和文字也跟着一起上移, 这样按钮还正好在胶囊正中间.
     CGFloat minY = CGFLOAT_MAX, maxY = 0;
     for (NSInteger i = 0; i < 5; i++) {
-        CGRect f = ZYGlassTabFrameInFooter(tbc, footer, i);
+        CGRect f = ZYGlassTabOrigFrameInFooter(tbc, footer, i);
         if (CGRectIsEmpty(f)) continue;
         minY = MIN(minY, CGRectGetMinY(f));
         maxY = MAX(maxY, CGRectGetMaxY(f));
@@ -195,8 +261,30 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
         pillY = 8;
         pillH = 64;
     } else {
-        pillY = minY - 6;
+        pillY = minY - 6 - ZYGlassLiftUp;
         pillH = (maxY - minY) + 12;
+    }
+    // 按钮和文字整体往上移 (从记下的原始位置算, 不会越移越歪)
+    {
+        NSArray *btnNames = @[@"_homeButton", @"_discoveryButton", @"_publisherButton", @"_messageButton", @"_profileButton"];
+        NSArray *lblNames = @[@"_homeLabel", @"_discoveryLabel", [NSNull null], @"_messageLabel", @"_profileLabel"];
+        for (NSInteger i = 0; i < 5; i++) {
+            UIButton *b = ZYGlassIvar(tbc, [btnNames[i] UTF8String]);
+            if (b) {
+                CGPoint c = b.center;
+                c.y = ZYGlassOrigCenterY(b) - ZYGlassLiftUp;
+                b.center = c;
+            }
+            id lblName = lblNames[i];
+            if ([lblName isKindOfClass:[NSString class]]) {
+                UILabel *l = ZYGlassIvar(tbc, [lblName UTF8String]);
+                if (l) {
+                    CGPoint c = l.center;
+                    c.y = ZYGlassOrigCenterY(l) - ZYGlassLiftUp;
+                    l.center = c;
+                }
+            }
+        }
     }
     if (pillH < 52) pillH = 52;
     if (pillY < 4) pillY = 4;
@@ -268,17 +356,29 @@ static void ZYGlassApplyToFooter(ZYTabBarController *tbc) {
     }
     UIView *edge = [container viewWithTag:ZYGlassEdgeTag];
     if (edge) edge.layer.cornerRadius = pillH / 2;
-    // 选中高亮 (只比玻璃稍微暗一点的软椭圆, 衬在选中的 tab 下面;
-    // 之前黑 0.30 太重, 变成一团黑斑)
+    // 选中高亮: 也做液态玻璃, 只是比主胶囊稍微暗一点的软椭圆,
+    // 衬在选中的 tab 下面 (之前是一块黑 0.20 的色块, 看着像黑斑,
+    // 而且跟玻璃不是一个质感). 外层负责圆角和裁剪, 内层是玻璃.
     UIView *highlight = [footer viewWithTag:ZYGlassHighlightTag];
     if (!highlight) {
         highlight = [[UIView alloc] init];
         highlight.tag = ZYGlassHighlightTag;
-        highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
+        highlight.backgroundColor = [UIColor clearColor];
         highlight.userInteractionEnabled = NO;
+        highlight.clipsToBounds = YES;
+        if (@available(iOS 26.0, *)) {
+            UIGlassEffect *effect = [[UIGlassEffect alloc] init];
+            // 带一点深色, 比主胶囊暗一点
+            effect.tintColor = [UIColor colorWithWhite:0 alpha:0.30];
+            UIVisualEffectView *hg = [[UIVisualEffectView alloc] initWithEffect:effect];
+            hg.frame = highlight.bounds;
+            hg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            hg.clipsToBounds = YES;
+            [highlight addSubview:hg];
+        } else {
+            highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
+        }
         [footer insertSubview:highlight aboveSubview:container];
-    } else {
-        highlight.backgroundColor = [UIColor colorWithWhite:0 alpha:0.20];
     }
     // 高亮对准选中的 tab (布局时直接到位, 不做动画)
     ZYGlassUpdateFooterHighlight(tbc, NO);
@@ -416,6 +516,7 @@ static void ZYGlassInstallSettingsHeader(ZYSettingsViewController *vc) {
 
 - (void)setSelectedIndex:(NSUInteger)index {
     %orig;
+    if (index == 2) return; // 发布那个 + 号不是 tab, 高亮不动
     zySelectedTabIndex = (NSInteger)index;
     zyTabBarController = self;
     if (!ZYGlassEnabled()) return;
@@ -424,7 +525,43 @@ static void ZYGlassInstallSettingsHeader(ZYSettingsViewController *vc) {
 
 - (void)__setSelectedIndexStyleWithIndex:(NSInteger)index {
     %orig;
+    if (index == 2) return; // 发布那个 + 号不是 tab, 高亮不动
     zySelectedTabIndex = index;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
+}
+
+// 直接钩点按钮的方法: setSelectedIndex 不一定在点的时候调
+// (之前点的 tab 和高亮对不上, 动画也没有, 就是这个原因).
+// 点哪个按钮, 高亮就滑到哪个.
+- (void)clickHomeButton:(id)sender {
+    %orig;
+    zySelectedTabIndex = 0;
+    zyTabBarController = self;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
+}
+
+- (void)clickDiscoveryButton:(id)sender {
+    %orig;
+    zySelectedTabIndex = 1;
+    zyTabBarController = self;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
+}
+
+- (void)clickMessageButton:(id)sender {
+    %orig;
+    zySelectedTabIndex = 3;
+    zyTabBarController = self;
+    if (!ZYGlassEnabled()) return;
+    ZYGlassUpdateFooterHighlight(self, YES);
+}
+
+- (void)clickProfileButton:(id)sender {
+    %orig;
+    zySelectedTabIndex = 4;
+    zyTabBarController = self;
     if (!ZYGlassEnabled()) return;
     ZYGlassUpdateFooterHighlight(self, YES);
 }
