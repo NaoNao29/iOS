@@ -1,0 +1,27 @@
+name: OvertimeTracker
+options:
+  bundleIdPrefix: com.naonao
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  OvertimeTracker:
+    type: application
+    platform: iOS
+    sources:
+      - OvertimeTracker
+    info:
+      properties:
+        CFBundleDisplayName: 加班记录
+        CFBundleName: OvertimeTracker
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.naonao.overtime
+        PRODUCT_NAME: OvertimeTracker
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Manual
