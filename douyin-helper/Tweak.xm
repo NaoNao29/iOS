@@ -1289,17 +1289,10 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 }
 
 // ================= hooks =================
-%ctor {
-    %init;
-    NSLog(@"[DouyinHelper] loaded v1.1");
-    DHLogHookClasses(@"load");
-    // NOTE: Logos forbids a second %init of the same group (compile
-    // error "re-%init"), so there is no late re-%init here. Classes
-    // whose framework loads after the tweak are covered instead by
-    // the UIViewController viewDidAppear fallback hook at the bottom,
-    // which dispatches by runtime class name.
-}
-
+// NOTE: %ctor must come AFTER all %hook blocks (at the end of the
+// file): %init expands inline and references the hook symbols
+// generated from the %hook blocks above it. Putting %ctor before
+// them fails to compile with undeclared _logos_method identifiers.
 %hook _TtC28AWECommentPanelListSwiftImpl21CommentViewController
 - (void)viewDidLoad {
     %orig;
@@ -1539,3 +1532,16 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
     }
 }
 %end
+
+// ================= constructor (must be last: %init references the
+// hook symbols generated from the %hook blocks above) =================
+%ctor {
+    %init;
+    NSLog(@"[DouyinHelper] loaded v1.1");
+    DHLogHookClasses(@"load");
+    // NOTE: Logos forbids a second %init of the same group (compile
+    // error "re-%init"), so there is no late re-%init here. Classes
+    // whose framework loads after the tweak are covered instead by
+    // the UIViewController viewDidAppear fallback hook above, which
+    // dispatches by runtime class name.
+}
