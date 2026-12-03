@@ -1599,7 +1599,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 - (void)viewDidLoad {
     %orig;
     dhCommentListVC = self;
-    dhSeenCommentListVC = [NSStringFromClass([self class]) copy];
+    dhSeenCommentListVC = [NSStringFromClass(object_getClass(self)) copy];
     dhOriginalSections = nil;
     dhOriginalVM = nil;
     dhCurrentTabIndex = -1;
@@ -1614,7 +1614,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 - (void)viewDidLoad {
     %orig;
     dhInnerVC = self;
-    dhSeenCommentInnerVC = [NSStringFromClass([self class]) copy];
+    dhSeenCommentInnerVC = [NSStringFromClass(object_getClass(self)) copy];
     id innerSelf = self;
     // Install twice (0.4s and 1.0s): the top row may not be laid out
     // at 0.4s yet. DHInstallSortButton is idempotent (tag check).
@@ -1722,7 +1722,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 %hook AWEIMShareContactListViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    dhSeenShareVC = [NSStringFromClass([self class]) copy];
+    dhSeenShareVC = [NSStringFromClass(object_getClass(self)) copy];
     DHApplyShareButtons(self);
 }
 - (void)setBottomButtons:(NSArray *)arg1 {
@@ -1794,7 +1794,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 %hook AWESettingsTableViewController
 - (void)viewDidLoad {
     %orig;
-    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    dhSeenSettingsVC = [NSStringFromClass(object_getClass(self)) copy];
     NSLog(@"[DouyinHelper] settings viewDidLoad (AWESettingsTableViewController)");
     id settingsSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1806,7 +1806,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
-    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    dhSeenSettingsVC = [NSStringFromClass(object_getClass(self)) copy];
     NSLog(@"[DouyinHelper] settings viewDidAppear (AWESettingsTableViewController)");
     DHInstallSettingsFooter(self);
     DHInstallSettingsFooterDelayed(self);
@@ -1816,7 +1816,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 %hook _TtC7FlowKit24AppSettingViewController
 - (void)viewDidLoad {
     %orig;
-    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    dhSeenSettingsVC = [NSStringFromClass(object_getClass(self)) copy];
     NSLog(@"[DouyinHelper] settings viewDidLoad");
     id settingsSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1828,7 +1828,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
-    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    dhSeenSettingsVC = [NSStringFromClass(object_getClass(self)) copy];
     NSLog(@"[DouyinHelper] settings viewDidAppear");
     DHInstallSettingsFooter(self);
     // The native version footer is set asynchronously and can
