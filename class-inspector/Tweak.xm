@@ -15,7 +15,6 @@
 
 // ---------- forward declarations ----------
 static UIWindow *CIKeyWindow(void);
-static UIViewController *CITopViewController(void);
 static void CIStartIndexing(void);
 static NSString *CIDumpClass(Class cls);
 static void CIShowInspector(void);
@@ -51,15 +50,6 @@ static UIWindow *CIKeyWindow(void) {
         }
     }
     return found;
-}
-
-static UIViewController *CITopViewController(void) {
-    UIViewController *vc = CIKeyWindow().rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    if ([vc isKindOfClass:[UINavigationController class]]) {
-        vc = ((UINavigationController *)vc).visibleViewController;
-    }
-    return vc;
 }
 
 static NSString *CITypeString(const char *enc) {
