@@ -167,8 +167,6 @@ static __weak UIButton *dhSortButton = nil;
 // currentTab's meaning was unconfirmed). Only hide after a tab switch
 // is actually observed.
 static NSInteger dhCurrentTabIndex = -1;
-static BOOL dhNeedLateInit = NO;
-static BOOL dhDidLateInit = NO;
 static BOOL dhApplyingSort = NO;
 static __weak id dhInteractor = nil;
 static BOOL dhMuted = NO;
@@ -284,7 +282,6 @@ static void DHLogHookClasses(NSString *when) {
     for (NSString *name in names) {
         Class cls = objc_getClass([name UTF8String]);
         NSLog(@"[DouyinHelper] %@ class %@ = %@", when, name, cls ? @"found" : @"MISSING");
-        if (!cls) dhNeedLateInit = YES;
     }
 }
 
@@ -1296,18 +1293,11 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
     %init;
     NSLog(@"[DouyinHelper] loaded v1.1");
     DHLogHookClasses(@"load");
-    // If any target class was missing at load time (its framework had
-    // not been loaded yet), try %init once more after 2s so the hooks
-    // for it can still register. Only done when something was missing,
-    // so the normal path is never double-hooked.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (dhNeedLateInit && !dhDidLateInit) {
-            dhDidLateInit = YES;
-            %init;
-            NSLog(@"[DouyinHelper] late init done");
-            DHLogHookClasses(@"late");
-        }
-    });
+    // NOTE: Logos forbids a second %init of the same group (compile
+    // error "re-%init"), so there is no late re-%init here. Classes
+    // whose framework loads after the tweak are covered instead by
+    // the UIViewController viewDidAppear fallback hook at the bottom,
+    // which dispatches by runtime class name.
 }
 
 %hook _TtC28AWECommentPanelListSwiftImpl21CommentViewController
