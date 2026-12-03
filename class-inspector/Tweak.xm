@@ -15,6 +15,7 @@
 
 // ---------- forward declarations ----------
 static UIWindow *CIKeyWindow(void);
+static UIViewController *CITopViewController(void);
 static void CIStartIndexing(void);
 static NSString *CIDumpClass(Class cls);
 static void CIShowInspector(void);
@@ -50,6 +51,15 @@ static UIWindow *CIKeyWindow(void) {
         }
     }
     return found;
+}
+
+static UIViewController *CITopViewController(void) {
+    UIViewController *vc = CIKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        vc = ((UINavigationController *)vc).visibleViewController;
+    }
+    return vc;
 }
 
 static NSString *CITypeString(const char *enc) {
@@ -142,6 +152,7 @@ static NSString *CIDumpClass(Class cls) {
 // ---------- detail overlay (a UIView on the key window) ----------
 @interface CIDetailView : UIView
 @property (nonatomic, copy) NSString *className;
+@property (nonatomic, copy) NSString *viewInfo;
 @property (nonatomic, strong) UITextView *textView;
 - (instancetype)initWithClassName:(NSString *)name viewInfo:(NSString *)info frame:(CGRect)frame;
 @end
@@ -151,26 +162,32 @@ static NSString *CIDumpClass(Class cls) {
     self = [super initWithFrame:frame];
     if (self) {
         _className = [name copy];
+        _viewInfo = [info copy];
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160)];
         card.backgroundColor = [UIColor systemBackgroundColor];
         card.layer.cornerRadius = 16;
         card.clipsToBounds = YES;
         [self addSubview:card];
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, card.bounds.size.width - 130, 30)];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, card.bounds.size.width - 186, 30)];
         title.text = name;
         title.font = [UIFont boldSystemFontOfSize:15];
         [card addSubview:title];
         UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
         [close setTitle:@"关闭" forState:UIControlStateNormal];
-        close.frame = CGRectMake(card.bounds.size.width - 118, 8, 52, 30);
+        close.frame = CGRectMake(card.bounds.size.width - 174, 8, 52, 30);
         [close addTarget:ciHelper action:@selector(detailClose) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:close];
         UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         [copyBtn setTitle:@"复制" forState:UIControlStateNormal];
-        copyBtn.frame = CGRectMake(card.bounds.size.width - 62, 8, 52, 30);
+        copyBtn.frame = CGRectMake(card.bounds.size.width - 118, 8, 52, 30);
         [copyBtn addTarget:ciHelper action:@selector(detailCopy) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:copyBtn];
+        UIButton *exportBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [exportBtn setTitle:@"导出" forState:UIControlStateNormal];
+        exportBtn.frame = CGRectMake(card.bounds.size.width - 62, 8, 52, 30);
+        [exportBtn addTarget:ciHelper action:@selector(detailExport) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:exportBtn];
         self.textView = [[UITextView alloc] initWithFrame:CGRectMake(8, 44, card.bounds.size.width - 16, card.bounds.size.height - 52)];
         self.textView.editable = NO;
         self.textView.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
@@ -287,6 +304,7 @@ static NSString *CIDumpClass(Class cls) {
 - (void)inspectorPick;
 - (void)detailClose;
 - (void)detailCopy;
+- (void)detailExport;
 - (void)keyWindowChanged:(NSNotification *)note;
 @end
 
@@ -354,6 +372,38 @@ static NSString *CIDumpClass(Class cls) {
     CIDetailView *d = (CIDetailView *)ciDetailView;
     if ([d isKindOfClass:[CIDetailView class]]) {
         [UIPasteboard generalPasteboard].string = d.textView.text;
+    }
+}
+- (void)detailExport {
+    CIDetailView *d = (CIDetailView *)ciDetailView;
+    if (![d isKindOfClass:[CIDetailView class]]) return;
+    NSString *name = d.className ?: @"Unknown";
+    NSString *body = d.textView.text ?: @"";
+    if (body.length == 0 || [body isEqualToString:@"正在加载…"]) return;
+    // Header comment: file name is the class name, and the first
+    // lines state class / app / time in plain words, so a .h file
+    // sent to someone else is self-identifying.
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSString *appName = bundle.infoDictionary[@"CFBundleDisplayName"] ?: bundle.infoDictionary[@"CFBundleName"] ?: @"";
+    NSString *bundleID = bundle.bundleIdentifier ?: @"";
+    Class cls = NSClassFromString(name);
+    NSString *superName = cls ? (NSStringFromClass(class_getSuperclass(cls)) ?: @"NSObject") : @"?";
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyy-MM-dd HH:mm";
+    NSString *header = [NSString stringWithFormat:@"// ClassInspector 导出\n// 类名: %@\n// 父类: %@\n// App: %@ (%@)\n// 导出时间: %@\n// 文件名: %@.h\n\n", name, superName, appName, bundleID, [fmt stringFromDate:[NSDate date]], name];
+    NSString *content = [header stringByAppendingString:body];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+    NSURL *dir = [docs URLByAppendingPathComponent:@"ClassInspector"];
+    [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *file = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.h", name]];
+    [content writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    UIViewController *top = CITopViewController();
+    if (top) {
+        UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+        [top presentViewController:sheet animated:YES completion:nil];
+    } else {
+        [UIPasteboard generalPasteboard].string = content;
     }
 }
 - (void)keyWindowChanged:(NSNotification *)note {
