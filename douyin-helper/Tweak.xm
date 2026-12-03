@@ -1997,7 +1997,7 @@ static void DHRecordSettingsInfo(id settingsVC) {
 
 @end
 
-static UITableViewCell *DHSettingsRowCell(UITableView *tableView) {
+static UITableViewCell *DHMakeSettingsRowCell(UITableView *tableView) {
     DHSettingsRowCell *cell = (DHSettingsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"DHSettingsRow"];
     if (!cell) {
         cell = [[DHSettingsRowCell alloc] initWithStyle:UITableViewCellStyleDefault
@@ -2288,7 +2288,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!DHIsRootSettingsPage(self)) return %orig;
-    if (indexPath.section == 0 && indexPath.row == 0) return DHSettingsRowCell(tableView);
+    if (indexPath.section == 0 && indexPath.row == 0) return DHMakeSettingsRowCell(tableView);
     if (indexPath.section == 0) {
         NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
         UITableViewCell *cell = %orig(tableView, translated);
