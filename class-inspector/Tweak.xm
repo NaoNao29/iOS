@@ -22,8 +22,9 @@ static void CIShowInspector(void);
 static void CIHideInspector(void);
 static void CIEnterPickMode(void);
 static void CIExitPickMode(void);
-static void CIShowDetailForClass(Class cls, NSString *viewInfo);
 static void CIShowDetailForClassName(NSString *name);
+static void CIShowDetailForStack(NSArray<NSString *> *names, NSString *viewInfo);
+static NSArray<NSString *> *CIStackAtPoint(CGPoint ptInKey);
 static void CISetupFloatButton(void);
 static void CIAttachFloatButton(void);
 
@@ -34,8 +35,13 @@ static UIView *ciFloatView = nil;
 static UIView *ciInspectorView = nil;
 static UIView *ciDetailView = nil;
 static UIView *ciPickView = nil;
+static UIView *ciPickPointer = nil;
+static UILabel *ciPickTooltip = nil;
+static UIButton *ciPickInspectBtn = nil;
+static NSArray<NSString *> *ciPickStack = nil;
 static UIView *ciHighlightView = nil;
 static BOOL ciIndexingDone = NO;
+static BOOL ciExportingAll = NO;
 static id ciHelper = nil;
 static int ciFloatRetryCount = 0;
 
@@ -66,6 +72,27 @@ static NSString *CITypeString(const char *enc) {
     if (!enc) return @"?";
     NSString *s = [NSString stringWithUTF8String:enc];
     return s ? s : @"?";
+}
+
+// All views stacked at a point in the key window, topmost first:
+// the hit-tested view plus every ancestor up to the key window,
+// skipping our own overlays. Distinct class names only.
+static NSArray<NSString *> *CIStackAtPoint(CGPoint ptInKey) {
+    UIWindow *key = CIKeyWindow();
+    if (!key) return @[];
+    UIView *hit = [key hitTest:ptInKey withEvent:nil];
+    if (!hit) return @[];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    UIView *v = hit;
+    while (v && v != key) {
+        if (v != ciPickView && v != ciFloatView && v != ciHighlightView
+            && ![v isDescendantOfView:ciPickView] && ![v isDescendantOfView:ciFloatView]) {
+            NSString *n = NSStringFromClass([v class]);
+            if (n.length > 0 && ![names containsObject:n]) [names addObject:n];
+        }
+        v = v.superview;
+    }
+    return [names copy];
 }
 
 // iOS 27 liquid glass card: system material blur (not ultra-thin,
@@ -174,22 +201,29 @@ static NSString *CIDumpClass(Class cls) {
 // ---------- detail overlay (a UIView on the key window) ----------
 @interface CIDetailView : UIView
 @property (nonatomic, copy) NSString *className;
+@property (nonatomic, copy) NSArray<NSString *> *classNames;
 @property (nonatomic, copy) NSString *viewInfo;
 @property (nonatomic, strong) UITextView *textView;
 - (instancetype)initWithClassName:(NSString *)name viewInfo:(NSString *)info frame:(CGRect)frame;
+- (instancetype)initWithClassNames:(NSArray<NSString *> *)names viewInfo:(NSString *)info frame:(CGRect)frame;
 @end
 
 @implementation CIDetailView
 - (instancetype)initWithClassName:(NSString *)name viewInfo:(NSString *)info frame:(CGRect)frame {
+    return [self initWithClassNames:name.length > 0 ? @[name] : @[] viewInfo:info frame:frame];
+}
+- (instancetype)initWithClassNames:(NSArray<NSString *> *)names viewInfo:(NSString *)info frame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _className = [name copy];
+        _classNames = [names copy];
+        _className = names.count > 0 ? names[0] : @"";
         _viewInfo = [info copy];
+        NSString *titleText = names.count > 1 ? [NSString stringWithFormat:@"%@ 等 %lu 个", names[0], (unsigned long)names.count] : (_className ?: @"");
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
         UIView *card = CIGlassCard(CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160));
         [self addSubview:card];
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, card.bounds.size.width - 186, 30)];
-        title.text = name;
+        title.text = titleText;
         title.font = [UIFont boldSystemFontOfSize:15];
         [card addSubview:title];
         UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -215,10 +249,14 @@ static NSString *CIDumpClass(Class cls) {
         self.textView.text = @"正在加载…";
         [card addSubview:self.textView];
         NSString *infoCopy = [info copy];
+        NSArray<NSString *> *namesCopy = [names copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            Class cls = NSClassFromString(name);
-            NSString *dump = CIDumpClass(cls);
-            NSString *full = infoCopy.length > 0 ? [NSString stringWithFormat:@"%@\n\n%@", infoCopy, dump] : dump;
+            NSMutableString *all = [NSMutableString string];
+            for (NSString *n in namesCopy) {
+                if (all.length > 0) [all appendFormat:@"\n// ===== %@ =====\n\n", n];
+                [all appendString:CIDumpClass(NSClassFromString(n))];
+            }
+            NSString *full = infoCopy.length > 0 ? [NSString stringWithFormat:@"%@\n\n%@", infoCopy, all] : [all copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.textView.text = full;
             });
@@ -233,8 +271,10 @@ static NSString *CIDumpClass(Class cls) {
 @property (nonatomic, strong) UITextField *searchField;
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) NSArray<NSString *> *filtered;
+@property (nonatomic, strong) UIButton *exportAllBtn;
 - (void)ciSearchChanged;
 - (void)ciIndexDone;
+- (void)ciSetExporting:(BOOL)exporting;
 @end
 
 @implementation CIInspectorView
@@ -244,20 +284,25 @@ static NSString *CIDumpClass(Class cls) {
         self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
         UIView *card = CIGlassCard(CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160));
         [self addSubview:card];
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 80, 30)];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 60, 30)];
         title.text = @"类名";
         title.font = [UIFont boldSystemFontOfSize:16];
         [card addSubview:title];
         UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
         [close setTitle:@"关闭" forState:UIControlStateNormal];
-        close.frame = CGRectMake(card.bounds.size.width - 118, 8, 52, 30);
+        close.frame = CGRectMake(card.bounds.size.width - 62, 8, 52, 30);
         [close addTarget:ciHelper action:@selector(inspectorClose) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:close];
         UIButton *pick = [UIButton buttonWithType:UIButtonTypeSystem];
         [pick setTitle:@"点选" forState:UIControlStateNormal];
-        pick.frame = CGRectMake(card.bounds.size.width - 62, 8, 52, 30);
+        pick.frame = CGRectMake(card.bounds.size.width - 118, 8, 52, 30);
         [pick addTarget:ciHelper action:@selector(inspectorPick) forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:pick];
+        self.exportAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [self.exportAllBtn setTitle:@"导出全部" forState:UIControlStateNormal];
+        self.exportAllBtn.frame = CGRectMake(card.bounds.size.width - 204, 8, 80, 30);
+        [self.exportAllBtn addTarget:ciHelper action:@selector(inspectorExportAll) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:self.exportAllBtn];
         self.searchField = [[UITextField alloc] initWithFrame:CGRectMake(12, 44, card.bounds.size.width - 24, 36)];
         self.searchField.placeholder = @"搜类名，如 UIView";
         self.searchField.borderStyle = UITextBorderStyleNone;
@@ -281,6 +326,10 @@ static NSString *CIDumpClass(Class cls) {
 - (void)ciIndexDone {
     self.filtered = ciAllClassNames ?: @[];
     [self.tableView reloadData];
+}
+- (void)ciSetExporting:(BOOL)exporting {
+    [self.exportAllBtn setTitle:exporting ? @"导出中…" : @"导出全部" forState:UIControlStateNormal];
+    self.exportAllBtn.enabled = !exporting;
 }
 - (void)ciSearchChanged {
     NSString *text = self.searchField.text ?: @"";
@@ -326,9 +375,13 @@ static NSString *CIDumpClass(Class cls) {
 - (void)floatTapped;
 - (void)floatDragged:(UIPanGestureRecognizer *)pan;
 - (void)pickTapped:(UITapGestureRecognizer *)tap;
+- (void)pickPointerDragged:(UIPanGestureRecognizer *)pan;
+- (void)pickInspectTapped;
 - (void)pickDoneTapped;
 - (void)inspectorClose;
 - (void)inspectorPick;
+- (void)inspectorExportAll;
+- (void)pickUpdateAtPoint:(CGPoint)ptInKey;
 - (void)detailClose;
 - (void)detailCopy;
 - (void)detailExport;
@@ -375,12 +428,81 @@ static NSString *CIDumpClass(Class cls) {
         [ciHighlightView removeFromSuperview];
         ciHighlightView = nil;
     });
-    Class picked = [hit class];
+    NSArray<NSString *> *stack = CIStackAtPoint(inKey);
     CIExitPickMode();
-    CIShowDetailForClass(picked, [info copy]);
+    if (stack.count == 0) return;
+    CIShowDetailForStack(stack, [info copy]);
+}
+- (void)pickUpdateAtPoint:(CGPoint)ptInKey {
+    NSArray<NSString *> *stack = CIStackAtPoint(ptInKey);
+    ciPickStack = stack;
+    NSString *top = stack.count > 0 ? stack[0] : @"没有控件";
+    ciPickTooltip.text = stack.count > 1 ? [NSString stringWithFormat:@"%@ 等 %lu 个", top, (unsigned long)stack.count] : top;
+    [ciPickTooltip sizeToFit];
+    CGRect tf = ciPickTooltip.frame;
+    tf.size.width += 16;
+    tf.size.height = 28;
+    tf.origin.x = MIN(MAX(ciPickPointer.center.x - tf.size.width / 2, 8), CIKeyWindow().bounds.size.width - tf.size.width - 8);
+    tf.origin.y = MAX(ciPickPointer.center.y - 52, 60);
+    ciPickTooltip.frame = tf;
+    [ciPickInspectBtn setTitle:stack.count > 0 ? [NSString stringWithFormat:@"查看 (%lu)", (unsigned long)stack.count] : @"查看" forState:UIControlStateNormal];
+}
+- (void)pickPointerDragged:(UIPanGestureRecognizer *)pan {
+    UIView *v = pan.view;
+    if (!v || !ciPickView) return;
+    CGPoint t = [pan translationInView:ciPickView];
+    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    [pan setTranslation:CGPointZero inView:ciPickView];
+    UIWindow *key = CIKeyWindow();
+    if (!key) return;
+    CGPoint inKey = [key convertPoint:v.center fromView:ciPickView];
+    [self pickUpdateAtPoint:inKey];
+}
+- (void)pickInspectTapped {
+    if (!ciPickStack || ciPickStack.count == 0) return;
+    NSArray<NSString *> *stack = [ciPickStack copy];
+    CIExitPickMode();
+    CIShowDetailForStack(stack, nil);
 }
 - (void)pickDoneTapped {
     CIExitPickMode();
+}
+- (void)inspectorExportAll {
+    if (ciExportingAll || !ciIndexingDone || ciAllClassNames.count == 0) return;
+    ciExportingAll = YES;
+    CIInspectorView *ins = (CIInspectorView *)ciInspectorView;
+    if ([ins isKindOfClass:[CIInspectorView class]]) [ins ciSetExporting:YES];
+    NSArray<NSString *> *names = [ciAllClassNames copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableString *all = [NSMutableString string];
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *appName = bundle.infoDictionary[@"CFBundleDisplayName"] ?: bundle.infoDictionary[@"CFBundleName"] ?: @"";
+        NSString *bundleID = bundle.bundleIdentifier ?: @"";
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"yyyy-MM-dd HH:mm";
+        [all appendFormat:@"// ClassInspector 全部导出\n// App: %@ (%@)\n// 导出时间: %@\n// 类总数: %lu\n// 文件名: AllClasses.h（按类名排列，每类一段）\n\n", appName, bundleID, [fmt stringFromDate:[NSDate date]], (unsigned long)names.count];
+        for (NSString *n in names) {
+            [all appendFormat:@"// ===== %@ =====\n\n", n];
+            [all appendString:CIDumpClass(NSClassFromString(n))];
+            [all appendString:@"\n"];
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+        NSURL *dir = [docs URLByAppendingPathComponent:@"ClassInspector"];
+        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *file = [dir URLByAppendingPathComponent:@"AllClasses.h"];
+        [all writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ciExportingAll = NO;
+            CIInspectorView *ins2 = (CIInspectorView *)ciInspectorView;
+            if ([ins2 isKindOfClass:[CIInspectorView class]]) [ins2 ciSetExporting:NO];
+            UIViewController *top = CITopViewController();
+            if (top) {
+                UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+                [top presentViewController:sheet animated:YES completion:nil];
+            }
+        });
+    });
 }
 - (void)inspectorClose {
     CIHideInspector();
@@ -405,11 +527,13 @@ static NSString *CIDumpClass(Class cls) {
     CIDetailView *d = (CIDetailView *)ciDetailView;
     if (![d isKindOfClass:[CIDetailView class]]) return;
     NSString *name = d.className ?: @"Unknown";
+    NSArray<NSString *> *names = d.classNames.count > 0 ? d.classNames : @[name];
     NSString *body = d.textView.text ?: @"";
     if (body.length == 0 || [body isEqualToString:@"正在加载…"]) return;
     // Header comment: file name is the class name, and the first
     // lines state class / app / time in plain words, so a .h file
-    // sent to someone else is self-identifying.
+    // sent to someone else is self-identifying. Stacked views
+    // export under "<top>_stack.h" and list every class inside.
     NSBundle *bundle = [NSBundle mainBundle];
     NSString *appName = bundle.infoDictionary[@"CFBundleDisplayName"] ?: bundle.infoDictionary[@"CFBundleName"] ?: @"";
     NSString *bundleID = bundle.bundleIdentifier ?: @"";
@@ -417,13 +541,15 @@ static NSString *CIDumpClass(Class cls) {
     NSString *superName = cls ? (NSStringFromClass(class_getSuperclass(cls)) ?: @"NSObject") : @"?";
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     fmt.dateFormat = @"yyyy-MM-dd HH:mm";
-    NSString *header = [NSString stringWithFormat:@"// ClassInspector 导出\n// 类名: %@\n// 父类: %@\n// App: %@ (%@)\n// 导出时间: %@\n// 文件名: %@.h\n\n", name, superName, appName, bundleID, [fmt stringFromDate:[NSDate date]], name];
+    NSString *fileName = names.count > 1 ? [NSString stringWithFormat:@"%@_stack.h", name] : [NSString stringWithFormat:@"%@.h", name];
+    NSString *classLine = names.count > 1 ? [NSString stringWithFormat:@"// 类名: %@（共 %lu 个，见下）\n// 叠加的类: %@\n", name, (unsigned long)names.count, [names componentsJoinedByString:@", "]] : [NSString stringWithFormat:@"// 类名: %@\n", name];
+    NSString *header = [NSString stringWithFormat:@"// ClassInspector 导出\n%@// 父类: %@\n// App: %@ (%@)\n// 导出时间: %@\n// 文件名: %@\n\n", classLine, superName, appName, bundleID, [fmt stringFromDate:[NSDate date]], fileName];
     NSString *content = [header stringByAppendingString:body];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
     NSURL *dir = [docs URLByAppendingPathComponent:@"ClassInspector"];
     [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSURL *file = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.h", name]];
+    NSURL *file = [dir URLByAppendingPathComponent:fileName];
     [content writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
     UIViewController *top = CITopViewController();
     if (top) {
@@ -439,23 +565,23 @@ static NSString *CIDumpClass(Class cls) {
 @end
 
 // ---------- show / pick / float (all on the key window) ----------
-static void CIShowDetailForClass(Class cls, NSString *viewInfo) {
-    if (!cls) return;
-    UIWindow *key = CIKeyWindow();
-    if (!key) return;
-    CIDetailView *v = [[CIDetailView alloc] initWithClassName:NSStringFromClass(cls) viewInfo:viewInfo frame:key.bounds];
-    ciDetailView = v;
-    [key addSubview:v];
-    [key bringSubviewToFront:v];
-    if (ciFloatView) [key bringSubviewToFront:ciFloatView];
-}
-
 static void CIShowDetailForClassName(NSString *name) {
     Class cls = NSClassFromString(name);
     if (!cls) return;
     UIWindow *key = CIKeyWindow();
     if (!key) return;
     CIDetailView *v = [[CIDetailView alloc] initWithClassName:name viewInfo:nil frame:key.bounds];
+    ciDetailView = v;
+    [key addSubview:v];
+    [key bringSubviewToFront:v];
+    if (ciFloatView) [key bringSubviewToFront:ciFloatView];
+}
+
+static void CIShowDetailForStack(NSArray<NSString *> *names, NSString *viewInfo) {
+    if (!names || names.count == 0) return;
+    UIWindow *key = CIKeyWindow();
+    if (!key) return;
+    CIDetailView *v = [[CIDetailView alloc] initWithClassNames:names viewInfo:viewInfo frame:key.bounds];
     ciDetailView = v;
     [key addSubview:v];
     [key bringSubviewToFront:v];
@@ -484,9 +610,62 @@ static void CIEnterPickMode(void) {
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:ciHelper action:@selector(pickTapped:)];
     [overlay addGestureRecognizer:tap];
+    // Draggable pointer: drag it over any icon/control and the
+    // tooltip above it shows that control's class live.
+    UIView *pointer = [[UIView alloc] initWithFrame:CGRectMake(key.bounds.size.width / 2 - 18, key.bounds.size.height / 2 - 18, 36, 36)];
+    pointer.backgroundColor = [UIColor clearColor];
+    pointer.layer.cornerRadius = 18;
+    pointer.layer.borderColor = [UIColor systemRedColor].CGColor;
+    pointer.layer.borderWidth = 2;
+    pointer.layer.shadowColor = [UIColor blackColor].CGColor;
+    pointer.layer.shadowOpacity = 0.4;
+    pointer.layer.shadowRadius = 6;
+    pointer.layer.shadowOffset = CGSizeMake(0, 2);
+    UIVisualEffectView *pointerGlass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    pointerGlass.frame = pointer.bounds;
+    pointerGlass.layer.cornerRadius = 18;
+    pointerGlass.clipsToBounds = YES;
+    pointerGlass.userInteractionEnabled = NO;
+    [pointer insertSubview:pointerGlass atIndex:0];
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(15, 15, 6, 6)];
+    dot.backgroundColor = [UIColor systemRedColor];
+    dot.layer.cornerRadius = 3;
+    dot.userInteractionEnabled = NO;
+    [pointer addSubview:dot];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:ciHelper action:@selector(pickPointerDragged:)];
+    [pointer addGestureRecognizer:pan];
+    [overlay addSubview:pointer];
+    ciPickPointer = pointer;
+    UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(20, key.bounds.size.height / 2 - 52, 200, 28)];
+    tip.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    tip.textColor = [UIColor whiteColor];
+    tip.font = [UIFont boldSystemFontOfSize:13];
+    tip.textAlignment = NSTextAlignmentCenter;
+    tip.layer.cornerRadius = 8;
+    tip.clipsToBounds = YES;
+    tip.text = @"拖动红圈到控件上";
+    [overlay addSubview:tip];
+    ciPickTooltip = tip;
+    // Bottom bar: inspect the stacked classes under the pointer,
+    // or exit pick mode.
+    UIButton *inspect = [UIButton buttonWithType:UIButtonTypeSystem];
+    [inspect setTitle:@"查看" forState:UIControlStateNormal];
+    inspect.frame = CGRectMake(20, key.bounds.size.height - 110, key.bounds.size.width / 2 - 28, 44);
+    inspect.backgroundColor = [UIColor clearColor];
+    inspect.layer.cornerRadius = 8;
+    inspect.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+    inspect.layer.borderWidth = 1;
+    inspect.clipsToBounds = YES;
+    UIVisualEffectView *inspectGlass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    inspectGlass.frame = inspect.bounds;
+    inspectGlass.userInteractionEnabled = NO;
+    [inspect insertSubview:inspectGlass atIndex:0];
+    [inspect addTarget:ciHelper action:@selector(pickInspectTapped) forControlEvents:UIControlEventTouchUpInside];
+    [overlay addSubview:inspect];
+    ciPickInspectBtn = inspect;
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
     [done setTitle:@"退出点选" forState:UIControlStateNormal];
-    done.frame = CGRectMake(20, 60, key.bounds.size.width - 40, 44);
+    done.frame = CGRectMake(key.bounds.size.width / 2 + 8, key.bounds.size.height - 110, key.bounds.size.width / 2 - 28, 44);
     done.backgroundColor = [UIColor clearColor];
     done.layer.cornerRadius = 8;
     done.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
@@ -499,14 +678,20 @@ static void CIEnterPickMode(void) {
     [done addTarget:ciHelper action:@selector(pickDoneTapped) forControlEvents:UIControlEventTouchUpInside];
     [overlay addSubview:done];
     ciPickView = overlay;
+    ciPickStack = @[];
     [key addSubview:overlay];
     [key bringSubviewToFront:overlay];
     if (ciFloatView) [key bringSubviewToFront:ciFloatView];
+    [ciHelper pickUpdateAtPoint:CGPointMake(key.bounds.size.width / 2, key.bounds.size.height / 2)];
 }
 
 static void CIExitPickMode(void) {
     [ciPickView removeFromSuperview];
     ciPickView = nil;
+    ciPickPointer = nil;
+    ciPickTooltip = nil;
+    ciPickInspectBtn = nil;
+    ciPickStack = nil;
 }
 
 static void CIAttachFloatButton(void) {
@@ -521,33 +706,30 @@ static void CIAttachFloatButton(void) {
         return;
     }
     if (!ciFloatView) {
-        // iOS 27 liquid glass: translucent blur, top highlight,
-        // soft white border and shadow. No solid black fill any
-        // more, so the button shows the app behind it, frosted.
+        // iOS 27 liquid glass, dark so it reads on any background.
+        // The v2.1 version was the odd one: ultra-thin blur plus
+        // a white shine strip split the disc into two grey halves
+        // and labelColor came out black. No shine strip any more,
+        // dark chrome material, white text, stronger white border.
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(key.bounds.size.width - 68, key.bounds.size.height * 0.4, 56, 56)];
         box.backgroundColor = [UIColor clearColor];
         box.layer.cornerRadius = 28;
-        box.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+        box.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
         box.layer.borderWidth = 1;
         box.layer.shadowColor = [UIColor blackColor].CGColor;
-        box.layer.shadowOpacity = 0.25;
-        box.layer.shadowRadius = 8;
-        box.layer.shadowOffset = CGSizeMake(0, 2);
+        box.layer.shadowOpacity = 0.35;
+        box.layer.shadowRadius = 10;
+        box.layer.shadowOffset = CGSizeMake(0, 3);
         box.clipsToBounds = NO;
-        UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+        UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
         glass.frame = box.bounds;
         glass.layer.cornerRadius = 28;
         glass.clipsToBounds = YES;
         glass.userInteractionEnabled = NO;
         [box addSubview:glass];
-        UIView *shine = [[UIView alloc] initWithFrame:CGRectMake(5, 2, 46, 22)];
-        shine.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
-        shine.layer.cornerRadius = 11;
-        shine.userInteractionEnabled = NO;
-        [box addSubview:shine];
         UILabel *label = [[UILabel alloc] initWithFrame:box.bounds];
         label.text = @"类";
-        label.textColor = [UIColor labelColor];
+        label.textColor = [UIColor whiteColor];
         label.font = [UIFont boldSystemFontOfSize:20];
         label.textAlignment = NSTextAlignmentCenter;
         label.userInteractionEnabled = NO;
