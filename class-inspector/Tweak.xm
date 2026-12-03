@@ -2,13 +2,18 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// ClassInspector v1.0 - universal, no app-specific class names.
+// ClassInspector v1.1 - universal, no app-specific class names.
 // Launch: index class NAMES only, on a background thread.
 // Tap/search: dump methods/ivars/properties only for that one class.
 // That lazy loading is what keeps it from lagging.
+// v1.1 fix: windows must be created with initWithWindowScene, not
+// initWithFrame. Zuiyou uses UIScene (ZYSceneDelegate); a scene-less
+// window on iOS 13+ does not render its content, so the float button
+// showed as a blank white square. Same bug as ZuiyouHide v1.0.
 
 // ---------- forward declarations ----------
 static UIWindow *CIKeyWindow(void);
+static UIWindowScene *CIWindowScene(void);
 static UIViewController *CITopViewController(void);
 static void CIStartIndexing(void);
 static NSString *CIDumpClass(Class cls);
@@ -27,6 +32,7 @@ static UIWindow *ciPickWindow = nil;
 static UIView *ciHighlightView = nil;
 static BOOL ciIndexingDone = NO;
 static id ciHelper = nil;
+static int ciFloatRetryCount = 0;
 
 // ---------- helpers ----------
 static UIWindow *CIKeyWindow(void) {
@@ -40,6 +46,18 @@ static UIWindow *CIKeyWindow(void) {
         }
     }
     return found;
+}
+
+static UIWindowScene *CIWindowScene(void) {
+    UIWindow *key = CIKeyWindow();
+    if (key.windowScene) return key.windowScene;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) return (UIWindowScene *)scene;
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)scene;
+    }
+    return nil;
 }
 
 static UIViewController *CITopViewController(void) {
@@ -360,9 +378,12 @@ static void CIShowInspector(void) {
 
 static void CIEnterPickMode(void) {
     if (ciPickWindow) return;
+    UIWindowScene *scene = CIWindowScene();
+    if (!scene) return;
     UIWindow *key = CIKeyWindow();
-    CGRect frame = key ? key.bounds : [UIScreen mainScreen].bounds;
-    ciPickWindow = [[UIWindow alloc] initWithFrame:frame];
+    CGRect frame = key ? key.bounds : scene.coordinateSpace.bounds;
+    ciPickWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    ciPickWindow.frame = frame;
     ciPickWindow.windowLevel = UIWindowLevelAlert + 20;
     ciPickWindow.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12];
     UIViewController *root = [[UIViewController alloc] init];
@@ -387,12 +408,24 @@ static void CIExitPickMode(void) {
 
 static void CISetupFloatButton(void) {
     if (ciFloatWindow) return;
-    CGRect screen = [UIScreen mainScreen].bounds;
-    ciFloatWindow = [[UIWindow alloc] initWithFrame:CGRectMake(screen.size.width - 68, screen.size.height * 0.4, 56, 56)];
+    UIWindowScene *scene = CIWindowScene();
+    if (!scene) {
+        if (ciFloatRetryCount < 5) {
+            ciFloatRetryCount++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                CISetupFloatButton();
+            });
+        }
+        return;
+    }
+    CGRect screen = scene.coordinateSpace.bounds;
+    ciFloatWindow = [[UIWindow alloc] initWithWindowScene:scene];
+    ciFloatWindow.frame = CGRectMake(screen.size.width - 68, screen.size.height * 0.4, 56, 56);
     ciFloatWindow.windowLevel = UIWindowLevelAlert + 10;
     ciFloatWindow.backgroundColor = [UIColor clearColor];
     UIViewController *root = [[UIViewController alloc] init];
     root.view.backgroundColor = [UIColor clearColor];
+    root.view.frame = ciFloatWindow.bounds;
     ciFloatWindow.rootViewController = root;
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.frame = CGRectMake(0, 0, 56, 56);
