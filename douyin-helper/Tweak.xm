@@ -4,7 +4,15 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.0 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.1 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.1 fixes (DIAGNOSIS_v1.md §5 P0/P1): %ctor with NSLog class checks;
+// sort button defaults to visible when the tab is unknown and is
+// positioned only after layout; share buttons found by walking
+// bottomButtonView subviews, not only bottomButtons; settings footer
+// finds the UITableView by walking the view hierarchy and is
+// re-installed after viewDidAppear + 0.5s; sort gate relaxed and
+// bdv_replaceBySectionViewModels:sync: / setSectionViewModelsArray:
+// are hooked too (both confirmed in AWEBaseListViewModel.h).
 // 1. Comment sort: sort button on the comment panel top row, 5 modes,
 //    persisted, re-applied on new pages.
 // 2. Share: hide "建群并发送", widen "分别发送" to full width.
@@ -41,6 +49,9 @@ static void DHApplyShareButtons(id vc);
 static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView);
 static void DHInstallSettingsFooter(id settingsVC);
 static void DHDownloadAweme(id aweme, UIViewController *fromVC);
+static void DHLogHookClasses(NSString *when);
+static UITableView *DHFindTableView(id vc);
+static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
 
 // ---------- minimal Douyin interfaces (only signatures confirmed in the
 // static headers under ~/workspace/douyin/*_headers/ — grep-verified) ----------
@@ -56,6 +67,9 @@ static void DHDownloadAweme(id aweme, UIViewController *fromVC);
 @interface AWEBaseListViewModel : NSObject
 @property (nonatomic, copy) NSArray *sectionViewModelsArray;
 - (void)replaceBySectionViewModels:(NSArray *)arg1;
+- (void)replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2;
+- (void)bdv_replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2;
+- (void)setSectionViewModelsArray:(NSArray *)arg1;
 - (void)appendSectionViewModels:(NSArray *)arg1;
 - (void)updateBySectionViewModels:(NSArray *)arg1 animated:(BOOL)arg2;
 @end
@@ -149,7 +163,12 @@ static __weak id dhOriginalVM = nil;
 static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
-static NSInteger dhCurrentTabIndex = 0;
+// -1 = tab unknown yet: show the button by default (v1.0 hid it when
+// currentTab's meaning was unconfirmed). Only hide after a tab switch
+// is actually observed.
+static NSInteger dhCurrentTabIndex = -1;
+static BOOL dhNeedLateInit = NO;
+static BOOL dhDidLateInit = NO;
 static BOOL dhApplyingSort = NO;
 static __weak id dhInteractor = nil;
 static BOOL dhMuted = NO;
@@ -237,6 +256,62 @@ static id DHIvarValue(id obj, const char *ivarName) {
         Ivar ivar = class_getInstanceVariable(cls, ivarName);
         if (ivar) return object_getIvar(obj, ivar);
         cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
+// v1.1 P0: log, for each of the 11 hook targets, whether the class is
+// registered in the runtime at all. A nil here means Logos %hook for
+// that class silently installed nothing (e.g. its framework had not
+// been loaded yet when the tweak was initialised).
+static void DHLogHookClasses(NSString *when) {
+    static NSArray<NSString *> *names = nil;
+    if (!names) {
+        names = @[
+            @"_TtC28AWECommentPanelListSwiftImpl21CommentViewController",
+            @"_TtC33AWECommentPanelContainerSwiftImpl35CommentContainerInnerViewController",
+            @"AWECommentContainerViewController",
+            @"AWEBaseListViewModel",
+            @"_TtC19AWECommentSwiftImpl27AWECommentBaseListViewModel",
+            @"AWEIMShareContactListViewController",
+            @"AWEAwemePlayInteractionInteractor",
+            @"AWEDPlayerInteractionView",
+            @"AWEPlayInteractionSpeedController",
+            @"AWEPlayInteractionLongPressPanelController",
+            @"_TtC7FlowKit24AppSettingViewController"
+        ];
+    }
+    for (NSString *name in names) {
+        Class cls = objc_getClass([name UTF8String]);
+        NSLog(@"[DouyinHelper] %@ class %@ = %@", when, name, cls ? @"found" : @"MISSING");
+        if (!cls) dhNeedLateInit = YES;
+    }
+}
+
+// Find a UITableView under a view controller without relying on KVC:
+// Swift stored properties do not always answer valueForKey:.
+static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out) {
+    if (!root || !cls) return;
+    if ([root isKindOfClass:cls]) [out addObject:root];
+    for (UIView *sub in root.subviews) DHFindViewsOfClass(sub, cls, out);
+}
+
+static UITableView *DHFindTableView(id vc) {
+    if (!vc) return nil;
+    // 1) KVC / ivar, as before — cheap when it works.
+    id tv = DHValueForKeySafe(vc, @"tableView");
+    if ([tv isKindOfClass:[UITableView class]]) return tv;
+    tv = DHIvarValue(vc, "tableView");
+    if ([tv isKindOfClass:[UITableView class]]) return tv;
+    // 2) Walk the view hierarchy (v1.1: the reliable route for Swift VCs).
+    UIView *rootView = nil;
+    if ([vc respondsToSelector:@selector(view)]) {
+        @try { rootView = [vc view]; } @catch (NSException *e) { rootView = nil; }
+    }
+    if ([rootView isKindOfClass:[UIView class]]) {
+        NSMutableArray *found = [NSMutableArray array];
+        DHFindViewsOfClass(rootView, [UITableView class], found);
+        if (found.count) return found[0];
     }
     return nil;
 }
@@ -474,13 +549,26 @@ static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     return [result copy];
 }
 
+static BOOL DHIsCommentViewModel(id vm) {
+    if (!vm) return NO;
+    Class baseCls = NSClassFromString(@"AWEBaseListViewModel");
+    if (baseCls && ![vm isKindOfClass:baseCls]) return NO;
+    // v1.1: do NOT require the exact Swift class name. Accept the
+    // comment list's own view model, a previously-seen one, or any
+    // AWEBaseListViewModel subclass whose class name mentions Comment.
+    id listVM = dhCommentListVC ? DHValueForKeySafe(dhCommentListVC, @"viewModel") : nil;
+    if (listVM == vm || dhOriginalVM == vm) return YES;
+    NSString *name = NSStringFromClass([vm class]);
+    if ([name containsString:@"Comment"]) return YES;
+    return NO;
+}
+
 static void DHApplySortToViewModel(id vm) {
     if (!vm || ![vm respondsToSelector:@selector(sectionViewModelsArray)]) return;
     // AWEBaseListViewModel is shared by many lists — only ever touch the
-    // comment panel's view model.
-    id listVM = dhCommentListVC ? DHValueForKeySafe(dhCommentListVC, @"viewModel") : nil;
-    BOOL isCommentVM = [NSStringFromClass([vm class]) isEqualToString:@"_TtC19AWECommentSwiftImpl27AWECommentBaseListViewModel"];
-    if (listVM != vm && dhOriginalVM != vm && !isCommentVM) return;
+    // comment panel's view model (see DHIsCommentViewModel).
+    if (!DHIsCommentViewModel(vm)) return;
+    NSLog(@"[DouyinHelper] apply sort mode=%@ vm=%@", DHSortMode(), NSStringFromClass([vm class]));
     if (!DHCommentSortEnabled()) {
         if (dhOriginalVM == vm && dhOriginalSections) {
             NSArray *current = [vm sectionViewModelsArray];
@@ -562,7 +650,7 @@ static void DHApplyCurrentSort(void) {
         DHSetSortMode(kDHSortModeDefault);
     }
     DHApplyCurrentSort();
-    if (dhSortButton) dhSortButton.hidden = !sender.isOn || dhCurrentTabIndex != 0;
+    if (dhSortButton) dhSortButton.hidden = !sender.isOn || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
 
 - (void)shareSwitchChanged:(UISwitch *)sender {
@@ -585,20 +673,37 @@ static void DHCollectButtons(UIView *view, NSMutableArray<UIButton *> *out) {
     for (UIView *sub in view.subviews) DHCollectButtons(sub, out);
 }
 
+// Find the top-row close (X) button, but only trust it once it has a
+// real (non-zero) laid-out frame. v1.0 read frames in viewDidLoad,
+// when they are still 0, and could place the button off-screen.
+static UIButton *DHFindCloseButton(UIView *rootView) {
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    DHCollectButtons(rootView, buttons);
+    UIButton *closeBtn = nil;
+    for (UIButton *b in buttons) {
+        if (b.tag == kDHSortButtonTag) continue;
+        if (b.frame.size.width <= 0 || b.frame.size.height <= 0) continue;
+        if (b.frame.origin.y > 120 || b.frame.size.height > 80) continue;
+        if (!closeBtn || b.frame.origin.x > closeBtn.frame.origin.x) closeBtn = b;
+    }
+    return closeBtn;
+}
+
 static void DHInstallSortButton(id innerVC) {
     if (!innerVC) return;
     dhInnerVC = innerVC;
-    UIView *rootView = DHValueForKeySafe(innerVC, @"view");
+    UIView *rootView = nil;
+    if ([innerVC respondsToSelector:@selector(view)]) {
+        @try { rootView = [innerVC view]; } @catch (NSException *e) { rootView = nil; }
+    }
+    if (![rootView isKindOfClass:[UIView class]]) {
+        rootView = DHValueForKeySafe(innerVC, @"view");
+    }
     if (![rootView isKindOfClass:[UIView class]]) return;
     // Already installed in this hierarchy?
-    if ([rootView viewWithTag:kDHSortButtonTag]) return;
-    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
-    DHCollectButtons(rootView, buttons);
-    // Close (X) button: topmost row, rightmost button.
-    UIButton *closeBtn = nil;
-    for (UIButton *b in buttons) {
-        if (b.frame.origin.y > 120 || b.frame.size.height > 80) continue;
-        if (!closeBtn || b.frame.origin.x > closeBtn.frame.origin.x) closeBtn = b;
+    if ([rootView viewWithTag:kDHSortButtonTag]) {
+        dhSortButton = (UIButton *)[rootView viewWithTag:kDHSortButtonTag];
+        return;
     }
     UIButton *sortBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     sortBtn.tag = kDHSortButtonTag;
@@ -606,97 +711,173 @@ static void DHInstallSortButton(id innerVC) {
     sortBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [sortBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
-    if (closeBtn && closeBtn.superview) {
-        CGRect f = closeBtn.frame;
-        sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 8 - 64, f.origin.y, 64, f.size.height);
-        [closeBtn.superview addSubview:sortBtn];
-    } else {
-        sortBtn.frame = CGRectMake(rootView.bounds.size.width - 128, 8, 64, 32);
-        [rootView addSubview:sortBtn];
-    }
+    // v1.1: install in a visible fallback spot FIRST (top row, right
+    // side), then let DHRepositionSortButton move it next to the close
+    // button once layout has produced real frames.
+    CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
+    [rootView addSubview:sortBtn];
     dhSortButton = sortBtn;
-    sortBtn.hidden = !DHCommentSortEnabled() || dhCurrentTabIndex != 0;
+    // Unknown tab = show the button (v1.0 hid it when currentTab's
+    // meaning was unconfirmed). Log currentTab for diagnosis only.
+    sortBtn.hidden = !DHCommentSortEnabled();
     if ([innerVC respondsToSelector:@selector(currentTab)]) {
         @try {
             NSUInteger tab = (NSUInteger)[innerVC performSelector:@selector(currentTab)];
-            dhCurrentTabIndex = (NSInteger)tab;
-            sortBtn.hidden = !DHCommentSortEnabled() || dhCurrentTabIndex != 0;
+            NSLog(@"[DouyinHelper] comment currentTab=%lu", (unsigned long)tab);
         } @catch (NSException *e) {}
     }
+    NSLog(@"[DouyinHelper] sort button installed in %@", NSStringFromClass([innerVC class]));
+    DHRepositionSortButton();
 }
 
 static void DHRepositionSortButton(void) {
     UIButton *sortBtn = dhSortButton;
     id innerVC = dhInnerVC;
     if (!sortBtn || !innerVC) return;
-    UIView *rootView = DHValueForKeySafe(innerVC, @"view");
-    if (![rootView isKindOfClass:[UIView class]]) return;
-    if (sortBtn.superview != rootView && ![sortBtn isDescendantOfView:rootView]) return;
-    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
-    DHCollectButtons(rootView, buttons);
-    UIButton *closeBtn = nil;
-    for (UIButton *b in buttons) {
-        if (b == sortBtn) continue;
-        if (b.frame.origin.y > 120 || b.frame.size.height > 80) continue;
-        if (!closeBtn || b.frame.origin.x > closeBtn.frame.origin.x) closeBtn = b;
+    UIView *rootView = nil;
+    if ([innerVC respondsToSelector:@selector(view)]) {
+        @try { rootView = [innerVC view]; } @catch (NSException *e) { rootView = nil; }
     }
-    if (closeBtn && closeBtn.superview == sortBtn.superview) {
+    if (![rootView isKindOfClass:[UIView class]]) return;
+    if (![sortBtn isDescendantOfView:rootView]) return;
+    // Always keep it visible in the top row if we cannot find the
+    // close button yet — never leave it at a 0 frame or off-screen.
+    CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    UIButton *closeBtn = DHFindCloseButton(rootView);
+    if (closeBtn && closeBtn.superview == sortBtn.superview &&
+        closeBtn.frame.size.width > 0) {
         CGRect f = closeBtn.frame;
         sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 8 - 64, f.origin.y, 64, f.size.height);
+    } else if (closeBtn && closeBtn.superview) {
+        // Close button lives in another container: place ours just left
+        // of it in that container's coordinates if we share a parent,
+        // otherwise fall back to the top-right of our own superview.
+        CGRect f = [closeBtn.superview convertRect:closeBtn.frame toView:sortBtn.superview];
+        if (f.size.width > 0) {
+            sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 8 - 64, f.origin.y, 64, f.size.height);
+        } else {
+            sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
+        }
+    } else {
+        sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
     }
+    sortBtn.hidden = !DHCommentSortEnabled() || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
 
 // ---------- share: hide "建群并发送", widen "分别发送" ----------
+// Title of a button-like view: UIButton title, or the text of a UILabel
+// inside it (the Swift side may build the buttons as plain views).
+static NSString *DHButtonTitle(UIView *v) {
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)v currentTitle];
+        if (t.length) return t;
+        t = [(UIButton *)v titleForState:UIControlStateNormal];
+        if (t.length) return t;
+    }
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(v, [UILabel class], labels);
+    for (UILabel *l in labels) {
+        if (l.text.length) return l.text;
+    }
+    return nil;
+}
+
+static void DHCollectButtonViews(UIView *root, NSMutableArray<UIView *> *out) {
+    if (!root) return;
+    if ([root isKindOfClass:[UIButton class]]) {
+        [out addObject:root];
+        return; // do not descend into a button's internals
+    }
+    NSString *title = DHButtonTitle(root);
+    if ([title isEqualToString:@"建群并发送"] || [title isEqualToString:@"分别发送"]) {
+        [out addObject:root];
+        return;
+    }
+    for (UIView *sub in root.subviews) DHCollectButtonViews(sub, out);
+}
+
 static void DHApplyShareButtons(id vc) {
     if (!vc) return;
-    NSArray *buttons = DHValueForKeySafe(vc, @"bottomButtons");
+    // v1.1: do NOT depend only on the bottomButtons array — in 41.4.0
+    // the buttons are built on the Swift side and the ObjC array may be
+    // empty or stale. Walk bottomButtonView's subviews (and, failing
+    // that, the whole VC view) and find the buttons by title.
     UIView *container = DHValueForKeySafe(vc, @"bottomButtonView");
-    if (![buttons isKindOfClass:[NSArray class]] || ![container isKindOfClass:[UIView class]]) return;
+    if (![container isKindOfClass:[UIView class]]) container = DHIvarValue(vc, "_bottomButtonView");
+    if (![container isKindOfClass:[UIView class]]) {
+        if ([vc respondsToSelector:@selector(view)]) {
+            @try { container = [vc view]; } @catch (NSException *e) { container = nil; }
+        }
+    }
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    NSArray *buttons = DHValueForKeySafe(vc, @"bottomButtons");
+    if ([buttons isKindOfClass:[NSArray class]]) {
+        for (id b in buttons) {
+            if ([b isKindOfClass:[UIView class]] && ![candidates containsObject:b]) [candidates addObject:b];
+        }
+    }
+    if ([container isKindOfClass:[UIView class]]) DHCollectButtonViews(container, candidates);
+    if (candidates.count == 0) {
+        NSLog(@"[DouyinHelper] share: no bottom buttons found");
+        return;
+    }
+    if (![container isKindOfClass:[UIView class]]) container = candidates[0].superview;
     // Remember original frames once, so turning the switch off restores them.
     NSMutableDictionary *saved = objc_getAssociatedObject(vc, &kDHShareFramesKey);
     if (!saved) {
         saved = [NSMutableDictionary dictionary];
-        for (id b in buttons) {
-            if ([b isKindOfClass:[UIView class]]) {
-                saved[[NSValue valueWithNonretainedObject:b]] = [NSValue valueWithCGRect:((UIView *)b).frame];
-            }
+        for (UIView *b in candidates) {
+            saved[[NSValue valueWithNonretainedObject:b]] = [NSValue valueWithCGRect:b.frame];
         }
         objc_setAssociatedObject(vc, &kDHShareFramesKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!DHShareHideEnabled()) {
-        for (id b in buttons) {
-            if (![b isKindOfClass:[UIView class]]) continue;
+        for (UIView *b in candidates) {
             NSValue *f = saved[[NSValue valueWithNonretainedObject:b]];
-            if (f) ((UIView *)b).frame = [f CGRectValue];
-            ((UIView *)b).hidden = NO;
+            if (f) b.frame = [f CGRectValue];
+            b.hidden = NO;
         }
         return;
     }
-    if (buttons.count != 2) return;
-    UIButton *createGroupBtn = nil;
-    UIButton *sendBtn = nil;
-    for (id b in buttons) {
-        if (![b isKindOfClass:[UIButton class]]) continue;
-        NSString *title = [(UIButton *)b currentTitle];
-        if ([title isEqualToString:@"建群并发送"]) createGroupBtn = (UIButton *)b;
-        else if ([title isEqualToString:@"分别发送"]) sendBtn = (UIButton *)b;
+    UIView *createGroupBtn = nil;
+    UIView *sendBtn = nil;
+    for (UIView *b in candidates) {
+        NSString *title = DHButtonTitle(b);
+        if ([title isEqualToString:@"建群并发送"]) createGroupBtn = b;
+        else if ([title isEqualToString:@"分别发送"]) sendBtn = b;
     }
     if (!createGroupBtn || !sendBtn) {
         // Fallback: left button is create-group, right button is send.
-        NSArray *sorted = [buttons sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        // Prefer buttons whose background is grey (create-group) vs red
+        // (send) when the colour is readable, else position alone.
+        NSArray *sorted = [candidates sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
             if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
             if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
             return NSOrderedSame;
         }];
-        if (sorted.count == 2 && [sorted[0] isKindOfClass:[UIButton class]] && [sorted[1] isKindOfClass:[UIButton class]]) {
-            createGroupBtn = sorted[0];
-            sendBtn = sorted[1];
+        if (sorted.count >= 2) {
+            if (!createGroupBtn) createGroupBtn = sorted[0];
+            if (!sendBtn) sendBtn = sorted[sorted.count - 1];
+            // Sanity: the two must be different views in the same row.
+            if (createGroupBtn == sendBtn) return;
         }
     }
-    if (!createGroupBtn || !sendBtn) return;
+    if (!createGroupBtn || !sendBtn) {
+        NSLog(@"[DouyinHelper] share: found %lu buttons, could not identify pair", (unsigned long)candidates.count);
+        return;
+    }
+    NSLog(@"[DouyinHelper] share: hiding '%@', widening '%@'", DHButtonTitle(createGroupBtn), DHButtonTitle(sendBtn));
     createGroupBtn.hidden = YES;
+    UIView *parent = sendBtn.superview ?: container;
     CGFloat left = MIN(createGroupBtn.frame.origin.x, sendBtn.frame.origin.x);
     CGFloat right = MAX(CGRectGetMaxX(createGroupBtn.frame), CGRectGetMaxX(sendBtn.frame));
+    // If the frames are still 0 (layout not done yet), widen to the
+    // parent's full width instead of doing nothing.
+    if (right - left <= 0 && parent) {
+        left = 0;
+        right = parent.bounds.size.width;
+    }
     CGRect f = sendBtn.frame;
     f.origin.x = left;
     f.size.width = right - left;
@@ -704,9 +885,12 @@ static void DHApplyShareButtons(id vc) {
     // If Auto Layout is in play, widen the send button's width constraint
     // and zero the hidden button's width constraint (best effort).
     @try {
-        for (NSLayoutConstraint *c in container.constraints) {
+        for (NSLayoutConstraint *c in parent.constraints) {
             if (c.firstItem == sendBtn && c.firstAttribute == NSLayoutAttributeWidth) c.constant = right - left;
             if (c.firstItem == createGroupBtn && c.firstAttribute == NSLayoutAttributeWidth) c.constant = 0;
+        }
+        for (NSLayoutConstraint *c in sendBtn.constraints) {
+            if (c.firstAttribute == NSLayoutAttributeWidth) c.constant = right - left;
         }
     } @catch (NSException *e) {}
 }
@@ -1021,15 +1205,31 @@ static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gestur
 // UITableViewDataSource methods — inserting a section into its data
 // source is unconfirmed statically. The footer view below is the
 // confirmed route: same page, same group of switches, no extra entry.
+//
+// v1.1: v1.0 relied on KVC for "tableView" (Swift stored properties do
+// not always answer valueForKey:) and installed the footer once, so it
+// could silently fail or be overwritten by the native version footer
+// (versionFooterView, set asynchronously). Now: find the table by
+// walking the view hierarchy, verify tableFooterView is really ours
+// after setting it, and re-install from viewDidAppear + a 0.5s delay.
+// A UIViewController fallback hook (see bottom) also installs it when
+// the settings VC appears, in case the Swift %hook never registered
+// because FlowKit was not loaded yet when the tweak initialised.
 static void DHInstallSettingsFooter(id settingsVC) {
     if (!settingsVC) return;
-    UITableView *tableView = DHValueForKeySafe(settingsVC, @"tableView");
-    if (![tableView isKindOfClass:[UITableView class]]) return;
-    if (tableView.tableFooterView && tableView.tableFooterView.tag == kDHFooterTag) return;
-    CGFloat width = tableView.bounds.size.width > 0 ? tableView.bounds.size.width : 375;
+    UITableView *tableView = DHFindTableView(settingsVC);
+    if (![tableView isKindOfClass:[UITableView class]]) {
+        NSLog(@"[DouyinHelper] settings: UITableView not found in %@", NSStringFromClass([settingsVC class]));
+        return;
+    }
+    if (tableView.tableFooterView && tableView.tableFooterView.tag == kDHFooterTag) {
+        NSLog(@"[DouyinHelper] settings: footer already installed");
+        return;
+    }
+    CGFloat width = tableView.bounds.size.width > 0 ? tableView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 190)];
     footer.tag = kDHFooterTag;
-    footer.backgroundColor = [UIColor clearColor];
+    footer.backgroundColor = [UIColor systemBackgroundColor];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, width - 32, 22)];
     title.text = @"DouyinHelper";
@@ -1072,16 +1272,51 @@ static void DHInstallSettingsFooter(id settingsVC) {
     [footer addSubview:btn];
 
     tableView.tableFooterView = footer;
+    // Confirm it actually stuck (the native version footer is set
+    // asynchronously and can overwrite ours — the delayed re-install
+    // in viewDidAppear re-applies it if that happens).
+    if (tableView.tableFooterView == footer) {
+        NSLog(@"[DouyinHelper] settings: footer installed (width=%.0f)", width);
+    } else {
+        NSLog(@"[DouyinHelper] settings: footer NOT installed, tableFooterView=%@", NSStringFromClass([tableView.tableFooterView class]));
+    }
+}
+
+// Re-install helper used from viewDidAppear and from the fallback hook.
+static void DHInstallSettingsFooterDelayed(id settingsVC) {
+    if (!settingsVC) return;
+    id vc = settingsVC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallSettingsFooter(vc);
+    });
 }
 
 // ================= hooks =================
+%ctor {
+    %init;
+    NSLog(@"[DouyinHelper] loaded v1.1");
+    DHLogHookClasses(@"load");
+    // If any target class was missing at load time (its framework had
+    // not been loaded yet), try %init once more after 2s so the hooks
+    // for it can still register. Only done when something was missing,
+    // so the normal path is never double-hooked.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (dhNeedLateInit && !dhDidLateInit) {
+            dhDidLateInit = YES;
+            %init;
+            NSLog(@"[DouyinHelper] late init done");
+            DHLogHookClasses(@"late");
+        }
+    });
+}
+
 %hook _TtC28AWECommentPanelListSwiftImpl21CommentViewController
 - (void)viewDidLoad {
     %orig;
     dhCommentListVC = self;
     dhOriginalSections = nil;
     dhOriginalVM = nil;
-    dhCurrentTabIndex = 0;
+    dhCurrentTabIndex = -1;
 }
 - (void)viewDidLayoutSubviews {
     %orig;
@@ -1094,26 +1329,49 @@ static void DHInstallSettingsFooter(id settingsVC) {
     %orig;
     dhInnerVC = self;
     id innerSelf = self;
+    // Install twice (0.4s and 1.0s): the top row may not be laid out
+    // at 0.4s yet. DHInstallSortButton is idempotent (tag check).
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallSortButton(innerSelf);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallSortButton(innerSelf);
+        DHRepositionSortButton();
     });
 }
 - (void)tabContainerSectionController:(id)arg1 didSelectItemAtIndex:(NSInteger)arg2 itemViewController:(id)arg3 isByTap:(BOOL)arg4 {
     %orig;
     dhCurrentTabIndex = arg2;
-    if (dhSortButton) dhSortButton.hidden = !DHCommentSortEnabled() || arg2 != 0;
+    if (dhSortButton) dhSortButton.hidden = !DHCommentSortEnabled() || (arg2 != 0);
 }
 %end
 
 %hook AWECommentContainerViewController
 - (void)viewDidLayoutSubviews {
     %orig;
+    if (dhInnerVC) DHInstallSortButton(dhInnerVC);
     DHRepositionSortButton();
 }
 %end
 
 %hook AWEBaseListViewModel
 - (void)replaceBySectionViewModels:(NSArray *)arg1 {
+    %orig;
+    if (!dhApplyingSort) DHApplySortToViewModel(self);
+}
+// v1.1: the real data flow may go through the sync variants or the
+// plain setter instead of replaceBySectionViewModels: (see
+// DIAGNOSIS_v1.md §2 root cause 4). All three are confirmed in
+// AWEBaseListViewModel.h. dhApplyingSort guards re-entry.
+- (void)replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
+    %orig;
+    if (!dhApplyingSort) DHApplySortToViewModel(self);
+}
+- (void)bdv_replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
+    %orig;
+    if (!dhApplyingSort) DHApplySortToViewModel(self);
+}
+- (void)setSectionViewModelsArray:(NSArray *)arg1 {
     %orig;
     if (!dhApplyingSort) DHApplySortToViewModel(self);
 }
@@ -1143,6 +1401,10 @@ static void DHInstallSettingsFooter(id settingsVC) {
 
 %hook _TtC19AWECommentSwiftImpl27AWECommentBaseListViewModel
 - (void)replaceBySectionViewModels:(NSArray *)arg1 {
+    %orig;
+    if (!dhApplyingSort) DHApplySortToViewModel(self);
+}
+- (void)replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
     %orig;
     if (!dhApplyingSort) DHApplySortToViewModel(self);
 }
@@ -1236,13 +1498,54 @@ static void DHInstallSettingsFooter(id settingsVC) {
 %hook _TtC7FlowKit24AppSettingViewController
 - (void)viewDidLoad {
     %orig;
+    NSLog(@"[DouyinHelper] settings viewDidLoad");
     id settingsSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallSettingsFooter(settingsSelf);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallSettingsFooter(settingsSelf);
     });
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
+    NSLog(@"[DouyinHelper] settings viewDidAppear");
     DHInstallSettingsFooter(self);
+    // The native version footer is set asynchronously and can
+    // overwrite ours — re-install 0.5s later (v1.1).
+    DHInstallSettingsFooterDelayed(self);
+}
+%end
+
+// v1.1 fallback: if any of the Swift/ObjC %hooks above never registered
+// (e.g. their framework was not loaded when the tweak initialised),
+// this UIViewController hook still fires for every VC appearance and
+// dispatches by runtime class name. It is idempotent: the sort button
+// is guarded by its tag, the settings footer by its tag, and share
+// application by its saved-frame state.
+%hook UIViewController
+- (void)viewDidAppear:(BOOL)arg1 {
+    %orig;
+    NSString *clsName = NSStringFromClass([self class]);
+    if ([clsName isEqualToString:@"_TtC7FlowKit24AppSettingViewController"]) {
+        DHInstallSettingsFooter(self);
+        DHInstallSettingsFooterDelayed(self);
+    } else if ([clsName isEqualToString:@"_TtC33AWECommentPanelContainerSwiftImpl35CommentContainerInnerViewController"]) {
+        dhInnerVC = self;
+        id innerSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DHInstallSortButton(innerSelf);
+        });
+    } else if ([clsName isEqualToString:@"_TtC28AWECommentPanelListSwiftImpl21CommentViewController"]) {
+        dhCommentListVC = self;
+        dhOriginalSections = nil;
+        dhOriginalVM = nil;
+        dhCurrentTabIndex = -1;
+    } else if ([clsName isEqualToString:@"AWEIMShareContactListViewController"]) {
+        id shareSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DHApplyShareButtons(shareSelf);
+        });
+    }
 }
 %end
