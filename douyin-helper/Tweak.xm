@@ -4,7 +4,39 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.3 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.4 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.4 changes (see GESTURE_CHECK_v14.md / SHARE_CHECK_v14.md /
+// SETTINGS_CELL_CHECK_v14.md):
+// (A) Sort button is now a 28x28 SF Symbol icon (arrow.up.arrow.down,
+// labelColor), placed left of the SECOND-rightmost top-row button so
+// it can no longer cover the expand button (v1.3 placed a 64pt-wide
+// text button immediately left of the close button, overlapping it).
+// (B) DHSettingsViewController beautified: grouped card header with
+// icon + name + version, SF Symbol icons per row, subtitles, section
+// footers; no NSUserDefaults keys or logic changed.
+// (C) Settings top row is now a real card row: a DHSettingsRowCell
+// (plain cell + inset BGCardSolid container, 10pt top-only rounded
+// mask, chevron inside the container) and the first native row's
+// cornerType is reset to 0 so its top corners are not rounded twice.
+// (D) Gestures: AWEDPlayerInteractionView.handleResponse* are empty
+// stubs (single-instruction branch to a hasResponded query) and were
+// never the entry point. True double-tap entry is
+// AWEAwemeBaseViewController._onVideoPlayerViewDoubleClicked: (the
+// single-tap recognizer synthesises double-tap in software); true
+// long-press entries are AWEPlayInteractionSpeedController.
+// handleLongPressFastSpeedStart: and
+// AWEPlayInteractionLongPressPanelController.showDislikeOnVideo:.
+// v1.4 hooks those three and performs the configured action there
+// (v1.3 only swallowed the long-press without acting). Per-entry
+// trigger counts go to the diagnosis report.
+// (E) Share: exact-title matching is proven impossible — "建群并发送"
+// does not exist in the binary (only the confirm dialog
+// "确认建群并发送") and the send title is rewritten from a
+// customSendButtonMultiTitle template on every selection change.
+// v1.4 identifies the pair by identity instead: vc.sendButton +
+// the other element of bottomButtons, with normalised/contains
+// title matching as a check, and adds a full button-list probe to
+// the diagnosis report (see SHARE_CHECK_v14.md §6).
 // v1.3 changes (see SETTINGS_ROW_CHECK_v13.md / COMMENT_VM_CHECK_v13.md):
 // (A) Settings entry is now a top row, not a footer: %hook
 // AWESettingBaseViewController dataSource methods (numberOfRows /
@@ -157,6 +189,24 @@ static void DHShowDiagnosis(void);
 - (void)setMute:(BOOL)arg1;
 @end
 
+// v1.4 (D): true double-tap entry (GESTURE_CHECK_v14.md §2). The
+// single-tap recogniser synthesises double-tap in software:
+// tapGesture -> _onVideoPlayerViewClicked: ->
+// _onVideoPlayerViewDoubleClicked: -> onPlayer:didDoubleClick:.
+@interface AWEAwemeBaseViewController : UIViewController
+@property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
+- (UIView *)playerGestureRootView;
+- (void)_onVideoPlayerViewDoubleClicked:(id)arg1;
+- (void)_onVideoPlayerViewClicked:(id)arg1;
+@end
+
+// v1.4 (C): native settings cell, only for setCornerType: (see
+// SETTINGS_CELL_CHECK_v14.md §2.1 — cornerType is decided in
+// cellForRow: 1 = top row, 2 = bottom row, 3 = single row, 0 = middle).
+@interface AWESettingsTableViewCell : UITableViewCell
+- (void)setCornerType:(NSUInteger)cornerType;
+@end
+
 @interface AWEAwemeDetailTableViewController : UIViewController
 - (void)scrollToNextVideo;
 - (void)scrollToPriviousVideo:(BOOL)arg1;
@@ -204,6 +254,17 @@ static NSInteger dhGestureDoubleCount = 0;
 static NSInteger dhGestureLongCount = 0;
 static NSString *dhGestureLast = nil;
 static NSString *dhGestureLastBlocked = nil;
+// v1.4 (D): per-entry trigger counts for the true gesture entries,
+// plus a probe string describing the native tap recogniser.
+static NSInteger dhDoubleHookCount = 0;
+static NSInteger dhSpeedHookCount = 0;
+static NSInteger dhPanelHookCount = 0;
+static NSInteger dhTapClickHookCount = 0;
+static NSString *dhGestureProbe = nil;
+static NSTimeInterval dhGestureLastLongHandled = 0;
+// v1.4 (E): share probe (full button list) and apply count.
+static NSString *dhShareProbe = nil;
+static NSInteger dhShareApplyCount = 0;
 static NSMutableArray<NSString *> *dhRecentPages = nil;
 static __weak id dhShareLastVC = nil;
 static NSTimeInterval dhShareLastScan = 0;
@@ -321,6 +382,7 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
             @"AWEIMShareContactListViewController",
             @"AWEAwemePlayInteractionInteractor",
             @"AWEDPlayerInteractionView",
+            @"AWEAwemeBaseViewController",
             @"AWEPlayInteractionSpeedController",
             @"AWEPlayInteractionLongPressPanelController",
             @"AWESettingsTableViewController",
@@ -344,7 +406,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.3\n\n", dv ?: @"?"];
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.4\n\n", dv ?: @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
         Class cls = objc_getClass([name UTF8String]);
@@ -371,10 +433,13 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentModelsRead, dhCommentDiggAllZero ? @"是" : @"否",
         dhCommentProbe ?: @"（未探查）"];
     [r appendString:@"\n【分享】\n"];
-    [r appendFormat:@"开关（隐藏建群）: %@\n找到的按钮数: %ld\n建群+分别配对: %@\n",
+    [r appendFormat:@"开关（隐藏建群）: %@\n找到的按钮数: %ld\n建群+分别配对: %@\n隐藏/扩宽应用次数: %ld\n",
         DHShareHideEnabled() ? @"开" : @"关",
         (long)dhShareCandidatesFound,
-        dhSharePairFound ? @"是" : @"否"];
+        dhSharePairFound ? @"是" : @"否",
+        (long)dhShareApplyCount];
+    [r appendString:@"\n【分享按钮清单】\n"];
+    [r appendFormat:@"%@\n", dhShareProbe ?: @"（未打开过分享面板）"];
     [r appendString:@"\n【设置页】\n"];
     [r appendFormat:@"根页: %@\nsection 数: %ld\n第 0 组行数: %ld\n第 0 组首行 title: %@\n",
         dhSeenSettingsVC ?: @"（未打开过）",
@@ -389,6 +454,10 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"双击拦截: %ld 次\n长按拦截: %ld 次\n最近一次生效: %@\n最近一次被拦: %@\n",
         (long)dhGestureDoubleCount, (long)dhGestureLongCount,
         dhGestureLast ?: @"（无）", dhGestureLastBlocked ?: @"（无）"];
+    [r appendFormat:@"入口触发：双击合成 %ld 次 / 单击 %ld 次 / 倍速长按 %ld 次 / 长按菜单 %ld 次\n探查：%@\n",
+        (long)dhDoubleHookCount, (long)dhTapClickHookCount,
+        (long)dhSpeedHookCount, (long)dhPanelHookCount,
+        dhGestureProbe ?: @"（未探查）"];
     [r appendString:@"\n【最近页面（最近 30 个）】\n"];
     if (dhRecentPages.count) {
         for (NSString *p in dhRecentPages) [r appendFormat:@"%@\n", p];
@@ -949,20 +1018,27 @@ static void DHCollectButtons(UIView *view, NSMutableArray<UIButton *> *out) {
     for (UIView *sub in view.subviews) DHCollectButtons(sub, out);
 }
 
-// Find the top-row close (X) button, but only trust it once it has a
-// real (non-zero) laid-out frame. v1.0 read frames in viewDidLoad,
-// when they are still 0, and could place the button off-screen.
-static UIButton *DHFindCloseButton(UIView *rootView) {
+// v1.4 (A): the top row holds (right to left) close X, fullscreen
+// expand, and our sort button. v1.3 anchored a 64pt-wide text button
+// immediately left of the close button, so it overlapped the expand
+// button. Collect the top-row buttons sorted right-to-left; the sort
+// button goes left of the SECOND-rightmost one (the expand button),
+// never left of the close button alone.
+static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
     NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
     DHCollectButtons(rootView, buttons);
-    UIButton *closeBtn = nil;
+    NSMutableArray<UIButton *> *top = [NSMutableArray array];
     for (UIButton *b in buttons) {
         if (b.tag == kDHSortButtonTag) continue;
         if (b.frame.size.width <= 0 || b.frame.size.height <= 0) continue;
         if (b.frame.origin.y > 120 || b.frame.size.height > 80) continue;
-        if (!closeBtn || b.frame.origin.x > closeBtn.frame.origin.x) closeBtn = b;
+        [top addObject:b];
     }
-    return closeBtn;
+    return [top sortedArrayUsingComparator:^NSComparisonResult(UIButton *a, UIButton *b) {
+        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedAscending;
+        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
 }
 
 static void DHInstallSortButton(id innerVC) {
@@ -983,15 +1059,21 @@ static void DHInstallSortButton(id innerVC) {
     }
     UIButton *sortBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     sortBtn.tag = kDHSortButtonTag;
-    [sortBtn setTitle:@"排序" forState:UIControlStateNormal];
-    sortBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    // v1.4 (A): icon button, no text. SF Symbol arrow.up.arrow.down
+    // (sorting, iOS 13+), 28x28, tint follows the top row's other
+    // buttons (labelColor, adapts to light/dark), no coloured block.
+    UIImage *icon = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+    if (icon) [sortBtn setImage:icon forState:UIControlStateNormal];
+    else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
+    sortBtn.tintColor = [UIColor labelColor];
     [sortBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    sortBtn.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     // v1.1: install in a visible fallback spot FIRST (top row, right
-    // side), then let DHRepositionSortButton move it next to the close
-    // button once layout has produced real frames.
+    // side), then let DHRepositionSortButton move it next to the
+    // expand button once layout has produced real frames.
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
+    sortBtn.frame = CGRectMake(w - 72, 8, 28, 28);
     [rootView addSubview:sortBtn];
     dhSortButton = sortBtn;
     // Unknown tab = show the button (v1.0 hid it when currentTab's
@@ -1018,38 +1100,58 @@ static void DHRepositionSortButton(void) {
     if (![rootView isKindOfClass:[UIView class]]) return;
     if (![sortBtn isDescendantOfView:rootView]) return;
     // Always keep it visible in the top row if we cannot find the
-    // close button yet — never leave it at a 0 frame or off-screen.
+    // other buttons yet — never leave it at a 0 frame or off-screen.
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    UIButton *closeBtn = DHFindCloseButton(rootView);
-    if (closeBtn && closeBtn.superview == sortBtn.superview &&
-        closeBtn.frame.size.width > 0) {
-        CGRect f = closeBtn.frame;
-        sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 8 - 64, f.origin.y, 64, f.size.height);
-    } else if (closeBtn && closeBtn.superview) {
-        // Close button lives in another container: place ours just left
-        // of it in that container's coordinates if we share a parent,
-        // otherwise fall back to the top-right of our own superview.
-        CGRect f = [closeBtn.superview convertRect:closeBtn.frame toView:sortBtn.superview];
+    NSArray<UIButton *> *topRow = DHFindTopRowButtons(rootView);
+    // Anchor = second-rightmost top-row button (the expand button)
+    // when there are at least two, else the rightmost one.
+    UIButton *anchor = topRow.count >= 2 ? topRow[1] : topRow.firstObject;
+    if (anchor && anchor.superview) {
+        CGRect f = anchor.frame;
+        if (anchor.superview != sortBtn.superview) {
+            f = [anchor.superview convertRect:f toView:sortBtn.superview];
+        }
         if (f.size.width > 0) {
-            sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 8 - 64, f.origin.y, 64, f.size.height);
+            CGFloat y = f.origin.y + (f.size.height - 28) / 2;
+            sortBtn.frame = CGRectMake(CGRectGetMinX(f) - 12 - 28, y, 28, 28);
         } else {
-            sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
+            sortBtn.frame = CGRectMake(w - 72, 8, 28, 28);
         }
     } else {
-        sortBtn.frame = CGRectMake(w - 128, 8, 64, 32);
+        sortBtn.frame = CGRectMake(w - 72, 8, 28, 28);
     }
     sortBtn.hidden = !DHCommentSortEnabled() || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
 
 // ---------- share: hide "建群并发送", widen "分别发送" ----------
+// v1.4 (E): exact-title matching is proven impossible (SHARE_CHECK_v14
+// §3): "建群并发送" does not exist in the binary (only the confirm
+// dialog "确认建群并发送") and the send title is rewritten from a
+// customSendButtonMultiTitle template on every selection change, so
+// it may carry a count suffix. Identify the pair by identity instead:
+// vc.sendButton + the other element of bottomButtons. Titles are
+// only a check, after normalisation + contains matching.
 // Title of a button-like view: UIButton title, or the text of a UILabel
 // inside it (the Swift side may build the buttons as plain views).
+// AWEButton's superclass cannot be confirmed statically, so a button
+// is recognised by UIButton OR by class name "AWEButton".
+static BOOL DHIsButtonView(UIView *v) {
+    if ([v isKindOfClass:[UIControl class]]) return YES;
+    return [NSStringFromClass([v class]) isEqualToString:@"AWEButton"];
+}
+
 static NSString *DHButtonTitle(UIView *v) {
     if ([v isKindOfClass:[UIButton class]]) {
         NSString *t = [(UIButton *)v currentTitle];
         if (t.length) return t;
         t = [(UIButton *)v titleForState:UIControlStateNormal];
         if (t.length) return t;
+        NSAttributedString *at = [(UIButton *)v attributedTitleForState:UIControlStateNormal];
+        if (at.string.length) return at.string;
+    }
+    id titleLabel = DHValueForKeySafe(v, @"titleLabel");
+    if ([titleLabel isKindOfClass:[UILabel class]] && [(UILabel *)titleLabel text].length) {
+        return [(UILabel *)titleLabel text];
     }
     NSMutableArray *labels = [NSMutableArray array];
     DHFindViewsOfClass(v, [UILabel class], labels);
@@ -1059,18 +1161,104 @@ static NSString *DHButtonTitle(UIView *v) {
     return nil;
 }
 
+// Normalise a button title: trim whitespace/newlines, strip a
+// trailing count suffix such as "（2）" / "(2)" / "·2" / " 2".
+static NSString *DHNormalizedTitle(NSString *title) {
+    if (!title.length) return @"";
+    NSString *t = [title stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while (t.length) {
+        unichar last = [t characterAtIndex:t.length - 1];
+        if (last == ')' || last == 0xFF09) { // ')' / '）'
+            NSRange open = [t rangeOfString:@"(" options:NSBackwardsSearch];
+            NSRange openFull = [t rangeOfString:@"（" options:NSBackwardsSearch];
+            NSUInteger idx = NSNotFound;
+            if (open.location != NSNotFound) idx = open.location;
+            if (openFull.location != NSNotFound && (idx == NSNotFound || openFull.location > idx)) idx = openFull.location;
+            if (idx == NSNotFound) break;
+            t = [[t substringToIndex:idx] stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else if (last >= '0' && last <= '9') {
+            // Trailing digits: strip them plus any preceding space/·.
+            NSUInteger i = t.length;
+            while (i > 0) {
+                unichar c = [t characterAtIndex:i - 1];
+                if ((c >= '0' && c <= '9') || c == ' ' || c == 0x00B7) i--;
+                else break;
+            }
+            if (i == t.length) break;
+            t = [t substringToIndex:i];
+        } else break;
+    }
+    return t;
+}
+
 static void DHCollectButtonViews(UIView *root, NSMutableArray<UIView *> *out) {
     if (!root) return;
-    if ([root isKindOfClass:[UIButton class]]) {
+    if (DHIsButtonView(root)) {
         [out addObject:root];
         return; // do not descend into a button's internals
     }
-    NSString *title = DHButtonTitle(root);
-    if ([title isEqualToString:@"建群并发送"] || [title isEqualToString:@"分别发送"]) {
+    NSString *title = DHNormalizedTitle(DHButtonTitle(root));
+    if ([title containsString:@"建群"] || [title containsString:@"分别发送"]) {
         [out addObject:root];
         return;
     }
     for (UIView *sub in root.subviews) DHCollectButtonViews(sub, out);
+}
+
+// v1.4 (E) share probe (SHARE_CHECK_v14.md §6): list every
+// UIButton/AWEButton in the panel view, one line per button, so the
+// next diagnosis shows exactly what the two buttons are. Diagnosis
+// only — never changes hidden/frame.
+static void DHRecordShareProbe(id vc, UIView *vcView, UIView *container,
+                               NSArray *bottomButtons, UIView *sendButton) {
+    NSMutableString *p = [NSMutableString string];
+    [p appendFormat:@"触发VC=%@ bottomButtons=%lu selectList=%lu multiTitle=%@ bottomButtonView=%@\n",
+        NSStringFromClass([vc class]),
+        (unsigned long)(bottomButtons ? bottomButtons.count : 0),
+        (unsigned long)[DHValueForKeySafe(vc, @"selectList") count],
+        DHValueForKeySafe(vc, @"customSendButtonMultiTitle") ?: @"(nil)",
+        container ? @"有" : @"nil"];
+    if ([bottomButtons isKindOfClass:[NSArray class]]) {
+        for (NSUInteger i = 0; i < bottomButtons.count; i++) {
+            UIView *b = bottomButtons[i];
+            if (![b isKindOfClass:[UIView class]]) continue;
+            [p appendFormat:@"bottomButtons[%lu] 类=%@ 标题原文=\"%@\" 归一化=\"%@\" UIButton子类=%@ 是sendButton=%@\n",
+                (unsigned long)i, NSStringFromClass([b class]),
+                DHButtonTitle(b) ?: @"(nil)", DHNormalizedTitle(DHButtonTitle(b)),
+                [b isKindOfClass:[UIButton class]] ? @"是" : @"否",
+                (b == sendButton) ? @"是" : @"否"];
+        }
+    }
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, all);
+    for (NSUInteger i = 0; i < all.count && i < 30; i++) {
+        UIView *b = all[i];
+        NSMutableArray<NSString *> *chain = [NSMutableArray array];
+        UIView *v = b;
+        while (v && v != vcView) {
+            [chain addObject:NSStringFromClass([v class])];
+            v = v.superview;
+        }
+        CGRect inRoot = vcView ? [b convertRect:b.bounds toView:vcView] : b.frame;
+        BOOL inContainer = NO;
+        UIView *s = b.superview;
+        while (s) { if (s == container) { inContainer = YES; break; } s = s.superview; }
+        [p appendFormat:@"[%lu] 标题原文=\"%@\" 归一化=\"%@\" 类=%@ UIButton子类=%@ frame=(%.0f,%.0f,%.0f,%.0f)@父视图 frame@根=(%.0f,%.0f,%.0f,%.0f) 链=%@ hidden=%@ 在bottomButtonView=%@ 是sendButton=%@ bottomButtons下标=%@\n",
+            (unsigned long)i, DHButtonTitle(b) ?: @"(nil)", DHNormalizedTitle(DHButtonTitle(b)),
+            NSStringFromClass([b class]),
+            [b isKindOfClass:[UIButton class]] ? @"是" : @"否",
+            b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height,
+            inRoot.origin.x, inRoot.origin.y, inRoot.size.width, inRoot.size.height,
+            [chain componentsJoinedByString:@" > "],
+            b.hidden ? @"是" : @"否", inContainer ? @"是" : @"否",
+            (b == sendButton) ? @"是" : @"否",
+            (!bottomButtons || [bottomButtons indexOfObject:b] == NSNotFound) ? @"-" :
+                [NSString stringWithFormat:@"%lu", (unsigned long)[bottomButtons indexOfObject:b]]];
+    }
+    if (p.length > 6000) p = [[p substringToIndex:6000] mutableCopy];
+    dhShareProbe = [p copy];
 }
 
 static void DHApplyShareButtons(id vc) {
@@ -1083,9 +1271,9 @@ static void DHApplyShareButtons(id vc) {
     if ([vc respondsToSelector:@selector(view)]) {
         @try { vcView = [vc view]; } @catch (NSException *e) { vcView = nil; }
     }
-    UIView *container = DHValueForKeySafe(vc, @"bottomButtonView");
-    if (![container isKindOfClass:[UIView class]]) container = DHIvarValue(vc, "_bottomButtonView");
-    if (![container isKindOfClass:[UIView class]]) container = vcView;
+    UIView *bottomButtonView = DHValueForKeySafe(vc, @"bottomButtonView");
+    if (![bottomButtonView isKindOfClass:[UIView class]]) bottomButtonView = DHIvarValue(vc, "_bottomButtonView");
+    UIView *container = [bottomButtonView isKindOfClass:[UIView class]] ? bottomButtonView : vcView;
     NSMutableArray<UIView *> *candidates = [NSMutableArray array];
     NSArray *buttons = DHValueForKeySafe(vc, @"bottomButtons");
     if ([buttons isKindOfClass:[NSArray class]]) {
@@ -1095,16 +1283,64 @@ static void DHApplyShareButtons(id vc) {
     }
     if ([container isKindOfClass:[UIView class]]) DHCollectButtonViews(container, candidates);
     if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, candidates);
+    // v1.4 (E): this runs for EVERY view controller (generic
+    // viewDidLayoutSubviews hook). Only a VC that actually has the
+    // share panel's bottomButtons / sendButton / bottomButtonView
+    // is a share panel — anything else must not overwrite the
+    // diagnosis counters (v1.3's "18" came from an unrelated VC).
+    UIView *sendButton = DHValueForKeySafe(vc, @"sendButton");
+    if (![sendButton isKindOfClass:[UIView class]]) sendButton = DHIvarValue(vc, "_sendButton");
+    BOOL isSharePanel = ([buttons isKindOfClass:[NSArray class]] && [(NSArray *)buttons count] > 0) ||
+        [sendButton isKindOfClass:[UIView class]] ||
+        [bottomButtonView isKindOfClass:[UIView class]];
+    if (!isSharePanel) return;
     if (candidates.count == 0) return;
     dhShareCandidatesFound = (NSInteger)candidates.count;
     dhSharePairFound = NO;
-    if (![container isKindOfClass:[UIView class]]) container = candidates[0].superview;
+    DHRecordShareProbe(vc, vcView, bottomButtonView, buttons, sendButton);
+    if (![container isKindOfClass:[UIView class]] && candidates.count) container = candidates[0].superview;
+    // v1.4 (E): identify by identity, not exact title.
+    // send = vc.sendButton (or the bottomButtons element whose
+    // normalised title contains "分别发送"); create-group = the
+    // other bottomButtons element (left one), whose normalised
+    // title contains "建群" when a title is available.
     UIView *createGroupBtn = nil;
-    UIView *sendBtn = nil;
-    for (UIView *b in candidates) {
-        NSString *title = DHButtonTitle(b);
-        if ([title isEqualToString:@"建群并发送"]) createGroupBtn = b;
-        else if ([title isEqualToString:@"分别发送"]) sendBtn = b;
+    UIView *sendBtn = sendButton;
+    if (![sendBtn isKindOfClass:[UIView class]]) {
+        for (UIView *b in candidates) {
+            if ([DHNormalizedTitle(DHButtonTitle(b)) containsString:@"分别发送"]) { sendBtn = b; break; }
+        }
+    }
+    if ([buttons isKindOfClass:[NSArray class]]) {
+        for (id b in (NSArray *)buttons) {
+            if (![b isKindOfClass:[UIView class]]) continue;
+            if (b == sendBtn) continue;
+            NSString *nt = DHNormalizedTitle(DHButtonTitle((UIView *)b));
+            if ([nt containsString:@"建群"] || !createGroupBtn) createGroupBtn = (UIView *)b;
+        }
+        // If bottomButtons has exactly 2 elements and the other one
+        // was not picked above (no title at all), it is the pair by
+        // position: left = create-group, right = send.
+        if ([(NSArray *)buttons count] == 2 && !createGroupBtn) {
+            for (id b in (NSArray *)buttons) {
+                if (b != sendBtn && [b isKindOfClass:[UIView class]]) createGroupBtn = (UIView *)b;
+            }
+        }
+        if ([(NSArray *)buttons count] == 2 && !sendBtn) {
+            NSArray *sorted = [(NSArray *)buttons sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+                if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
+                if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            sendBtn = sorted.lastObject;
+            if (!createGroupBtn) createGroupBtn = sorted.firstObject;
+        }
+    }
+    if (!createGroupBtn) {
+        for (UIView *b in candidates) {
+            if (b == sendBtn) continue;
+            if ([DHNormalizedTitle(DHButtonTitle(b)) containsString:@"建群"]) { createGroupBtn = b; break; }
+        }
     }
     // Remember original frames once, so turning the switch off restores
     // them — only for the identified pair, never for unrelated buttons
@@ -1127,27 +1363,9 @@ static void DHApplyShareButtons(id vc) {
         }
         return;
     }
-    if (!createGroupBtn || !sendBtn) {
-        // Fallback: only consider buttons in the bottom strip of the
-        // panel (the two send buttons live there); the whole-view walk
-        // also collects contact/close buttons, which must never be
-        // picked as the pair.
-        CGFloat panelH = vcView ? vcView.bounds.size.height : 0;
-        NSMutableArray<UIView *> *bottom = [NSMutableArray array];
-        for (UIView *b in candidates) {
-            if (panelH > 0 && b.frame.origin.y > panelH - 140) [bottom addObject:b];
-        }
-        NSArray *sorted = [bottom sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-            if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
-            if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-        if (sorted.count == 2) {
-            if (!createGroupBtn) createGroupBtn = sorted[0];
-            if (!sendBtn) sendBtn = sorted[sorted.count - 1];
-            if (createGroupBtn == sendBtn) { createGroupBtn = nil; sendBtn = nil; }
-        }
-    }
+    // v1.4 (E): no position fallback. The old one compared
+    // frame.origin.y (parent coordinates) against the panel height
+    // and could never match nested buttons (SHARE_CHECK_v14 §4).
     if (!createGroupBtn || !sendBtn) {
         NSLog(@"[DouyinHelper] share: found %lu buttons, could not identify pair", (unsigned long)candidates.count);
         return;
@@ -1181,6 +1399,7 @@ static void DHApplyShareButtons(id vc) {
             if (c.firstAttribute == NSLayoutAttributeWidth) c.constant = right - left;
         }
     } @catch (NSException *e) {}
+    dhShareApplyCount++;
 }
 
 // ---------- four-zone gestures ----------
@@ -1303,6 +1522,12 @@ static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
     }
     if ([action isEqualToString:@"mute"]) {
         id playerVC = DHValueForKeySafe(interactionView, @"viewController");
+        if (!playerVC || ![playerVC respondsToSelector:@selector(setMute:)]) {
+            playerVC = DHFindViewControllerNamed(@"AWEDPlayerViewController");
+        }
+        if (!playerVC || ![playerVC respondsToSelector:@selector(setMute:)]) {
+            playerVC = DHFindViewControllerNamed(@"AWEDPlayerViewController_Merge");
+        }
         if (playerVC && [playerVC respondsToSelector:@selector(setMute:)]) {
             dhMuted = !dhMuted;
             @try { [playerVC setMute:dhMuted]; } @catch (NSException *e) {}
@@ -1332,21 +1557,25 @@ static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
 }
 
 // Returns YES if the plugin consumed the gesture (native must not run).
-// v1.3: counts interceptions and records why a gesture was left to the
-// system (panel showing / hit a real UIControl / bottom progress bar /
-// default action). The guards themselves are unchanged: the right
-// column and the progress bar stay protected, nothing is let through.
-static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gesture, BOOL isLongPress) {
-    if (!gesture || ![gesture isKindOfClass:[UIGestureRecognizer class]]) return NO;
-    CGPoint point = [gesture locationInView:interactionView];
-    CGSize size = interactionView.bounds.size;
+// v1.4 (D): point-based, called from the TRUE entries
+// (AWEAwemeBaseViewController._onVideoPlayerViewDoubleClicked: and the
+// two long-press controllers). The old recogniser-based DHHandleGesture
+// is gone with the AWEDPlayerInteractionView hooks: that class is an
+// NSObject, not a UIView, and its handleResponse* methods are empty
+// stubs that are never the action entry (GESTURE_CHECK_v14.md §1/§5).
+// Long-press dedupe: the speed controller and the long-press menu
+// controller can both fire for one long press — act only once per
+// second, swallow the second call.
+static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongPress) {
+    if (![rootView isKindOfClass:[UIView class]]) return NO;
+    CGSize size = rootView.bounds.size;
     if (size.width <= 0 || size.height <= 0) return NO;
     NSInteger zone = DHZoneForPoint(point, size);
     NSString *action = DHGestureAction(zone, isLongPress);
     NSString *reason = nil;
     if (DHPanelShowing()) reason = @"面板 showing";
     else if (point.y > size.height - 24) reason = @"底部进度条";
-    else if (DHPointHitsControl(interactionView, point)) reason = @"命中 UIControl";
+    else if (DHPointHitsControl(rootView, point)) reason = @"命中 UIControl";
     else if ([action isEqualToString:@"default"]) reason = @"默认动作";
     if (reason) {
         dhGestureLastBlocked = [NSString stringWithFormat:@"%@ %ld区 %@（%@）",
@@ -1354,13 +1583,42 @@ static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gestur
             DHActionDisplayName(action), reason];
         return NO;
     }
-    if (isLongPress && gesture.state != UIGestureRecognizerStateBegan) return YES; // swallow, act once
-    if (isLongPress) dhGestureLongCount++;
-    else dhGestureDoubleCount++;
+    if (isLongPress) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - dhGestureLastLongHandled < 1.0) return YES;
+        dhGestureLastLongHandled = now;
+        dhGestureLongCount++;
+    } else {
+        dhGestureDoubleCount++;
+    }
     dhGestureLast = [NSString stringWithFormat:@"%@ %ld区 %@",
         isLongPress ? @"长按" : @"双击", (long)zone, DHActionDisplayName(action)];
-    DHPerformGestureAction(action, point, interactionView);
+    DHPerformGestureAction(action, point, rootView);
     return YES;
+}
+
+// v1.4 (D): probe the native tap recogniser chain once per tap so the
+// diagnosis can prove whether the software double-click synthesis
+// runs at all (GESTURE_CHECK_v14.md §7.1).
+static void DHRecordGestureProbe(id cellVC) {
+    if (!cellVC) return;
+    id tap = nil;
+    if ([cellVC respondsToSelector:@selector(tapGesture)]) {
+        @try { tap = [cellVC tapGesture]; } @catch (NSException *e) { tap = nil; }
+    }
+    UIView *rootView = nil;
+    if ([cellVC respondsToSelector:@selector(playerGestureRootView)]) {
+        @try { rootView = [cellVC playerGestureRootView]; } @catch (NSException *e) { rootView = nil; }
+    }
+    UIView *tapView = nil;
+    if ([tap isKindOfClass:[UIGestureRecognizer class]]) tapView = [(UIGestureRecognizer *)tap view];
+    dhGestureProbe = [NSString stringWithFormat:
+        @"cell=%@ tapGesture=%@ tapView=%@ rootView=%@ rootView==tapView:%@",
+        NSStringFromClass([cellVC class]),
+        tap ? NSStringFromClass([tap class]) : @"nil",
+        tapView ? NSStringFromClass([tapView class]) : @"nil",
+        rootView ? NSStringFromClass([rootView class]) : @"nil",
+        (rootView && rootView == tapView) ? @"是" : @"否"];
 }
 
 // v1.3: recent-pages record (last 30 real viewDidAppear class names;
@@ -1400,6 +1658,42 @@ static void DHScanShareThrottled(id vc) {
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
+    // v1.4 (B): header card — icon + plugin name + version + summary.
+    // Grouped table, system colours only, adapts to light/dark.
+    CGFloat w = [UIScreen mainScreen].bounds.size.width;
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 108)];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 12, w - 32, 84)];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 16;
+    card.layer.masksToBounds = YES;
+    UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectMake(14, 14, 56, 56)];
+    iconView.backgroundColor = [UIColor systemBlueColor];
+    iconView.layer.cornerRadius = 14;
+    iconView.clipsToBounds = YES;
+    iconView.contentMode = UIViewContentModeCenter;
+    UIImage *icon = [UIImage systemImageNamed:@"slider.horizontal.3"];
+    if (icon) {
+        iconView.image = icon;
+        iconView.tintColor = [UIColor whiteColor];
+    }
+    [card addSubview:iconView];
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(82, 14, w - 32 - 82 - 14, 26)];
+    name.text = @"DouyinHelper";
+    name.font = [UIFont boldSystemFontOfSize:21];
+    name.textColor = [UIColor labelColor];
+    [card addSubview:name];
+    UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
+    ver.text = @"抖音助手 · v1.4";
+    ver.font = [UIFont systemFontOfSize:13];
+    ver.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:ver];
+    UILabel *sum = [[UILabel alloc] initWithFrame:CGRectMake(82, 60, w - 32 - 82 - 14, 18)];
+    sum.text = @"评论排序 · 分享去建群 · 四区手势";
+    sum.font = [UIFont systemFontOfSize:13];
+    sum.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:sum];
+    [header addSubview:card];
+    self.tableView.tableHeaderView = header;
 }
 
 - (void)dhDone {
@@ -1425,6 +1719,12 @@ static void DHScanShareThrottled(id vc) {
     return @"四区手势（双击 / 长按）";
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"开启后，评论面板顶部会出现排序图标；选中的排序会一直保持，直到下次手动切换。";
+    if (section == 1) return @"多选联系人时，底部只留“分别发送”，并拉宽到整行。";
+    return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
+}
+
 - (NSString *)zoneLabel:(NSInteger)row {
     NSInteger zone = row / 2 + 1;
     BOOL isLong = (row % 2) == 1;
@@ -1432,13 +1732,19 @@ static void DHScanShareThrottled(id vc) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHCell"];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHCell"];
+    // v1.4 (B): Subtitle style everywhere so each row can carry a
+    // small explanation; SF Symbol icon per row, system colours only.
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHCellSub"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DHCellSub"];
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.detailTextLabel.text = nil;
+    cell.imageView.image = nil;
+    cell.imageView.tintColor = [UIColor systemBlueColor];
     if (indexPath.section == 0 && indexPath.row == 0) {
         cell.textLabel.text = @"评论排序";
+        cell.detailTextLabel.text = @"开启后评论顶部出现排序图标";
+        cell.imageView.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = DHCommentSortEnabled();
         [sw addTarget:DHSortHelperShared() action:@selector(commentSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -1447,9 +1753,12 @@ static void DHScanShareThrottled(id vc) {
     } else if (indexPath.section == 0 && indexPath.row == 1) {
         cell.textLabel.text = @"当前排序";
         cell.detailTextLabel.text = DHSortModeDisplayName(DHSortMode());
+        cell.imageView.image = [UIImage systemImageNamed:@"line.3.horizontal.decrease.circle"];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if (indexPath.section == 1) {
         cell.textLabel.text = @"隐藏“建群并发送”";
+        cell.detailTextLabel.text = @"多选时只留“分别发送”，拉宽到整行";
+        cell.imageView.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = DHShareHideEnabled();
         [sw addTarget:DHSortHelperShared() action:@selector(shareSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -1460,6 +1769,8 @@ static void DHScanShareThrottled(id vc) {
         BOOL isLong = (indexPath.row % 2) == 1;
         cell.textLabel.text = [self zoneLabel:indexPath.row];
         cell.detailTextLabel.text = DHActionDisplayName(DHGestureAction(zone, isLong));
+        cell.imageView.image = [UIImage systemImageNamed:isLong ? @"hand.tap.fill" : @"hand.tap"];
+        cell.imageView.tintColor = [UIColor systemOrangeColor];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
     return cell;
@@ -1616,15 +1927,83 @@ static void DHRecordSettingsInfo(id settingsVC) {
     }
 }
 
-static UITableViewCell *DHSettingsRowCell(UITableView *tableView) {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHSettingsRow"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
-                                      reuseIdentifier:@"DHSettingsRow"];
+// v1.4 (C): the row must be a real card row, not a bare cell.
+// Native cards (SETTINGS_CELL_CHECK_v14.md §1) are a _containerView
+// inside the cell: BGCardSolid background, 10pt rounded mask, 16pt
+// side insets, title + chevron inside the container, cell itself
+// transparent with no selection style. Our v1.3 plain cell had none
+// of that, so it floated outside the card. This subclass rebuilds
+// the container (approach ② in the report — the native-cell route
+// needs a cellType enum value that is not statically known).
+@interface DHSettingsRowCell : UITableViewCell
+@property (nonatomic, strong) UIView *dhContainer;
+@property (nonatomic, strong) UILabel *dhTitleLabel;
+@property (nonatomic, strong) UIImageView *dhChevron;
+@end
+
+@implementation DHSettingsRowCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        UIView *container = [[UIView alloc] init];
+        // BGCardSolid is a dynamic colour (light/dark each have one);
+        // take it from AWEUIColor at runtime, never hard-code RGB.
+        Class aweColorCls = NSClassFromString(@"AWEUIColor");
+        UIColor *cardColor = nil;
+        if (aweColorCls && [aweColorCls respondsToSelector:@selector(colorNamed:)]) {
+            @try { cardColor = [aweColorCls performSelector:@selector(colorNamed:) withObject:@"BGCardSolid"]; } @catch (NSException *e) { cardColor = nil; }
+        }
+        container.backgroundColor = [cardColor isKindOfClass:[UIColor class]] ? cardColor : [UIColor secondarySystemGroupedBackgroundColor];
+        container.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.contentView addSubview:container];
+        self.dhContainer = container;
+        UILabel *title = [[UILabel alloc] init];
+        title.text = @"DouyinHelper";
+        title.font = [UIFont systemFontOfSize:17];
+        title.textColor = [UIColor labelColor];
+        [container addSubview:title];
+        self.dhTitleLabel = title;
+        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.tintColor = [UIColor tertiaryLabelColor];
+        chevron.contentMode = UIViewContentModeScaleAspectFit;
+        [container addSubview:chevron];
+        self.dhChevron = chevron;
     }
-    cell.textLabel.text = @"DouyinHelper";
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat h = self.contentView.bounds.size.height;
+    if (w <= 0 || h <= 0) return;
+    // 16pt side insets (right -16 confirmed in the report, left 16
+    // is the symmetric inference); container fills the row height.
+    self.dhContainer.frame = CGRectMake(16, 0, w - 32, h);
+    // First row of the card: round only the top two corners, 10pt.
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:self.dhContainer.bounds
+        byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+        cornerRadii:CGSizeMake(10, 10)];
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.frame = self.dhContainer.bounds;
+    mask.path = path.CGPath;
+    self.dhContainer.layer.mask = mask;
+    self.dhTitleLabel.frame = CGRectMake(16, 0, w - 32 - 16 - 32, h);
+    self.dhChevron.frame = CGRectMake(w - 32 - 16 - 12, (h - 18) / 2, 12, 18);
+}
+
+@end
+
+static UITableViewCell *DHSettingsRowCell(UITableView *tableView) {
+    DHSettingsRowCell *cell = (DHSettingsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"DHSettingsRow"];
+    if (!cell) {
+        cell = [[DHSettingsRowCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                        reuseIdentifier:@"DHSettingsRow"];
+    }
+    cell.dhTitleLabel.text = @"DouyinHelper";
     return cell;
 }
 
@@ -1788,6 +2167,13 @@ static void DHOpenSettingsFrom(id settingsVC) {
     %orig;
     DHApplyShareButtons(self);
 }
+// v1.4 (E): also re-apply after updateSendButtonState (header:
+// - updateSendButtonState // v16@0:8), which can re-title the send
+// button without going through updateSendButtonWithSelectdCount:.
+- (void)updateSendButtonState {
+    %orig;
+    DHApplyShareButtons(self);
+}
 %end
 
 %hook AWEAwemePlayInteractionInteractor
@@ -1802,28 +2188,76 @@ static void DHOpenSettingsFrom(id settingsVC) {
 }
 %end
 
-%hook AWEDPlayerInteractionView
-- (void)handleResponseDoubleTapAction:(UIGestureRecognizer *)arg1 {
-    if (DHHandleGesture((UIView *)self, arg1, NO)) return;
+// v1.4 (D): true double-tap entry. Feed double-tap is synthesised
+// in software from the single-tap recogniser (GESTURE_CHECK_v14 §2):
+// tapGesture -> _onVideoPlayerViewClicked: ->
+// _onVideoPlayerViewDoubleClicked: -> onPlayer:didDoubleClick:.
+// Skipping %orig here stops the native double-tap like. The old
+// AWEDPlayerInteractionView.handleResponse* hooks are deleted: those
+// methods are single-instruction stubs to a hasResponded query and
+// are never called on the feed path, and that class is an NSObject,
+// not a UIView, so a point taken from it was meaningless.
+%hook AWEAwemeBaseViewController
+- (void)_onVideoPlayerViewClicked:(id)arg1 {
+    dhTapClickHookCount++;
+    DHRecordGestureProbe(self);
     %orig;
 }
-- (void)handleResponseLongPressAction:(UIGestureRecognizer *)arg1 {
-    if (DHHandleGesture((UIView *)self, arg1, YES)) return;
+- (void)_onVideoPlayerViewDoubleClicked:(id)arg1 {
+    dhDoubleHookCount++;
+    DHRecordGestureProbe(self);
+    UIView *rootView = nil;
+    if ([self respondsToSelector:@selector(playerGestureRootView)]) {
+        @try { rootView = [self playerGestureRootView]; } @catch (NSException *e) { rootView = nil; }
+    }
+    if (![rootView isKindOfClass:[UIView class]]) rootView = self.view;
+    CGPoint point = CGPointZero;
+    BOOL havePoint = NO;
+    if ([arg1 isKindOfClass:[NSValue class]]) {
+        point = [(NSValue *)arg1 CGPointValue];
+        havePoint = YES;
+    } else if ([arg1 isKindOfClass:[UIGestureRecognizer class]]) {
+        point = [(UIGestureRecognizer *)arg1 locationInView:rootView];
+        havePoint = YES;
+    }
+    if (!havePoint) {
+        id tap = nil;
+        if ([self respondsToSelector:@selector(tapGesture)]) {
+            @try { tap = [self tapGesture]; } @catch (NSException *e) { tap = nil; }
+        }
+        if ([tap isKindOfClass:[UIGestureRecognizer class]]) {
+            point = [(UIGestureRecognizer *)tap locationInView:rootView];
+            havePoint = YES;
+        }
+    }
+    if (havePoint && rootView) {
+        // Convert the point into rootView coordinates if it came
+        // from another view (tap recogniser's view is the root view
+        // itself, so this is normally a no-op).
+        if (DHHandleGestureAtPoint(rootView, point, NO)) return;
+    }
     %orig;
 }
 %end
 
 %hook AWEPlayInteractionSpeedController
 - (void)handleLongPressFastSpeedStart:(CGPoint)arg1 {
-    CGSize screen = [UIScreen mainScreen].bounds.size;
-    NSInteger zone = DHZoneForPoint(arg1, screen);
-    if (![DHGestureAction(zone, YES) isEqualToString:@"default"]) return;
+    dhSpeedHookCount++;
+    // v1.4 (D): v1.3 only swallowed the long press here without
+    // acting, so a configured long-press action never ran. Perform
+    // it (DHHandleGestureAtPoint dedupes against the menu
+    // controller firing for the same press) and skip %orig so the
+    // native 2x speed does not also start.
+    UIView *rootView = DHTopViewController().view;
+    if (!rootView) rootView = DHKeyWindow();
+    if (rootView && DHHandleGestureAtPoint(rootView, arg1, YES)) return;
     %orig;
 }
 %end
 
 %hook AWEPlayInteractionLongPressPanelController
 - (void)showDislikeOnVideo:(id)arg1 {
+    dhPanelHookCount++;
     CGPoint point = CGPointZero;
     BOOL havePoint = NO;
     if ([arg1 isKindOfClass:[UIGestureRecognizer class]]) {
@@ -1834,9 +2268,9 @@ static void DHOpenSettingsFrom(id settingsVC) {
         havePoint = YES;
     }
     if (havePoint) {
-        CGSize screen = [UIScreen mainScreen].bounds.size;
-        NSInteger zone = DHZoneForPoint(point, screen);
-        if (![DHGestureAction(zone, YES) isEqualToString:@"default"]) return;
+        UIView *rootView = DHTopViewController().view;
+        if (!rootView) rootView = DHKeyWindow();
+        if (rootView && DHHandleGestureAtPoint(rootView, point, YES)) return;
     }
     %orig;
 }
@@ -1857,7 +2291,15 @@ static void DHOpenSettingsFrom(id settingsVC) {
     if (indexPath.section == 0 && indexPath.row == 0) return DHSettingsRowCell(tableView);
     if (indexPath.section == 0) {
         NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
-        return %orig(tableView, translated);
+        UITableViewCell *cell = %orig(tableView, translated);
+        // v1.4 (C): the native first row (translated row 0) gets
+        // cornerType 1 (top rounded) from %orig, but our row above
+        // it already rounds the card top. Reset it to 0 (middle, no
+        // rounding) so the junction has no double-rounded notch.
+        if (indexPath.row == 1 && [cell respondsToSelector:@selector(setCornerType:)]) {
+            @try { [(AWESettingsTableViewCell *)cell setCornerType:0]; } @catch (NSException *e) {}
+        }
+        return cell;
     }
     return %orig;
 }
@@ -1938,7 +2380,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 // hook symbols generated from the %hook blocks above) =================
 %ctor {
     %init;
-    NSLog(@"[DouyinHelper] loaded v1.3");
+    NSLog(@"[DouyinHelper] loaded v1.4");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
