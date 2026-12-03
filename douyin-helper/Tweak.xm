@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Photos/Photos.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 // DouyinHelper v1.0 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
 // 1. Comment sort: sort button on the comment panel top row, 5 modes,
@@ -144,7 +145,7 @@ static NSString *const kDHSortModeVoice = @"voice";
 
 // ---------- state ----------
 static NSArray *dhOriginalSections = nil;
-static __weak id dhOriginalViewModel = nil;
+static __weak id dhOriginalVM = nil;
 static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
@@ -152,7 +153,7 @@ static NSInteger dhCurrentTabIndex = 0;
 static BOOL dhApplyingSort = NO;
 static __weak id dhInteractor = nil;
 static BOOL dhMuted = NO;
-static const char kDHShareFramesKey;
+static char kDHShareFramesKey;
 static const NSInteger kDHSortButtonTag = 987001;
 static const NSInteger kDHFooterTag = 987002;
 
@@ -736,7 +737,10 @@ static BOOL DHPanelShowing(void) {
     if ([name containsString:@"Comment"] || [name containsString:@"Share"]) return YES;
     id feedVC = DHFindViewControllerNamed(@"AWEFeedTableViewController");
     if (feedVC && [feedVC respondsToSelector:@selector(isCommentPanelShowing)]) {
-        @try { if ([feedVC isCommentPanelShowing]) return YES; } @catch (NSException *e) {}
+        @try {
+            BOOL (*msgSendBOOL)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+            if (msgSendBOOL(feedVC, @selector(isCommentPanelShowing))) return YES;
+        } @catch (NSException *e) {}
     }
     return NO;
 }
@@ -1076,7 +1080,7 @@ static void DHInstallSettingsFooter(id settingsVC) {
     %orig;
     dhCommentListVC = self;
     dhOriginalSections = nil;
-    dhOriginalViewModel = nil;
+    dhOriginalVM = nil;
     dhCurrentTabIndex = 0;
 }
 - (void)viewDidLayoutSubviews {
@@ -1160,7 +1164,7 @@ static void DHInstallSettingsFooter(id settingsVC) {
     %orig;
     if (dhApplyingSort) return;
     if (dhOriginalVM == self && dhOriginalSections &&
-        [[self sectionViewModelsArray] count] == [dhOriginalSections count]) {
+        [[(id)self sectionViewModelsArray] count] == [dhOriginalSections count]) {
         DHApplySortToViewModel(self);
     }
 }
@@ -1191,11 +1195,11 @@ static void DHInstallSettingsFooter(id settingsVC) {
 
 %hook AWEDPlayerInteractionView
 - (void)handleResponseDoubleTapAction:(UIGestureRecognizer *)arg1 {
-    if (DHHandleGesture(self, arg1, NO)) return;
+    if (DHHandleGesture((UIView *)self, arg1, NO)) return;
     %orig;
 }
 - (void)handleResponseLongPressAction:(UIGestureRecognizer *)arg1 {
-    if (DHHandleGesture(self, arg1, YES)) return;
+    if (DHHandleGesture((UIView *)self, arg1, YES)) return;
     %orig;
 }
 %end
