@@ -1,4 +1,6 @@
-# ClassInspector v1.0 — 通用版 dylib
+# ClassInspector v1.1 — 通用版 dylib
+
+v1.1 修了悬浮窗空白：窗口改成 initWithWindowScene 建，场景没就绪 2 秒重试最多 5 次。最右用 UIScene，不挂 scene 的窗在 iOS 13+ 上不渲染内容，只剩白方块，和 ZuiyouHide v1.0 同一个毛病。
 
 不写死任何 App 的类名，注入到哪个 App，就查哪个 App。
 
