@@ -8,3 +8,5 @@
 3. 四区手势：屏幕分 4 区，每区双击/长按各可配一个操作（打开评论、分享、收藏、点赞、关注、上下一条、倍速切换、静音、复制链接、打开作者主页、强行下载视频、默认）。
 
 构建：GitHub Actions（.github/workflows/build-douyin-helper.yml），Theos。
+
+构建 workflow 在仓库根目录 `.github/workflows/build-douyin-helper.yml`。
