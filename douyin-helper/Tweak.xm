@@ -4,7 +4,22 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.1 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.2 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.2 fixes: (A) DHApplySortToViewModel now merges new sections from
+// the current array into dhOriginalSections before reordering, so a
+// new page loaded via replace/setter can never be truncated back to
+// the old (smaller) original array; (B) DHApplyCurrentSort no longer
+// relies on KVC for "viewModel" — the VM seen by DHApplySortToViewModel
+// is remembered (dhCurrentVM) and ivar fallbacks are tried, with a
+// 0.3s retry when the VM is not reachable yet; (C/D) settings footer
+// and share buttons: see DHInstallSettingsFooter / DHApplyShareButtons;
+// (E) built-in diagnosis: a small draggable floating "诊" button on
+// the home page opens a runtime diagnosis report with a Copy button
+// (no ClassInspector needed, no diagnostic popups); (C) settings page
+// is AWESettingsTableViewController, footer stacked over the native
+// version footer instead of replacing it; (D) share buttons found by
+// walking the whole panel view + re-applied after
+// updateSendButtonWithSelectdCount:.
 // v1.1 fixes (DIAGNOSIS_v1.md §5 P0/P1): %ctor with NSLog class checks;
 // sort button defaults to visible when the tab is unknown and is
 // positioned only after layout; share buttons found by walking
@@ -52,6 +67,9 @@ static void DHDownloadAweme(id aweme, UIViewController *fromVC);
 static void DHLogHookClasses(NSString *when);
 static UITableView *DHFindTableView(id vc);
 static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
+static NSString *DHDiagnosisReport(void);
+static void DHInstallDiagButton(void);
+static void DHShowDiagnosis(void);
 
 // ---------- minimal Douyin interfaces (only signatures confirmed in the
 // static headers under ~/workspace/douyin/*_headers/ — grep-verified) ----------
@@ -160,6 +178,23 @@ static NSString *const kDHSortModeVoice = @"voice";
 // ---------- state ----------
 static NSArray *dhOriginalSections = nil;
 static __weak id dhOriginalVM = nil;
+static __weak id dhCurrentVM = nil;
+static BOOL dhSortRetryPending = NO;
+// ---------- diagnosis state (v1.2 E): what actually happened at runtime ----------
+static NSString *dhSeenSettingsVC = nil;
+static NSString *dhSeenShareVC = nil;
+static NSString *dhSeenCommentInnerVC = nil;
+static NSString *dhSeenCommentListVC = nil;
+static NSString *dhSeenCommentVM = nil;
+static NSInteger dhSortApplyCount = 0;
+static NSInteger dhSortWriteCount = 0;
+static NSInteger dhShareCandidatesFound = -1;
+static BOOL dhSharePairFound = NO;
+static NSInteger dhSettingsFooterAttempts = 0;
+static BOOL dhSettingsFooterInstalled = NO;
+static BOOL dhSettingsTableFound = NO;
+static NSString *dhLastSettingsVC = nil;
+static __weak UIButton *dhDiagButton = nil;
 static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
@@ -258,11 +293,11 @@ static id DHIvarValue(id obj, const char *ivarName) {
     return nil;
 }
 
-// v1.1 P0: log, for each of the 11 hook targets, whether the class is
+// v1.1 P0: log, for each of the 12 hook targets, whether the class is
 // registered in the runtime at all. A nil here means Logos %hook for
 // that class silently installed nothing (e.g. its framework had not
 // been loaded yet when the tweak was initialised).
-static void DHLogHookClasses(NSString *when) {
+static NSArray<NSString *> *DHHookTargetNames(void) {
     static NSArray<NSString *> *names = nil;
     if (!names) {
         names = @[
@@ -276,13 +311,68 @@ static void DHLogHookClasses(NSString *when) {
             @"AWEDPlayerInteractionView",
             @"AWEPlayInteractionSpeedController",
             @"AWEPlayInteractionLongPressPanelController",
+            @"AWESettingsTableViewController",
             @"_TtC7FlowKit24AppSettingViewController"
         ];
     }
-    for (NSString *name in names) {
+    return names;
+}
+
+static void DHLogHookClasses(NSString *when) {
+    for (NSString *name in DHHookTargetNames()) {
         Class cls = objc_getClass([name UTF8String]);
         NSLog(@"[DouyinHelper] %@ class %@ = %@", when, name, cls ? @"found" : @"MISSING");
     }
+}
+
+// ---------- built-in diagnosis report (v1.2 E) ----------
+// Everything the user used to need ClassInspector for, collected by
+// the plugin itself. Shown only when the floating "诊" button is
+// tapped; the Copy button puts the whole report on the clipboard.
+static NSString *DHDiagnosisReport(void) {
+    NSMutableString *r = [NSMutableString string];
+    NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.2\n\n", dv ?: @"?"];
+    [r appendString:@"【目标类（运行时）】\n"];
+    for (NSString *name in DHHookTargetNames()) {
+        Class cls = objc_getClass([name UTF8String]);
+        [r appendFormat:@"%@: %@\n", name, cls ? @"found" : @"MISSING"];
+    }
+    [r appendString:@"\n【实际打开过的页面（真实运行时类名）】\n"];
+    [r appendFormat:@"设置页: %@\n", dhSeenSettingsVC ?: @"（未打开过）"];
+    [r appendFormat:@"分享面板: %@\n", dhSeenShareVC ?: @"（未打开过）"];
+    [r appendFormat:@"评论面板顶部: %@\n", dhSeenCommentInnerVC ?: @"（未打开过）"];
+    [r appendFormat:@"评论列表: %@\n", dhSeenCommentListVC ?: @"（未打开过）"];
+    [r appendFormat:@"评论列表 VM: %@\n", dhSeenCommentVM ?: @"（未见过）"];
+    [r appendString:@"\n【评论排序】\n"];
+    NSUInteger curCount = 0;
+    if (dhCurrentVM && [dhCurrentVM respondsToSelector:@selector(sectionViewModelsArray)]) {
+        curCount = [[dhCurrentVM sectionViewModelsArray] count];
+    }
+    [r appendFormat:@"开关: %@\n当前档位: %@（%@）\n应用次数: %ld\n写回次数: %ld\n原始列表数: %lu\n当前列表数: %lu\n",
+        DHCommentSortEnabled() ? @"开" : @"关",
+        DHSortModeDisplayName(DHSortMode()), DHSortMode(),
+        (long)dhSortApplyCount, (long)dhSortWriteCount,
+        (unsigned long)(dhOriginalSections ? dhOriginalSections.count : 0),
+        (unsigned long)curCount];
+    [r appendString:@"\n【分享】\n"];
+    [r appendFormat:@"开关（隐藏建群）: %@\n找到的按钮数: %ld\n建群+分别配对: %@\n",
+        DHShareHideEnabled() ? @"开" : @"关",
+        (long)dhShareCandidatesFound,
+        dhSharePairFound ? @"是" : @"否"];
+    [r appendString:@"\n【设置页 footer】\n"];
+    [r appendFormat:@"尝试次数: %ld\n装上: %@\n找到 UITableView: %@\n最后的设置页类: %@\n",
+        (long)dhSettingsFooterAttempts,
+        dhSettingsFooterInstalled ? @"是" : @"否",
+        dhSettingsTableFound ? @"是" : @"否",
+        dhLastSettingsVC ?: @"（未打开过）"];
+    [r appendString:@"\n【四区手势（当前配置）】\n"];
+    for (NSInteger zone = 1; zone <= 4; zone++) {
+        [r appendFormat:@"%ld区 双击: %@ / 长按: %@\n", (long)zone,
+            DHActionDisplayName(DHGestureAction(zone, NO)),
+            DHActionDisplayName(DHGestureAction(zone, YES))];
+    }
+    return [r copy];
 }
 
 // Find a UITableView under a view controller without relying on KVC:
@@ -378,6 +468,72 @@ static void DHShowToast(NSString *text) {
             } completion:^(BOOL done) { [label removeFromSuperview]; }];
         }];
     });
+}
+
+// ---------- built-in diagnosis floating button (v1.2 E) ----------
+// Small (44pt) draggable "诊" button on the key window. Tap opens the
+// diagnosis report; the report's Copy button puts the whole text on
+// the clipboard. Nothing is shown automatically, no diagnostic popup.
+@interface DHDiagHelper : NSObject
+- (void)diagButtonTapped:(UIButton *)sender;
+- (void)diagButtonPanned:(UIPanGestureRecognizer *)pan;
+@end
+
+@implementation DHDiagHelper
+
+- (void)diagButtonTapped:(UIButton *)sender {
+    DHShowDiagnosis();
+}
+
+- (void)diagButtonPanned:(UIPanGestureRecognizer *)pan {
+    UIButton *btn = dhDiagButton;
+    if (!btn || !btn.superview) return;
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [pan translationInView:btn.superview];
+        CGPoint c = btn.center;
+        c.x += t.x;
+        c.y += t.y;
+        CGSize s = btn.superview.bounds.size;
+        c.x = MAX(26, MIN(s.width - 26, c.x));
+        c.y = MAX(26, MIN(s.height - 26, c.y));
+        btn.center = c;
+        [pan setTranslation:CGPointZero inView:btn.superview];
+    }
+}
+
+@end
+
+static DHDiagHelper *DHDiagHelperShared(void) {
+    static DHDiagHelper *helper = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ helper = [[DHDiagHelper alloc] init]; });
+    return helper;
+}
+
+static void DHInstallDiagButton(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    if (dhDiagButton && dhDiagButton.superview) {
+        if (dhDiagButton.window != win) {
+            [dhDiagButton removeFromSuperview];
+            [win addSubview:dhDiagButton];
+        }
+        [win bringSubviewToFront:dhDiagButton];
+        return;
+    }
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = CGRectMake(win.bounds.size.width - 60, 200, 44, 44);
+    btn.layer.cornerRadius = 22;
+    btn.clipsToBounds = YES;
+    btn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.65];
+    [btn setTitle:@"诊" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [btn addTarget:DHDiagHelperShared() action:@selector(diagButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:DHDiagHelperShared() action:@selector(diagButtonPanned:)];
+    [btn addGestureRecognizer:pan];
+    [win addSubview:btn];
+    dhDiagButton = btn;
 }
 
 // ---------- download helper (strong download) ----------
@@ -554,7 +710,9 @@ static BOOL DHIsCommentViewModel(id vm) {
     // comment list's own view model, a previously-seen one, or any
     // AWEBaseListViewModel subclass whose class name mentions Comment.
     id listVM = dhCommentListVC ? DHValueForKeySafe(dhCommentListVC, @"viewModel") : nil;
-    if (listVM == vm || dhOriginalVM == vm) return YES;
+    if (!listVM && dhCommentListVC) listVM = DHIvarValue(dhCommentListVC, "viewModel");
+    if (!listVM && dhCommentListVC) listVM = DHIvarValue(dhCommentListVC, "_viewModel");
+    if (listVM == vm || dhOriginalVM == vm || dhCurrentVM == vm) return YES;
     NSString *name = NSStringFromClass([vm class]);
     if ([name containsString:@"Comment"]) return YES;
     return NO;
@@ -565,46 +723,101 @@ static void DHApplySortToViewModel(id vm) {
     // AWEBaseListViewModel is shared by many lists — only ever touch the
     // comment panel's view model (see DHIsCommentViewModel).
     if (!DHIsCommentViewModel(vm)) return;
+    // v1.2 (B): remember the VM the first time we see it, so switching
+    // the sort mode later does not depend on KVC reaching "viewModel"
+    // on the (Swift) list view controller.
+    dhCurrentVM = vm;
+    dhSeenCommentVM = [NSStringFromClass([vm class]) copy];
+    dhSortApplyCount++;
     NSLog(@"[DouyinHelper] apply sort mode=%@ vm=%@", DHSortMode(), NSStringFromClass([vm class]));
+    NSArray *current = [vm sectionViewModelsArray];
+    if (!current) return;
+    if (dhOriginalVM != vm) {
+        dhOriginalVM = vm;
+        dhOriginalSections = [current copy];
+    } else if (dhOriginalSections) {
+        // v1.2 (A): a new page may arrive via replaceBySectionViewModels: /
+        // setSectionViewModelsArray: with a LARGER current array. The old
+        // code kept the first-seen (smaller) dhOriginalSections and
+        // wrote it back, truncating the list and dropping the new
+        // comments. Merge any sections in current that are not in the
+        // original yet, in current order, before reordering. Never
+        // shrink dhOriginalSections here: current may itself be our
+        // own filtered/reordered output, which is legitimately shorter.
+        BOOL grew = NO;
+        NSMutableArray *merged = [dhOriginalSections mutableCopy];
+        for (id item in current) {
+            if (![merged containsObject:item]) {
+                [merged addObject:item];
+                grew = YES;
+            }
+        }
+        if (grew) dhOriginalSections = [merged copy];
+    }
     if (!DHCommentSortEnabled()) {
         if (dhOriginalVM == vm && dhOriginalSections) {
-            NSArray *current = [vm sectionViewModelsArray];
             if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
                 dhApplyingSort = YES;
-                @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
+                dhSortWriteCount++; @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
                 dhApplyingSort = NO;
             }
         }
         return;
     }
     NSString *mode = DHSortMode();
-    NSArray *current = [vm sectionViewModelsArray];
-    if (!current) return;
-    if (dhOriginalVM != vm) {
-        dhOriginalVM = vm;
-        dhOriginalSections = [current copy];
-    }
     if ([mode isEqualToString:kDHSortModeDefault]) {
         if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
             dhApplyingSort = YES;
-            @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
+            dhSortWriteCount++; @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
             dhApplyingSort = NO;
         }
         return;
     }
     NSArray *reordered = DHReorderedSections(dhOriginalSections, mode);
+    // v1.2 (A) safety: in likes mode nothing is filtered, so the
+    // written-back array must contain exactly as many comment sections
+    // as dhOriginalSections does. If it does not, do not write it back.
+    if ([mode isEqualToString:kDHSortModeLikes]) {
+        NSUInteger want = 0, got = 0;
+        for (id item in dhOriginalSections) if (DHCommentModelFromSectionVM(item)) want++;
+        for (id item in reordered) if (DHCommentModelFromSectionVM(item)) got++;
+        if (got != want) {
+            NSLog(@"[DouyinHelper] likes reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
+            return;
+        }
+    }
     if (![reordered isEqualToArray:current] && !dhApplyingSort) {
         dhApplyingSort = YES;
-        @try { [vm replaceBySectionViewModels:reordered]; } @catch (NSException *e) {}
+        dhSortWriteCount++; @try { [vm replaceBySectionViewModels:reordered]; } @catch (NSException *e) {}
         dhApplyingSort = NO;
     }
 }
 
 static void DHApplyCurrentSort(void) {
+    // v1.2 (B): KVC for "viewModel" on the Swift list VC may not work,
+    // so try in order: KVC, ivars, the VM remembered by
+    // DHApplySortToViewModel, then the original VM. If nothing is
+    // reachable yet, retry once after 0.3s.
+    id vm = nil;
     id listVC = dhCommentListVC;
-    if (!listVC) return;
-    id vm = DHValueForKeySafe(listVC, @"viewModel");
-    if (vm) DHApplySortToViewModel(vm);
+    if (listVC) {
+        vm = DHValueForKeySafe(listVC, @"viewModel");
+        if (!vm) vm = DHIvarValue(listVC, "viewModel");
+        if (!vm) vm = DHIvarValue(listVC, "_viewModel");
+    }
+    if (!vm) vm = dhCurrentVM;
+    if (!vm) vm = dhOriginalVM;
+    if (vm) {
+        DHApplySortToViewModel(vm);
+        return;
+    }
+    if (!dhSortRetryPending) {
+        dhSortRetryPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dhSortRetryPending = NO;
+            DHApplyCurrentSort();
+        });
+    }
 }
 
 // ---------- sort button on the comment panel top row ----------
@@ -628,6 +841,11 @@ static void DHApplyCurrentSort(void) {
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
                 DHSetSortMode(mode);
                 DHApplyCurrentSort();
+                // v1.2 (B): re-apply 0.3s later in case the first
+                // application was swallowed by an in-flight list update.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    DHApplyCurrentSort();
+                });
             }];
         [sheet addAction:action];
     }
@@ -796,17 +1014,18 @@ static void DHCollectButtonViews(UIView *root, NSMutableArray<UIView *> *out) {
 
 static void DHApplyShareButtons(id vc) {
     if (!vc) return;
-    // v1.1: do NOT depend only on the bottomButtons array — in 41.4.0
-    // the buttons are built on the Swift side and the ObjC array may be
-    // empty or stale. Walk bottomButtonView's subviews (and, failing
-    // that, the whole VC view) and find the buttons by title.
+    dhSeenShareVC = [NSStringFromClass([vc class]) copy];
+    // v1.2 (D): confirmed by SHARE_CHECK_v12.md — the panel IS
+    // AWEIMShareContactListViewController and the buttons are held by
+    // its setupSendArea/bottomButtons, so walk the WHOLE panel view
+    // (not only bottomButtonView) and find the buttons by title.
+    UIView *vcView = nil;
+    if ([vc respondsToSelector:@selector(view)]) {
+        @try { vcView = [vc view]; } @catch (NSException *e) { vcView = nil; }
+    }
     UIView *container = DHValueForKeySafe(vc, @"bottomButtonView");
     if (![container isKindOfClass:[UIView class]]) container = DHIvarValue(vc, "_bottomButtonView");
-    if (![container isKindOfClass:[UIView class]]) {
-        if ([vc respondsToSelector:@selector(view)]) {
-            @try { container = [vc view]; } @catch (NSException *e) { container = nil; }
-        }
-    }
+    if (![container isKindOfClass:[UIView class]]) container = vcView;
     NSMutableArray<UIView *> *candidates = [NSMutableArray array];
     NSArray *buttons = DHValueForKeySafe(vc, @"bottomButtons");
     if ([buttons isKindOfClass:[NSArray class]]) {
@@ -815,28 +1034,14 @@ static void DHApplyShareButtons(id vc) {
         }
     }
     if ([container isKindOfClass:[UIView class]]) DHCollectButtonViews(container, candidates);
+    if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, candidates);
+    dhShareCandidatesFound = (NSInteger)candidates.count;
+    dhSharePairFound = NO;
     if (candidates.count == 0) {
         NSLog(@"[DouyinHelper] share: no bottom buttons found");
         return;
     }
     if (![container isKindOfClass:[UIView class]]) container = candidates[0].superview;
-    // Remember original frames once, so turning the switch off restores them.
-    NSMutableDictionary *saved = objc_getAssociatedObject(vc, &kDHShareFramesKey);
-    if (!saved) {
-        saved = [NSMutableDictionary dictionary];
-        for (UIView *b in candidates) {
-            saved[[NSValue valueWithNonretainedObject:b]] = [NSValue valueWithCGRect:b.frame];
-        }
-        objc_setAssociatedObject(vc, &kDHShareFramesKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (!DHShareHideEnabled()) {
-        for (UIView *b in candidates) {
-            NSValue *f = saved[[NSValue valueWithNonretainedObject:b]];
-            if (f) b.frame = [f CGRectValue];
-            b.hidden = NO;
-        }
-        return;
-    }
     UIView *createGroupBtn = nil;
     UIView *sendBtn = nil;
     for (UIView *b in candidates) {
@@ -844,26 +1049,53 @@ static void DHApplyShareButtons(id vc) {
         if ([title isEqualToString:@"建群并发送"]) createGroupBtn = b;
         else if ([title isEqualToString:@"分别发送"]) sendBtn = b;
     }
+    // Remember original frames once, so turning the switch off restores
+    // them — only for the identified pair, never for unrelated buttons
+    // (contact avatars etc. also live in this view and scroll around).
+    NSMutableDictionary *saved = objc_getAssociatedObject(vc, &kDHShareFramesKey);
+    if (!saved) {
+        saved = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(vc, &kDHShareFramesKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (createGroupBtn) saved[[NSValue valueWithNonretainedObject:createGroupBtn]] = [NSValue valueWithCGRect:createGroupBtn.frame];
+    if (sendBtn) saved[[NSValue valueWithNonretainedObject:sendBtn]] = [NSValue valueWithCGRect:sendBtn.frame];
+    if (!DHShareHideEnabled()) {
+        NSMutableArray<UIView *> *pair = [NSMutableArray array];
+        if ([createGroupBtn isKindOfClass:[UIView class]]) [pair addObject:createGroupBtn];
+        if ([sendBtn isKindOfClass:[UIView class]]) [pair addObject:sendBtn];
+        for (UIView *b in pair) {
+            NSValue *f = saved[[NSValue valueWithNonretainedObject:b]];
+            if (f) b.frame = [f CGRectValue];
+            b.hidden = NO;
+        }
+        return;
+    }
     if (!createGroupBtn || !sendBtn) {
-        // Fallback: left button is create-group, right button is send.
-        // Prefer buttons whose background is grey (create-group) vs red
-        // (send) when the colour is readable, else position alone.
-        NSArray *sorted = [candidates sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        // Fallback: only consider buttons in the bottom strip of the
+        // panel (the two send buttons live there); the whole-view walk
+        // also collects contact/close buttons, which must never be
+        // picked as the pair.
+        CGFloat panelH = vcView ? vcView.bounds.size.height : 0;
+        NSMutableArray<UIView *> *bottom = [NSMutableArray array];
+        for (UIView *b in candidates) {
+            if (panelH > 0 && b.frame.origin.y > panelH - 140) [bottom addObject:b];
+        }
+        NSArray *sorted = [bottom sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
             if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
             if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
             return NSOrderedSame;
         }];
-        if (sorted.count >= 2) {
+        if (sorted.count == 2) {
             if (!createGroupBtn) createGroupBtn = sorted[0];
             if (!sendBtn) sendBtn = sorted[sorted.count - 1];
-            // Sanity: the two must be different views in the same row.
-            if (createGroupBtn == sendBtn) return;
+            if (createGroupBtn == sendBtn) { createGroupBtn = nil; sendBtn = nil; }
         }
     }
     if (!createGroupBtn || !sendBtn) {
         NSLog(@"[DouyinHelper] share: found %lu buttons, could not identify pair", (unsigned long)candidates.count);
         return;
     }
+    dhSharePairFound = YES;
     NSLog(@"[DouyinHelper] share: hiding '%@', widening '%@'", DHButtonTitle(createGroupBtn), DHButtonTitle(sendBtn));
     createGroupBtn.hidden = YES;
     UIView *parent = sendBtn.superview ?: container;
@@ -1142,6 +1374,9 @@ static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gestur
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             DHSetSortMode(mode);
             DHApplyCurrentSort();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DHApplyCurrentSort();
+            });
             [self.tableView reloadData];
         }]];
     }
@@ -1181,6 +1416,48 @@ static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gestur
 
 @end
 
+// ---------- diagnosis report page (v1.2 E) ----------
+@interface DHDiagnosisViewController : UIViewController
+@end
+
+@implementation DHDiagnosisViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"DouyinHelper 诊断";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+        target:self action:@selector(dhDone)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"复制" style:UIBarButtonItemStylePlain
+        target:self action:@selector(dhCopy)];
+    UITextView *tv = [[UITextView alloc] initWithFrame:self.view.bounds];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.editable = NO;
+    tv.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    tv.text = DHDiagnosisReport();
+    [self.view addSubview:tv];
+}
+
+- (void)dhDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)dhCopy {
+    [UIPasteboard generalPasteboard].string = DHDiagnosisReport();
+    DHShowToast(@"诊断报告已复制");
+}
+
+@end
+
+static void DHShowDiagnosis(void) {
+    DHDiagnosisViewController *vc = [[DHDiagnosisViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UIViewController *top = DHTopViewController();
+    [top presentViewController:nav animated:YES completion:nil];
+}
+
 @interface DHSortHelper (Settings)
 - (void)openSettings:(id)sender;
 @end
@@ -1197,35 +1474,16 @@ static BOOL DHHandleGesture(UIView *interactionView, UIGestureRecognizer *gestur
 @end
 
 // ---------- settings footer in Douyin's own Settings page ----------
-// NOTE: the Swift settings VC (_TtC7FlowKit24AppSettingViewController)
-// exposes viewDidLoad / viewDidAppear in the headers, but NO
-// UITableViewDataSource methods — inserting a section into its data
-// source is unconfirmed statically. The footer view below is the
-// confirmed route: same page, same group of switches, no extra entry.
-//
-// v1.1: v1.0 relied on KVC for "tableView" (Swift stored properties do
-// not always answer valueForKey:) and installed the footer once, so it
-// could silently fail or be overwritten by the native version footer
-// (versionFooterView, set asynchronously). Now: find the table by
-// walking the view hierarchy, verify tableFooterView is really ours
-// after setting it, and re-install from viewDidAppear + a 0.5s delay.
-// A UIViewController fallback hook (see bottom) also installs it when
-// the settings VC appears, in case the Swift %hook never registered
-// because FlowKit was not loaded yet when the tweak initialised.
-static void DHInstallSettingsFooter(id settingsVC) {
-    if (!settingsVC) return;
-    UITableView *tableView = DHFindTableView(settingsVC);
-    if (![tableView isKindOfClass:[UITableView class]]) {
-        NSLog(@"[DouyinHelper] settings: UITableView not found in %@", NSStringFromClass([settingsVC class]));
-        return;
-    }
-    if (tableView.tableFooterView && tableView.tableFooterView.tag == kDHFooterTag) {
-        NSLog(@"[DouyinHelper] settings: footer already installed");
-        return;
-    }
-    CGFloat width = tableView.bounds.size.width > 0 ? tableView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+// v1.2 (C): SETTINGS_CHECK_v12.md proved v1.1 hooked the WRONG class:
+// _TtC7FlowKit24AppSettingViewController is the Flow AI assistant's
+// settings page (_botAdapter / conversation). The real "我 → 设置"
+// page is AWESettingsTableViewController (UITableView, typed
+// _tableView, parent AWESettingBaseViewController). Its native footer
+// (AWESettingsFooterView, the "抖音 version 41.4.0" line) must be
+// KEPT: stack it with ours in a container instead of replacing
+// tableFooterView, or the version line disappears.
+static UIView *DHBuildSettingsFooterContent(CGFloat width) {
     UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 190)];
-    footer.tag = kDHFooterTag;
     footer.backgroundColor = [UIColor systemBackgroundColor];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, width - 32, 22)];
@@ -1268,17 +1526,61 @@ static void DHInstallSettingsFooter(id settingsVC) {
     [btn addTarget:DHSortHelperShared() action:@selector(openSettings:) forControlEvents:UIControlEventTouchUpInside];
     [footer addSubview:btn];
 
-    tableView.tableFooterView = footer;
+    return footer;
+}
+
+static void DHInstallSettingsFooter(id settingsVC) {
+    if (!settingsVC) return;
+    dhSettingsFooterAttempts++;
+    dhLastSettingsVC = [NSStringFromClass([settingsVC class]) copy];
+    dhSeenSettingsVC = dhLastSettingsVC;
+    UITableView *tableView = DHFindTableView(settingsVC);
+    dhSettingsTableFound = [tableView isKindOfClass:[UITableView class]];
+    if (!dhSettingsTableFound) {
+        NSLog(@"[DouyinHelper] settings: UITableView not found in %@", NSStringFromClass([settingsVC class]));
+        return;
+    }
+    UIView *existing = tableView.tableFooterView;
+    if (existing && existing.tag == kDHFooterTag) {
+        dhSettingsFooterInstalled = YES;
+        NSLog(@"[DouyinHelper] settings: footer already installed");
+        return;
+    }
+    CGFloat width = tableView.bounds.size.width > 0 ? tableView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
+    UIView *content = DHBuildSettingsFooterContent(width);
+    UIView *toInstall = nil;
+    if (existing) {
+        // Stack, do not replace: native version footer on top, ours below.
+        CGFloat nativeH = existing.bounds.size.height;
+        if (nativeH <= 0 && [existing respondsToSelector:@selector(sizeThatFits:)]) {
+            CGSize fs = [existing sizeThatFits:CGSizeMake(width, 1000)];
+            if (fs.height > 0) nativeH = fs.height;
+        }
+        if (nativeH <= 0) nativeH = 60;
+        UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, nativeH + 190)];
+        container.tag = kDHFooterTag;
+        container.backgroundColor = [UIColor systemBackgroundColor];
+        existing.frame = CGRectMake(0, 0, width, nativeH);
+        [container addSubview:existing];
+        content.frame = CGRectMake(0, nativeH, width, 190);
+        [container addSubview:content];
+        toInstall = container;
+    } else {
+        content.tag = kDHFooterTag;
+        toInstall = content;
+    }
+    tableView.tableFooterView = toInstall;
     // Confirm it actually stuck (the native version footer is set
     // asynchronously and can overwrite ours — the delayed re-install
     // in viewDidAppear re-applies it if that happens).
-    if (tableView.tableFooterView == footer) {
-        NSLog(@"[DouyinHelper] settings: footer installed (width=%.0f)", width);
+    if (tableView.tableFooterView == toInstall) {
+        dhSettingsFooterInstalled = YES;
+        NSLog(@"[DouyinHelper] settings: footer installed (width=%.0f, stacked=%@)", width, existing ? @"YES" : @"NO");
     } else {
+        dhSettingsFooterInstalled = NO;
         NSLog(@"[DouyinHelper] settings: footer NOT installed, tableFooterView=%@", NSStringFromClass([tableView.tableFooterView class]));
     }
 }
-
 // Re-install helper used from viewDidAppear and from the fallback hook.
 static void DHInstallSettingsFooterDelayed(id settingsVC) {
     if (!settingsVC) return;
@@ -1297,6 +1599,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 - (void)viewDidLoad {
     %orig;
     dhCommentListVC = self;
+    dhSeenCommentListVC = [NSStringFromClass([self class]) copy];
     dhOriginalSections = nil;
     dhOriginalVM = nil;
     dhCurrentTabIndex = -1;
@@ -1311,6 +1614,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 - (void)viewDidLoad {
     %orig;
     dhInnerVC = self;
+    dhSeenCommentInnerVC = [NSStringFromClass([self class]) copy];
     id innerSelf = self;
     // Install twice (0.4s and 1.0s): the top row may not be laid out
     // at 0.4s yet. DHInstallSortButton is idempotent (tag check).
@@ -1418,9 +1722,16 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 %hook AWEIMShareContactListViewController
 - (void)viewDidLayoutSubviews {
     %orig;
+    dhSeenShareVC = [NSStringFromClass([self class]) copy];
     DHApplyShareButtons(self);
 }
 - (void)setBottomButtons:(NSArray *)arg1 {
+    %orig;
+    DHApplyShareButtons(self);
+}
+// v1.2 (D): Douyin re-titles/re-enables the send button here on every
+// selection change, which can undo our hide/widen — re-apply after it.
+- (void)updateSendButtonWithSelectdCount:(NSUInteger)arg1 {
     %orig;
     DHApplyShareButtons(self);
 }
@@ -1478,9 +1789,34 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 }
 %end
 
+// v1.2 (C): the REAL "我 → 设置" page. The FlowKit hook below is
+// kept only as a backup (it is the AI assistant's settings page).
+%hook AWESettingsTableViewController
+- (void)viewDidLoad {
+    %orig;
+    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    NSLog(@"[DouyinHelper] settings viewDidLoad (AWESettingsTableViewController)");
+    id settingsSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallSettingsFooter(settingsSelf);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallSettingsFooter(settingsSelf);
+    });
+}
+- (void)viewDidAppear:(BOOL)arg1 {
+    %orig;
+    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
+    NSLog(@"[DouyinHelper] settings viewDidAppear (AWESettingsTableViewController)");
+    DHInstallSettingsFooter(self);
+    DHInstallSettingsFooterDelayed(self);
+}
+%end
+
 %hook _TtC7FlowKit24AppSettingViewController
 - (void)viewDidLoad {
     %orig;
+    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
     NSLog(@"[DouyinHelper] settings viewDidLoad");
     id settingsSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1492,6 +1828,7 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
+    dhSeenSettingsVC = [NSStringFromClass([self class]) copy];
     NSLog(@"[DouyinHelper] settings viewDidAppear");
     DHInstallSettingsFooter(self);
     // The native version footer is set asynchronously and can
@@ -1509,8 +1846,16 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 %hook UIViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
+    DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
-    if ([clsName isEqualToString:@"_TtC7FlowKit24AppSettingViewController"]) {
+    // v1.2 (E): record the real runtime class of every page we care
+    // about, even if the dedicated Swift %hook never registered.
+    if ([clsName containsString:@"Setting"]) dhSeenSettingsVC = [clsName copy];
+    if ([clsName containsString:@"ShareContactList"]) dhSeenShareVC = [clsName copy];
+    if ([clsName containsString:@"CommentContainerInner"]) dhSeenCommentInnerVC = [clsName copy];
+    if ([clsName containsString:@"CommentViewController"]) dhSeenCommentListVC = [clsName copy];
+    if ([clsName isEqualToString:@"AWESettingsTableViewController"] ||
+        [clsName isEqualToString:@"_TtC7FlowKit24AppSettingViewController"]) {
         DHInstallSettingsFooter(self);
         DHInstallSettingsFooterDelayed(self);
     } else if ([clsName isEqualToString:@"_TtC33AWECommentPanelContainerSwiftImpl35CommentContainerInnerViewController"]) {
@@ -1537,8 +1882,11 @@ static void DHInstallSettingsFooterDelayed(id settingsVC) {
 // hook symbols generated from the %hook blocks above) =================
 %ctor {
     %init;
-    NSLog(@"[DouyinHelper] loaded v1.1");
+    NSLog(@"[DouyinHelper] loaded v1.2");
     DHLogHookClasses(@"load");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHInstallDiagButton();
+    });
     // NOTE: Logos forbids a second %init of the same group (compile
     // error "re-%init"), so there is no late re-%init here. Classes
     // whose framework loads after the tweak are covered instead by
