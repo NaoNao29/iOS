@@ -398,6 +398,14 @@ static NSString *DHDiagnosisReport(void) {
     return [r copy];
 }
 
+// Find views of a class under a root view without relying on KVC:
+// Swift stored properties do not always answer valueForKey:.
+static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out) {
+    if (!root || !cls) return;
+    if ([root isKindOfClass:cls]) [out addObject:root];
+    for (UIView *sub in root.subviews) DHFindViewsOfClass(sub, cls, out);
+}
+
 static UIWindow *DHKeyWindow(void) {
     UIWindow *found = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
