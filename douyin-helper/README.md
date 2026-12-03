@@ -1,6 +1,6 @@
 # DouyinHelper
 
-抖音 iOS 插件（dylib，注入 com.ss.iphone.ugc.Aweme），v1.0.0。
+抖音 iOS 插件（dylib，注入 com.ss.iphone.ugc.Aweme），v1.1.0。
 
 功能（全部默认开启，开关都在抖音设置页底部的 DouyinHelper 一组里）：
 1. 评论排序：评论面板顶部加“排序”按钮，5 档（点赞数高的 / 图片 / 表情 / 语音 / 抖音默认），选定后持久化，每次打开评论自动沿用。
