@@ -68,6 +68,28 @@ static NSString *CITypeString(const char *enc) {
     return s ? s : @"?";
 }
 
+// iOS 27 liquid glass card: system material blur (not ultra-thin,
+// so text stays readable), white border, soft shadow. The blur
+// view goes in first, content is added on top of it.
+static UIView *CIGlassCard(CGRect frame) {
+    UIView *card = [[UIView alloc] initWithFrame:frame];
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.cornerRadius = 16;
+    card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+    card.layer.borderWidth = 1;
+    card.layer.shadowColor = [UIColor blackColor].CGColor;
+    card.layer.shadowOpacity = 0.25;
+    card.layer.shadowRadius = 12;
+    card.layer.shadowOffset = CGSizeMake(0, 4);
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    glass.frame = card.bounds;
+    glass.layer.cornerRadius = 16;
+    glass.clipsToBounds = YES;
+    glass.userInteractionEnabled = NO;
+    [card addSubview:glass];
+    return card;
+}
+
 static void CIStartIndexing(void) {
     if (ciIndexingDone) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
@@ -163,11 +185,8 @@ static NSString *CIDumpClass(Class cls) {
     if (self) {
         _className = [name copy];
         _viewInfo = [info copy];
-        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160)];
-        card.backgroundColor = [UIColor systemBackgroundColor];
-        card.layer.cornerRadius = 16;
-        card.clipsToBounds = YES;
+        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
+        UIView *card = CIGlassCard(CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160));
         [self addSubview:card];
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, card.bounds.size.width - 186, 30)];
         title.text = name;
@@ -190,6 +209,8 @@ static NSString *CIDumpClass(Class cls) {
         [card addSubview:exportBtn];
         self.textView = [[UITextView alloc] initWithFrame:CGRectMake(8, 44, card.bounds.size.width - 16, card.bounds.size.height - 52)];
         self.textView.editable = NO;
+        self.textView.backgroundColor = [UIColor clearColor];
+        self.textView.textColor = [UIColor labelColor];
         self.textView.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
         self.textView.text = @"正在加载…";
         [card addSubview:self.textView];
@@ -220,11 +241,8 @@ static NSString *CIDumpClass(Class cls) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160)];
-        card.backgroundColor = [UIColor systemBackgroundColor];
-        card.layer.cornerRadius = 16;
-        card.clipsToBounds = YES;
+        self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
+        UIView *card = CIGlassCard(CGRectMake(16, 80, frame.size.width - 32, frame.size.height - 160));
         [self addSubview:card];
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 80, 30)];
         title.text = @"类名";
@@ -242,10 +260,16 @@ static NSString *CIDumpClass(Class cls) {
         [card addSubview:pick];
         self.searchField = [[UITextField alloc] initWithFrame:CGRectMake(12, 44, card.bounds.size.width - 24, 36)];
         self.searchField.placeholder = @"搜类名，如 UIView";
-        self.searchField.borderStyle = UITextBorderStyleRoundedRect;
+        self.searchField.borderStyle = UITextBorderStyleNone;
+        self.searchField.backgroundColor = [UIColor systemFillColor];
+        self.searchField.layer.cornerRadius = 8;
+        self.searchField.clipsToBounds = YES;
+        self.searchField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 36)];
+        self.searchField.leftViewMode = UITextFieldViewModeAlways;
         [self.searchField addTarget:self action:@selector(ciSearchChanged) forControlEvents:UIControlEventEditingChanged];
         [card addSubview:self.searchField];
         self.tableView = [[UITableView alloc] initWithFrame:CGRectMake(0, 88, card.bounds.size.width, card.bounds.size.height - 88) style:UITableViewStylePlain];
+        self.tableView.backgroundColor = [UIColor clearColor];
         self.tableView.dataSource = self;
         self.tableView.delegate = self;
         [card addSubview:self.tableView];
@@ -281,6 +305,9 @@ static NSString *CIDumpClass(Class cls) {
     } else {
         cell.textLabel.text = self.filtered[indexPath.row];
     }
+    cell.backgroundColor = [UIColor clearColor];
+    cell.contentView.backgroundColor = [UIColor clearColor];
+    cell.textLabel.textColor = [UIColor labelColor];
     cell.textLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     return cell;
 }
@@ -460,8 +487,15 @@ static void CIEnterPickMode(void) {
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
     [done setTitle:@"退出点选" forState:UIControlStateNormal];
     done.frame = CGRectMake(20, 60, key.bounds.size.width - 40, 44);
-    done.backgroundColor = [UIColor systemBackgroundColor];
+    done.backgroundColor = [UIColor clearColor];
     done.layer.cornerRadius = 8;
+    done.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.4].CGColor;
+    done.layer.borderWidth = 1;
+    done.clipsToBounds = YES;
+    UIVisualEffectView *doneGlass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    doneGlass.frame = done.bounds;
+    doneGlass.userInteractionEnabled = NO;
+    [done insertSubview:doneGlass atIndex:0];
     [done addTarget:ciHelper action:@selector(pickDoneTapped) forControlEvents:UIControlEventTouchUpInside];
     [overlay addSubview:done];
     ciPickView = overlay;
