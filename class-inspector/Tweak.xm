@@ -487,15 +487,33 @@ static void CIAttachFloatButton(void) {
         return;
     }
     if (!ciFloatView) {
+        // iOS 27 liquid glass: translucent blur, top highlight,
+        // soft white border and shadow. No solid black fill any
+        // more, so the button shows the app behind it, frosted.
         UIView *box = [[UIView alloc] initWithFrame:CGRectMake(key.bounds.size.width - 68, key.bounds.size.height * 0.4, 56, 56)];
-        box.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+        box.backgroundColor = [UIColor clearColor];
         box.layer.cornerRadius = 28;
-        box.layer.borderColor = [UIColor whiteColor].CGColor;
-        box.layer.borderWidth = 1.5;
-        box.clipsToBounds = YES;
+        box.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+        box.layer.borderWidth = 1;
+        box.layer.shadowColor = [UIColor blackColor].CGColor;
+        box.layer.shadowOpacity = 0.25;
+        box.layer.shadowRadius = 8;
+        box.layer.shadowOffset = CGSizeMake(0, 2);
+        box.clipsToBounds = NO;
+        UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+        glass.frame = box.bounds;
+        glass.layer.cornerRadius = 28;
+        glass.clipsToBounds = YES;
+        glass.userInteractionEnabled = NO;
+        [box addSubview:glass];
+        UIView *shine = [[UIView alloc] initWithFrame:CGRectMake(5, 2, 46, 22)];
+        shine.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25];
+        shine.layer.cornerRadius = 11;
+        shine.userInteractionEnabled = NO;
+        [box addSubview:shine];
         UILabel *label = [[UILabel alloc] initWithFrame:box.bounds];
         label.text = @"类";
-        label.textColor = [UIColor whiteColor];
+        label.textColor = [UIColor labelColor];
         label.font = [UIFont boldSystemFontOfSize:20];
         label.textAlignment = NSTextAlignmentCenter;
         label.userInteractionEnabled = NO;
