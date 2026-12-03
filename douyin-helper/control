@@ -1,6 +1,6 @@
 Package: com.naonao.douyinhelper
 Name: DouyinHelper
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm64
 Description: 抖音助手：评论排序、分享去建群、四区手势，设置都在抖音设置页
 Maintainer: Carolina
