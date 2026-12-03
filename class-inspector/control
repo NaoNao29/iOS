@@ -1,6 +1,6 @@
 Package: com.naonao.classinspector
 Name: ClassInspector
-Version: 2.1.0
+Version: 2.2.0
 Architecture: iphoneos-arm64
 Description: 通用类名查看：悬浮按钮，搜类名、点选界面查看类的方法与属性，懒加载不卡顿
 Maintainer: Carolina
