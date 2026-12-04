@@ -591,7 +591,6 @@ static void DHInstallDiagButton(void);
 static void DHShowDiagnosis(void);
 // v1.6 forward declarations.
 static void DHDownloadLivePhoto(NSString *imageURLString, NSString *videoURLString, NSString *label);
-static void DHDownloadLivePhotoFromClipVideo(id clipVideo, NSString *imageURLString, NSString *label);
 static NSString *DHCommentImageURLString(id img);
 static NSString *DHLivePhotoVideoURLString(id livePhotoModel);
 static NSString *DHOriginURLString(id urlModel);
@@ -1176,9 +1175,6 @@ static BOOL DHBlueSymbolEnabled(NSInteger idx) {
     NSString *key = [NSString stringWithFormat:@"DouyinHelperBlueSymbol%ld", (long)idx];
     if ([DHDefaults() objectForKey:key] == nil) return NO;
     return [DHDefaults() boolForKey:key];
-}
-static NSArray<NSString *> *DHBlueSymbolNames(void) {
-    return @[@"AI 蓝字", @"私信蓝字", @"链接蓝字", @"播放蓝字", @"对话蓝字", @"纯蓝色"];
 }
 static NSString *DHPublishStyle(void) {
     NSString *s = [DHDefaults() stringForKey:@"DouyinHelperCommentPublishStyle"];
@@ -2386,18 +2382,6 @@ static void DHDownloadLivePhoto(NSString *imageURLString, NSString *videoURLStri
     [helper dhEnqueueDownloadForBatch:batch urlString:imageURLString isVideo:NO label:@"实况图片"];
     [helper dhEnqueueDownloadForBatch:batch urlString:videoURLString isVideo:YES label:@"实况视频"];
 }
-
-static void DHDownloadLivePhotoFromClipVideo(id clipVideo, NSString *imageURLString, NSString *label) {
-    NSString *videoURL = DHBestSrcURLString(DHValueForKeySafe(clipVideo, @"playURL"));
-    NSString *source = @"clipVideo.playURL";
-    if (!videoURL.length) {
-        videoURL = DHBestSrcURLString(DHValueForKeySafe(clipVideo, @"h264URL"));
-        source = @"clipVideo.h264URL";
-    }
-    dhLivePhotoProbe = [NSString stringWithFormat:@"图文实况 来源=%@ 视频=%@ 图片=%@", source, DHURLHostHint(videoURL), DHURLHostHint(imageURLString)];
-    DHDownloadLivePhoto(imageURLString, videoURL, label);
-}
-
 
 
 // First usable NSString in an AWEURLModel's originURLList; falls back
