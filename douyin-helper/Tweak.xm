@@ -352,6 +352,19 @@ static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons
 - (void)adjustCurrentSpeedwithFloatValue:(double)arg1;
 @end
 
+// v1.6 fix: %hook AWECommentMediaFeedViewController uses self.view,
+// but the class was only forward-declared by Logos, so the compiler
+// could not see the view property. Declare it as a UIViewController.
+@interface AWECommentMediaFeedViewController : UIViewController
+@end
+
+// v1.6 fix: UIMenu's designated initializer is not visible to the
+// compiler here (Logos only forward-declares the hooked class),
+// so declare it; the real implementation is UIKit's.
+@interface UIMenu (DHInitDecl)
+- (instancetype)initWithTitle:(NSString *)title image:(UIImage *)image identifier:(UIMenuIdentifier)identifier options:(UIMenuOptions)options children:(NSArray<UIMenuElement *> *)children;
+@end
+
 // ---------- constants ----------
 static NSString *const kDHSortModeDefault = @"default";
 static NSString *const kDHSortModeLikes = @"likes";
@@ -1478,14 +1491,34 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
     }];
 }
 
-// v1.6 fix: DHDownloadHelper's @interface is declared below, but
-// DHDownloadLivePhoto (here) calls dhEnqueueDownloadForBatch: on
-// it. In ObjC++ the selector must be visible at the call site, so
-// declare it up front via a category; the primary @interface
-// below re-declares the same method.
-@class DHDownloadHelper;
-@interface DHDownloadHelper (DHForwardDecl)
+// (DHDownloadHelper's @interface was moved above, before
+// DHDownloadLivePhoto, so dhEnqueueDownloadForBatch: is visible.)
+
+
+// ---------- download helper (strong download) ----------
+// v1.5 (DOWNLOAD_CHECK_v15.md §3): the old code took aweme from
+// interactionView.model — the long-press entries pass the top VC's
+// plain container view, which has no model, so aweme was nil and
+// DHDownloadAweme returned silently. Callers must now resolve the
+// aweme via DHCurrentAweme (interactor.model first). Video URL is
+// h264URL.originURLList first (DYYY: h264URL itself is the
+// watermark-free address; no playwm->play replacement anywhere in
+// DYYY). HTTP status is checked, UISaveVideo runs on the main queue,
+// and every outcome toasts + writes dhDownloadProbe.
+// v1.6: NSURLSessionDownloadDelegate conformance is required — the
+// delegate session is created with self, and -Werror turns a missing
+// protocol into a build failure.
+@interface DHDownloadHelper : NSObject <NSURLSessionDownloadDelegate>
+- (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC;
+- (void)downloadAlbumImages:(id)aweme;
+- (void)downloadAlbumImageAtIndex:(id)aweme index:(NSInteger)idx;
+- (void)video:(NSString *)videoPath didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
+- (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
 - (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
+- (void)progressCardPanned:(UIPanGestureRecognizer *)pan;
+- (void)progressCardCancelTapped:(UIButton *)sender;
+- (void)progressCardRetryTapped:(UIButton *)sender;
+- (void)progressCardCloseTapped:(UIButton *)sender;
 @end
 
 // Live Photo pair download: two tasks in one batch/card; synthesis
@@ -1516,31 +1549,7 @@ static void DHDownloadLivePhotoFromClipVideo(id clipVideo, NSString *imageURLStr
     DHDownloadLivePhoto(imageURLString, videoURL, label);
 }
 
-// ---------- download helper (strong download) ----------
-// v1.5 (DOWNLOAD_CHECK_v15.md §3): the old code took aweme from
-// interactionView.model — the long-press entries pass the top VC's
-// plain container view, which has no model, so aweme was nil and
-// DHDownloadAweme returned silently. Callers must now resolve the
-// aweme via DHCurrentAweme (interactor.model first). Video URL is
-// h264URL.originURLList first (DYYY: h264URL itself is the
-// watermark-free address; no playwm->play replacement anywhere in
-// DYYY). HTTP status is checked, UISaveVideo runs on the main queue,
-// and every outcome toasts + writes dhDownloadProbe.
-// v1.6: NSURLSessionDownloadDelegate conformance is required — the
-// delegate session is created with self, and -Werror turns a missing
-// protocol into a build failure.
-@interface DHDownloadHelper : NSObject <NSURLSessionDownloadDelegate>
-- (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC;
-- (void)downloadAlbumImages:(id)aweme;
-- (void)downloadAlbumImageAtIndex:(id)aweme index:(NSInteger)idx;
-- (void)video:(NSString *)videoPath didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
-- (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
-- (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
-- (void)progressCardPanned:(UIPanGestureRecognizer *)pan;
-- (void)progressCardCancelTapped:(UIButton *)sender;
-- (void)progressCardRetryTapped:(UIButton *)sender;
-- (void)progressCardCloseTapped:(UIButton *)sender;
-@end
+
 
 // First usable NSString in an AWEURLModel's originURLList; falls back
 // to URLList (same list under another accessor, per §2.5 item 2).
@@ -4938,12 +4947,12 @@ static void DHOpenSettingsFrom(id settingsVC) {
     id curIdx = DHValueForKeySafe(self, @"currentIndex");
     if (curIdx) idx = (NSInteger)[curIdx integerValue];
     dhPreviewSaveProbe = [NSString stringWithFormat:@"预览页出现 currentIndex=%ld", (long)idx];
-    DHInstallPreviewSaveButton();
+    DHInstallPreviewSaveButton(self);
 }
 - (void)viewDidLayoutSubviews {
     %orig;
     dhMediaFeedVC = self;
-    DHInstallPreviewSaveButton();
+    DHInstallPreviewSaveButton(self);
 }
 - (void)viewDidDisappear:(BOOL)arg1 {
     %orig;
