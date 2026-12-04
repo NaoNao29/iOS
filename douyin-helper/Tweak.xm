@@ -664,12 +664,14 @@ static void DHFullscreenRefreshPurePages(void);
 static NSString *DHFeedCardStats(void);
 static void DHImmersionSetNeedsUpdate(void);
 static UIView *DHFeedTableForView(UIView *view);
-static UITableView *DHTableViewOf(id vc);
-static CGRect DHFeedTableAdjustFrame(UITableView *table, CGRect frame);
+static BOOL DHTableViewOf(UIView *view, UITableView **out);
+static BOOL DHFeedTableAdjustFrame(UITableView *table);
 static void DHFeedTableLayoutSync(UITableView *table);
-static void DHPrepareDetailTable(id controller, UITableView *table);
-static double DHDetailRowHeight(UITableView *table, double nativeHeight);
+static BOOL DHPrepareDetailTable(id controller);
+static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight);
 static void DHPureProgressLayout(UIView *container);
+static NSHashTable *DHPureProgressViews(void);
+static void DHPurePageSync(id page);
 static void DHProfileCapsuleApplyAll(void);
 static void DHProfileHeaderApplyCell(UIView *cell);
 static void DHProfilePlusApply(id controller, UIView *anchor);
@@ -11029,6 +11031,16 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 - (void)dhPickDurationStyle {
+    NSArray *options = @[@"关闭", @"两端", @"右端 · 上方", @"右端 · 下方", @"两端 · 上方", @"两端 · 下方"];
+    __weak typeof(self) weakSelf = self;
+    [DHGlassOptionPanelViewController showFrom:self title:@"显示视频时长" options:options current:DHDurationStyle() onSelect:^(NSInteger index) {
+        [DHDefaults() setInteger:index forKey:@"DouyinHelperShowVideoDurationStyle"];
+        [DHDefaults() synchronize];
+        DHProgressRefreshAll();
+        DHDurationRefreshAll();
+        [weakSelf.tableView reloadData];
+    }];
+}
 - (void)dhPickSpeedEdgeWidth {
     // v1.19 (item 8): long-press speed edge-strip width, each side.
     // Default 40pt; 0 disables edge speed entirely.
@@ -11061,16 +11073,6 @@ static void DHArmShareTick(NSString *trigger) {
     [self presentViewController:ac animated:YES completion:nil];
 }
 
-    NSArray *options = @[@"关闭", @"两端", @"右端 · 上方", @"右端 · 下方", @"两端 · 上方", @"两端 · 下方"];
-    __weak typeof(self) weakSelf = self;
-    [DHGlassOptionPanelViewController showFrom:self title:@"显示视频时长" options:options current:DHDurationStyle() onSelect:^(NSInteger index) {
-        [DHDefaults() setInteger:index forKey:@"DouyinHelperShowVideoDurationStyle"];
-        [DHDefaults() synchronize];
-        DHProgressRefreshAll();
-        DHDurationRefreshAll();
-        [weakSelf.tableView reloadData];
-    }];
-}
 - (void)dhPickPublishFormat {
     NSArray *options = @[@"完整日期", @"短日期", @"相对时间"];
     NSArray *values = @[@"full", @"short", @"relative"];
@@ -13022,7 +13024,8 @@ static NSString *DHProfileCleanStatusReport(void) {
 %hook AWEProfileHeaderViewModel
 - (void)reloadSections {
     %orig;
-    if (!NSThread.isMainThread || ![self respondsToSelector:@selector(isCurrentUser)] || ![self isCurrentUser]) return;
+    id me = self;
+    if (!NSThread.isMainThread || ![me respondsToSelector:@selector(isCurrentUser)] || !((BOOL (*)(id, SEL))objc_msgSend)(me, @selector(isCurrentUser))) return;
     [DHProfileHeaderViewModels() addObject:self];
 }
 %end
@@ -13758,7 +13761,7 @@ static BOOL DHFeedHUDAdjustFrame(UIView *view) {
     view.frame = frame;
     return YES;
 }
-static BOOL DHPrepareDetailTable(UIViewController *controller) {
+static BOOL DHPrepareDetailTable(id controller) {
     if (!controller || !controller.viewIfLoaded) return NO;
     if (!controller.view.window || controller.view.window.windowLevel != UIWindowLevelNormal) return NO;
     UITableView *table = nil;
@@ -14131,7 +14134,7 @@ static void DHBindLiveCardTable(UIViewController *controller) {
     if (target < 1) return;
     ((void (*)(id, SEL, CGFloat))objc_msgSend)(dataLayer, @selector(setNormalHeight:), target);
 }
-static CGFloat DHDetailRowHeight(AWEAwemeDetailTableViewController *controller, CGFloat nativeHeight) {
+static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return nativeHeight;
     UITableView *table = nil;
     for (UIView *sub in controller.view.subviews) {
@@ -14165,7 +14168,7 @@ static CGFloat DHDetailRowHeight(AWEAwemeDetailTableViewController *controller, 
     CGFloat y = %orig;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return y;
     UITableView *table = nil;
-    for (UIView *sub in self.view.subviews) {
+    for (UIView *sub in ((UIViewController *)self).view.subviews) {
         if ([sub isKindOfClass:[UITableView class]] && DHFeedTableIsTable((UITableView *)sub)) { table = (UITableView *)sub; break; }
     }
     if (!table) return y;
@@ -14219,7 +14222,7 @@ static BOOL DHPurePageFullscreen(UIViewController *page) {
     NSNumber *inset = objc_getAssociatedObject(page, &kDKPureInsetKey);
     return inset && [inset doubleValue] > 0;
 }
-static void DHPurePageSync(UIViewController *page) {
+static void DHPurePageSync(id page) {
     if (!page) return;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) {
         objc_setAssociatedObject(page, &kDKPureInsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -14306,7 +14309,8 @@ static void DHFullscreenRefreshPurePages(void) {
     %orig;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return;
     UIView *merge = nil;
-    UIResponder *r = self.nextResponder;
+    UIView *me = (UIView *)self;
+    UIResponder *r = me.nextResponder;
     while (r) {
         if ([r isKindOfClass:[UIViewController class]] && [NSStringFromClass([r class]) containsString:@"Merge"]) { merge = ((UIViewController *)r).view; break; }
         r = r.nextResponder;
@@ -14314,8 +14318,8 @@ static void DHFullscreenRefreshPurePages(void) {
     if (!merge) return;
     CGFloat targetH = DHFullCellHeight(merge);
     if (targetH < 1) return;
-    CGRect f = self.frame;
-    if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; self.frame = f; }
+    CGRect f = me.frame;
+    if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; me.frame = f; }
 }
 %end
 %hook AWEGradientView
@@ -14323,7 +14327,8 @@ static void DHFullscreenRefreshPurePages(void) {
     %orig;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return;
     UIView *merge = nil;
-    UIResponder *r = self.nextResponder;
+    UIView *me = (UIView *)self;
+    UIResponder *r = me.nextResponder;
     while (r) {
         if ([r isKindOfClass:[UIViewController class]] && [NSStringFromClass([r class]) containsString:@"Merge"]) { merge = ((UIViewController *)r).view; break; }
         r = r.nextResponder;
@@ -14331,15 +14336,16 @@ static void DHFullscreenRefreshPurePages(void) {
     if (!merge) return;
     CGFloat targetH = DHFullCellHeight(merge);
     if (targetH < 1) return;
-    CGRect f = self.frame;
-    if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; self.frame = f; }
+    CGRect f = me.frame;
+    if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; me.frame = f; }
 }
 %end
 %hook AWEDPlayerComponentInteraction
 - (void)addGradientViews {
     %orig;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return;
-    if ([self respondsToSelector:@selector(hideGradientViewIfNeeded:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(self, @selector(hideGradientViewIfNeeded:), YES);
+    id me = self;
+    if ([me respondsToSelector:@selector(hideGradientViewIfNeeded:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(me, @selector(hideGradientViewIfNeeded:), YES);
 }
 %end
 %hook AWELivePreStream4LayerContainerView
@@ -14367,10 +14373,10 @@ static void DHFullscreenRefreshPurePages(void) {
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return;
     // Rich bottom gradients: stretch any gradient view inside the
     // centered media views to the full cell height.
-    for (UIView *sub in self.subviews) {
+    for (UIView *sub in ((UIView *)self).subviews) {
         if (![NSStringFromClass([sub class]) containsString:@"Gradient"]) continue;
         CGRect f = sub.frame;
-        CGFloat targetH = DHFullCellHeight(self);
+        CGFloat targetH = DHFullCellHeight((UIView *)self);
         if (targetH > 1 && fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; sub.frame = f; }
     }
 }
@@ -14401,9 +14407,10 @@ static void DHPageChromeVisualRestore(void) {
     if (!DHTableViewOf((UIView *)self, &table) || !table) return;
     CGFloat targetH = table.superview.bounds.size.height;
     if (targetH < 1) return;
-    CGRect f = self.frame;
+    UIView *me = (UIView *)self;
+    CGRect f = me.frame;
     CGFloat dy = (targetH - f.size.height) / 2 - f.origin.y;
-    if (fabs(dy) > 0.5) { self.transform = CGAffineTransformMakeTranslation(0, dy); }
+    if (fabs(dy) > 0.5) { me.transform = CGAffineTransformMakeTranslation(0, dy); }
 }
 %end
 %end
@@ -14416,9 +14423,10 @@ static void DHPageChromeVisualRestore(void) {
     if (!DHTableViewOf((UIView *)self, &table) || !table) return;
     CGFloat targetH = table.superview.bounds.size.height;
     if (targetH < 1) return;
-    CGRect f = self.frame;
+    UIView *me = (UIView *)self;
+    CGRect f = me.frame;
     CGFloat dy = (targetH - f.size.height) / 2 - f.origin.y;
-    if (fabs(dy) > 0.5) { self.transform = CGAffineTransformMakeTranslation(0, dy); }
+    if (fabs(dy) > 0.5) { me.transform = CGAffineTransformMakeTranslation(0, dy); }
 }
 %end
 %end
@@ -14431,9 +14439,10 @@ static void DHPageChromeVisualRestore(void) {
     if (!DHTableViewOf((UIView *)self, &table) || !table) return;
     CGFloat targetH = table.superview.bounds.size.height;
     if (targetH < 1) return;
-    CGRect f = self.frame;
+    UIView *me = (UIView *)self;
+    CGRect f = me.frame;
     CGFloat dy = (targetH - f.size.height) / 2 - f.origin.y;
-    if (fabs(dy) > 0.5) { self.transform = CGAffineTransformMakeTranslation(0, dy); }
+    if (fabs(dy) > 0.5) { me.transform = CGAffineTransformMakeTranslation(0, dy); }
 }
 %end
 %end
@@ -14526,11 +14535,11 @@ static NSString *DHFeedCardStats(void) {
 %hook AWESpecialCardTemplateLynxViewController
 - (void)hunterContainerDidFinishLoadWithURL:(NSURL *)url {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypeSpecial, YES);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, YES);
 }
 - (void)willDisplay {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypeSpecial, YES);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, YES);
 }
 %end
 %hook AWESpecialCardTemplatePureCell
@@ -14554,11 +14563,11 @@ static NSString *DHFeedCardStats(void) {
 %hook AWEFeedPOIDynamicCardCellViewController
 - (void)willDisplay {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypePOI, YES);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypePOI, YES);
 }
 - (void)didEndDisplaying {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypePOI, NO);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypePOI, NO);
 }
 %end
 %end
@@ -14576,11 +14585,11 @@ static NSString *DHFeedCardStats(void) {
 }
 - (void)willDisplay {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypeSpecial, YES);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, YES);
 }
 - (void)didEndDisplaying {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypeSpecial, NO);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, NO);
 }
 %end
 %end
@@ -14597,7 +14606,7 @@ static NSHashTable *DHImmersionControllers(void) {
     dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
     return t;
 }
-static void DHImmersionRefreshMall(UIViewController *vc) {
+static void DHImmersionRefreshMall(id vc) {
     if (!vc) return;
     NSLayoutConstraint *c = objc_getAssociatedObject(vc, &kDHImmersionMallConstraintKey);
     if (!c) return;
@@ -14605,7 +14614,7 @@ static void DHImmersionRefreshMall(UIViewController *vc) {
         if (fabs(c.constant) > 0.5) { c.constant = 0; dhFullscreenImmersionCount++; }
     }
 }
-static void DHImmersionRefreshProfile(UIViewController *vc) {
+static void DHImmersionRefreshProfile(id vc) {
     if (!vc) return;
     NSNumber *inset = objc_getAssociatedObject(vc, &kDHImmersionProfileInsetKey);
     if (!inset) return;
@@ -14629,7 +14638,7 @@ static void DHImmersionSetNeedsUpdate(void) {
 - (void)buildUI {
     %orig;
     [DHImmersionControllers() addObject:self];
-    UIView *view = self.viewIfLoaded;
+    UIView *view = ((UIViewController *)self).viewIfLoaded;
     if (!view) return;
     for (NSLayoutConstraint *c in view.constraints) {
         if (c.firstAttribute == NSLayoutAttributeBottom && c.firstItem == view) {
@@ -14648,7 +14657,7 @@ static void DHImmersionSetNeedsUpdate(void) {
 - (void)buildUI {
     %orig;
     [DHImmersionControllers() addObject:self];
-    UIView *view = self.viewIfLoaded;
+    UIView *view = ((UIViewController *)self).viewIfLoaded;
     if (!view) return;
     for (NSLayoutConstraint *c in view.constraints) {
         if (c.firstAttribute == NSLayoutAttributeBottom && c.firstItem == view) {
@@ -14727,7 +14736,7 @@ static void DHApplyDetailBarBackground(UIView *bar) {
 %hook AWEIMFeedVideoQuickReplayInputViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    DHApplyDetailBarBackground((UIView *)self.view);
+    DHApplyDetailBarBackground((UIView *)((UIViewController *)self).view);
 }
 %end
 %group DHDetailBarFill
