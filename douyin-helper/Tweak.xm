@@ -7,7 +7,37 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.17 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.18 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.18 changes (from the user's 2026-12-04 22:50 request + 2 follow-ups — 11 items):
+// (1) PRIORITY: open-comment latency + black block on top of the panel. Chain reordered:
+// performCommentAction first (the path the v1.17 report proves works), then interactor
+// commentViewModel / interactor / simulated tap; verification polls every 0.1s (max 0.4s
+// per step) instead of a fixed 0.5s wait; button search deferred to the tap step; haptic
+// feedback fires at trigger time. Black block: 0.5s after open, probe the panel-top strip
+// + HUD status-bar cover; hide DYKiller's opaque-black cover when the panel is open;
+// Merge videoDidShrink is suppressed while fullscreen is on; results go in the diagnosis.
+// (2) HEIF animated stickers: probe ImageIO/YY/Heic frame counts first; >=2 frames rebuild
+// GIF; a static 1-frame file advances to the next candidate instead of being stored.
+// (3) Fullscreen per DYKiller 0.7.4: Merge willDisplay pin + videoDidShrink suppression +
+// backdrop extension to the tab bar + tab-bar / clear-screen / speed-hint transparency,
+// behind three sub-switches (fill / backdrop / transparent).
+// (4) Duration: DYKiller 6 styles (off / inline / trailing-above / trailing-below /
+// split-above / split-below), time view mounted on the progress container by the slider
+// (the v1.16 mount on the CoreContainer never produced a visible label), above styles
+// lift the nickname/description stack 12pt.
+// (5) Options completed for every copied feature: duration 6 styles, fullscreen sub-options,
+// publish-time format picker; sort 5 modes, publish style, blue symbols, top channels,
+// bottom bar, long-press menus and media-save switches already had theirs.
+// (6) Sort menu keeps the Fig-4 liquid-glass capsule panel + triangle (v1.17 look).
+// (7) Save dedup: same URL (or same Live Photo pair) within 2s saves once.
+// (8) Static stickers/images are stored as the original file (PNG->PNG, HEIF->HEIF,
+// webp->webp); only animated webp/heif become GIF; JPEG is only a fallback.
+// (9) Sort button follows its own traitCollection live (traitCollectionDidChange) so
+// light/dark switches re-tint it immediately, matching the neighbour buttons.
+// (10) Share-menu slimming: data-source filter counters + a view-level fallback that hides
+// function rows by title on the main AWESharePanelViewController too.
+// (11) Sort modes back to the original 5 (likes / image / emoji / voice / default);
+// session is now really established per aweme id (gesture open captures the id).
 // v1.16 changes (from the user's 2026-12-04 20:12 request + 3 follow-ups — 6 items):
 // (1) DY778 "评论设置" copied from the user's real-device screenshots
 // (Fig 1 main page, Fig 2 comment-settings sub-page): the old 5 modes
@@ -631,16 +661,48 @@ static NSString *DHStickerModelURLString(id comment, NSString **sourceOut);
 static NSString *DHHexHeadString(NSData *data);
 // v1.15 forward declarations.
 static void DHSortEnsureSessionForVM(id vm);
+static NSString *DHCommentPanelAwemeID(void);
 static void DHAdjustFade(UIView *view, CGFloat factor, CGSize outset);
 static void DHApplyAppearanceTheme(void);
 static NSString *DHDisplayModeName(NSInteger mode);
 static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger current, void (^setter)(NSInteger mode), void (^onChange)(void));
+// v1.18 (item 4/5): Fig-4 style glass option panel (title on top,
+// grey capsule rows, centred text, small triangle on top).
+@interface DHGlassOptionPanelViewController : UIViewController <UIGestureRecognizerDelegate>
++ (void)showFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options current:(NSInteger)current onSelect:(void (^)(NSInteger index))onSelect;
+@end
 static NSArray *DHShareMenuCatalog(void);
 static NSString *DHShareMenuHideKey(NSString *itemID);
 static void DHProfileCleanRefreshAll(void);
 static void DHMessageCleanRefreshAll(void);
 static void DHTabBarRemovalRefresh(void);
 static void DHProgressRefreshAll(void);
+static void DHProbeCommentTopBlackBlock(void);
+static void DHHUDStatusBarCoverSync(id interactionVC);
+static void DHHUDStatusBarCoverRestore(id interactionVC);
+static void DHFullscreenRefreshAll(void);
+static void DHDurationRefreshAll(void);
+// v1.18 (item 3): fullscreen backdrop / transparency helpers.
+static void DHFullscreenTabBarBackdropSync(id bar);
+static void DHFullscreenSpeedSync(UIView *view);
+static void DHFullscreenPureSync(UIView *box);
+static void DHFullscreenRefreshOverlays(void);
+static void DHAdjustClearBackground(UIView *view, BOOL clear);
+static void DHShareMenuHideRowsInView(UIView *root);
+// v1.18 (item 12): privacy.
+static BOOL DHPrivacyShouldBlockProfileRecordURLString(NSString *urlString);
+static void DHPrivacyNoteVisitBlocked(NSString *source);
+static void DHPrivacyNoteReadBlocked(NSString *source);
+static BOOL DHPrivacyIsBlockObject(id object);
+// v1.18 (item 13): global scale.
+static void DHGlobalScaleRefreshAll(void);
+static void DHGlobalScaleApplyStack(UIView *stack);
+static CGFloat DHGlobalScaleValue(void);
+static NSString *DHGlobalScaleDisplayText(void);
+static BOOL DHDedupCheckSaveKey(NSString *key, NSString *label);
+static NSString *DHNormalizeImageFormat(NSString *format);
+static NSString *DHUTIForImageFormat(NSString *format);
+static void DHAnimatedFrameCountsForData(NSData *data, NSUInteger *imageIOCountOut, NSUInteger *yyCountOut, NSUInteger *heicCountOut);
 static void DHClearNowPlayingIfBlocked(void);
 static UIImage *DHClownImage(void);
 static NSString *DHMusicURLForAweme(id aweme);
@@ -893,9 +955,9 @@ static id DHValueForAwemeModel(id obj);
 // ---------- constants ----------
 static NSString *const kDHSortModeDefault = @"default";
 static NSString *const kDHSortModeLikes = @"likes";
-static NSString *const kDHSortModeReplies = @"replies";
-static NSString *const kDHSortModeTime = @"time";
-static NSString *const kDHSortModeImageLive = @"imagelive";
+static NSString *const kDHSortModeImage = @"image";
+static NSString *const kDHSortModeEmoji = @"emoji";
+static NSString *const kDHSortModeVoice = @"voice";
 // v1.16 (DY778 评论设置): blue-symbol marker pairs, index-aligned with
 // DHBlueSymbolNames. Index 5 ("纯蓝色") has no markers: when it is
 // on, a comment carrying any enabled marker renders fully blue.
@@ -1060,6 +1122,38 @@ static NSInteger dhSortWriteSkippedNoOp = 0;
 static NSString *dhCommentPanelOpenedAwemeId = nil;
 // v1.17 (item 2): open-comment verification chain state.
 static NSString *dhCommentOpenVerifyProbe = nil;
+// v1.18: item-1 black-block probe + open latency; item-3 fullscreen
+// sub-option counters; item-4 duration style probe; item-7 dedup;
+// item-10 share-menu rows.
+static NSString *dhCommentBlackBlockProbe = nil;
+static NSInteger dhBlackBlockHiddenCount = 0;
+static NSTimeInterval dhCommentOpenTriggerAt = 0;
+static double dhCommentOpenLatencyMs = -1;
+static NSInteger dhFullscreenPinWillDisplayCount = 0;
+static NSInteger dhFullscreenBackdropAppliedCount = 0;
+static NSInteger dhFullscreenTransparentAppliedCount = 0;
+static NSInteger dhDurationInlineFallbackCount = 0;
+static NSInteger dhDurationLiftCount = 0;
+static NSString *dhDurationInlineProbe = nil;
+static NSInteger dhShareMenuGenerateCalls = 0;
+static NSInteger dhShareMenuFilteredOut = 0;
+static NSInteger dhShareMenuViewSeen = 0;
+static NSInteger dhShareMenuViewHidden = 0;
+static NSString *dhShareMenuProbe = nil;
+static NSString *dhSharePanelOpenProbe = nil;
+static NSTimeInterval dhShareMenuLastViewScan = 0;
+static NSInteger dhSaveDedupedCount = 0;
+static NSString *dhSaveDedupProbe = nil;
+static NSMutableDictionary *dhRecentSaveKeys = nil;
+static NSHashTable *dhDurationContainers = nil;
+// v1.18 (item 12): privacy interception counters.
+static NSInteger dhPrivacyVisitBlockedCount = 0;
+static NSString *dhPrivacyVisitBlockedProbe = nil;
+static NSInteger dhPrivacyReadBlockedCount = 0;
+static NSString *dhPrivacyReadBlockedProbe = nil;
+// v1.18 (item 13): global scale.
+static NSInteger dhGlobalScaleAppliedCount = 0;
+static NSString *dhGlobalScaleProbe = nil;
 // v1.17 (item 7): media-save entries (entry / source / result), newest last.
 static NSMutableArray<NSString *> *dhMediaSaveEntries = nil;
 // v1.16 (item 4/6): last gesture-action failure reason (toasted, not silent).
@@ -1248,9 +1342,99 @@ static BOOL DHFullscreenEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreen"] == nil) return NO;
     return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreen"];
 }
+// ---------- v1.18 defaults (options for copied features) ----------
+// Duration style (DYKiller DKProgressTimeStyle): 0 off, 1 inline
+// (both ends), 2 trailing-above, 3 trailing-below, 4 split-above,
+// 5 split-below. Migration: a v1.16/v1.17 ON switch becomes style 1.
+static NSInteger DHDurationStyle(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDurationStyle"] == nil) {
+        if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDuration"] != nil &&
+            [DHDefaults() boolForKey:@"DouyinHelperShowVideoDuration"]) return 1;
+        return 0;
+    }
+    NSInteger v = [DHDefaults() integerForKey:@"DouyinHelperShowVideoDurationStyle"];
+    if (v < 0) return 0;
+    if (v > 5) return 5;
+    return v;
+}
+static NSString *DHDurationStyleName(NSInteger style) {
+    switch (style) {
+        case 1: return @"两端";
+        case 2: return @"右端 · 上方";
+        case 3: return @"右端 · 下方";
+        case 4: return @"两端 · 上方";
+        case 5: return @"两端 · 下方";
+        default: return @"关闭";
+    }
+}
 static BOOL DHShowDurationEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDuration"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperShowVideoDuration"];
+    return DHDurationStyle() != 0;
+}
+// Fullscreen sub-options (DYKiller 0.7.4 behaviours, each gated on
+// the master fullscreen switch too). Defaults ON: a user who had
+// fullscreen on keeps the full behaviour.
+static BOOL DHFullscreenFillEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreenFill"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreenFill"];
+}
+static BOOL DHFullscreenBackdropEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreenBackdrop"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreenBackdrop"];
+}
+static BOOL DHFullscreenTransparentEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreenTransparent"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreenTransparent"];
+}
+// v1.18 (item 12): privacy. Both default OFF - the user must opt in.
+// Verified on 41.4.0: /aweme/v1/profile/record exists in AwemeCore,
+// as do AWEProfileUserDetailComponent reportUserDetailVisitIfNeeded:
+// and AWEProfileRecordHelper postProfileRecordWithParams:/WithKey:.
+// Read receipts: AWEIMNewMessageDataController markConversationRead
+// and IESIMMessageDataManager markMessageRead are the app/SDK
+// entries (TIMXPBNMarkMessageReadRequestBody confirms the server
+// report); BDECPigeonConversationManager covers shop/CS chats.
+// /aweme/v1/im/read_once/* is view-once, NOT normal chat - excluded.
+static BOOL DHBlockProfileVisitEnabled(void) {
+    return [DHDefaults() boolForKey:@"DouyinHelperBlockProfileVisit"];
+}
+static BOOL DHBlockChatReadReceiptEnabled(void) {
+    return [DHDefaults() boolForKey:@"DouyinHelperBlockChatReadReceipt"];
+}
+// v1.18 (item 13): global scale. DYYY (huami1314 latest, commit
+// 9f35660) has NO true app-wide scale: its "缩放与大小" section
+// has two text-field rows - "右侧栏缩放度" (DYYYElementScale) and
+// "昵称文案缩放" (DYYYNicknameScale), placeholder "不填默认" -
+// applied as CGAffineTransform on the right / left
+// AWEElementStackView in layoutSubviews (+ left also in
+// arrangedSubviews). One DouyinHelper row drives BOTH stacks with
+// the same value, stored as a string (empty = default 1.0).
+// Values are read live from NSUserDefaults on every layout, so
+// they apply immediately and survive a restart.
+static CGFloat DHGlobalScaleValue(void) {
+    NSString *s = [DHDefaults() stringForKey:@"DouyinHelperGlobalScale"];
+    if (!s.length) return 0;
+    CGFloat v = [s floatValue];
+    if (v <= 0) return 0;
+    if (v < 0.01) v = 0.01;
+    if (v > 3.0) v = 3.0;
+    return v;
+}
+static NSString *DHGlobalScaleDisplayText(void) {
+    CGFloat v = DHGlobalScaleValue();
+    if (v <= 0) return @"未设置（默认）";
+    return [NSString stringWithFormat:@"×%@（右侧栏 + 昵称文案）", [DHDefaults() stringForKey:@"DouyinHelperGlobalScale"] ?: @""];
+}
+// Publish time/region display format: full "yyyy-MM-dd HH:mm",
+// short "MM-dd HH:mm", relative ("刚刚/x分钟前/x小时前/x天前").
+static NSString *DHPublishFormat(void) {
+    NSString *f = [DHDefaults() stringForKey:@"DouyinHelperPublishTimeFormat"];
+    if ([f isEqualToString:@"short"] || [f isEqualToString:@"relative"]) return f;
+    return @"full";
+}
+static NSString *DHPublishFormatName(NSString *fmt) {
+    if ([fmt isEqualToString:@"short"]) return @"短日期";
+    if ([fmt isEqualToString:@"relative"]) return @"相对时间";
+    return @"完整日期";
 }
 static BOOL DHShowPublishTimeEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperShowPublishTime"] == nil) return NO;
@@ -1327,10 +1511,12 @@ static BOOL DHBottomBarHidden(NSString *tabID) {
 static NSString *DHSortMode(void) {
     NSString *m = [DHDefaults() stringForKey:@"DouyinHelperCommentSortMode"];
     if (!m.length) return kDHSortModeDefault;
-    // v1.16: legacy v1.15 modes map onto DY778's modes (image -> image/
-    // live partition; emoji/voice filters are gone -> default).
-    if ([m isEqualToString:@"image"]) return kDHSortModeImageLive;
-    if ([m isEqualToString:@"emoji"] || [m isEqualToString:@"voice"]) return kDHSortModeDefault;
+    // v1.18: back to the original 5 modes (likes/image/emoji/voice/
+    // default). v1.16-v1.17 DY778 modes (replies/time/imagelive) map
+    // to default; the stored value is left alone until the user
+    // picks again.
+    if ([m isEqualToString:@"replies"] || [m isEqualToString:@"time"] ||
+        [m isEqualToString:@"imagelive"]) return kDHSortModeDefault;
     return m;
 }
 
@@ -1383,15 +1569,15 @@ static NSString *DHActionDisplayName(NSString *action) {
 }
 
 static NSString *DHSortModeDisplayName(NSString *mode) {
-    if ([mode isEqualToString:kDHSortModeLikes]) return @"点赞最多";
-    if ([mode isEqualToString:kDHSortModeReplies]) return @"回复最多";
-    if ([mode isEqualToString:kDHSortModeTime]) return @"时间最近";
-    if ([mode isEqualToString:kDHSortModeImageLive]) return @"图片实况";
-    return @"恢复默认";
+    if ([mode isEqualToString:kDHSortModeLikes]) return @"点赞数高的";
+    if ([mode isEqualToString:kDHSortModeImage]) return @"图片分类";
+    if ([mode isEqualToString:kDHSortModeEmoji]) return @"表情分类";
+    if ([mode isEqualToString:kDHSortModeVoice]) return @"语音分类";
+    return @"抖音默认";
 }
-// v1.16 (DY778 评论设置): the 5 modes in panel order.
+// v1.18: the original 5 modes in panel order.
 static NSArray<NSString *> *DHAllSortModes(void) {
-    return @[kDHSortModeLikes, kDHSortModeReplies, kDHSortModeTime, kDHSortModeImageLive, kDHSortModeDefault];
+    return @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
 }
 
 // ---------- runtime helpers ----------
@@ -1429,6 +1615,7 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
             @"AWEDPlayerInteractionView",
             @"AWEAwemeBaseViewController",
             @"AWEPlayInteractionSpeedController",
+            @"AWEPlayInteractionViewController",
             @"AWEPlayInteractionLongPressPanelController",
             @"AWESettingsTableViewController",
             @"AWESettingBaseViewController",
@@ -1452,7 +1639,22 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
             @"AWEBaseListSectionViewModel",
             @"AWEDProgressCoreContainer",
             @"AWEPlayInteractionTimestampElement",
-            @"AWECommentModel"
+            @"AWECommentModel",
+            // v1.18 (item 12) privacy hook targets.
+            @"AWEProfileUserDetailComponent",
+            @"AWEProfileRecordHelper",
+            @"AWENetworkService",
+            @"AWEIMNewMessageDataController",
+            @"IESIMMessageDataManager",
+            @"BDECPigeonConversationManager",
+            // v1.18 (item 13) global-scale hook target.
+            @"AWEElementStackView",
+            // v1.18 (item 3) fullscreen hook targets.
+            @"AWEPlayVideoViewController",
+            @"AFDFastSpeedView",
+            @"AFDRoundRectangleBoxView",
+            @"AWEDProgressFeedContainer",
+            @"AWEDProgressStateChangeContainer"
         ];
     }
     return names;
@@ -1472,7 +1674,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.17\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.18\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -1560,7 +1762,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"排序面板: %@\n", dhSortPanelProbe ?: @"（未打开过）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"变身小丑: %@（已替换 %lu 次）\n", dhClownOn ? @"开" : @"关", (unsigned long)dhClownReplaceCount];
-    [r appendFormat:@"分享精简目录: %lu 项\n", (unsigned long)DHShareMenuCatalog().count];
+    [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
         DHBottomBarHidden(@"homepage_mall") ? @"是" : @"否",
@@ -1570,14 +1772,15 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"排序会话视频: %@\n会话来源: %@\n写回跳过无变化: %ld 次\n", dhSortSessionAwemeId ?: @"（未建立）",
         dhSortSessionProbe ?: @"（未取到过 aweme id）", (long)dhSortWriteSkippedNoOp];
     [r appendString:@"\n【v1.16 新功能】\n"];
-    [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n全屏显示: %@（已调整 %ld 次，见过 Merge 容器 %ld 次，算出目标 %ld 次，重钉 %ld 次）\n显示视频时长: %@（hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次）\n发布时间与地区: %@\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
+    [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n全屏显示: %@（已调整 %ld 次，见过 Merge 容器 %ld 次，算出目标 %ld 次，重钉 %ld 次，willDisplay 重钉 %ld 次，背景延伸 %ld 次，透明 %ld 次，子选项 铺满=%@ 背景=%@ 透明=%@）\n显示视频时长: %@（样式=%@，hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次，同行回退下方 %ld 次，文案上移 %ld 次）\n发布时间与地区: %@（格式=%@）\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
         (unsigned long)DHChannelCatalog().count, (long)DHChannelHiddenCount(),
         dhTopChannelProbe ?: @"未打开过首页频道",
         DHFullscreenEnabled() ? @"开" : @"关", (long)dhFullscreenAdjustedCount,
-        (long)dhFullscreenMergeSeen, (long)dhFullscreenTargetComputed, (long)dhFullscreenRenailCount,
-        DHShowDurationEnabled() ? @"开" : @"关", (long)dhDurationHookCalls,
-        (long)dhDurationContainerSeen, (long)dhDurationAppliedCount,
-        dhPublishInfoProbe ?: @"（未应用过）",
+        (long)dhFullscreenMergeSeen, (long)dhFullscreenTargetComputed, (long)dhFullscreenRenailCount, (long)dhFullscreenPinWillDisplayCount, (long)dhFullscreenBackdropAppliedCount, (long)dhFullscreenTransparentAppliedCount,
+        DHFullscreenFillEnabled() ? @"开" : @"关", DHFullscreenBackdropEnabled() ? @"开" : @"关", DHFullscreenTransparentEnabled() ? @"开" : @"关",
+        DHShowDurationEnabled() ? @"开" : @"关", DHDurationStyleName(DHDurationStyle()), (long)dhDurationHookCalls,
+        (long)dhDurationContainerSeen, (long)dhDurationAppliedCount, (long)dhDurationInlineFallbackCount, (long)dhDurationLiftCount,
+        dhPublishInfoProbe ?: @"（未应用过）", DHPublishFormatName(DHPublishFormat()),
         (unsigned long)DHWorkMenuCatalog().count,
         (long)dhWorkMenuSetDataCalls, (long)dhWorkMenuDataArrayCalls,
         (long)dhWorkMenuGroupsSeen, (long)dhWorkMenuItemsSeen,
@@ -1587,6 +1790,15 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentMenuModelsSeen,
         dhCommentMenuProbe ? [@"\n  " stringByAppendingString:dhCommentMenuProbe] : @""];
     [r appendFormat:@"打开评论验证: %@\n", dhCommentOpenVerifyProbe ?: dhCommentOpenProbe ?: @"（未用手势打开过评论）"];
+    [r appendFormat:@"评论顶部黑块探查: %@（已隐藏黑盖 %ld 次）\n", dhCommentBlackBlockProbe ?: @"（未探查）", (long)dhBlackBlockHiddenCount];
+    [r appendFormat:@"全局缩放: %@（已应用 %ld 次）\n探查: %@\n", DHGlobalScaleDisplayText(), (long)dhGlobalScaleAppliedCount, dhGlobalScaleProbe ?: @"（未应用过）"];
+    [r appendString:@"\n【隐私】\n"];
+    [r appendFormat:@"屏蔽主页访客: %@（已拦截上传 %ld 次）\n探查: %@\n屏蔽聊天已读: %@（已拦截已读上报 %ld 次）\n探查: %@\n",
+        DHBlockProfileVisitEnabled() ? @"开" : @"关", (long)dhPrivacyVisitBlockedCount,
+        dhPrivacyVisitBlockedProbe ?: @"（未拦截过访客上传）",
+        DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
+        dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
+    [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     if (dhMediaSaveEntries.count) {
         [r appendString:@"\n【媒体保存】\n"];
         for (NSString *line in dhMediaSaveEntries) [r appendFormat:@"%@\n", line];
@@ -2459,6 +2671,31 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
 // Live Photo pair download: two tasks in one batch/card; synthesis
 // runs only when both files are downloaded (see
 // dhMaybeSynthesizeLivePhotoForBatch in DHDownloadHelper).
+// v1.18 (item 7): dedup at the save entry — the same URL (or
+// the same Live Photo image+video pair) saved twice within 2
+// seconds (a gesture firing twice, or the image part and the
+// video part of one Live Photo each triggering a save) stores
+// only once. Returns YES when this save is a duplicate.
+static BOOL DHDedupCheckSaveKey(NSString *key, NSString *label) {
+    if (!key.length) return NO;
+    if (!dhRecentSaveKeys) dhRecentSaveKeys = [NSMutableDictionary dictionary];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSMutableArray *stale = [NSMutableArray array];
+    for (NSString *k in dhRecentSaveKeys) {
+        if (now - [dhRecentSaveKeys[k] doubleValue] > 2.0) [stale addObject:k];
+    }
+    [dhRecentSaveKeys removeObjectsForKeys:stale];
+    NSNumber *last = dhRecentSaveKeys[key];
+    if (last && now - last.doubleValue <= 2.0) {
+        dhSaveDedupedCount++;
+        dhSaveDedupProbe = [NSString stringWithFormat:@"去重 %@ 已拦截 %ld 次（2秒内重复）", label ?: @"保存", (long)dhSaveDedupedCount];
+        DHMediaSaveRecord(@"保存去重", label ?: @"保存", @"2秒内重复，已拦截");
+        return YES;
+    }
+    dhRecentSaveKeys[key] = @(now);
+    return NO;
+}
+
 static void DHDownloadLivePhoto(NSString *imageURLString, NSString *videoURLString, NSString *label) {
     if (!imageURLString.length || !videoURLString.length) {
         dhLivePhotoProbe = [NSString stringWithFormat:@"实况 图片地址=%@ 视频地址=%@ 结果=地址缺失",
@@ -2466,6 +2703,7 @@ static void DHDownloadLivePhoto(NSString *imageURLString, NSString *videoURLStri
         DHShowToast(@"拿不到实况地址");
         return;
     }
+    if (DHDedupCheckSaveKey([imageURLString stringByAppendingFormat:@"|%@", videoURLString], label ?: @"实况照片")) return;
     DHDownloadBatch *batch = DHDownloadBatchCreate(label ?: @"实况照片", 2);
     batch.isLivePhotoPair = YES;
     id helper = DHDownloadHelperShared();
@@ -2516,6 +2754,7 @@ static void DHDownloadURLStringToPhotos(NSString *urlString, BOOL isVideo, NSStr
     }
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) { DHShowToast(@"下载地址无效"); return; }
+    if (DHDedupCheckSaveKey(urlString, label ?: (isVideo ? @"视频" : @"图片"))) return;
     NSString *shortLabel = label ?: (isVideo ? @"视频" : @"图片");
     DHDownloadBatch *batch = DHDownloadBatchCreate(shortLabel, 1);
     [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urlString:urlString isVideo:isVideo label:shortLabel];
@@ -2866,7 +3105,23 @@ static NSInteger DHArrayCount(id v) {
     // records why the GIF route died.
     if ([state.label isEqualToString:@"表情包"] && !state.stickerWebpPreTried) {
         NSData *preData = [NSData dataWithContentsOfFile:state.tmpPath];
-        NSString *preFmt = preData ? DHFileFormatAtPath(state.tmpPath) : nil;
+        NSString *preFmt = preData ? DHNormalizeImageFormat(DHFileFormatAtPath(state.tmpPath)) : nil;
+        if (preData.length && preFmt.length) {
+            // v1.18 (item 2): frame counts from all three decoders,
+            // recorded before any save decision - a static first
+            // candidate must not be stored while an animated one
+            // may still be in the chain.
+            NSUInteger ioFrames = 0, yyFrames = 0, heicFrames = 0;
+            DHAnimatedFrameCountsForData(preData, &ioFrames, &yyFrames, &heicFrames);
+            dhStickerProbe = [NSString stringWithFormat:@"表情包 %@ %lld字节 帧数 ImageIO=%lu YY=%lu HEIF=%lu", preFmt, (long long)preData.length, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames];
+            NSUInteger bestFrames = MAX(MAX(ioFrames, yyFrames), heicFrames);
+            if (bestFrames <= 1 && state.urlIndex + 1 < (NSInteger)state.urls.count) {
+                dhStickerProbe = [dhStickerProbe stringByAppendingFormat:@" 原文件只有 1 帧，换下一个候选 %ld/%lu", (long)state.urlIndex + 2, (unsigned long)state.urls.count];
+                state.saving = NO;
+                [self dhTryNextURLForState:state reason:@"原文件只有 1 帧"];
+                return;
+            }
+        }
         if (([preFmt isEqualToString:@"webp"] || [preFmt isEqualToString:@"avif"] || [preFmt isEqualToString:@"heic"]) && preData.length) {
             state.stickerWebpPreTried = YES;
             __block NSString *preNote = nil;
@@ -2879,8 +3134,9 @@ static NSInteger DHArrayCount(id v) {
                     // a 1-frame original lands as JPEG and must not
                     // be reported as "→GIF".
                     BOOL isGIF = [reason containsString:@"动图"];
+                    BOOL isRaw = [reason containsString:@"原格式"];
                     state.savedAsGIF = isGIF;
-                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@→%@ %@", preFmt, isGIF ? @"GIF" : @"静态图（仅1帧，转不成GIF）", reason ?: @"已保存"];
+                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@→%@ %@", preFmt, isGIF ? @"GIF" : (isRaw ? @"原格式" : @"静态图（仅1帧，转不成GIF）"), reason ?: @"已保存"];
                     [strongSelf dhFinishTaskState:state success:YES reason:reason];
                 } else {
                     // Nothing decoded it: fall through to the direct
@@ -3875,6 +4131,14 @@ static NSString *DHFileFormatForData(NSData *data) {
     return nil;
 }
 
+// v1.18 (item 2): normalize sniffed format labels - "heif" is
+// the same container as "heic" for every decoder check here.
+static NSString *DHNormalizeImageFormat(NSString *format) {
+    if ([format isEqualToString:@"heif"]) return @"heic";
+    if ([format isEqualToString:@"jpeg"]) return @"jpg";
+    return format;
+}
+
 // v1.12: first-16-bytes hex of downloaded data, so a "格式=?" "
 // failure can be identified from the diagnosis alone (ftypavif,
 // an HTML error page, a truncated file) instead of guessing.
@@ -3920,6 +4184,33 @@ static NSString *DHImageIODiagString(NSData *data) {
     NSString *r = [NSString stringWithFormat:@"ImageIO %lu帧 type=%@ size=%@ 数据=%lld字节", (unsigned long)count, type ?: @"?", size, (long long)data.length];
     CFRelease(src);
     return r;
+}
+
+// v1.18 (item 2): frame counts from all three decoders, so the
+// probe can say whether the original is animated at all -
+// ImageIO alone exposes only 1 frame for some animated HEIF.
+static void DHAnimatedFrameCountsForData(NSData *data, NSUInteger *imageIOCountOut, NSUInteger *yyCountOut, NSUInteger *heicCountOut) {
+    NSUInteger io = 0, yy = 0, heic = 0;
+    if (data.length) {
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) { io = CGImageSourceGetCount(src); CFRelease(src); }
+        Class yyCls = NSClassFromString(@"YYImageDecoder");
+        if (yyCls && [yyCls respondsToSelector:@selector(decoderWithData:scale:)]) {
+            id dec = ((id(*)(id, SEL, NSData *, CGFloat))objc_msgSend)((id)yyCls, @selector(decoderWithData:scale:), data, 1.0);
+            if (dec && [dec respondsToSelector:@selector(frameCount)]) yy = ((NSUInteger(*)(id, SEL))objc_msgSend)(dec, @selector(frameCount));
+        }
+        Class heicCls = NSClassFromString(@"BDImageDecoderHeic");
+        if (heicCls) {
+            id dec = [heicCls alloc];
+            if ([dec respondsToSelector:@selector(initWithData:)]) {
+                dec = ((id(*)(id, SEL, NSData *))objc_msgSend)(dec, @selector(initWithData:), data);
+                if (dec && [dec respondsToSelector:@selector(imageCount)]) heic = ((NSUInteger(*)(id, SEL))objc_msgSend)(dec, @selector(imageCount));
+            }
+        }
+    }
+    if (imageIOCountOut) *imageIOCountOut = io;
+    if (yyCountOut) *yyCountOut = yy;
+    if (heicCountOut) *heicCountOut = heic;
 }
 
 // v1.13: the largest currently displayed image on screen — the
@@ -4093,6 +4384,21 @@ static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NS
     return YES;
 }
 
+// v1.18 (item 8): UTI for the original file format — static
+// images are stored with their own UTI, never flattened to
+// JPEG unless Photos rejects the raw bytes. (Declared in
+// chunk 1, defined here.)
+static NSString *DHUTIForImageFormat(NSString *format) {
+    format = DHNormalizeImageFormat(format);
+    if ([format isEqualToString:@"gif"]) return @"com.compuserve.gif";
+    if ([format isEqualToString:@"png"]) return @"public.png";
+    if ([format isEqualToString:@"jpg"]) return @"public.jpeg";
+    if ([format isEqualToString:@"heic"]) return @"public.heic";
+    if ([format isEqualToString:@"webp"]) return @"org.webmproject.webp";
+    if ([format isEqualToString:@"avif"]) return @"public.avif";
+    return nil;
+}
+
 // v1.11: transcode image bytes ImageIO can decode but PhotoKit's
 // file-URL save rejects (webp/heic from Douyin's CDN — the usual
 // reason a plain image save ended in "存相册失败"). Animated
@@ -4103,6 +4409,7 @@ static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NS
 // (caller falls back to the UIImage single-frame path).
 static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSString **decodeNoteOut, void (^completion)(BOOL success, NSString *reason)) {
     if (!data.length || !completion) return NO;
+    format = DHNormalizeImageFormat(format);
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) {
         // v1.12: ImageIO cannot even open the bytes — the YYImage
@@ -4182,21 +4489,43 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
     CGImageRef frame = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
     if (!frame) return NO;
+    // v1.18 (item 8): static images keep their original file —
+    // PNG stays PNG, HEIF stays HEIF, webp stays webp. Encode
+    // the JPEG fallback first (synchronously), then try the
+    // raw bytes with their own UTI; JPEG is used only if
+    // Photos rejects the raw data. Animated sources never
+    // reach this tail (they are rebuilt into GIF above).
     NSMutableData *jpgData = [NSMutableData data];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpgData, (CFStringRef)@"public.jpeg", 1, NULL);
-    if (!dest) { CGImageRelease(frame); return NO; }
-    NSDictionary *props = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.92};
-    CGImageDestinationAddImage(dest, frame, (__bridge CFDictionaryRef)props);
-    BOOL ok = CGImageDestinationFinalize(dest);
-    CFRelease(dest);
+    BOOL jpgOK = NO;
+    if (dest) {
+        NSDictionary *props = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.92};
+        CGImageDestinationAddImage(dest, frame, (__bridge CFDictionaryRef)props);
+        jpgOK = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+    }
     CGImageRelease(frame);
-    if (!ok || !jpgData.length) return NO;
-    DHSaveRawDataToPhotosQuiet(jpgData, @"public.jpeg", ^(BOOL success, NSError *error) {
-        // v1.13: a 1-frame original is a static image — say so
-        // (the sticker probe turns this into "仅1帧，转不成GIF"
-        // instead of pretending it is a GIF).
-        if (success) completion(YES, [NSString stringWithFormat:@"已按JPEG保存（原格式%@，仅1帧）", fmtLabel]);
-        else completion(NO, [NSString stringWithFormat:@"转码入库失败 code=%ld %@", (long)error.code, error.localizedDescription ?: @"?"]);
+    NSString *rawUTI = DHUTIForImageFormat(format);
+    if (!rawUTI.length) {
+        // Unknown format: keep the old JPEG behaviour.
+        if (!jpgOK || !jpgData.length) return NO;
+        DHSaveRawDataToPhotosQuiet(jpgData, @"public.jpeg", ^(BOOL success, NSError *error) {
+            if (success) completion(YES, [NSString stringWithFormat:@"已按JPEG保存（原格式%@，仅1帧）", fmtLabel]);
+            else completion(NO, [NSString stringWithFormat:@"转码入库失败 code=%ld %@", (long)error.code, error.localizedDescription ?: @"?"]);
+        });
+        return YES;
+    }
+    DHSaveRawDataToPhotosQuiet(data, rawUTI, ^(BOOL success, NSError *error) {
+        if (success) {
+            completion(YES, [NSString stringWithFormat:@"已按原格式%@保存（仅1帧）", fmtLabel]);
+        } else if (jpgOK && jpgData.length) {
+            DHSaveRawDataToPhotosQuiet(jpgData, @"public.jpeg", ^(BOOL jpgSuccess, NSError *jpgError) {
+                if (jpgSuccess) completion(YES, [NSString stringWithFormat:@"原格式%@直存失败，已按JPEG保存（仅1帧）", fmtLabel]);
+                else completion(NO, [NSString stringWithFormat:@"原格式%@直存失败 code=%ld；JPEG入库也失败 code=%ld %@", fmtLabel, (long)error.code, (long)jpgError.code, jpgError.localizedDescription ?: @"?"]);
+            });
+        } else {
+            completion(NO, [NSString stringWithFormat:@"原格式%@直存失败 code=%ld；JPEG转码也失败", fmtLabel, (long)error.code, error.localizedDescription ?: @"?"]);
+        }
     });
     return YES;
 }
@@ -4530,8 +4859,18 @@ static void DHSaveStickerView(UIView *view) {
     // often lives ONLY in the model — the view's image object may
     // carry no animated bytes at all. The download pipeline
     // preserves animation (GIF retry + webp->GIF transcode).
+    // v1.18 (item 2): the full candidate list, not just the
+    // first URL — the first (animated) URL may itself be a
+    // static file, and the pipeline diverts to the next
+    // candidate when it is.
     if (modelURL.length) {
-        DHDownloadURLStringToPhotos(modelURL, NO, @"表情包");
+        id stickerModel = DHValueForKeySafe(modelComment, @"sticker");
+        NSArray *allURLs = stickerModel ? DHStickerCandidateURLs(stickerModel) : @[];
+        if (allURLs.count > 1 && [allURLs containsObject:modelURL]) {
+            DHDownloadCandidatesToPhotos(@[@{@"urls": allURLs, @"tag": @"sticker"}], NO, @"表情包", nil);
+        } else {
+            DHDownloadURLStringToPhotos(modelURL, NO, @"表情包");
+        }
         return;
     }
     // Path 1 — original animated bytes on the image object.
@@ -4749,11 +5088,22 @@ static void DHUpdateCommentProbe(NSArray *sections) {
         firstCls ?: @"?", direct ? @"是" : @"否", counts];
 }
 
-// v1.16 (DY778): image/live check for the 图片实况 partition.
+// v1.18 (original modes): category checks for the image / emoji /
+// voice partitions. A comment carries its sticker model in
+// `sticker` (or decoratedEmojiInfo), its voice in `audioModel`.
 static BOOL DHCommentIsImageLive(id model) {
     if ([DHValueForKeySafe(model, @"imageList") count] > 0) return YES;
     if ([DHValueForKeySafe(model, @"isContainImage") boolValue]) return YES;
     if ([DHValueForKeySafe(model, @"isContainLivePhoto") boolValue]) return YES;
+    return NO;
+}
+static BOOL DHCommentIsEmoji(id model) {
+    if (DHValueForKeySafe(model, @"sticker")) return YES;
+    if ([DHValueForKeySafe(model, @"decoratedEmojiInfo") count] > 0) return YES;
+    return NO;
+}
+static BOOL DHCommentIsVoice(id model) {
+    if (DHValueForKeySafe(model, @"audioModel")) return YES;
     return NO;
 }
 
@@ -4764,13 +5114,11 @@ static BOOL DHCommentIsPin(id model) {
 // Rebuild the section array: pinned / special comments KEEP their
 // slots; only the non-pinned comment sections are reordered among
 // themselves, so the count never changes and nothing is ever filtered
-// out (the v1.15 filter modes and their <3 toast are gone). Replies
-// move with their main comment because each section VM carries its
-// main model + replies together.
-// - likes: diggCount desc. - replies: subCommentCount desc (fallback
-//   replyComments.count). - time: createTime desc. - imagelive: stable
-//   partition, image/live comments first in original order, then the
-//   rest in original order. - default: original order.
+// out. Replies move with their main comment because each section VM
+// carries its main model + replies together.
+// - likes: diggCount desc. - image/emoji/voice: stable partition,
+//   matching comments first in original order, then the rest in
+//   original order. - default: original order.
 static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     NSMutableArray *commentVMs = [NSMutableArray array];
     for (id vm in original) {
@@ -4790,29 +5138,18 @@ static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
             if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
             return NSOrderedSame;
         }];
-    } else if ([mode isEqualToString:kDHSortModeReplies]) {
-        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-            id ma = DHCommentModelFromSectionVM(a);
-            id mb = DHCommentModelFromSectionVM(b);
-            long long ca = [DHValueForKeySafe(ma, @"subCommentCount") longLongValue];
-            if (ca == 0) ca = [DHValueForKeySafe(ma, @"replyComments") count];
-            long long cb = [DHValueForKeySafe(mb, @"subCommentCount") longLongValue];
-            if (cb == 0) cb = [DHValueForKeySafe(mb, @"replyComments") count];
-            if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-    } else if ([mode isEqualToString:kDHSortModeTime]) {
-        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-            long long ta = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"createTime") longLongValue];
-            long long tb = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"createTime") longLongValue];
-            if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-    } else if ([mode isEqualToString:kDHSortModeImageLive]) {
+    } else if ([mode isEqualToString:kDHSortModeImage] ||
+               [mode isEqualToString:kDHSortModeEmoji] ||
+               [mode isEqualToString:kDHSortModeVoice]) {
         NSMutableArray *first = [NSMutableArray array];
         NSMutableArray *rest = [NSMutableArray array];
         for (id vm in sortable) {
-            if (DHCommentIsImageLive(DHCommentModelFromSectionVM(vm))) [first addObject:vm];
+            id m = DHCommentModelFromSectionVM(vm);
+            BOOL match = NO;
+            if ([mode isEqualToString:kDHSortModeImage]) match = DHCommentIsImageLive(m);
+            else if ([mode isEqualToString:kDHSortModeEmoji]) match = DHCommentIsEmoji(m);
+            else match = DHCommentIsVoice(m);
+            if (match) [first addObject:vm];
             else [rest addObject:vm];
         }
         ordered = [first arrayByAddingObjectsFromArray:rest];
@@ -4989,7 +5326,6 @@ static void DHResetCommentSortCache(void) {
 // tail after " 面板打开时" is rewritten each time, so the probe
 // ends up with the loaded count, not the at-open count.
 static void DHRecordCommentPanelOpenedProbe(void) {
-    if (!dhCommentOpenProbe) return;
     id listVC = dhCommentListVC;
     id vm = nil;
     if (listVC) {
@@ -4997,13 +5333,20 @@ static void DHRecordCommentPanelOpenedProbe(void) {
         if (!vm) vm = DHIvarValue(listVC, "viewModel");
         if (!vm) vm = DHIvarValue(listVC, "_viewModel");
     }
+    id aweme = listVC ? DHValueForAwemeModel(listVC) : nil;
+    if (!aweme && vm) aweme = DHValueForAwemeModel(vm);
+    NSString *aid = aweme ? DHAwemeID(aweme) : @"未取到";
+    // v1.18 (item 11): the panel-open capture — the list VC/VM
+    // may be the only place carrying the aweme when the panel
+    // opens without a gesture (no chain capture) or the
+    // interactor capture in viewDidAppear failed. Store it so
+    // the sort session can really be established by aweme id.
+    if (aweme && DHValidateAweme(aweme) && aid.length && ![aid isEqualToString:@"未取到"]) dhCommentPanelOpenedAwemeId = aid;
+    if (!dhCommentOpenProbe) return;
     NSUInteger count = 0;
     if (vm && [vm respondsToSelector:@selector(sectionViewModelsArray)]) {
         @try { count = [[vm sectionViewModelsArray] count]; } @catch (NSException *e) {}
     }
-    id aweme = listVC ? DHValueForAwemeModel(listVC) : nil;
-    if (!aweme && vm) aweme = DHValueForAwemeModel(vm);
-    NSString *aid = aweme ? DHAwemeID(aweme) : @"未取到";
     NSRange r = [dhCommentOpenProbe rangeOfString:@" 面板打开时"];
     NSString *base = (r.location != NSNotFound) ? [dhCommentOpenProbe substringToIndex:r.location] : dhCommentOpenProbe;
     dhCommentOpenProbe = [base stringByAppendingFormat:@" 面板打开时读到%lu条（面板awemeId=%@）", (unsigned long)count, aid];
@@ -5072,6 +5415,18 @@ static void DHApplySortToViewModel(id vm) {
             dhOriginalVM = vm;
             dhCurrentVM = vm;
             dhOriginalSections = [current copy];
+            // v1.18 (item 11): the reset above cleared the
+            // session id, and DHSortEnsureSessionForVM already
+            // ran earlier in this apply — re-establish it here
+            // from the panel's aweme id instead of leaving
+            // "未建立" until the next apply. No second reset:
+            // the original list was just re-captured from
+            // the current video.
+            NSString *reAid = DHCommentPanelAwemeID();
+            if (reAid.length) {
+                dhSortSessionAwemeId = [reAid copy];
+                dhSortSessionProbe = [NSString stringWithFormat:@"%@（已建立·disjoint后重建）", reAid];
+            }
         } else {
             // v1.2 (A): a new page may arrive via replaceBySectionViewModels: /
             // setSectionViewModelsArray: with a LARGER current array. The old
@@ -5329,7 +5684,9 @@ static void DHApplyCurrentSort(void) {
         case 225: key = @"DouyinHelperProfileHideEmptyGuide"; break;
         // v1.16: item-3 switches (226-229) + comment-settings switches (240-247).
         case 226: key = @"DouyinHelperVideoFullscreen"; break;
-        case 227: key = @"DouyinHelperShowVideoDuration"; break;
+        case 270: key = @"DouyinHelperVideoFullscreenFill"; break;
+        case 271: key = @"DouyinHelperVideoFullscreenBackdrop"; break;
+        case 272: key = @"DouyinHelperVideoFullscreenTransparent"; break;
         case 228: key = @"DouyinHelperShowPublishTime"; break;
         case 229: key = @"DouyinHelperShowPublishRegion"; break;
         case 240: key = @"DouyinHelperCommentSortEnabled"; break;
@@ -5347,6 +5704,9 @@ static void DHApplyCurrentSort(void) {
         case 263: key = @"DouyinHelperMediaSaveFeedCover"; break;
         case 264: key = @"DouyinHelperMediaSaveFeedMusic"; break;
         case 265: key = @"DouyinHelperMediaSaveHaptic"; break;
+        // v1.18 (item 12): privacy.
+        case 273: key = @"DouyinHelperBlockProfileVisit"; break;
+        case 274: key = @"DouyinHelperBlockChatReadReceipt"; break;
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
@@ -5355,7 +5715,8 @@ static void DHApplyCurrentSort(void) {
     else if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
     else if (sender.tag == 225) DHProfileCleanRefreshAll();
-    else if (sender.tag == 226) dhFullscreenOnCached = sender.isOn;
+    else if (sender.tag == 226) DHFullscreenRefreshAll();
+    else if (sender.tag == 270 || sender.tag == 271 || sender.tag == 272) DHFullscreenRefreshAll();
     else if (sender.tag == 228 || sender.tag == 229) DHRefreshPublishInfo();
     else if (sender.tag == 240) {
         if (dhSortButtonContainer) dhSortButtonContainer.hidden = !sender.isOn || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
@@ -5456,6 +5817,113 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
 }
+
+// ---------- v1.18 (item 4/5): Fig-4 glass option panel ----------
+// UIVisualEffectView card, title on top, systemGray5 capsule rows
+// with centred text, small triangle on top, tap-outside dismiss.
+@interface DHGlassOptionPanelViewController ()
+@property (nonatomic, copy) NSString *panelTitle;
+@property (nonatomic, copy) NSArray<NSString *> *panelOptions;
+@property (nonatomic) NSInteger panelCurrent;
+@property (nonatomic, copy) void (^panelOnSelect)(NSInteger index);
+@property (nonatomic, strong) UIVisualEffectView *panelCard;
+@property (nonatomic, strong) UIView *panelTriangle;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *panelRows;
+@end
+@implementation DHGlassOptionPanelViewController
++ (void)showFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options current:(NSInteger)current onSelect:(void (^)(NSInteger))onSelect {
+    if (!vc || !options.count) return;
+    DHGlassOptionPanelViewController *panel = [[self alloc] init];
+    panel.panelTitle = title;
+    panel.panelOptions = options;
+    panel.panelCurrent = current;
+    panel.panelOnSelect = onSelect;
+    panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [vc presentViewController:panel animated:YES completion:nil];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dhPanelDismiss)];
+    tap.delegate = self;
+    [self.view addGestureRecognizer:tap];
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    card.layer.cornerRadius = 18;
+    card.clipsToBounds = YES;
+    self.panelCard = card;
+    [self.view addSubview:card];
+    UIView *triangle = [[UIView alloc] init];
+    triangle.backgroundColor = [UIColor clearColor];
+    self.panelTriangle = triangle;
+    [self.view addSubview:triangle];
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = self.panelTitle;
+    titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    titleLabel.textAlignment = NSTextAlignmentCenter;
+    titleLabel.tag = 1001;
+    [card.contentView addSubview:titleLabel];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)self.panelOptions.count; i++) {
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.tag = 2000 + i;
+        NSString *label = self.panelOptions[i];
+        if (i == self.panelCurrent) label = [@"✓ " stringByAppendingString:label];
+        [row setTitle:label forState:UIControlStateNormal];
+        row.titleLabel.font = [UIFont systemFontOfSize:15 weight:(i == self.panelCurrent ? UIFontWeightSemibold : UIFontWeightRegular)];
+        [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        row.backgroundColor = [UIColor systemGray5Color];
+        row.layer.cornerRadius = 13;
+        row.clipsToBounds = YES;
+        [row addTarget:self action:@selector(dhPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [card.contentView addSubview:row];
+        [rows addObject:row];
+    }
+    self.panelRows = rows;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize size = self.view.bounds.size;
+    CGFloat cardW = MIN(size.width - 72, 300);
+    CGFloat rowsH = self.panelRows.count * 46 + (self.panelRows.count - 1) * 8;
+    CGFloat cardH = 18 + 22 + 14 + rowsH + 18;
+    CGFloat cardX = (size.width - cardW) / 2;
+    CGFloat cardY = (size.height - cardH) / 2;
+    self.panelCard.frame = CGRectMake(cardX, cardY, cardW, cardH);
+    CGFloat triW = 18, triH = 9;
+    self.panelTriangle.frame = CGRectMake(cardX + (cardW - triW) / 2, cardY - triH + 1, triW, triH);
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(0, triH)];
+    [path addLineToPoint:CGPointMake(triW / 2, 0)];
+    [path addLineToPoint:CGPointMake(triW, triH)];
+    [path closePath];
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.path = path.CGPath;
+    self.panelTriangle.layer.mask = mask;
+    self.panelTriangle.backgroundColor = [UIColor systemBackgroundColor];
+    UILabel *titleLabel = (UILabel *)[self.panelCard.contentView viewWithTag:1001];
+    titleLabel.frame = CGRectMake(16, 18, cardW - 32, 22);
+    CGFloat y = 18 + 22 + 14;
+    for (UIButton *row in self.panelRows) {
+        row.frame = CGRectMake(16, y, cardW - 32, 46);
+        y += 46 + 8;
+    }
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    CGPoint p = [touch locationInView:self.view];
+    return !CGRectContainsPoint(self.panelCard.frame, p);
+}
+- (void)dhPanelRowTapped:(UIButton *)row {
+    NSInteger index = row.tag - 2000;
+    void (^handler)(NSInteger) = self.panelOnSelect;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (handler) handler(index);
+    }];
+}
+- (void)dhPanelDismiss {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
 
 // ---------- Clown mode (our own design — DY778/DYYY have none) ----------
 // Renders the 🤡 emoji into a cached image; the UIImageView
@@ -5734,6 +6202,69 @@ static NSArray *DHShareMenuFilterDataSource(NSArray *dataSource) {
     return out;
 }
 
+// v1.18 (item 10): view-level fallback for the main video
+// share panel (AWESharePanelViewController). The data-source
+// filter above only fires when Douyin routes the panel
+// through generateCutomShareFunctionDataSource...; the main
+// panel's rows can be built (or rebuilt) elsewhere, so hide
+// by exact title match at the view level too. Reused cells
+// are restored on every pass (only views we hid are
+// un-hidden), and scans are throttled to 0.3s.
+static char kDHShareRowHiddenKey;
+static void DHShareMenuHideRowsInView(UIView *root) {
+    if (![root isKindOfClass:[UIView class]]) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - dhShareMenuLastViewScan < 0.3) return;
+    dhShareMenuLastViewScan = now;
+    NSMutableSet *hiddenTitles = [NSMutableSet set];
+    for (NSDictionary *item in DHShareMenuCatalog()) {
+        NSString *tid = item[@"id"];
+        if ([tid isKindOfClass:[NSString class]] && [DHDefaults() boolForKey:DHShareMenuHideKey(tid)]) {
+            NSString *title = item[@"title"];
+            if ([title isKindOfClass:[NSString class]] && title.length) [hiddenTitles addObject:title];
+        }
+    }
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    NSInteger seen = 0, hidden = 0;
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+        NSString *text = nil;
+        if ([v isKindOfClass:[UILabel class]]) text = ((UILabel *)v).text;
+        else if ([v isKindOfClass:[UIButton class]]) text = [(UIButton *)v titleForState:UIControlStateNormal];
+        if (!text.length) continue;
+        seen++;
+        BOOL shouldHide = [hiddenTitles containsObject:text];
+        UIView *row = nil;
+        NSUInteger depth = 0;
+        for (UIView *a = v.superview; a && a != root && depth < 5; a = a.superview, depth++) {
+            if ([a isKindOfClass:[UICollectionViewCell class]] || [a isKindOfClass:[UITableViewCell class]]) { row = a; break; }
+        }
+        if (!row) {
+            UIView *parent = v.superview;
+            if (parent && parent != root && ![parent isKindOfClass:[UICollectionView class]] && ![parent isKindOfClass:[UITableView class]] && ![parent isKindOfClass:[UIScrollView class]] && CGRectGetHeight(parent.bounds) <= 140) row = parent;
+        }
+        if (!row || row == root) continue;
+        BOOL hiddenByUs = objc_getAssociatedObject(row, &kDHShareRowHiddenKey) != nil;
+        if (shouldHide) {
+            if (!row.hidden) row.hidden = YES;
+            if (!hiddenByUs) {
+                objc_setAssociatedObject(row, &kDHShareRowHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                hidden++;
+            }
+        } else if (hiddenByUs) {
+            row.hidden = NO;
+            objc_setAssociatedObject(row, &kDHShareRowHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    dhShareMenuViewSeen += seen;
+    dhShareMenuViewHidden += hidden;
+    if (seen > 0) {
+        dhShareMenuProbe = [NSString stringWithFormat:@"视图层扫描：见过标题 %ld 个，本次隐藏 %ld 行（累计隐藏 %ld 行）", (long)seen, (long)hidden, (long)dhShareMenuViewHidden];
+    }
+}
+
 // ---------- DYKiller 2/3/5 refresh helpers ----------
 static void DHMessageCleanRefreshAll(void) {
     UIWindow *win = DHKeyWindow();
@@ -5778,6 +6309,7 @@ static void DHProgressRefreshAll(void) {
         }
         [slider setNeedsLayout];
     }
+    DHDurationRefreshAll();
 }
 static void DHClearNowPlayingIfBlocked(void) {
     if (!DHBlockNowPlayingEnabled()) return;
@@ -6033,7 +6565,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     return @"操作确认";
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞最多、回复最多、时间最近、图片实况或恢复默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片实况优先显示图片或实况评论，其余评论保留；置顶与特殊内容保留位置，回复随主评论移动。";
+    if (section == 0) return @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞数高的、图片分类、表情分类、语音分类或抖音默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片/表情/语音分类把对应评论排在前面，其余评论保留原顺序；置顶与特殊内容保留位置，回复随主评论移动。";
     if (section == 1) return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。";
     if (section == 2) return @"用于新发布的文字评论和回复。默认保持客户端文字样式，也可用自定义符号标记蓝色文字。";
     if (section == 3) return @"发布评论时，符号内的文字按所选样式渲染为蓝色（本机显示）。";
@@ -6041,7 +6573,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) {
-        return DHSettingsSwitchCell(tableView, @"启用评论排序", @"点赞最多·回复最多·时间最近·图片实况·恢复默认", @"arrow.up.arrow.down", DHCommentSortEnabled(), 240);
+        return DHSettingsSwitchCell(tableView, @"启用评论排序", @"点赞数高的·图片分类·表情分类·语音分类·抖音默认", @"arrow.up.arrow.down", DHCommentSortEnabled(), 240);
     }
     if (indexPath.section == 0) {
         return DHSettingsNavCell(tableView, @"当前排序", DHSortModeDisplayName(DHSortMode()), @"line.3.horizontal.decrease.circle");
@@ -6822,7 +7354,7 @@ static BOOL DHMergeCanCoverScreen(id merge) {
 }
 
 static CGRect DHFullscreenTargetFrame(UIView *view) {
-    if (!dhFullscreenOnCached) return CGRectNull;
+    if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) return CGRectNull;
     // ONLY the Merge video container is adjusted: a view whose
     // nextResponder is the Merge VC is that VC's own view. Any
     // other view (subviews, HUD, settings cells, our own panels)
@@ -6858,7 +7390,7 @@ static BOOL DHRectsClose(CGRect a, CGRect b) {
 // Merge VC's own view (nextResponder) and applies the target frame.
 static void DHFullscreenRenail(void) {
     dhFullscreenOnCached = DHFullscreenEnabled();
-    if (!dhFullscreenOnCached) return;
+    if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) return;
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     Class mergeCls = DHMergeClassCached();
@@ -6899,10 +7431,20 @@ static NSString *DHPublishLineForModel(id model) {
             static dispatch_once_t once;
             dispatch_once(&once, ^{
                 fmt = [[NSDateFormatter alloc] init];
-                fmt.dateFormat = @"yyyy-MM-dd HH:mm";
                 fmt.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
             });
-            [parts addObject:[fmt stringFromDate:d]];
+            NSString *pf = DHPublishFormat();
+            if ([pf isEqualToString:@"relative"]) {
+                NSTimeInterval delta = [[NSDate date] timeIntervalSinceDate:d];
+                if (delta < 60) [parts addObject:@"刚刚"];
+                else if (delta < 3600) [parts addObject:[NSString stringWithFormat:@"%ld分钟前", (long)(delta / 60)]];
+                else if (delta < 86400) [parts addObject:[NSString stringWithFormat:@"%ld小时前", (long)(delta / 3600)]];
+                else if (delta < 7 * 86400) [parts addObject:[NSString stringWithFormat:@"%ld天前", (long)(delta / 86400)]];
+                else { fmt.dateFormat = @"MM-dd HH:mm"; [parts addObject:[fmt stringFromDate:d]]; }
+            } else {
+                fmt.dateFormat = [pf isEqualToString:@"short"] ? @"MM-dd HH:mm" : @"yyyy-MM-dd HH:mm";
+                [parts addObject:[fmt stringFromDate:d]];
+            }
         }
     }
     if (DHShowPublishRegionEnabled()) {
@@ -6999,49 +7541,293 @@ static void DHRefreshPublishInfo(void) {
     }
 }
 
-// ---------- v1.16 (item 3): video duration (DYKiller Progress, "右端" style only) ----------
-static const char kDHDurationLabelKey = 0;
-// v1.17: last seen play time, so the layout mount point can (re)place
-// the label even before the first progress callback arrives.
+// ---------- v1.18 (item 4): video duration (DYKiller DKProgressTime port) ----------
+// v1.16/v1.17 mounted a single label on the CoreContainer itself,
+// but AWEDProgressCoreContainer is not a UIView, so the label never
+// mounted (diagnosis: hook calls 219, applied 0). DYKiller mounts a
+// two-label view on the progress container (the slider's superview,
+// AWEDPlayerProgressContainerView) and drives it from
+// updateProgressSliderWithTime:totalDuration: + setProgressState:.
+// The AWEDProgressLayoutFeedStrategy margin hook is deliberately NOT
+// ported (unverified edc chain): when the bar has no room for inline
+// text the labels fall back below the bar and the fallback is counted.
+// Styles (DYKiller DKProgressTimeStyle): 0 off, 1 inline (both ends),
+// 2 trailing-above, 3 trailing-below, 4 split-above, 5 split-below.
+// While dragging, Douyin's large readout takes over: our view follows
+// the slider's alpha/hidden and the wakeup state (setProgressState: 2).
 static double dhDurationLastTime = 0;
 static double dhDurationLastDuration = 0;
+static const char kDHDurationViewKey = 0;
+static const char kDHDurationLiftKey = 0;
+static const CGFloat kDHDurationLiftHeight = 12;
+static const CGFloat kDHDurationAboveGap = 7;
+static const CGFloat kDHDurationBelowGap = 4;
+static const CGFloat kDHDurationInlineGap = 8;
+static const CGFloat kDHDurationInlineCenter = 1;
+static const long long kDHDurationWakeupState = 2;
 
-static NSString *DHFormatMMSS(double seconds) {
-    if (!(seconds >= 0)) seconds = 0;
-    NSInteger s = (NSInteger)seconds;
-    return [NSString stringWithFormat:@"%ld:%02ld", (long)(s / 60), (long)(s % 60)];
+static NSString *DHDurationText(NSInteger seconds) {
+    NSInteger h = seconds / 3600, m = seconds % 3600 / 60, s = seconds % 60;
+    return h > 0 ? [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)h, (long)m, (long)s]
+                 : [NSString stringWithFormat:@"%ld:%02ld", (long)m, (long)s];
+}
+static NSString *DHDurationTextMatching(NSInteger seconds, NSInteger total) {
+    NSInteger h = seconds / 3600, m = seconds % 3600 / 60, s = seconds % 60;
+    NSInteger totalHours = total / 3600, totalMinutes = total % 3600 / 60;
+    if (totalHours > 0) {
+        int digits = (int)[NSString stringWithFormat:@"%ld", (long)totalHours].length;
+        return [NSString stringWithFormat:@"%0*ld:%02ld:%02ld", digits, (long)h, (long)m, (long)s];
+    }
+    return [NSString stringWithFormat:@"%0*ld:%02ld", totalMinutes >= 10 ? 2 : 1, (long)m, (long)s];
+}
+static UIFont *DHDurationFont(void) {
+    static UIFont *font;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightSemibold];
+    });
+    return font;
+}
+static NSAttributedString *DHDurationRun(NSString *text, CGFloat white) {
+    static NSShadow *shadow;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shadow = [NSShadow new];
+        shadow.shadowColor = [UIColor colorWithWhite:0 alpha:0.4];
+        shadow.shadowOffset = CGSizeMake(0, 0.5);
+        shadow.shadowBlurRadius = 2;
+    });
+    return [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: DHDurationFont(),
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:white],
+        NSShadowAttributeName: shadow,
+    }];
+}
+static UIView *DHDurationSliderIn(UIView *container) {
+    Class sliderCls = NSClassFromString(@"AWEFeedProgressSlider");
+    if (!sliderCls) return nil;
+    for (UIView *sub in container.subviews) {
+        if ([sub isKindOfClass:sliderCls]) return sub;
+    }
+    return nil;
+}
+static id DHDurationCore(UIView *slider) {
+    id delegate = DHValueForKeySafe(slider, @"progressSliderDelegate");
+    Class coreCls = NSClassFromString(@"AWEDProgressCoreContainer");
+    return (coreCls && [delegate isKindOfClass:coreCls]) ? delegate : nil;
+}
+static NSInteger DHDurationTotal(id core, double playerDuration) {
+    double ms = 0;
+    if ([core respondsToSelector:@selector(videoDuration)]) ms = ((double (*)(id, SEL))objc_msgSend)(core, @selector(videoDuration));
+    return (NSInteger)floor(ms > 0 ? ms / 1000.0 : playerDuration);
+}
+static BOOL DHDurationStyleAbove(NSInteger style) {
+    return style == 2 || style == 4;
+}
+static BOOL DHDurationStyleSplit(NSInteger style) {
+    return style == 1 || style == 4 || style == 5;
 }
 
-static void DHUpdateDurationLabel(id container, double time, double duration) {
-    if (![container isKindOfClass:[UIView class]]) return;
-    dhDurationLastTime = time;
-    dhDurationLastDuration = duration;
-    UIView *c = (UIView *)container;
-    UILabel *label = objc_getAssociatedObject(c, &kDHDurationLabelKey);
-    if (!DHShowDurationEnabled()) {
-        if (label) label.hidden = YES;
+@interface DHDurationTimeView : UIView
+@property (nonatomic, weak) UIView *slider;
+@property (nonatomic, readonly) NSInteger elapsed;
+@property (nonatomic, readonly) NSInteger total;
+@property (nonatomic) BOOL wakeup;
+@property (nonatomic, readonly) BOOL inlineFits;
+@property (nonatomic, readonly) UILabel *leadingLabel;
+@property (nonatomic, readonly) UILabel *trailingLabel;
+- (void)setElapsed:(NSInteger)elapsed total:(NSInteger)total;
+- (void)syncVisibility;
+- (void)refresh;
+- (void)layoutLabels;
+@end
+@implementation DHDurationTimeView {
+    BOOL _inlineFallbackReported;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.userInteractionEnabled = NO;
+        self.accessibilityElementsHidden = YES;
+        _leadingLabel = [UILabel new];
+        _trailingLabel = [UILabel new];
+        [self addSubview:_leadingLabel];
+        [self addSubview:_trailingLabel];
+    }
+    return self;
+}
+- (void)setElapsed:(NSInteger)elapsed total:(NSInteger)total {
+    if (elapsed == _elapsed && total == _total) return;
+    _elapsed = elapsed;
+    _total = total;
+    [self refresh];
+}
+- (void)setWakeup:(BOOL)wakeup {
+    if (wakeup == _wakeup) return;
+    _wakeup = wakeup;
+    [self syncVisibility];
+    [UIView transitionWithView:self duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve
+                    animations:^{ [self refresh]; } completion:nil];
+}
+- (void)syncVisibility {
+    UIView *slider = self.slider;
+    if (!slider) return;
+    id core = DHDurationCore(slider);
+    BOOL stableTransparent = NO;
+    if (!_wakeup && [core respondsToSelector:@selector(shouldTransparentProgressSliderOnStableState)]) {
+        stableTransparent = ((BOOL (*)(id, SEL))objc_msgSend)(core, @selector(shouldTransparentProgressSliderOnStableState));
+    }
+    self.alpha = stableTransparent ? 1 : slider.alpha;
+    self.hidden = slider.hidden;
+}
+- (CGFloat)pixelAligned:(CGFloat)value {
+    CGFloat scale = MAX(self.traitCollection.displayScale, 1);
+    return round(value * scale) / scale;
+}
+- (void)refresh {
+    UIView *slider = self.slider;
+    NSInteger style = DHDurationStyle();
+    if (!slider || style == 0) return;
+    NSInteger shownElapsed = _total > 0 ? MIN(_elapsed, _total) : _elapsed;
+    NSString *elapsed = style == 1 ? DHDurationTextMatching(shownElapsed, _total) : DHDurationText(shownElapsed);
+    NSString *total = DHDurationText(_total);
+    CGFloat elapsedWhite = _wakeup ? 1.0 : 0.92;
+    CGFloat totalWhite = _wakeup ? 0.72 : 0.55;
+    BOOL split = DHDurationStyleSplit(style);
+    NSAttributedString *leadingText = nil;
+    NSAttributedString *trailingText = nil;
+    if (split) {
+        leadingText = DHDurationRun(elapsed, elapsedWhite);
+        trailingText = DHDurationRun(total, totalWhite);
+    } else {
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
+        [text appendAttributedString:DHDurationRun(elapsed, elapsedWhite)];
+        [text appendAttributedString:DHDurationRun(@" / ", 0.35)];
+        [text appendAttributedString:DHDurationRun(total, totalWhite)];
+        trailingText = text;
+    }
+    NSAttributedString *empty = [[NSAttributedString alloc] initWithString:@""];
+    NSAttributedString *oldLeading = _leadingLabel.attributedText ?: empty;
+    NSAttributedString *newLeading = leadingText ?: empty;
+    if (![oldLeading isEqualToAttributedString:newLeading] ||
+        ![_trailingLabel.attributedText isEqualToAttributedString:trailingText]) {
+        _leadingLabel.attributedText = leadingText;
+        _trailingLabel.attributedText = trailingText;
+        dhDurationAppliedCount++;
+        dhDurationProbe = [NSString stringWithFormat:@"视频时长 已更新=%ld次 最近=%@ / %@", (long)dhDurationAppliedCount, elapsed, total];
+    }
+    _leadingLabel.hidden = !split;
+    [self layoutLabels];
+}
+- (void)layoutLabels {
+    UIView *slider = self.slider;
+    NSInteger style = DHDurationStyle();
+    if (!slider || style == 0) return;
+    UIFont *font = DHDurationFont();
+    CGRect bar = [self convertRect:slider.bounds fromView:slider];
+    BOOL split = DHDurationStyleSplit(style);
+    CGFloat trailingWidth = ceil([_trailingLabel sizeThatFits:CGSizeZero].width);
+    CGFloat leadingWidth = split ? ceil([_leadingLabel sizeThatFits:CGSizeZero].width) : 0;
+    _inlineFits = style == 1
+        && CGRectGetMinX(bar) - kDHDurationInlineGap - leadingWidth >= -0.5
+        && CGRectGetMaxX(bar) + kDHDurationInlineGap + trailingWidth <= CGRectGetWidth(self.bounds) + 0.5;
+    if (style == 1 && !_inlineFits && !_inlineFallbackReported) {
+        _inlineFallbackReported = YES;
+        dhDurationInlineFallbackCount++;
+        dhDurationInlineProbe = [NSString stringWithFormat:@"两端 同行放不下，已回退下方（%ld次）", (long)dhDurationInlineFallbackCount];
+    } else if (_inlineFits) {
+        _inlineFallbackReported = NO;
+    }
+    CGFloat baseline;
+    if (_inlineFits) {
+        baseline = CGRectGetMaxY(bar) - kDHDurationInlineCenter + font.capHeight / 2;
+    } else if (DHDurationStyleAbove(style)) {
+        baseline = CGRectGetMaxY(bar) - kDHDurationAboveGap;
+    } else {
+        baseline = CGRectGetMaxY(bar) + kDHDurationBelowGap + font.capHeight;
+    }
+    CGFloat top = [self pixelAligned:baseline - font.ascender];
+    CGFloat height = ceil(font.lineHeight);
+    CGFloat trailingX = _inlineFits ? CGRectGetMaxX(bar) + kDHDurationInlineGap : CGRectGetMaxX(bar) - trailingWidth;
+    _trailingLabel.frame = CGRectMake([self pixelAligned:trailingX], top, trailingWidth, height);
+    if (split) {
+        CGFloat leadingX = _inlineFits ? CGRectGetMinX(bar) - kDHDurationInlineGap - leadingWidth : CGRectGetMinX(bar);
+        _leadingLabel.frame = CGRectMake([self pixelAligned:leadingX], top, leadingWidth, height);
+    }
+}
+@end
+
+static DHDurationTimeView *DHDurationViewOf(UIView *container) {
+    return container ? objc_getAssociatedObject(container, &kDHDurationViewKey) : nil;
+}
+static void DHDurationSync(UIView *container) {
+    DHDurationTimeView *view = DHDurationViewOf(container);
+    UIView *slider = DHDurationStyle() != 0 ? DHDurationSliderIn(container) : nil;
+    if (!slider) {
+        if (!view) return;
+        [view removeFromSuperview];
+        objc_setAssociatedObject(container, &kDHDurationViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    if (!label) {
-        label = [[UILabel alloc] init];
-        label.font = [UIFont systemFontOfSize:11];
-        label.textColor = [UIColor whiteColor];
-        label.shadowColor = [UIColor colorWithWhite:0 alpha:0.6];
-        label.shadowOffset = CGSizeMake(0, 1);
-        label.textAlignment = NSTextAlignmentRight;
-        label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
-        objc_setAssociatedObject(c, &kDHDurationLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [c addSubview:label];
+    if (!view) {
+        view = [[DHDurationTimeView alloc] initWithFrame:container.bounds];
+        objc_setAssociatedObject(container, &kDHDurationViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [container addSubview:view];
+        view.slider = slider;
+        id core = DHDurationCore(slider);
+        double last = 0;
+        if ([core respondsToSelector:@selector(lastProgressDuration)]) last = ((double (*)(id, SEL))objc_msgSend)(core, @selector(lastProgressDuration));
+        [view setElapsed:(NSInteger)floor(last) total:DHDurationTotal(core, 0)];
     }
-    label.hidden = NO;
-    NSString *text = [NSString stringWithFormat:@"%@ / %@", DHFormatMMSS(time), DHFormatMMSS(duration)];
-    if (![label.text isEqualToString:text]) {
-        label.text = text;
-        dhDurationAppliedCount++;
-        dhDurationProbe = [NSString stringWithFormat:@"视频时长 已更新=%ld次 最近=%@", (long)dhDurationAppliedCount, text];
+    view.slider = slider;
+    view.frame = container.bounds;
+    [view syncVisibility];
+    [view refresh];
+}
+static void DHDurationLayoutContainer(UIView *container) {
+    if (!dhDurationContainers) dhDurationContainers = [NSHashTable weakObjectsHashTable];
+    [dhDurationContainers addObject:container];
+    DHDurationSync(container);
+}
+static void DHDurationRefreshAll(void) {
+    if (!dhDurationContainers) return;
+    for (UIView *container in [dhDurationContainers allObjects]) DHDurationSync(container);
+}
+static void DHUpdateDurationLabel(id container, double time, double duration) {
+    dhDurationLastTime = time;
+    dhDurationLastDuration = duration;
+    UIView *slider = nil;
+    if ([container respondsToSelector:@selector(progressSlider)]) {
+        id s = ((id (*)(id, SEL))objc_msgSend)(container, @selector(progressSlider));
+        if ([s isKindOfClass:[UIView class]]) slider = s;
     }
-    CGFloat w = 104;
-    label.frame = CGRectMake(CGRectGetWidth(c.bounds) - w - 8, (CGRectGetHeight(c.bounds) - 16) / 2, w, 16);
+    UIView *superview = slider.superview;
+    if (!superview && [container isKindOfClass:[UIView class]]) superview = (UIView *)container;
+    if (!superview) return;
+    DHDurationSync(superview);
+    DHDurationTimeView *view = DHDurationViewOf(superview);
+    if (view) [view setElapsed:(NSInteger)floor(time) total:DHDurationTotal(DHDurationCore(slider), duration)];
+}
+// Above styles lift the nickname/description + right-rail stacks at
+// least 12pt (DYKiller DKProgressTimeLift). The lift is composed with
+// the global-scale transform in DHGlobalScaleApplyStack (item 13),
+// never applied as a second transform on its own.
+static CGFloat DHDurationLiftForStack(UIView *stack) {
+    if (!DHDurationStyleAbove(DHDurationStyle())) return 0;
+    if (!dhDurationContainers) return 0;
+    for (UIView *container in [dhDurationContainers allObjects]) {
+        if (!container.window) continue;
+        if (DHDurationSliderIn(container)) return kDHDurationLiftHeight;
+    }
+    return 0;
+}
+static void DHDurationLiftNoteApplied(UIView *stack, CGFloat lift) {
+    NSNumber *prev = objc_getAssociatedObject(stack, &kDHDurationLiftKey);
+    if (lift > 0 && (!prev || prev.doubleValue != lift)) {
+        dhDurationLiftCount++;
+        objc_setAssociatedObject(stack, &kDHDurationLiftKey, @(lift), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (lift <= 0 && prev) {
+        objc_setAssociatedObject(stack, &kDHDurationLiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 // ---------- v1.16 (item 6): gesture actions for the new features ----------
@@ -7056,10 +7842,13 @@ static BOOL DHToggleFullscreen(void) {
     return YES;
 }
 static BOOL DHToggleDuration(void) {
-    BOOL on = !DHShowDurationEnabled();
-    [DHDefaults() setBool:on forKey:@"DouyinHelperShowVideoDuration"];
+    NSInteger style = DHDurationStyle();
+    NSInteger next = (style == 0) ? 1 : 0;
+    [DHDefaults() setInteger:next forKey:@"DouyinHelperShowVideoDurationStyle"];
     [DHDefaults() synchronize];
-    DHShowToast(on ? @"视频时长已开启" : @"视频时长已关闭");
+    DHProgressRefreshAll();
+    DHDurationRefreshAll();
+    DHShowToast(next == 0 ? @"视频时长已关闭" : [NSString stringWithFormat:@"视频时长：%@", DHDurationStyleName(next)]);
     return YES;
 }
 static BOOL DHTogglePublishInfo(void) {
@@ -7356,7 +8145,12 @@ static NSArray<NSString *> *DHStickerCandidateURLs(id model) {
     NSMutableArray *animated = [NSMutableArray array], *still = [NSMutableArray array];
     NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
     DHCollectStickerURLs(model, animated, still, visited);
-    return animated.count ? [animated copy] : [still copy];
+    // v1.18 (item 2): animated first, then still - the first
+    // animated URL may itself be a static file, so the still
+    // candidates stay in the chain instead of being dropped.
+    NSMutableArray *all = [animated mutableCopy];
+    [all addObjectsFromArray:still];
+    return [all copy];
 }
 
 static void DHDownloadCandidatesToPhotos(NSArray<NSDictionary *> *candidates, BOOL isVideo, NSString *label, NSString *musicURL) {
@@ -7367,6 +8161,7 @@ static void DHDownloadCandidatesToPhotos(NSArray<NSDictionary *> *candidates, BO
         for (NSString *u in (NSArray *)cand[@"urls"]) { [urls addObject:u]; [tags addObject:cand[@"tag"] ?: @"?"]; }
     }
     if (!urls.count) { DHShowToast(@"拿不到下载地址"); return; }
+    if (DHDedupCheckSaveKey([urls componentsJoinedByString:@"|"], label ?: (isVideo ? @"视频" : @"图片"))) return;
     NSString *shortLabel = label ?: (isVideo ? @"视频" : @"图片");
     DHDownloadBatch *batch = DHDownloadBatchCreate(shortLabel, 1);
     [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urls:urls tags:tags isVideo:isVideo label:shortLabel tag:((NSDictionary *)candidates[0])[@"tag"] musicURL:musicURL];
@@ -7386,6 +8181,7 @@ static void DHDownloadLivePhotoCandidates(NSArray<NSDictionary *> *imageCandidat
     for (NSDictionary *cand in imageCandidates) for (NSString *u in (NSArray *)cand[@"urls"]) { [iUrls addObject:u]; [iTags addObject:cand[@"tag"] ?: @"?"]; }
     NSMutableArray *vUrls = [NSMutableArray array], *vTags = [NSMutableArray array];
     for (NSDictionary *cand in videoCandidates) for (NSString *u in (NSArray *)cand[@"urls"]) { [vUrls addObject:u]; [vTags addObject:cand[@"tag"] ?: @"?"]; }
+    if (iUrls.count && vUrls.count && DHDedupCheckSaveKey([NSString stringWithFormat:@"%@|%@", iUrls[0], vUrls[0]], label ?: @"实况照片")) return;
     [helper dhEnqueueDownloadForBatch:batch urls:iUrls tags:iTags isVideo:NO label:@"实况图片" tag:((NSDictionary *)imageCandidates[0])[@"tag"] musicURL:nil];
     [helper dhEnqueueDownloadForBatch:batch urls:vUrls tags:vTags isVideo:YES label:@"实况视频" tag:((NSDictionary *)videoCandidates[0])[@"tag"] musicURL:nil];
 }
@@ -7523,7 +8319,7 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     CGPathRelease(path);
     [rootView addSubview:tri];
     dhSortPanelTriangle = tri;
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.8菜单（灰色胶囊行·v1.17）按钮%@方锚定 210pt 三角朝%@ 当前档=%@", below ? @"下" : @"上", below ? @"上" : @"下", DHSortModeDisplayName(current)];
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 图四液态玻璃（灰色胶囊行·v1.18）按钮%@方锚定 210pt 三角朝%@ 当前档=%@", below ? @"下" : @"上", below ? @"上" : @"下", DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
@@ -7542,28 +8338,73 @@ static UIButton *DHSortInnerButton(UIView *container) {
     return nil;
 }
 
+// v1.18 (item 9): blur material from a trait, not the key
+// window — the comment panel can carry a different trait
+// than the key window, and the button must match its
+// neighbours (the expand/close buttons) in the same panel.
+static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
+    if (@available(iOS 13.0, *)) {
+        UIUserInterfaceStyle style = trait.userInterfaceStyle;
+        if (style == UIUserInterfaceStyleUnspecified) style = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        return [UIBlurEffect effectWithStyle:style == UIUserInterfaceStyleDark ? UIBlurEffectStyleSystemMaterialDark : UIBlurEffectStyleSystemMaterialLight];
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+}
+
 // v1.17 (item 5): the sort button matches the expand/close button
 // next to it — same size, same frosted material, icon in the system
 // default colour (labelColor, never the green/teal accent), smaller
 // arrow. The old button was a tinted disc (accent-coloured arrow on
 // a translucent white/black base) and read as a grey disc in light
 // mode and a black disc with a green arrow in dark mode.
+// v1.18 (item 9): the material is read from the container's OWN
+// traitCollection (falling back to the key window only before
+// the container is in a hierarchy), and NO override is forced
+// on the button any more — it inherits the panel's trait like
+// its neighbours, so light mode is a light frosted base with a
+// dark arrow and dark mode a dark base with a light arrow.
 static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
     if (!container) return;
-    DHMatchWindowAppearance(container);
     // No extra base colour under the blur — the disc look came from
     // the white/black translucent fill.
     container.backgroundColor = [UIColor clearColor];
+    container.layer.borderColor = [UIColor separatorColor].CGColor;
     UIVisualEffectView *blur = nil;
     for (UIView *sub in container.subviews) {
         if ([sub isKindOfClass:[UIVisualEffectView class]]) { blur = (UIVisualEffectView *)sub; break; }
     }
-    if (blur) blur.effect = DHEffectForWindowMode();
+    if (blur) blur.effect = DHEffectForTrait(container.traitCollection);
     if (btn) {
         btn.tintColor = [UIColor labelColor];
         [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     }
 }
+
+// v1.18 (item 9): the sort button container re-tints itself
+// when the system switches light/dark (traitCollectionDidChange
+// fires on the container because it inherits the panel's
+// trait). The open sort panel + triangle are refreshed too —
+// their effects were also picked once at creation.
+@interface DHSortButtonContainerView : UIView
+@end
+@implementation DHSortButtonContainerView
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (![self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) return;
+    DHApplySortButtonAppearance(self, DHSortInnerButton(self));
+    if (dhSortPanelView && [dhSortPanelView isKindOfClass:[UIVisualEffectView class]]) {
+        ((UIVisualEffectView *)dhSortPanelView).effect = DHEffectForWindowMode();
+        dhSortPanelView.layer.borderColor = [UIColor separatorColor].CGColor;
+        DHMatchWindowAppearance(dhSortPanelView);
+    }
+    if (dhSortPanelTriangle) {
+        for (UIView *sub in dhSortPanelTriangle.subviews) {
+            if ([sub isKindOfClass:[UIVisualEffectView class]]) ((UIVisualEffectView *)sub).effect = DHEffectForWindowMode();
+        }
+        DHMatchWindowAppearance(dhSortPanelTriangle);
+    }
+}
+@end
 
 static void DHInstallSortButton(id innerVC) {
     if (!innerVC) return;
@@ -7583,7 +8424,7 @@ static void DHInstallSortButton(id innerVC) {
         DHRepositionSortButton();
         return;
     }
-    UIView *container = [[UIView alloc] init];
+    UIView *container = [[DHSortButtonContainerView alloc] init];
     container.tag = kDHSortButtonTag;
     container.clipsToBounds = YES;
     container.layer.borderWidth = 0.5;
@@ -8618,76 +9459,240 @@ static BOOL DHCommentPanelVisibleNow(void) {
     return NO;
 }
 
-// v1.17 (item 2): try the open-comment paths one by one, verifying
-// 0.5s after each dispatch whether the panel really appeared. The
-// v1.16 code returned YES the moment sendActions was issued — but
-// AWEFeedVideoButton is not a UIControl that opens the panel through
-// sendActions, so the gesture logged "已执行" while nothing opened.
-// Steps: (0) interactor.commentViewModel onCommentButtonClicked:
-// with the button itself; (1) interactor onCommentButtonClicked:
-// with the button; (2) simulated tap (button viewModel, then
-// sendActions); (3) performCommentAction on the current VC.
+// v1.18 (item 1): black-block probe. 0.5s after the comment panel
+// opens, look at the band above the panel top and at the HUD top
+// cover DYKiller documents ("评论展开时 HUD 顶部会插入安全区高
+// 的纯黑遮罩"): an exact-UIView, opaque, black, full-width,
+// safe-area-high view at the HUD top. Our own sort UI (button
+// container / panel / mask / triangle) is clear, not black - the
+// probe names it explicitly if it ever shows up black, so a
+// misread cannot hide behind "ours". Also records whether the
+// Merge container is shorter than its fullscreen target (the
+// video-shrink gap shows the black player background there).
+static BOOL DHColorIsOpaqueBlack(UIColor *color) {
+    if (![color isKindOfClass:[UIColor class]]) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    return a >= 0.95 && r < 0.08 && g < 0.08 && b < 0.08;
+}
+static char kDHBlackCoverHiddenKey;
+static UIView *DHFindHUDStatusBarCover(UIView *hudView) {
+    if (!hudView) return nil;
+    UIWindow *win = hudView.window ?: DHKeyWindow();
+    CGFloat safeTop = win ? win.safeAreaInsets.top : hudView.safeAreaInsets.top;
+    CGFloat width = CGRectGetWidth(hudView.bounds);
+    if (safeTop <= 1.0 || width <= 0) return nil;
+    for (UIView *view in hudView.subviews) {
+        if (object_getClass(view) != [UIView class]) continue;
+        if (!view.opaque || view.hidden) continue;
+        CGRect f = view.frame;
+        if (fabs(CGRectGetMinX(f)) > 1.0 || fabs(CGRectGetMinY(f)) > 1.0 ||
+            fabs(CGRectGetWidth(f) - width) > 1.0 || fabs(CGRectGetHeight(f) - safeTop) > 2.0) continue;
+        if (DHColorIsOpaqueBlack(view.backgroundColor)) return view;
+    }
+    return nil;
+}
+static void DHHUDStatusBarCoverSync(id interactionVC) {
+    // Hide Douyin's HUD-top black cover while fullscreen is on
+    // (the video does not shrink, so the cover reads as a black
+    // band); restore it when fullscreen is off.
+    UIView *hudView = [interactionVC isKindOfClass:[UIViewController class]] ? [(UIViewController *)interactionVC view] : nil;
+    if (!hudView) return;
+    if (DHFullscreenEnabled()) {
+        UIView *cover = DHFindHUDStatusBarCover(hudView);
+        if (cover) {
+            if (!cover.hidden) dhBlackBlockHiddenCount++;
+            cover.hidden = YES;
+            objc_setAssociatedObject(cover, &kDHBlackCoverHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    DHHUDStatusBarCoverRestore(interactionVC);
+}
+static void DHHUDStatusBarCoverRestore(id interactionVC) {
+    UIView *hudView = [interactionVC isKindOfClass:[UIViewController class]] ? [(UIViewController *)interactionVC view] : nil;
+    if (!hudView) return;
+    for (UIView *view in hudView.subviews) {
+        if (!objc_getAssociatedObject(view, &kDHBlackCoverHiddenKey)) continue;
+        view.hidden = NO;
+        objc_setAssociatedObject(view, &kDHBlackCoverHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static void DHProbeCommentTopBlackBlock(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) { dhCommentBlackBlockProbe = @"黑块探查：无 keyWindow"; return; }
+    // Panel top: the comment container VC's view in window coords.
+    UIViewController *panelVC = nil;
+    NSMutableArray *stack = [NSMutableArray array];
+    if (win.rootViewController) [stack addObject:win.rootViewController];
+    while (stack.count && !panelVC) {
+        UIViewController *vc = stack.lastObject;
+        [stack removeLastObject];
+        NSString *name = NSStringFromClass([vc class]);
+        if ([name containsString:@"AWECommentContainerViewController"] ||
+            [name containsString:@"CommentContainerInnerViewController"]) { panelVC = vc; break; }
+        for (UIViewController *child in vc.childViewControllers) [stack addObject:child];
+        if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
+    }
+    UIView *panel = [panelVC isKindOfClass:[UIViewController class]] ? [(UIViewController *)panelVC view] : nil;
+    if (!panel) { dhCommentBlackBlockProbe = @"黑块探查：0.5秒后面板已不在（可能已关闭）"; return; }
+    CGRect panelFrame = [panel convertRect:panel.bounds toView:win];
+    CGFloat panelTop = CGRectGetMinY(panelFrame);
+    CGFloat safeTop = win.safeAreaInsets.top;
+    // HUD-top cover (DYKiller signature) in the interaction view.
+    id ivc = DHCurrentPlayInteractionVC(win);
+    UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
+    UIView *cover = DHFindHUDStatusBarCover(hudView);
+    NSString *coverInfo = cover ? [NSString stringWithFormat:@"HUD顶栏黑盖存在%@（高%.0f）", cover.hidden ? @"（已隐藏）" : @"（可见！）", CGRectGetHeight(cover.frame)] : @"HUD顶栏黑盖无";
+    // Merge container vs fullscreen target (shrink gap).
+    NSString *mergeInfo = @"Merge未见";
+    Class mergeCls = DHMergeClassCached();
+    if (mergeCls) {
+        NSMutableArray *all = [NSMutableArray array];
+        DHFindViewsOfClass(win, [UIView class], all);
+        for (UIView *v in all) {
+            if (![v.nextResponder isKindOfClass:mergeCls]) continue;
+            CGRect target = DHFullscreenTargetFrame(v);
+            if (CGRectIsNull(target)) continue;
+            CGFloat gap = CGRectGetHeight(target) - CGRectGetHeight(v.frame);
+            mergeInfo = [NSString stringWithFormat:@"Merge高%.0f 目标高%.0f 缺口%.0f", CGRectGetHeight(v.frame), CGRectGetHeight(target), gap];
+            break;
+        }
+    }
+    // Band scan: 140pt above the panel top to 8pt into the panel.
+    CGRect band = CGRectMake(0, panelTop - 140, CGRectGetWidth(win.bounds), 148);
+    NSMutableArray *cands = [NSMutableArray array];
+    NSMutableArray *allViews = [NSMutableArray array];
+    DHFindViewsOfClass(win, [UIView class], allViews);
+    for (UIView *v in allViews) {
+        if (v.hidden || v.alpha < 0.9) continue;
+        if (!DHColorIsOpaqueBlack(v.backgroundColor)) continue;
+        CGRect wf = [v convertRect:v.bounds toView:win];
+        if (!CGRectIntersectsRect(wf, band)) continue;
+        NSString *kind = nil;
+        if (v == dhSortButtonContainer || v == dhSortPanelView || v == dhSortPanelMask || v == dhSortPanelTriangle) kind = @"我们的排序UI";
+        else if (object_getClass(v) == [UIView class] && fabs(CGRectGetMinY(wf)) < 5 && fabs(CGRectGetHeight(wf) - safeTop) <= 2.0) kind = @"HUD顶栏黑盖";
+        else {
+            NSString *cn = NSStringFromClass([v class]);
+            NSString *lower = [cn lowercaseString];
+            if ([lower containsString:@"playerbackground"] || [lower containsString:@"gradient"]) kind = @"播放器背景";
+            else if (mergeCls && [v.nextResponder isKindOfClass:mergeCls]) kind = @"Merge容器";
+            else kind = cn;
+        }
+        [cands addObject:[NSString stringWithFormat:@"%@ %@ (%.0f,%.0f %.0fx%.0f)", kind, NSStringFromClass([v class]), CGRectGetMinX(wf), CGRectGetMinY(wf), CGRectGetWidth(wf), CGRectGetHeight(wf)]];
+        if (cands.count >= 6) break;
+    }
+    dhCommentBlackBlockProbe = [NSString stringWithFormat:@"面板顶y=%.0f %@；%@；黑块候选%ld个：%@",
+        panelTop, coverInfo, mergeInfo, (long)cands.count,
+        cands.count ? [cands componentsJoinedByString:@"；"] : @"无"];
+}
+
+// v1.18 (item 1): open comments FAST. v1.17 tried 4 paths in the
+// wrong order and waited a fixed 0.5s after EACH dispatch - the
+// path that actually works on 41.4.0 (performCommentAction, per
+// the v1.17 diagnosis: 方式=performCommentAction) was tried LAST,
+// so a double-tap took ~1.1s to open the panel. New order: (0)
+// performCommentAction on the current interaction VC (no button,
+// no tree walk); (1) interactor.commentViewModel
+// onCommentButtonClicked:; (2) interactor onCommentButtonClicked:;
+// (3) simulated tap. The button is resolved lazily, only for
+// steps 1-3. After a dispatch, poll DHCommentPanelVisibleNow()
+// every 0.1s (max 0.4s) instead of one fixed 0.5s wait, and move
+// on the moment a step fails. Immediate feedback is the medium
+// haptic DHHandleGestureAtPoint fires synchronously at trigger
+// (it runs right after DHPerformGestureAction returns YES), so
+// no second haptic is added here. Latency from trigger to panel
+// visible is recorded in dhCommentOpenLatencyMs.
 static NSInteger dhCommentOpenChainID = 0;
-static void DHOpenCommentChainStep(NSInteger step, NSString *aid, UIView *interactionView, id sourceObj, UIView *button, id interactor) {
+static void DHOpenCommentChainSucceeded(NSString *method, NSString *aid) {
+    NSString *lat = @"";
+    if (dhCommentOpenTriggerAt > 0) {
+        dhCommentOpenLatencyMs = ([[NSDate date] timeIntervalSince1970] - dhCommentOpenTriggerAt) * 1000.0;
+        lat = [NSString stringWithFormat:@" 耗时%.0fms", dhCommentOpenLatencyMs];
+    }
+    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=%@ 面板已出现%@", aid, method, lat];
+    dhCommentOpenVerifyProbe = dhCommentOpenProbe;
+    // v1.18 (item 11): the sort session is really established by
+    // aweme id - the chain knows the id at gesture time, so capture
+    // it here instead of hoping the panel's list VC carries one.
+    if (aid.length && ![aid isEqualToString:@"?"]) {
+        dhCommentPanelOpenedAwemeId = aid;
+        dhSortSessionProbe = [NSString stringWithFormat:@"手势打开评论 awemeId=%@", aid];
+    }
+    DHRecordGestureEvent([NSString stringWithFormat:@"打开评论 面板已打开（%@%@）", method, lat]);
+    // v1.18 (item 1): 0.5s after the panel opens, probe the black
+    // region at the panel top and record its source.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHProbeCommentTopBlackBlock();
+    });
+}
+static void DHOpenCommentChainPoll(NSInteger step, NSString *method, NSString *aid, UIView *interactionView, id sourceObj, id interactor, NSInteger ticksLeft);
+static void DHOpenCommentChainStep(NSInteger step, NSString *aid, UIView *interactionView, id sourceObj, id interactor) {
     static NSArray<NSString *> *stepNames = nil;
     if (!stepNames) {
-        stepNames = @[@"interactor.commentViewModel onCommentButtonClicked:",
+        stepNames = @[@"performCommentAction",
+                      @"interactor.commentViewModel onCommentButtonClicked:",
                       @"interactor onCommentButtonClicked:",
-                      @"模拟点击评论按钮",
-                      @"performCommentAction"];
+                      @"模拟点击评论按钮"];
     }
     if (step < 0 || step > 3) {
-        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败 面板0.5秒后：未出现", aid];
+        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败 面板未出现", aid];
         dhCommentOpenVerifyProbe = dhCommentOpenProbe;
         dhLastActionFailure = @"打开评论失败：试了 4 种方法，评论面板都没出现";
-        DHRecordGestureEvent(@"打开评论 全部失败（4 种方法，面板 0.5 秒后未出现）");
+        DHRecordGestureEvent(@"打开评论 全部失败（4 种方法，面板未出现）");
         DHShowToast(dhLastActionFailure);
         return;
     }
     NSString *method = stepNames[step];
     BOOL dispatched = NO;
     if (step == 0) {
-        id commentVM = interactor ? DHValueForKeySafe(interactor, @"commentViewModel") : nil;
-        if (commentVM && [commentVM respondsToSelector:@selector(onCommentButtonClicked:)]) {
-            @try { [commentVM onCommentButtonClicked:button]; dispatched = YES; } @catch (NSException *e) {
-                dhLastActionFailure = [NSString stringWithFormat:@"评论 viewModel 调用异常：%@", e.reason ?: e.name];
-            }
-        }
-    } else if (step == 1) {
-        if (interactor && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
-            @try { [interactor onCommentButtonClicked:button]; dispatched = YES; } @catch (NSException *e) {
-                dhLastActionFailure = [NSString stringWithFormat:@"评论 interactor 调用异常：%@", e.reason ?: e.name];
-            }
-        }
-    } else if (step == 2) {
-        dispatched = DHOpenCommentBySimulatedTap(interactionView, nil);
-        if (!dispatched) dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败", aid];
-    } else {
         id vc = DHInteractionVCFromObject(sourceObj);
         if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
         if (vc && [vc respondsToSelector:@selector(performCommentAction)]) {
             @try { [vc performCommentAction]; dispatched = YES; } @catch (NSException *e) {}
         }
+    } else if (step == 1 || step == 2) {
+        // Lazy button: only resolve the tree walk when a step needs it.
+        UIView *button = DHFindCommentButton(interactionView, nil);
+        if (step == 1) {
+            id commentVM = interactor ? DHValueForKeySafe(interactor, @"commentViewModel") : nil;
+            if (commentVM && [commentVM respondsToSelector:@selector(onCommentButtonClicked:)]) {
+                @try { [commentVM onCommentButtonClicked:button]; dispatched = YES; } @catch (NSException *e) {
+                    dhLastActionFailure = [NSString stringWithFormat:@"评论 viewModel 调用异常：%@", e.reason ?: e.name];
+                }
+            }
+        } else if (interactor && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
+            @try { [interactor onCommentButtonClicked:button]; dispatched = YES; } @catch (NSException *e) {
+                dhLastActionFailure = [NSString stringWithFormat:@"评论 interactor 调用异常：%@", e.reason ?: e.name];
+            }
+        }
+    } else {
+        dispatched = DHOpenCommentBySimulatedTap(interactionView, nil);
+        if (!dispatched) dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败", aid];
     }
     if (!dispatched) {
-        // This path could not even dispatch — try the next one at once.
-        DHOpenCommentChainStep(step + 1, aid, interactionView, sourceObj, button, interactor);
+        // This path could not even dispatch - try the next one at once.
+        DHOpenCommentChainStep(step + 1, aid, interactionView, sourceObj, interactor);
         return;
     }
     dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=%@（已派发，验证中）", aid, method];
-    NSInteger myID = ++dhCommentOpenChainID;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    DHOpenCommentChainPoll(step, method, aid, interactionView, sourceObj, interactor, 3);
+}
+static void DHOpenCommentChainPoll(NSInteger step, NSString *method, NSString *aid, UIView *interactionView, id sourceObj, id interactor, NSInteger ticksLeft) {
+    NSInteger myID = dhCommentOpenChainID;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (myID != dhCommentOpenChainID) return; // superseded by a newer chain
         if (DHCommentPanelVisibleNow()) {
-            dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=%@ 面板0.5秒后：已出现", aid, method];
-            dhCommentOpenVerifyProbe = dhCommentOpenProbe;
-            DHRecordGestureEvent([NSString stringWithFormat:@"打开评论 面板已打开（%@）", method]);
-        } else {
-            DHOpenCommentChainStep(step + 1, aid, interactionView, sourceObj, button, interactor);
+            DHOpenCommentChainSucceeded(method, aid);
+            return;
         }
+        if (ticksLeft > 0) {
+            DHOpenCommentChainPoll(step, method, aid, interactionView, sourceObj, interactor, ticksLeft - 1);
+            return;
+        }
+        DHOpenCommentChainStep(step + 1, aid, interactionView, sourceObj, interactor);
     });
 }
-
 static void DHOpenCommentChain(id aweme, UIView *interactionView, id sourceObj) {
     NSString *aid = DHAwemeID(aweme);
     id interactor = dhInteractor;
@@ -8695,9 +9700,13 @@ static void DHOpenCommentChain(id aweme, UIView *interactionView, id sourceObj) 
         id interactorModel = DHValueForKeySafe(interactor, @"model");
         if (interactorModel && aweme && interactorModel != aweme) interactor = nil;
     }
-    UIView *button = DHFindCommentButton(interactionView, aweme);
+    // v1.18 (item 1): no button tree walk up front - step 0 needs
+    // no button, and steps 1-3 resolve it lazily.
     dhCommentOpenVerifyProbe = nil;
-    DHOpenCommentChainStep(0, aid, interactionView, sourceObj, button, interactor);
+    dhCommentOpenTriggerAt = [[NSDate date] timeIntervalSince1970];
+    dhCommentOpenLatencyMs = -1;
+    dhCommentOpenChainID++;
+    DHOpenCommentChainStep(0, aid, interactionView, sourceObj, interactor);
 }
 
 // v1.14 (3): open comments by SIMULATING A TAP on the current
@@ -8757,13 +9766,13 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         if (interactorModel && aweme && interactorModel != aweme) interactor = nil;
     }
     if ([action isEqualToString:@"comment"]) {
-        // v1.17 (item 2): the open-comment verification chain
-        // (DHOpenCommentChain): tries interactor.commentViewModel with
-        // the button itself, interactor, simulated tap, then
-        // performCommentAction — verifying 0.5s after each dispatch
-        // whether the panel really appeared, and only then reporting
-        // success. Returns YES = chain started (async); the chain
-        // toasts the reason itself if all four paths fail.
+        // v1.18 (item 1): fast chain (DHOpenCommentChain) —
+        // performCommentAction first, 0.1s polls (max 0.4s per
+        // step), lazy button. The medium haptic fires synchronously
+        // in DHHandleGestureAtPoint right after this returns, so
+        // the tap feels instant. Returns YES = chain started
+        // (async); the chain toasts the reason itself if all four
+        // paths fail.
         if (!aweme) {
             dhCommentOpenProbe = @"打开评论 awemeId=? 方式=失败：拿不到当前视频";
             dhLastActionFailure = @"打开评论失败：拿不到当前视频";
@@ -9360,7 +10369,7 @@ static void DHArmShareTick(NSString *trigger) {
     }
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 12; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 13; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
@@ -9369,11 +10378,12 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 3) return 3;
     if (section == 4) return 17;
     if (section == 5) return 5;
-    if (section == 6) return 2;
-    if (section == 7) return 10;
+    if (section == 6) return 3;
+    if (section == 7) return 14;
     if (section == 8) return 7;
     if (section == 9) return 8;
     if (section == 10) return 3;
+    if (section == 12) return 2;
     return 3;
 }
 
@@ -9389,6 +10399,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 8) return @"保存（无水印）";
     if (section == 9) return @"四区手势（双击 / 长按）";
     if (section == 10) return @"工具与外观";
+    if (section == 12) return @"隐私";
     return @"界面精简";
 }
 
@@ -9403,7 +10414,8 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.17 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.18 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到你已读了它的消息。注意：屏蔽已读后，本机的未读角标可能要下次进消息页才刷新。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
 
@@ -9472,6 +10484,11 @@ static void DHArmShareTick(NSString *trigger) {
             else if ([DHAppearanceTheme() isEqualToString:@"dark"]) themeName = @"深色";
             return DHSettingsNavCell(tableView, @"主题", themeName, @"circle.lefthalf.filled");
         }
+        if (indexPath.row == 2) {
+            // v1.18 (item 13): global scale (DYYY port - one row
+            // drives both the right rail and the nickname stack).
+            return DHSettingsNavCell(tableView, @"设置全局缩放", DHGlobalScaleDisplayText(), @"magnifyingglass");
+        }
         NSString *accentName = @"蓝色";
         if ([DHAccentColorName() isEqualToString:@"green"]) accentName = @"绿色";
         else if ([DHAccentColorName() isEqualToString:@"red"]) accentName = @"红色";
@@ -9480,13 +10497,21 @@ static void DHArmShareTick(NSString *trigger) {
         else if ([DHAccentColorName() isEqualToString:@"teal"]) accentName = @"青色";
         return DHSettingsNavCell(tableView, @"点缀色", accentName, @"paintpalette");
     } else if (indexPath.section == 7) {
-        // v1.15: DYKiller feature enhancements. v1.16 adds the four
-        // item-3 switches (tags 226-229).
-        NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名", @"全屏显示", @"显示视频时长", @"显示发布时间", @"显示地区"];
-        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"竖屏视频铺满整屏（比例≥1.70，非图文、非横屏）", @"进度条右端显示 已播 / 总时长", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
-        NSArray *tags = @[@204, @205, @206, @207, @208, @209, @226, @227, @228, @229];
-        NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled()), @(DHFullscreenEnabled()), @(DHShowDurationEnabled()), @(DHShowPublishTimeEnabled()), @(DHShowPublishRegionEnabled())];
-        return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], @"wand.and.stars", [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
+        // v1.18 (item 5): options made full — fullscreen gains 3
+        // sub-switches (270-272), duration becomes a 6-option picker
+        // row (row 10), publish format a 3-option picker row (row 13).
+        if (indexPath.row == 10) {
+            return DHSettingsNavCell(tableView, @"显示视频时长", DHDurationStyleName(DHDurationStyle()), @"clock");
+        }
+        if (indexPath.row == 13) {
+            return DHSettingsNavCell(tableView, @"发布时间显示方式", DHPublishFormatName(DHPublishFormat()), @"calendar");
+        }
+        NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名", @"全屏显示", @"铺满整屏", @"背景延伸至底栏", @"底栏/清屏/倍速提示背景透明", @"显示发布时间", @"显示地区"];
+        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"竖屏视频铺满整屏（比例≥1.70，非图文、非横屏）", @"视频铺满整屏，消除上下黑边", @"其他比例视频的原生背景延伸至底栏", @"底栏、清屏模式与长按倍速提示的背景透明", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
+        NSArray *tags = @[@204, @205, @206, @207, @208, @209, @226, @270, @271, @272, @228, @229];
+        NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled()), @(DHFullscreenEnabled()), @(DHFullscreenFillEnabled()), @(DHFullscreenBackdropEnabled()), @(DHFullscreenTransparentEnabled()), @(DHShowPublishTimeEnabled()), @(DHShowPublishRegionEnabled())];
+        NSInteger i = indexPath.row > 10 ? indexPath.row - 1 : indexPath.row;
+        return DHSettingsSwitchCell(tableView, titles[i], details[i], @"wand.and.stars", [ons[i] boolValue], [tags[i] integerValue]);
     } else if (indexPath.section == 8) {
         // v1.15: watermark-free saves, all in this section.
         NSArray *titles = @[@"图文保存全部图片", @"评论图片保存", @"评论表情保存", @"聊天表情保存", @"原生保存评论图片去水印", @"原生保存评论实况去水印", @"视频无音轨时补音"];
@@ -9521,6 +10546,10 @@ static void DHArmShareTick(NSString *trigger) {
             return DHSettingsNavCell(tableView, @"作品长按菜单", @"逐项开关", @"hand.tap");
         }
         return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
+    } else if (indexPath.section == 12) {
+        // v1.18 (item 12): privacy. Copy per the user's screenshots.
+        if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
+        return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后 聊天时对方将收不到你已读了它的消息", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
         BOOL isLong = (indexPath.row % 2) == 1;
@@ -9598,6 +10627,62 @@ static void DHArmShareTick(NSString *trigger) {
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)dhPickGlobalScale {
+    // v1.18 (item 13): DYYY-style text input - empty means default.
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"设置全局缩放" message:@"输入缩放比例，如 1.2；不填恢复默认。右侧栏与昵称文案按此比例缩放，重启抖音后仍生效。" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"不填写默认";
+        tf.keyboardType = UIKeyboardTypeDecimalPad;
+        tf.text = [DHDefaults() stringForKey:@"DouyinHelperGlobalScale"] ?: @"";
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"清除（恢复默认）" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
+        [DHDefaults() removeObjectForKey:@"DouyinHelperGlobalScale"];
+        [DHDefaults() synchronize];
+        DHGlobalScaleRefreshAll();
+        [self.tableView reloadData];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (text.length) {
+            CGFloat v = [text floatValue];
+            if (v <= 0) { DHShowToast(@"请输入大于 0 的数字"); return; }
+            if (v > 3.0) { DHShowToast(@"最大 3.0，已按 3.0 保存"); text = @"3.0"; }
+            [DHDefaults() setObject:text forKey:@"DouyinHelperGlobalScale"];
+        } else {
+            [DHDefaults() removeObjectForKey:@"DouyinHelperGlobalScale"];
+        }
+        [DHDefaults() synchronize];
+        DHGlobalScaleRefreshAll();
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)dhPickDurationStyle {
+    NSArray *options = @[@"关闭", @"两端", @"右端 · 上方", @"右端 · 下方", @"两端 · 上方", @"两端 · 下方"];
+    __weak typeof(self) weakSelf = self;
+    [DHGlassOptionPanelViewController showFrom:self title:@"显示视频时长" options:options current:DHDurationStyle() onSelect:^(NSInteger index) {
+        [DHDefaults() setInteger:index forKey:@"DouyinHelperShowVideoDurationStyle"];
+        [DHDefaults() synchronize];
+        DHProgressRefreshAll();
+        DHDurationRefreshAll();
+        [weakSelf.tableView reloadData];
+    }];
+}
+- (void)dhPickPublishFormat {
+    NSArray *options = @[@"完整日期", @"短日期", @"相对时间"];
+    NSArray *values = @[@"full", @"short", @"relative"];
+    NSInteger current = [values indexOfObject:DHPublishFormat()];
+    __weak typeof(self) weakSelf = self;
+    [DHGlassOptionPanelViewController showFrom:self title:@"发布时间显示方式" options:options current:current onSelect:^(NSInteger index) {
+        [DHDefaults() setObject:values[index] forKey:@"DouyinHelperPublishTimeFormat"];
+        [DHDefaults() synchronize];
+        DHRefreshPublishInfo();
+        [weakSelf.tableView reloadData];
+    }];
+}
+
 - (void)dhPickGestureForZone:(NSInteger)zone isLongPress:(BOOL)isLongPress {
     // v1.8: custom scrollable bottom sheet (max 60% screen height).
     // The old UIAlertController actionSheet had 15 rows and its top
@@ -9628,7 +10713,11 @@ static void DHArmShareTick(NSString *trigger) {
         [self dhPickDisplayModeWithTitle:titles[indexPath.row] key:keys[indexPath.row] refresh:^{ DHProfileCleanRefreshAll(); }];
     } else if (indexPath.section == 6) {
         if (indexPath.row == 0) [self dhPickTheme];
+        else if (indexPath.row == 2) [self dhPickGlobalScale];
         else [self dhPickAccent];
+    } else if (indexPath.section == 7) {
+        if (indexPath.row == 10) [self dhPickDurationStyle];
+        else if (indexPath.row == 13) [self dhPickPublishFormat];
     } else if (indexPath.section == 9) {
         [self dhPickGestureForZone:(indexPath.row / 2 + 1) isLongPress:(indexPath.row % 2) == 1];
     } else if (indexPath.section == 11) {
@@ -9711,6 +10800,13 @@ static NSString *DHCategoryStatusMedia(void) {
     return n == 0 ? @"未开启" : [NSString stringWithFormat:@"已开启 %ld 项", (long)n];
 }
 
+static NSString *DHCategoryStatusPrivacy(void) {
+    NSInteger n = 0;
+    if (DHBlockProfileVisitEnabled()) n++;
+    if (DHBlockChatReadReceiptEnabled()) n++;
+    return n == 0 ? @"未开启" : [NSString stringWithFormat:@"已开启 %ld 项", (long)n];
+}
+
 // Main settings page: 8 category rows, each with icon + title +
 // status subtitle + disclosure arrow. All switches live in the
 // sub-pages; no key changes.
@@ -9737,13 +10833,13 @@ static NSString *DHCategoryStatusMedia(void) {
     }
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 8; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 9; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.17 · 适用于抖音 41.4.0";
+    return @"DouyinHelper v1.18 · 适用于抖音 41.4.0";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"关于插件"];
-    NSArray *icons = @[@"text.bubble", @"wand.and.stars", @"square.and.arrow.up", @"arrow.down.circle", @"rectangle.3.offgrid", @"paintpalette", @"hand.tap", @"info.circle"];
+    NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"隐私", @"关于插件"];
+    NSArray *icons = @[@"text.bubble", @"wand.and.stars", @"square.and.arrow.up", @"arrow.down.circle", @"rectangle.3.offgrid", @"paintpalette", @"hand.tap", @"eye.slash", @"info.circle"];
     NSString *sub = @"";
     switch (indexPath.row) {
         case 0: sub = DHCommentSettingsStatusText(); break;
@@ -9770,7 +10866,8 @@ static NSString *DHCategoryStatusMedia(void) {
             sub = n == 0 ? @"未配置" : [NSString stringWithFormat:@"已配置 %ld/8", (long)n];
             break;
         }
-        case 7: sub = @"v1.17"; break;
+        case 7: sub = DHCategoryStatusPrivacy(); break;
+        case 8: sub = @"v1.18"; break;
     }
     return DHSettingsNavCell(tableView, titles[indexPath.row], sub, icons[indexPath.row]);
 }
@@ -9790,6 +10887,10 @@ static NSString *DHCategoryStatusMedia(void) {
     } else if (indexPath.row == 3) {
         DHMediaSaveSettingsViewController *sub = [[DHMediaSaveSettingsViewController alloc] init];
         [self.navigationController pushViewController:sub animated:YES];
+    } else if (indexPath.row == 7) {
+        DHSettingsGroupViewController *g = [[DHSettingsGroupViewController alloc] init];
+        g.sections = @[@12]; g.groupTitle = @"隐私";
+        [self.navigationController pushViewController:g animated:YES];
     } else {
         DHAboutViewController *sub = [[DHAboutViewController alloc] init];
         [self.navigationController pushViewController:sub animated:YES];
@@ -9811,7 +10912,7 @@ static NSString *DHCategoryStatusMedia(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.17 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断请点悬浮“诊”按钮。";
+    return @"DouyinHelper v1.18 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断请点悬浮“诊”按钮。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -9819,7 +10920,7 @@ static NSString *DHCategoryStatusMedia(void) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHAboutCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = @"v1.17"; }
+    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = @"v1.18"; }
     else if (indexPath.row == 1) { cell.textLabel.text = @"目标抖音"; cell.detailTextLabel.text = @"41.4.0"; }
     else { cell.textLabel.text = @"源码"; cell.detailTextLabel.text = @"NaoNao29/iOS"; }
     return cell;
@@ -10418,11 +11519,14 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
     DHArmShareTick(@"面板出现");
+    dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（generate过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass([self class]), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
+    DHShareMenuHideRowsInView(self.view);
 }
 - (void)viewDidLayoutSubviews {
     %orig;
     dhSharePanelLayoutCount++;
     DHApplyShareButtonsFrom(self, @"面板布局");
+    DHShareMenuHideRowsInView(self.view);
 }
 %end
 
@@ -11076,8 +12180,16 @@ static BOOL DHCommentComponentLiked(id component) {
 // switches; the filter also records newly seen items.
 %hook AWESharePanelFunctionsDataManager
 - (NSArray *)generateCutomShareFunctionDataSourceWithshareContext:(id)shareContext CustomConfiguration:(id)configuration shareView:(id)shareView {
+    dhShareMenuGenerateCalls++;
     NSArray *ds = %orig(shareContext, configuration, shareView);
-    return DHShareMenuFilterDataSource(ds);
+    NSUInteger before = 0;
+    for (id row in ds) before += [row isKindOfClass:[NSArray class]] ? [(NSArray *)row count] : 1;
+    NSArray *filtered = DHShareMenuFilterDataSource(ds);
+    NSUInteger after = 0;
+    for (id row in filtered) after += [row isKindOfClass:[NSArray class]] ? [(NSArray *)row count] : 1;
+    dhShareMenuFilteredOut += (NSInteger)(before - after);
+    dhShareMenuProbe = [NSString stringWithFormat:@"generate调用 %ld 次，目录 %lu 项，本次过滤掉 %lu 项（累计 %ld）", (long)dhShareMenuGenerateCalls, (unsigned long)DHShareMenuCatalog().count, (unsigned long)(before - after), (long)dhShareMenuFilteredOut];
+    return filtered;
 }
 %end
 
@@ -11476,6 +12588,8 @@ static NSString *DHTabBarButtonTabID(id btn) {
         CGRect f = btn.frame;
         btn.frame = CGRectMake(i * w, f.origin.y, w, f.size.height);
     }
+    // v1.18 (item 3): fullscreen -> tab bar background transparent.
+    DHFullscreenTabBarBackdropSync(self);
 }
 %end
 
@@ -11506,6 +12620,24 @@ static NSString *DHTabBarButtonTabID(id btn) {
     UIView *right = DHValueForKeySafe(self, @"sliderRightView");
     if ([right isKindOfClass:[UIView class]]) DHAdjustFade(right, DHProgressPlayedOnlyEnabled() ? 0 : 1, CGSizeZero);
 }
+- (void)setFrame:(CGRect)frame {
+    %orig;
+    [DHDurationViewOf(self.superview) layoutLabels];
+}
+- (void)setAlpha:(CGFloat)alpha {
+    %orig;
+    [DHDurationViewOf(self.superview) syncVisibility];
+}
+- (void)setHidden:(BOOL)hidden {
+    %orig;
+    [DHDurationViewOf(self.superview) syncVisibility];
+}
+- (void)setValue:(float)value {
+    %orig;
+    if (value != 0) return;
+    DHDurationTimeView *view = DHDurationViewOf(self.superview);
+    if (view) [view setElapsed:0 total:DHDurationTotal(DHDurationCore(self), 0)];
+}
 %end
 
 // ---------- DYKiller 6.5: block Dynamic Island (Now Playing) ----------
@@ -11527,11 +12659,118 @@ static NSString *DHTabBarButtonTabID(id btn) {
 }
 %end
 
+// ---------- v1.18 (item 13): global scale (DYYY port) ----------
+// DYYY scales exactly two stacks on the play page: the right rail
+// (DYYYElementScale) and the nickname/description stack
+// (DYYYNicknameScale), via CGAffineTransform in AWEElementStackView
+// layoutSubviews (+ left also in arrangedSubviews). One
+// DouyinHelper value drives both. Values are read live from
+// NSUserDefaults on every layout, so a change applies immediately
+// and survives a restart. NOTE (item 4): the duration "above"
+// lift composes on top of this transform - it must read
+// DHGlobalScaleValue() and build a combined transform, not
+// overwrite self.transform.
+static BOOL DHStackHasSubviewOfClass(UIView *container, Class cls) {
+    if (!cls) return NO;
+    NSMutableArray *found = [NSMutableArray array];
+    DHFindViewsOfClass(container, cls, found);
+    return found.count > 0;
+}
+static BOOL DHStackIsRight(UIView *stack) {
+    if ([stack.accessibilityLabel isEqualToString:@"right"]) return YES;
+    if (DHStackHasSubviewOfClass(stack, NSClassFromString(@"AWEPlayInteractionUserAvatarView"))) return YES;
+    for (UIView *sub in stack.subviews) {
+        if ([sub respondsToSelector:@selector(elementClassName)]) {
+            NSString *n = ((NSString *(*)(id, SEL))objc_msgSend)(sub, @selector(elementClassName));
+            if ([n isEqualToString:@"AWEPlayInteractionUserAvatarOptElementElement"]) return YES;
+        }
+    }
+    return NO;
+}
+static BOOL DHStackIsLeft(UIView *stack) {
+    if ([stack.accessibilityLabel isEqualToString:@"left"]) return YES;
+    if (DHStackHasSubviewOfClass(stack, NSClassFromString(@"AWEFeedAnchorContainerView"))) return YES;
+    for (UIView *sub in stack.subviews) {
+        if ([sub respondsToSelector:@selector(elementClassName)]) {
+            NSString *n = ((NSString *(*)(id, SEL))objc_msgSend)(sub, @selector(elementClassName));
+            if ([n isEqualToString:@"AWEPlayInteractionDescriptionElement"]) return YES;
+        }
+    }
+    return NO;
+}
+static BOOL DHStackIsInPlayInteractionVC(UIView *stack) {
+    Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
+    UIResponder *r = (UIResponder *)stack;
+    while (r) {
+        if (picCls && [r isKindOfClass:picCls]) return YES;
+        r = r.nextResponder;
+    }
+    return NO;
+}
+static void DHGlobalScaleApplyStack(UIView *stack) {
+    if (![stack isKindOfClass:[UIStackView class]]) return;
+    if (!DHStackIsInPlayInteractionVC(stack)) return;
+    BOOL isRight = DHStackIsRight(stack);
+    BOOL isLeft = !isRight && DHStackIsLeft(stack);
+    if (!isRight && !isLeft) return;
+    CGFloat scale = DHGlobalScaleValue();
+    CGFloat lift = DHDurationLiftForStack(stack);
+    if (scale == 0 || scale == 1.0) {
+        CGAffineTransform target = lift > 0 ? CGAffineTransformMakeTranslation(0, -lift) : CGAffineTransformIdentity;
+        if (!CGAffineTransformEqualToTransform(stack.transform, target)) {
+            stack.transform = target;
+            dhGlobalScaleAppliedCount++;
+            dhGlobalScaleProbe = [NSString stringWithFormat:@"%@ 恢复默认%@（已应用 %ld 次）", isRight ? @"右侧栏" : @"昵称文案", lift > 0 ? @"·文案上移12pt" : @"", (long)dhGlobalScaleAppliedCount];
+            DHDurationLiftNoteApplied(stack, lift);
+        }
+        return;
+    }
+    CGFloat ty = 0;
+    for (UIView *view in [stack.subviews copy]) {
+        CGFloat h = view.frame.size.height;
+        ty += (h - h * scale) / 2;
+    }
+    CGFloat w = stack.frame.size.width;
+    CGAffineTransform t;
+    if (isRight) {
+        CGFloat tx = (w - w * scale) / 2;
+        t = CGAffineTransformMake(scale, 0, 0, scale, tx, ty);
+    } else {
+        CGFloat tx = (w - w * scale) / 2 - w * (1 - scale);
+        t = CGAffineTransformMakeScale(scale, scale);
+        t = CGAffineTransformTranslate(t, tx / scale, ty / scale);
+    }
+    if (lift > 0) t = CGAffineTransformTranslate(t, 0, -lift / scale);
+    if (!CGAffineTransformEqualToTransform(stack.transform, t)) {
+        stack.transform = t;
+        dhGlobalScaleAppliedCount++;
+        dhGlobalScaleProbe = [NSString stringWithFormat:@"%@ ×%@（已应用 %ld 次）", isRight ? @"右侧栏" : @"昵称文案", [DHDefaults() stringForKey:@"DouyinHelperGlobalScale"] ?: @"?", (long)dhGlobalScaleAppliedCount];
+        DHDurationLiftNoteApplied(stack, lift);
+    }
+}
+static void DHGlobalScaleRefreshAll(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    Class stackCls = NSClassFromString(@"AWEElementStackView");
+    if (!stackCls) return;
+    NSMutableArray *stacks = [NSMutableArray array];
+    DHFindViewsOfClass(win, stackCls, stacks);
+    for (UIView *s in stacks) [s setNeedsLayout];
+    for (UIView *s in stacks) DHGlobalScaleApplyStack(s);
+}
+
 // ---------- DYKiller 6.8: long-press copy on author/description ----------
 %hook AWEElementStackView
 - (void)layoutSubviews {
     %orig;
     DHInfoLongPressCopyApplyStack(self);
+    DHGlobalScaleApplyStack(self);
+}
+- (NSArray<__kindof UIView *> *)arrangedSubviews {
+    // DYYY applies the left-stack scale here too (layoutSubviews
+    // alone does not always re-run when arranged subviews change).
+    DHGlobalScaleApplyStack(self);
+    return %orig;
 }
 %end
 
@@ -11721,7 +12960,7 @@ static NSString *DHTabBarButtonTabID(id btn) {
 // every view except the Merge VC's own container (see its comment).
 %hook UIView
 - (void)setFrame:(CGRect)frame {
-    if (dhFullscreenOnCached) {
+    if (dhFullscreenOnCached && DHFullscreenFillEnabled()) {
         // v1.17: count Merge views seen even when the frame already
         // equals the target — "adjusted 0" must not hide whether the
         // hook ever saw the container at all.
@@ -11747,7 +12986,7 @@ static NSString *DHTabBarButtonTabID(id btn) {
 %hook AWEDPlayerViewController_Merge
 - (void)viewDidLayoutSubviews {
     %orig;
-    if (!dhFullscreenOnCached) return;
+    if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) return;
     UIView *root = [(UIViewController *)self view];
     if (![root isKindOfClass:[UIView class]]) return;
     if (!DHMergeCanCoverScreen(self)) return;
@@ -11755,6 +12994,272 @@ static NSString *DHTabBarButtonTabID(id btn) {
     if (CGRectIsNull(target) || DHRectsClose(target, root.frame)) return;
     root.frame = target;
     dhFullscreenRenailCount++;
+}
+%end
+
+// v1.18 (item 1 + item 3): DYKiller DKVideoPageChrome port.
+// willDisplay pins the Merge container to the fullscreen target
+// (fixes the "先写 frame 后绑 model" reuse lag); videoDidShrink
+// is skipped while fullscreen is on, so opening the comment
+// panel no longer leaves a black shrink gap above the panel -
+// the video stays full-frame behind the panel. The gradient is
+// kept at alpha 1.0 like DYKiller. When fullscreen is off, both
+// behave natively.
+%hook AWEDPlayerViewController_Merge
+- (void)willDisplay {
+    %orig;
+    if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) return;
+    if (!DHMergeCanCoverScreen(self)) return;
+    UIView *root = [(UIViewController *)self view];
+    if (![root isKindOfClass:[UIView class]]) return;
+    CGRect target = DHFullscreenTargetFrame(root);
+    if (CGRectIsNull(target) || DHRectsClose(target, root.frame)) return;
+    root.frame = target;
+    dhFullscreenPinWillDisplayCount++;
+}
+- (void)videoDidShrink {
+    if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) { %orig; return; }
+    UIView *gradient = DHValueForKeySafe(self, @"gradientBackgroundView");
+    if ([gradient isKindOfClass:[UIView class]] && gradient.alpha < 1.0) gradient.alpha = 1.0;
+    // Skipped on purpose: the video stays full-frame, so no black
+    // gap opens between the video and the comment panel.
+}
+%end
+
+// ---------- v1.18 (item 3): fullscreen backdrop + transparency (DYKiller port) ----------
+// Backdrop: AWEPlayVideoViewController's playerBackgroundView color
+// is extended onto the first ancestor that sticks out below the
+// content (DKVideoPageChrome DKSyncBackdrop); the saved color is
+// restored when fullscreen/backdrop is off. Tab bar: the 4 backdrop
+// ivars fade to 0 (DKTabBarBackdrop). Long-press speed hint:
+// AFDFastSpeedView's 3 background slots go clear; clear-screen
+// controls: AFDRoundRectangleBoxView goes clear + its blurView
+// fades, but only inside the pure-mode page (DKPlaybackOverlay).
+// Progress underline: the feed container's progressSliderUnderView
+// fades out (DKProgressUnderline).
+static char kDHBackdropAppliedKey;
+static char kDHCellBackdropKey;
+static char kDHClearBackgroundKey;
+static const char *kDHBackdropIvars[] = {"_backgroundView", "_awe_blurView", "_skinContainerView", "_separatorLine"};
+static CGFloat dhFullscreenLastTabBarFactor = -1;
+static NSHashTable *DHFullscreenUnderlineFeeds(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static NSHashTable *DHFullscreenUnderlineViews(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static NSHashTable *DHFullscreenUnderlineStates(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static NSHashTable *DHFullscreenSpeedViews(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static NSHashTable *DHFullscreenPureControls(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+static void DHAdjustClearBackground(UIView *view, BOOL clear) {
+    if (![view isKindOfClass:[UIView class]]) return;
+    if (clear) {
+        if (!objc_getAssociatedObject(view, &kDHClearBackgroundKey)) {
+            objc_setAssociatedObject(view, &kDHClearBackgroundKey, view.backgroundColor ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        view.backgroundColor = [UIColor clearColor];
+        return;
+    }
+    id orig = objc_getAssociatedObject(view, &kDHClearBackgroundKey);
+    if (orig) {
+        view.backgroundColor = orig == (id)[NSNull null] ? nil : (UIColor *)orig;
+        objc_setAssociatedObject(view, &kDHClearBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static UIView *DHBackdropCanvas(UIView *anchor) {
+    UIView *contentView = DHCellContentViewOf(anchor);
+    if (!contentView) return nil;
+    for (UIView *ancestor = anchor.superview; ancestor; ancestor = ancestor.superview) {
+        CGRect rect = [anchor convertRect:anchor.bounds toView:ancestor];
+        if (CGRectGetHeight(ancestor.bounds) > CGRectGetMaxY(rect) + 0.5) return ancestor;
+        if (ancestor == contentView) break;
+    }
+    return nil;
+}
+static void DHRestoreBackdrop(UIView *anchor, UIView *except) {
+    UIView *ancestor = anchor.superview;
+    for (NSUInteger i = 0; ancestor && i < 12; i++, ancestor = ancestor.superview) {
+        if (ancestor == except) continue;
+        id baseline = objc_getAssociatedObject(ancestor, &kDHCellBackdropKey);
+        if (!baseline) continue;
+        ancestor.backgroundColor = baseline == (id)[NSNull null] ? nil : (UIColor *)baseline;
+        objc_setAssociatedObject(ancestor, &kDHCellBackdropKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static void DHSyncBackdrop(id owner, UIView *anchor, UIColor *color) {
+    BOOL applied = objc_getAssociatedObject(owner, &kDHBackdropAppliedKey) != nil;
+    if (!anchor || (!color && !applied)) return;
+    UIView *canvas = (color && DHFullscreenBackdropEnabled()) ? DHBackdropCanvas(anchor) : nil;
+    DHRestoreBackdrop(anchor, canvas);
+    if (!canvas) {
+        objc_setAssociatedObject(owner, &kDHBackdropAppliedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (!objc_getAssociatedObject(canvas, &kDHCellBackdropKey)) {
+        objc_setAssociatedObject(canvas, &kDHCellBackdropKey, canvas.backgroundColor ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (![canvas.backgroundColor isEqual:color]) {
+        canvas.backgroundColor = color;
+        dhFullscreenBackdropAppliedCount++;
+    }
+    objc_setAssociatedObject(owner, &kDHBackdropAppliedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static UIColor *DHPlayerBackdropColor(id controller) {
+    UIView *backdrop = nil;
+    if ([controller respondsToSelector:@selector(getPlayerBackgroundView)]) {
+        backdrop = ((UIView *(*)(id, SEL))objc_msgSend)(controller, @selector(getPlayerBackgroundView));
+    } else {
+        backdrop = DHValueForKeySafe(controller, @"playerBackgroundView");
+    }
+    return (backdrop.superview && !backdrop.hidden) ? backdrop.backgroundColor : nil;
+}
+static BOOL DHIsUnderRichContent(id controller) {
+    Class richCls = NSClassFromString(@"RichContentContainerViewController");
+    if (!richCls) return NO;
+    id c = controller;
+    for (NSUInteger i = 0; c && i < 12; i++) {
+        if ([c isKindOfClass:richCls]) return YES;
+        if (![c isKindOfClass:[UIViewController class]]) break;
+        c = [(UIViewController *)c parentViewController];
+    }
+    return NO;
+}
+static void DHSyncPlayerBackdrop(id controller) {
+    if (DHIsUnderRichContent(controller)) return;
+    UIView *anchor = nil;
+    if ([controller isKindOfClass:[UIViewController class]]) anchor = [(UIViewController *)controller view];
+    BOOL on = DHFullscreenEnabled() && DHFullscreenBackdropEnabled();
+    DHSyncBackdrop(controller, anchor, on ? DHPlayerBackdropColor(controller) : nil);
+}
+static void DHFullscreenTabBarBackdropSync(id bar) {
+    if (![bar isKindOfClass:[UIView class]]) return;
+    CGFloat factor = (DHFullscreenEnabled() && DHFullscreenTransparentEnabled()) ? 0.0 : 1.0;
+    if (factor != dhFullscreenLastTabBarFactor) {
+        dhFullscreenLastTabBarFactor = factor;
+        if (factor < 0.5) dhFullscreenTransparentAppliedCount++;
+    }
+    for (NSUInteger i = 0; i < 4; i++) {
+        UIView *view = DHIvarValue(bar, kDHBackdropIvars[i]);
+        DHAdjustFade(view, factor, CGSizeZero);
+    }
+}
+static void DHFullscreenSpeedSync(UIView *view) {
+    if (![view isKindOfClass:[UIView class]]) return;
+    [DHFullscreenSpeedViews() addObject:view];
+    BOOL active = DHFullscreenEnabled() && DHFullscreenTransparentEnabled();
+    for (NSString *key in @[@"bottomBlackView", @"bottomBackGroundView", @"foldableBottomTextBackgroundView"]) {
+        UIView *bg = DHValueForKeySafe(view, key);
+        if (![bg isKindOfClass:[UIView class]]) continue;
+        DHAdjustClearBackground(bg, active);
+    }
+}
+static BOOL DHFullscreenIsPureControl(UIView *view) {
+    Class pureCls = NSClassFromString(@"AFDPureModePageContainerViewController");
+    if (!pureCls) return NO;
+    for (UIResponder *owner = view.nextResponder; owner; owner = owner.nextResponder) {
+        if ([owner isKindOfClass:pureCls]) return YES;
+    }
+    return NO;
+}
+static void DHFullscreenPureSync(UIView *box) {
+    if (![box isKindOfClass:[UIView class]]) return;
+    BOOL active = DHFullscreenEnabled() && DHFullscreenTransparentEnabled() && DHFullscreenIsPureControl(box);
+    if (active) [DHFullscreenPureControls() addObject:box];
+    DHAdjustClearBackground(box, active);
+    UIView *blur = DHValueForKeySafe(box, @"blurView");
+    DHAdjustFade(blur, active ? 0.0 : 1.0, CGSizeZero);
+}
+static void DHFullscreenRefreshOverlays(void) {
+    for (UIView *view in [DHFullscreenUnderlineViews() allObjects]) {
+        DHAdjustFade(view, (DHFullscreenEnabled() && DHFullscreenTransparentEnabled()) ? 0 : 1, CGSizeZero);
+    }
+    for (id state in [DHFullscreenUnderlineStates() allObjects]) {
+        if ([state respondsToSelector:@selector(updateProgressSliderUnderView)]) {
+            ((void (*)(id, SEL))objc_msgSend)(state, @selector(updateProgressSliderUnderView));
+        }
+    }
+    for (UIView *view in [DHFullscreenSpeedViews() allObjects]) DHFullscreenSpeedSync(view);
+    for (UIView *box in [DHFullscreenPureControls() allObjects]) DHFullscreenPureSync(box);
+}
+static void DHFullscreenRefreshAll(void) {
+    dhFullscreenOnCached = DHFullscreenEnabled();
+    DHFullscreenRenail();
+    DHFullscreenRefreshOverlays();
+    UIWindow *win = DHKeyWindow();
+    if (win) [[win rootViewController].view setNeedsLayout];
+}
+%hook AWEPlayVideoViewController
+- (void)setPlayerBackgroundView:(UIView *)backgroundView {
+    %orig;
+    DHSyncPlayerBackdrop(self);
+}
+- (void)updatePlayerBackgroundViewIfNeededWhenLandscape:(BOOL)landscape fromHomepageHot:(BOOL)fromHomepageHot {
+    %orig;
+    DHSyncPlayerBackdrop(self);
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DHSyncPlayerBackdrop(self);
+}
+%end
+%hook AFDFastSpeedView
+- (void)layoutSubviews { %orig; DHFullscreenSpeedSync(self); }
+- (void)didMoveToWindow { %orig; DHFullscreenSpeedSync(self); }
+%end
+%hook AFDRoundRectangleBoxView
+- (void)layoutSubviews { %orig; DHFullscreenPureSync(self); }
+- (void)didMoveToWindow { %orig; DHFullscreenPureSync(self); }
+%end
+%hook AWEDProgressFeedContainer
+- (UIView *)progressSliderUnderView {
+    UIView *view = %orig;
+    [DHFullscreenUnderlineFeeds() addObject:self];
+    if (view) {
+        [DHFullscreenUnderlineViews() addObject:view];
+        DHAdjustFade(view, (DHFullscreenEnabled() && DHFullscreenTransparentEnabled()) ? 0 : 1, CGSizeZero);
+    }
+    return view;
+}
+%end
+%hook AWEDProgressStateChangeContainer
+- (void)updateProgressSliderUnderView {
+    [DHFullscreenUnderlineStates() addObject:self];
+    %orig;
+    if (DHFullscreenEnabled() && DHFullscreenTransparentEnabled()) {
+        UIView *under = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(progressSliderUnderView));
+        under.hidden = YES;
+    }
+}
+%end
+
+// v1.18 (item 1): hide Douyin's HUD-top black cover while
+// fullscreen is on (DYKiller DKHUDStatusBarCoverSync); the
+// sync restores it when fullscreen is off.
+%hook AWEPlayInteractionViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DHHUDStatusBarCoverSync(self);
 }
 %end
 
@@ -11777,26 +13282,24 @@ static NSString *DHTabBarButtonTabID(id btn) {
     dhDurationHookCalls++;
     DHUpdateDurationLabel(self, arg1, arg2);
 }
+- (void)setProgressState:(long long)state {
+    %orig;
+    id slider = nil;
+    if ([self respondsToSelector:@selector(progressSlider)]) slider = ((id (*)(id, SEL))objc_msgSend)(self, @selector(progressSlider));
+    UIView *superview = [slider isKindOfClass:[UIView class]] ? ((UIView *)slider).superview : nil;
+    DHDurationViewOf(superview).wakeup = state == kDHDurationWakeupState;
+}
 %end
 
-// v1.17 (item 1): DYKiller 0.7.4 mounts the time view in
-// AWEDPlayerProgressContainerView layoutSubviews (DKProgressContainerHooks.xm),
-// not only in the progress callback — on 41.4.0 the callback alone
-// never produced a visible label (hook calls stayed 0 in v1.16).
-// This mount finds the CoreContainer under the progress container and
-// (re)places the label with the last known time; the callback above
-// still drives the per-second updates. The Merge VC forwards the same
-// callback in the feed, so it gets the same treatment as a fallback.
+// v1.18 (item 4): DYKiller 0.7.4 mounts the time view in
+// AWEDPlayerProgressContainerView layoutSubviews (DKProgressContainerHooks.xm).
+// The mount registers the container and syncs the two-label view;
+// the progress callback above still drives the per-second updates.
 %hook AWEDPlayerProgressContainerView
 - (void)layoutSubviews {
     %orig;
-    if (!DHShowDurationEnabled()) return;
     dhDurationContainerSeen++;
-    Class coreCls = NSClassFromString(@"AWEDProgressCoreContainer");
-    if (!coreCls) return;
-    NSMutableArray *cores = [NSMutableArray array];
-    DHFindViewsOfClass((UIView *)self, coreCls, cores);
-    for (UIView *core in cores) DHUpdateDurationLabel(core, dhDurationLastTime, dhDurationLastDuration);
+    DHDurationLayoutContainer(self);
 }
 %end
 
@@ -11825,10 +13328,108 @@ static NSString *DHTabBarButtonTabID(id btn) {
 
 // ================= constructor (must be last: %init references the
 // hook symbols generated from the %hook blocks above) =================
+// ============================================================
+// v1.18 (item 12): privacy - block profile-visitor record
+// upload and chat read-receipt reports. Verified on 41.4.0
+// (see the defaults comment above for the evidence).
+// ============================================================
+static BOOL DHPrivacyShouldBlockProfileRecordURLString(NSString *urlString) {
+    if (!DHBlockProfileVisitEnabled()) return NO;
+    if (![urlString isKindOfClass:[NSString class]] || urlString.length == 0) return NO;
+    return [urlString containsString:@"/profile/record"];
+}
+static void DHPrivacyNoteVisitBlocked(NSString *source) {
+    dhPrivacyVisitBlockedCount++;
+    dhPrivacyVisitBlockedProbe = [NSString stringWithFormat:@"已拦截 %ld 次，最近：%@", (long)dhPrivacyVisitBlockedCount, source];
+}
+static void DHPrivacyNoteReadBlocked(NSString *source) {
+    dhPrivacyReadBlockedCount++;
+    dhPrivacyReadBlockedProbe = [NSString stringWithFormat:@"已拦截 %ld 次，最近：%@", (long)dhPrivacyReadBlockedCount, source];
+}
+static BOOL DHPrivacyIsBlockObject(id object) {
+    if (!object) return NO;
+    NSString *name = NSStringFromClass(object_getClass(object));
+    return [name containsString:@"Block"];
+}
+
+%hook AWEProfileUserDetailComponent
+- (void)reportUserDetailVisitIfNeeded:(id)user {
+    if (DHBlockProfileVisitEnabled()) { DHPrivacyNoteVisitBlocked(@"reportUserDetailVisitIfNeeded"); return; }
+    %orig;
+}
+%end
+
+%hook AWEProfileRecordHelper
++ (void)postProfileRecordWithParams:(id)params {
+    if (DHBlockProfileVisitEnabled()) { DHPrivacyNoteVisitBlocked(@"postProfileRecordWithParams"); return; }
+    %orig;
+}
++ (void)postProfileRecordWithParams:(id)params completionBlock:(id)completionBlock {
+    if (DHBlockProfileVisitEnabled()) { DHPrivacyNoteVisitBlocked(@"postProfileRecordWithParams:completionBlock:"); return; }
+    %orig;
+}
++ (void)postProfileRecordWithKey:(id)key valueDic:(id)valueDic {
+    if (DHBlockProfileVisitEnabled()) { DHPrivacyNoteVisitBlocked(@"postProfileRecordWithKey:valueDic:"); return; }
+    %orig;
+}
++ (void)postProfileRecordWithKey:(id)key valueDic:(id)valueDic completionBlock:(id)completionBlock {
+    if (DHBlockProfileVisitEnabled()) { DHPrivacyNoteVisitBlocked(@"postProfileRecordWithKey:valueDic:completionBlock:"); return; }
+    %orig;
+}
+%end
+
+%hook AWENetworkService
++ (id)postWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
+    if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
+        DHPrivacyNoteVisitBlocked(@"AWENetworkService.post");
+        if (DHPrivacyIsBlockObject(completion)) {
+            @try { ((void (^)(id, NSError *))completion)(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:@{NSLocalizedDescriptionKey : @"cancelled by DouyinHelper privacy"}]); } @catch (__unused NSException *e) {}
+        }
+        return nil;
+    }
+    return %orig;
+}
++ (id)getWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
+    if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
+        DHPrivacyNoteVisitBlocked(@"AWENetworkService.get");
+        if (DHPrivacyIsBlockObject(completion)) {
+            @try { ((void (^)(id, NSError *))completion)(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:@{NSLocalizedDescriptionKey : @"cancelled by DouyinHelper privacy"}]); } @catch (__unused NSException *e) {}
+        }
+        return nil;
+    }
+    return %orig;
+}
+%end
+
+%hook AWEIMNewMessageDataController
+- (void)markConversationRead {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markConversationRead"); return; }
+    %orig;
+}
+%end
+
+%hook IESIMMessageDataManager
+- (void)markMessageRead {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markMessageRead"); return; }
+    %orig;
+}
+%end
+
+%hook BDECPigeonConversationManager
+- (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
+    %orig;
+}
+- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markAllMessagesAsReadInConversation"); return; }
+    %orig;
+}
+%end
+
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.17");
+    NSLog(@"[DouyinHelper] loaded v1.18");
     // v1.15: restore persisted clown/appearance state at load.
     dhClownOn = DHClownEnabled();
     // v1.16: cache the fullscreen switch for the setFrame: hot path.
