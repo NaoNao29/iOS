@@ -7,8 +7,21 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.20 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
-// v1.20 changes (v1.19 crashed on launch — "闪退，进不去"):
+// DouyinHelper v1.21 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.21 changes (v1.19/v1.20 crash AFTER changing settings, on return home):
+// - The tabArray getter no longer writes _tabArray/_numOfTab ivars
+//   (DHProfileTabStore deleted): the getter filter alone enforces
+//   tab removal, and writing an ivar inside a getter Douyin calls
+//   during layout is a heap-corruption risk on Swift ivars.
+// - Forced profile-tab refresh (updateUser: + p_updateTabView while
+//   the profile page is off-screen) is gated behind
+//   "主页分页强制刷新（实验）", default OFF — tab removal already
+//   takes effect on next profile open (see the subpage footer).
+// - All settings-change refresh entry points assert the main thread
+//   (off-thread calls are re-dispatched) and are logged; the
+//   diagnosis records the last changed setting + recent refreshes.
+// - Tab-bar layoutSubviews has a reentrancy guard + frame-change
+//   guard; top-channel reload never passes an empty channel list.
 // - The v1.19 DYKiller table-stretch + detail row-height port is gated
 //   behind "全屏表格拉伸（实验）" (default OFF, 设置 → 工具与外观):
 //   the table keeps its native height and detail rows keep native
@@ -667,6 +680,7 @@ static void DHProfileTopBarRefresh(void);
 static void DHProfileHeaderRefresh(void);
 static void DHProfileNameAreaRefresh(void);
 static void DHProfileTabsRefresh(void);
+static BOOL DHProfileTabsForceRefreshEnabled(void);
 static NSString *DHProfileCleanStatusReport(void);
 static void DHFullscreenTableRestore(void);
 static void DHFeedCardRestore(void);
@@ -1110,6 +1124,18 @@ static BOOL dhShareTickArmed = NO;
 static NSInteger dhShareTickCount = 0;
 static NSInteger dhShareTickMisses = 0;
 static NSTimeInterval dhStartupTime = 0;
+// v1.21: crash-on-return-home tracing — last changed setting +
+// which settings-change refreshes ran (last 10). Shown in the
+// diagnosis report under 【设置变更与刷新】.
+static NSString *dhLastChangedSetting = nil;
+static NSMutableArray<NSString *> *dhRefreshRunLog = nil;
+static void DHNoteRefreshRun(NSString *name) {
+    if (!name.length) return;
+    if (!dhRefreshRunLog) dhRefreshRunLog = [NSMutableArray array];
+    NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
+    [dhRefreshRunLog addObject:[NSString stringWithFormat:@"%@ @%@", name, ts]];
+    while (dhRefreshRunLog.count > 10) [dhRefreshRunLog removeObjectAtIndex:0];
+}
 // v1.5: download / save probes.
 static NSString *dhDownloadProbe = nil;
 static NSString *dhCommentSaveProbe = nil;
@@ -1865,7 +1891,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.20\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.21\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -2011,6 +2037,15 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhSettingsSectionCount, (long)dhSettingsSection0Rows,
         dhSettingsSection0FirstTitle ?: @"（未知）"];
     [r appendFormat:@"诊断悬浮按钮: %@（默认关）\n", DHShowDiagButtonEnabled() ? @"开" : @"关"];
+    [r appendString:@"\n【设置变更与刷新】\n"];
+    [r appendFormat:@"最后改的设置: %@\n", dhLastChangedSetting ?: @"（本次启动未改过）"];
+    if (dhRefreshRunLog.count) {
+        [r appendString:@"最近运行的刷新（最近 10 条）:\n"];
+        for (NSString *e in dhRefreshRunLog) [r appendFormat:@"%@\n", e];
+    } else {
+        [r appendString:@"最近运行的刷新: （未运行过）\n"];
+    }
+    [r appendFormat:@"主页分页强制刷新: %@（默认关）\n", DHProfileTabsForceRefreshEnabled() ? @"开" : @"关"];
     [r appendString:@"\n【四区手势（当前配置）】\n"];
     for (NSInteger zone = 1; zone <= 4; zone++) {
         [r appendFormat:@"%ld区 双击: %@ / 长按: %@\n", (long)zone,
@@ -2251,6 +2286,8 @@ static void DHRemoveDiagButton(void) {
     if (dhDiagButton) { [dhDiagButton removeFromSuperview]; dhDiagButton = nil; }
 }
 static void DHDiagButtonRefresh(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHDiagButtonRefresh(); }); return; }
+    DHNoteRefreshRun(@"诊断按钮刷新");
     if (DHShowDiagButtonEnabled()) DHInstallDiagButton();
     else DHRemoveDiagButton();
 }
@@ -6064,10 +6101,14 @@ static void DHApplyCurrentSort(void) {
         case 275: key = @"DouyinHelperShowDiagButton"; break;
         // v1.20 (crash fix): table-stretch kill-switch.
         case 276: key = @"DouyinHelperV120TableStretch"; break;
+        // v1.21: profile-tab forced refresh kill-switch, default OFF.
+        case 277: key = @"DouyinHelperProfileTabsForceRefresh"; break;
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
     [DHDefaults() synchronize];
+    // v1.21: record the last changed setting for crash tracing.
+    dhLastChangedSetting = [key copy];
     if (sender.tag == 201) dhClownOn = sender.isOn;
     else if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
@@ -6082,6 +6123,7 @@ static void DHApplyCurrentSort(void) {
     } else if (sender.tag == 241 && sender.isOn) DHApplyCurrentSort();
     else if (sender.tag == 275) DHDiagButtonRefresh();
     else if (sender.tag == 276) DHFullscreenRefreshAll();
+    else if (sender.tag == 277) DHProfileCleanRefreshAll();
 }
 
 @end
@@ -6626,6 +6668,8 @@ static void DHShareMenuHideRowsInView(UIView *root) {
 
 // ---------- DYKiller 2/3/5 refresh helpers ----------
 static void DHMessageCleanRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHMessageCleanRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"消息精简刷新");
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     NSMutableArray *views = [NSMutableArray array];
@@ -6638,6 +6682,8 @@ static void DHMessageCleanRefreshAll(void) {
     if (vc && [vc respondsToSelector:@selector(reloadData)]) ((void(*)(id, SEL))objc_msgSend)(vc, @selector(reloadData));
 }
 static void DHProfileCleanRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHProfileCleanRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"主页精简刷新");
     @try {
     // v1.19 (item 9): the old version looked up
     // AWEUserProfileViewController / AWEProfileViewController —
@@ -6660,6 +6706,8 @@ static void DHProfileCleanRefreshAll(void) {
     } @catch (NSException *e) { return; }
 }
 static void DHTabBarRemovalRefresh(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHTabBarRemovalRefresh(); }); return; }
+    DHNoteRefreshRun(@"底栏移除刷新");
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     NSMutableArray *views = [NSMutableArray array];
@@ -6668,6 +6716,8 @@ static void DHTabBarRemovalRefresh(void) {
     for (UIView *bar in views) [bar setNeedsLayout];
 }
 static void DHProgressRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHProgressRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"进度条/时长刷新");
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     NSMutableArray *views = [NSMutableArray array];
@@ -7905,6 +7955,8 @@ static void DHPublishInfoApplyToElement(id element) {
 }
 
 static void DHRefreshPublishInfo(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHRefreshPublishInfo(); }); return; }
+    DHNoteRefreshRun(@"发布时间刷新");
     for (id element in [DHPublishElements() allObjects]) {
         if ([element respondsToSelector:@selector(layoutElementView)]) {
             @try { [element layoutElementView]; } @catch (NSException *e) {}
@@ -8160,6 +8212,8 @@ static void DHDurationLayoutContainer(UIView *container) {
     DHDurationSync(container);
 }
 static void DHDurationRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHDurationRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"视频时长刷新");
     if (!dhDurationContainers) return;
     for (UIView *container in [dhDurationContainers allObjects]) DHDurationSync(container);
 }
@@ -10787,7 +10841,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return 14;
     if (section == 8) return 7;
     if (section == 9) return 8;
-    if (section == 10) return 7;
+    if (section == 10) return 8;
     if (section == 12) return 2;
     return 3;
 }
@@ -10819,7 +10873,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.20 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.21 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
     if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到你已读了它的消息。进聊天页后本机会清掉该会话的未读角标（只清显示，不发已读回执）。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
@@ -10957,7 +11011,11 @@ static void DHArmShareTick(NSString *trigger) {
             return DHSettingsNavCell(tableView, @"长按倍速边缘宽度", DHSpeedEdgeWidthDisplayText(), @"slider.horizontal.3");
         }
         // v1.20 (crash fix): table-stretch kill-switch, default OFF.
-        return DHSettingsSwitchCell(tableView, @"全屏表格拉伸（实验）", @"默认关闭；打开恢复 v1.19 表格拉伸与详情行高。闪退时请保持关闭", @"rectangle.expand.vertical", DHV120TableStretchEnabled(), 276);
+        if (indexPath.row == 6) {
+            return DHSettingsSwitchCell(tableView, @"全屏表格拉伸（实验）", @"默认关闭；打开恢复 v1.19 表格拉伸与详情行高。闪退时请保持关闭", @"rectangle.expand.vertical", DHV120TableStretchEnabled(), 276);
+        }
+        // v1.21: profile-tab forced refresh kill-switch, default OFF.
+        return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
     } else if (indexPath.section == 11) {
         // v1.16 (item 3): 界面精简 sub-pages.
         if (indexPath.row == 0) {
@@ -11294,7 +11352,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 9; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.20 · 适用于抖音 41.4.0";
+    return @"DouyinHelper v1.21 · 适用于抖音 41.4.0";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"隐私", @"关于插件"];
@@ -11326,7 +11384,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
             break;
         }
         case 7: sub = DHCategoryStatusPrivacy(); break;
-        case 8: sub = @"v1.20"; break;
+        case 8: sub = @"v1.21"; break;
     }
     return DHSettingsNavCell(tableView, titles[indexPath.row], sub, icons[indexPath.row]);
 }
@@ -11371,7 +11429,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.20 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。";
+    return @"DouyinHelper v1.21 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -12814,7 +12872,7 @@ static void DHProfileNaviApplyView(UIView *view) {
 static void DHProfileTopBarRefresh(void) {
     @try {
     for (id component in [DHProfileNaviComponents() allObjects]) {
-        if ([component respondsToSelector:@selector(reloadData)]) ((void (*)(id, SEL))objc_msgSend)(component, @selector(reloadData));
+        @try { if ([component respondsToSelector:@selector(reloadData)]) ((void (*)(id, SEL))objc_msgSend)(component, @selector(reloadData)); } @catch (NSException *e) { continue; }
     }
     for (UIView *view in [DHProfileNaviViews() allObjects]) DHProfileNaviApplyView(view);
 
@@ -12886,12 +12944,12 @@ static void DHProfileCapsuleApplyAll(void) {
 static void DHProfileNameAreaRefresh(void) {
     @try {
     for (id section in [DHProfileAvatarSections() allObjects]) {
-        if ([section respondsToSelector:@selector(reloadAvatarExtension)]) ((void (*)(id, SEL))objc_msgSend)(section, @selector(reloadAvatarExtension));
+        @try { if ([section respondsToSelector:@selector(reloadAvatarExtension)]) ((void (*)(id, SEL))objc_msgSend)(section, @selector(reloadAvatarExtension)); } @catch (NSException *e) { continue; }
     }
     for (id controller in [DHProfilePlusControllers() allObjects]) DHProfilePlusApply(controller, nil);
     for (UIView *container in [DHProfileNameContainers() allObjects]) [container setNeedsLayout];
     for (id component in [DHProfileCapsuleComponents() allObjects]) {
-        if ([component respondsToSelector:@selector(setNeedsUpdate)]) ((void (*)(id, SEL))objc_msgSend)(component, @selector(setNeedsUpdate));
+        @try { if ([component respondsToSelector:@selector(setNeedsUpdate)]) ((void (*)(id, SEL))objc_msgSend)(component, @selector(setNeedsUpdate)); } @catch (NSException *e) { continue; }
     }
     DHProfileCapsuleApplyAll();
 
@@ -12931,7 +12989,7 @@ static void DHProfileHeaderApplyCell(UIView *cell) {
 static void DHProfileHeaderRefresh(void) {
     @try {
     for (id vm in [DHProfileHeaderViewModels() allObjects]) {
-        if ([vm respondsToSelector:@selector(reloadSections)]) ((void (*)(id, SEL))objc_msgSend)(vm, @selector(reloadSections));
+        @try { if ([vm respondsToSelector:@selector(reloadSections)]) ((void (*)(id, SEL))objc_msgSend)(vm, @selector(reloadSections)); } @catch (NSException *e) { continue; }
     }
     for (UIView *cell in [DHProfileHeaderCells() allObjects]) DHProfileHeaderApplyCell(cell);
 
@@ -13248,24 +13306,13 @@ static BOOL DHProfileTabHelperMine(id helper) {
     if (!helper || ![helper respondsToSelector:@selector(p_isCurrentUser)]) return NO;
     return ((BOOL (*)(id, SEL))objc_msgSend)(helper, @selector(p_isCurrentUser));
 }
-static void DHProfileTabStore(id helper, NSArray *tabs) {
-    @try {
-    Class cls = object_getClass(helper);
-    Ivar array = class_getInstanceVariable(cls, "_tabArray");
-    Ivar count = class_getInstanceVariable(cls, "_numOfTab");
-    if (!array || !count) return;
-    const char *arrayType = ivar_getTypeEncoding(array);
-    const char *countType = ivar_getTypeEncoding(count);
-    if (!arrayType || arrayType[0] != '@' || !countType || strcmp(countType, @encode(NSInteger)) != 0) return;
-    object_setIvarWithStrongDefault(helper, array, tabs);
-    // v1.20: no raw *(NSInteger*) write — the ivar layout of a
-    // Swift class is not guaranteed; set the count through KVC
-    // and ignore failure (the tabArray getter filter is the
-    // real enforcement).
-    @try { [helper setValue:@(tabs.count) forKey:@"_numOfTab"]; } @catch (NSException *e) { }
-
-    } @catch (NSException *e) { return; }
-}
+// v1.21: DHProfileTabStore DELETED — it wrote _tabArray/_numOfTab
+// ivars from inside the tabArray getter (object_setIvarWithStrongDefault
+// + KVC). If the helper's ivars are Swift value types, that corrupts
+// the heap and the crash surfaces later, on an unrelated layout
+// (e.g. returning home after a settings change). The getter filter
+// below is the only enforcement now: every read of tabArray returns
+// the filtered list, so removal still works.
 static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
     @try {
     dhProfileTabFilterRuns++;
@@ -13285,7 +13332,10 @@ static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
         else [kept addObject:tab];
     }
     if (removed) {
-        DHProfileTabStore(helper, kept);
+        // v1.21: do NOT write the filtered list back into the
+        // helper (see the DHProfileTabStore note above) —
+        // returning the filtered array from this getter is
+        // the enforcement.
         dhProfileTabRemovedCount += removed;
         dhProfileTabProbe = [NSString stringWithFormat:@"过滤 %ld 次，本次去掉 %ld 个分页（作品=%@ 日常=%@ 收藏=%@ 喜欢=%@ 足迹=%@）", (long)dhProfileTabFilterRuns, (long)removed, removeWorks ? @"是" : @"否", removeDaily ? @"是" : @"否", removeFavorites ? @"是" : @"否", removeLikes ? @"是" : @"否", removeFootprint ? @"是" : @"否"];
     }
@@ -13294,6 +13344,7 @@ static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
     } @catch (NSException *e) { return tabs; }
 }
 static void DHProfileTabsHideRefresh(void) {
+    @try {
     // Hide mode (1) has no DYKiller equivalent for tabs — fade the
     // segment button whose title matches the tab name (v1.18
     // behaviour, kept so the 隐藏 option still does something).
@@ -13315,17 +13366,37 @@ static void DHProfileTabsHideRefresh(void) {
             }
         }
     }
+    } @catch (NSException *e) { return; }
+}
+// v1.21: forced refresh kill-switch (default OFF). Forcing
+// updateUser: + p_updateTabView on a profile component while its
+// page is off-screen (e.g. right after a settings change) is the
+// most uncertain refresh in v1.19 — the tabArray getter filter
+// already enforces removal on next profile open, so the forced
+// refresh is unnecessary by default.
+static BOOL DHProfileTabsForceRefreshEnabled(void) {
+    return [DHDefaults() boolForKey:@"DouyinHelperProfileTabsForceRefresh"];
 }
 static void DHProfileTabsRefresh(void) {
-    for (id component in [DHProfileTabComponents() allObjects]) {
-        id helper = DHValueForKeySafe(component, @"tabHelper");
-        if (!DHProfileTabHelperMine(helper)) continue;
-        if (![helper respondsToSelector:@selector(user)] || ![helper respondsToSelector:@selector(updateUser:shouldRefreshTab:)]) continue;
-        if (![component respondsToSelector:@selector(p_updateTabView)]) continue;
-        id user = DHValueForKeySafe(helper, @"user");
-        if (!user) continue;
-        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, @selector(updateUser:shouldRefreshTab:), user, YES);
-        ((void (*)(id, SEL))objc_msgSend)(component, @selector(p_updateTabView));
+    if (DHProfileTabsForceRefreshEnabled()) {
+        for (id component in [DHProfileTabComponents() allObjects]) {
+            @try {
+            id helper = DHValueForKeySafe(component, @"tabHelper");
+            if (!DHProfileTabHelperMine(helper)) continue;
+            if (![helper respondsToSelector:@selector(user)] || ![helper respondsToSelector:@selector(updateUser:shouldRefreshTab:)]) continue;
+            if (![component respondsToSelector:@selector(p_updateTabView)]) continue;
+            // Only refresh a component whose view is actually on
+            // screen — never force a backgrounded profile page.
+            if ([component isKindOfClass:[UIViewController class]]) {
+                UIView *v = [(UIViewController *)component viewIfLoaded];
+                if (!v || !v.window) continue;
+            }
+            id user = DHValueForKeySafe(helper, @"user");
+            if (!user) continue;
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, @selector(updateUser:shouldRefreshTab:), user, YES);
+            ((void (*)(id, SEL))objc_msgSend)(component, @selector(p_updateTabView));
+            } @catch (NSException *e) { continue; }
+        }
     }
     DHProfileTabsHideRefresh();
 }
@@ -13373,11 +13444,20 @@ static NSString *DHTabBarButtonTabID(id btn) {
     return [tabID isKindOfClass:[NSString class]] ? tabID : nil;
 }
 
+// v1.21: reentrancy guard — layoutSubviews sets button frames,
+// which re-enter via the button setFrame: hook, and the backdrop
+// sync touches backgroundImage, which can re-trigger layout.
+// Without the guard a settings change that re-lays the bar can
+// spin layout until the app is killed.
+static BOOL dhTabBarLayoutBusy = NO;
 %hook AWENormalModeTabBar
 - (void)layoutSubviews {
     %orig;
+    if (dhTabBarLayoutBusy) return;
+    dhTabBarLayoutBusy = YES;
+    @try {
     NSArray *buttons = DHValueForKeySafe(self, @"tabBarButtons");
-    if (![buttons isKindOfClass:[NSArray class]]) return;
+    if (![buttons isKindOfClass:[NSArray class]]) { dhTabBarLayoutBusy = NO; return; }
     NSMutableArray *visible = [NSMutableArray array];
     for (id btn in buttons) {
         if (![btn isKindOfClass:[UIView class]]) continue;
@@ -13389,15 +13469,21 @@ static NSString *DHTabBarButtonTabID(id btn) {
         ((UIView *)btn).hidden = NO;
         [visible addObject:btn];
     }
-    if (!visible.count) return;
+    if (!visible.count) { dhTabBarLayoutBusy = NO; return; }
     CGFloat w = self.bounds.size.width / (CGFloat)visible.count;
     for (NSInteger i = 0; i < (NSInteger)visible.count; i++) {
         UIView *btn = visible[i];
         CGRect f = btn.frame;
-        btn.frame = CGRectMake(i * w, f.origin.y, w, f.size.height);
+        // v1.21: only write when the frame actually differs —
+        // assigning the same frame still marks the superview
+        // dirty and can re-enter layoutSubviews.
+        if (fabs(f.origin.x - i * w) > 0.5 || fabs(f.size.width - w) > 0.5) {
+            btn.frame = CGRectMake(i * w, f.origin.y, w, f.size.height);
+        }
     }
     // v1.18 (item 3): fullscreen -> tab bar background transparent.
     DHFullscreenTabBarBackdropSync(self);
+    } @catch (NSException *e) { } @finally { dhTabBarLayoutBusy = NO; }
 }
 %end
 
@@ -13557,6 +13643,8 @@ static void DHGlobalScaleApplyStack(UIView *stack) {
     }
 }
 static void DHGlobalScaleRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHGlobalScaleRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"全局缩放刷新");
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     Class stackCls = NSClassFromString(@"AWEElementStackView");
@@ -13664,7 +13752,17 @@ static void DHGlobalScaleRefreshAll(void) {
             }
             if (!selected) selected = arg4;
         }
-        models = kept;
+        // v1.21: never hand Douyin an empty channel list — if the
+        // user hid every channel, %orig with 0 models can crash
+        // the channel reload (which runs when returning home).
+        // Pass the originals untouched instead.
+        if (!kept.count) {
+            models = arg1;
+            idList = arg2;
+            selected = arg4;
+        } else {
+            models = kept;
+        }
     }
     %orig(models, idList, arg3, selected);
 }
@@ -14209,6 +14307,8 @@ static void DHFullscreenRefreshOverlays(void) {
     } @catch (NSException *e) { return; }
 }
 static void DHFullscreenRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHFullscreenRefreshAll(); }); return; }
+    DHNoteRefreshRun(@"全屏刷新");
     @try {
     dhFullscreenOnCached = DHFullscreenEnabled();
     // v1.19 (item 7): DYKiller restore/refresh model — no more
@@ -15275,7 +15375,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.20");
+    NSLog(@"[DouyinHelper] loaded v1.21");
     // v1.15: restore persisted clown/appearance state at load.
     dhClownOn = DHClownEnabled();
     // v1.16: cache the fullscreen switch for the setFrame: hot path.
