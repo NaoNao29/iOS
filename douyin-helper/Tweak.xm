@@ -9,7 +9,7 @@
 
 // DouyinHelper v1.14 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
 // v1.14 changes (on v1.13, from the user's 2026-12-04 18:28
-// feedback — two items):
+// feedback — three items, the third added 18:37):
 // (1) Sort menu back to the v1.8 menu: the v1.7/v1.8
 // UIAlertController actionSheet (title "评论排序", 5 grey capsule
 // rows, centred text) is the look the user liked — on this device
@@ -57,6 +57,27 @@
 // The save pipeline itself (video-first resolve, AVIF vvic,
 // screen-image fallback, sticker decode-frames -> rebuild GIF)
 // stays on the v1.13 route, which is the only tested one.
+// (3) Comments stop following the video ("切视频还是同一个评论"):
+// root cause — the comment list VC / VM is REUSED across videos,
+// so viewDidLoad (which reset the sort cache) does not fire on
+// the next open, only viewDidAppear does, and dhOriginalSections
+// kept the previous video's comments for the write-back path.
+// Fix on both paths: (a) entry — opening comments now SIMULATES
+// A TAP on the current playing page's right-rail comment button
+// (DHOpenCommentBySimulatedTap, same idea as v1.8's share opener:
+// class name with "Comment" in the right column, then a control
+// whose action mentions "comment", then the second action button
+// down the rail skipping the avatar; tap via the button's
+// viewModel onCommentButtonClicked: or sendActions), with
+// performCommentAction only as the fallback when no button is
+// found — showCommentPanelWithParams: and the interactor path are
+// gone; (b) write-back — DHResetCommentSortCache runs on EVERY
+// viewDidAppear (and viewDidLoad), and DHApplySortToViewModel
+// treats a current list sharing NO section object with the cached
+// original as a different video's list and re-captures instead of
+// merging. The "打开评论探查" probe records the method, the video
+// id at tap time, and the count + panel aweme id when the panel
+// opens / the first page loads.
 // Share hide/widen untouched (user-confirmed working) —
 // regression only.
 // v1.13 changes (on v1.12, from the user's 09:58:16 UTC report —
@@ -545,6 +566,11 @@ static NSString *DHDelayListSummary(NSArray *delays);
 static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NSString **noteOut, void (^completion)(BOOL success, NSString *reason));
 static NSUInteger DHAnimatedFramesFromImage(UIImage *image, NSArray **framesOut, NSArray **delaysOut, NSString **sourceOut);
 static id DHCommentForStickerView(UIView *view);
+// v1.14 forward declarations.
+static void DHResetCommentSortCache(void);
+static void DHRecordCommentPanelOpenedProbe(void);
+static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme);
+static id DHValueForAwemeModel(id obj);
 
 // ---------- minimal Douyin interfaces (only signatures confirmed in the
 // static headers under ~/workspace/douyin/*_headers/ — grep-verified) ----------
@@ -791,6 +817,10 @@ static NSString *dhHomeSaveProbe = nil;
 static NSString *dhAlbumSaveProbe = nil;
 // v1.8 probes: open-comment identity, sticker format, last download aweme.
 static NSString *dhCommentOpenProbe = nil;
+// v1.14 (3): whether the "面板打开时读到N条" tail of
+// dhCommentOpenProbe has been refreshed with the loaded list for
+// the current panel open (reset by DHResetCommentSortCache).
+static BOOL dhCommentOpenProbeCounted = NO;
 static NSString *dhStickerProbe = nil;
 static NSString *dhImageSaveProbe = nil;
 static NSString *dhLastDownloadAwemeID = nil;
@@ -4182,6 +4212,63 @@ static void DHRecordSortWrite(NSString *mode, NSArray *orig, NSArray *cur, NSArr
         (unsigned long)DHCommentSectionCount(cur), (unsigned long)DHCommentSectionCount(written)];
 }
 
+// v1.14 (3): the comment list VC / VM is REUSED across videos —
+// viewDidLoad does NOT fire again when the user opens comments
+// for the next video, only viewDidAppear does. The old code only
+// reset the sort cache in viewDidLoad, so dhOriginalSections kept
+// the PREVIOUS video's comments and the write-back path wrote
+// them back into the new video's panel ("切视频还是同一个评论").
+// Reset everything on every panel open (viewDidAppear) and from
+// the disjoint-list guard below, so the next apply re-captures
+// the original list from the CURRENT array. dhCommentPanelAppearedAt
+// is deliberately NOT touched here: viewDidAppear sets it right
+// after the reset, and the disjoint guard must keep the panel's
+// real appear time so the first-page 0.5s gate still works.
+static void DHResetCommentSortCache(void) {
+    dhOriginalSections = nil;
+    dhOriginalVM = nil;
+    dhCurrentVM = nil;
+    dhLastSortMode = nil;
+    dhLastSortOutput = nil;
+    dhModelCache = nil;
+    dhSortFewToastKey = nil;
+    dhCommentOpenProbeCounted = NO;
+    dhSortFirstPageReady = NO;
+    dhSortLastSectionCount = 0;
+    dhSortStableApplyCount = 0;
+    dhSortDeferredPending = NO;
+}
+
+// v1.14 (3): when the comment panel opens, record the video it
+// actually shows — the aweme id if the list VC carries one, and
+// how many comment sections were read at open time — so the user
+// can cross-check the probe against the video on screen after
+// swiping to the next video. Called from viewDidAppear (count may
+// still be 0 — the first page is not loaded yet) and again when
+// the first page becomes ready in DHApplySortToViewModel; the
+// tail after " 面板打开时" is rewritten each time, so the probe
+// ends up with the loaded count, not the at-open count.
+static void DHRecordCommentPanelOpenedProbe(void) {
+    if (!dhCommentOpenProbe) return;
+    id listVC = dhCommentListVC;
+    id vm = nil;
+    if (listVC) {
+        vm = DHValueForKeySafe(listVC, @"viewModel");
+        if (!vm) vm = DHIvarValue(listVC, "viewModel");
+        if (!vm) vm = DHIvarValue(listVC, "_viewModel");
+    }
+    NSUInteger count = 0;
+    if (vm && [vm respondsToSelector:@selector(sectionViewModelsArray)]) {
+        @try { count = [[vm sectionViewModelsArray] count]; } @catch (NSException *e) {}
+    }
+    id aweme = listVC ? DHValueForAwemeModel(listVC) : nil;
+    if (!aweme && vm) aweme = DHValueForAwemeModel(vm);
+    NSString *aid = aweme ? DHAwemeID(aweme) : @"未取到";
+    NSRange r = [dhCommentOpenProbe rangeOfString:@" 面板打开时"];
+    NSString *base = (r.location != NSNotFound) ? [dhCommentOpenProbe substringToIndex:r.location] : dhCommentOpenProbe;
+    dhCommentOpenProbe = [base stringByAppendingFormat:@" 面板打开时读到%lu条（面板awemeId=%@）", (unsigned long)count, aid];
+}
+
 static void DHApplySortToViewModel(id vm) {
     if (!vm || ![vm respondsToSelector:@selector(sectionViewModelsArray)]) return;
     // AWEBaseListViewModel is shared by many lists — only ever touch the
@@ -4215,23 +4302,47 @@ static void DHApplySortToViewModel(id vm) {
         dhSortDeferredPending = NO;
         dhCommentPanelAppearedAt = 0;
     } else if (dhOriginalSections) {
-        // v1.2 (A): a new page may arrive via replaceBySectionViewModels: /
-        // setSectionViewModelsArray: with a LARGER current array. The old
-        // code kept the first-seen (smaller) dhOriginalSections and
-        // wrote it back, truncating the list and dropping the new
-        // comments. Merge any sections in current that are not in the
-        // original yet, in current order, before reordering. Never
-        // shrink dhOriginalSections here: current may itself be our
-        // own filtered/reordered output, which is legitimately shorter.
-        BOOL grew = NO;
-        NSMutableArray *merged = [dhOriginalSections mutableCopy];
-        for (id item in current) {
-            if (![merged containsObject:item]) {
-                [merged addObject:item];
-                grew = YES;
+        // v1.14 (3): if the current list shares NO section object
+        // with the captured original (and both are non-empty), the
+        // VM was repopulated with a DIFFERENT video's comments —
+        // the list VC/VM is reused across videos, and viewDidAppear
+        // is not the only path that can repopulate it. Merging
+        // would keep the old video's sections and write them back
+        // into the new video's panel. Reset and re-capture from
+        // the current list instead. (Our own filtered/reordered
+        // output is always a subset of the original, so it can
+        // never trip this guard; a same-video refresh also lands
+        // here, which is correct — new objects mean new data.)
+        BOOL disjoint = current.count > 0 && dhOriginalSections.count > 0;
+        if (disjoint) {
+            for (id item in current) {
+                if ([dhOriginalSections containsObject:item]) { disjoint = NO; break; }
             }
         }
-        if (grew) dhOriginalSections = [merged copy];
+        if (disjoint) {
+            DHResetCommentSortCache();
+            dhOriginalVM = vm;
+            dhCurrentVM = vm;
+            dhOriginalSections = [current copy];
+        } else {
+            // v1.2 (A): a new page may arrive via replaceBySectionViewModels: /
+            // setSectionViewModelsArray: with a LARGER current array. The old
+            // code kept the first-seen (smaller) dhOriginalSections and
+            // wrote it back, truncating the list and dropping the new
+            // comments. Merge any sections in current that are not in the
+            // original yet, in current order, before reordering. Never
+            // shrink dhOriginalSections here: current may itself be our
+            // own filtered/reordered output, which is legitimately shorter.
+            BOOL grew = NO;
+            NSMutableArray *merged = [dhOriginalSections mutableCopy];
+            for (id item in current) {
+                if (![merged containsObject:item]) {
+                    [merged addObject:item];
+                    grew = YES;
+                }
+            }
+            if (grew) dhOriginalSections = [merged copy];
+        }
     }
     // v1.5 perf: "抖音默认" skips the reorder logic entirely, and a
     // re-sort is skipped when the mode did not change and the list is
@@ -4270,6 +4381,14 @@ static void DHApplySortToViewModel(id vm) {
             dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
             return;
         }
+    }
+    // v1.14 (3): first page loaded — refresh the open-comment probe
+    // with the actually loaded count, once per panel open (the
+    // viewDidAppear call may have recorded 0 before the page
+    // loaded; DHRecordCommentPanelOpenedProbe rewrites the tail).
+    if (dhSortFirstPageReady && !dhCommentOpenProbeCounted) {
+        dhCommentOpenProbeCounted = YES;
+        DHRecordCommentPanelOpenedProbe();
     }
     if ((sortOff || [mode isEqualToString:kDHSortModeDefault]) &&
         [current isEqualToArray:dhOriginalSections]) {
@@ -5601,6 +5720,105 @@ static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme) {
     return NO;
 }
 
+// v1.14 (3): open comments by SIMULATING A TAP on the current
+// playing page's right-rail comment button — the same idea as
+// v1.8's share opener (DHOpenShareBySimulatedTap). The button
+// belongs to the CURRENT video's page, so tapping it can only
+// open the current video's comments; calling performCommentAction
+// / showCommentPanelWithParams: on a (possibly reused) controller
+// is how a stale video's comments could open. The button is found
+// (a) by class name containing "Comment" in the right column;
+// (b) by a right-column control whose tap action mentions
+// "comment"; (c) by position — the second action button down the
+// right rail, skipping the author avatar at the top. The tap goes
+// through the button's viewModel onCommentButtonClicked: with the
+// button as the argument, or sendActionsForControlEvents: on the
+// control. Returns NO when no button is found, so the caller can
+// fall back to performCommentAction — and the probe records which
+// path ran and the video id at the time.
+static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme) {
+    id vc = DHCurrentPlayInteractionVC(interactionView);
+    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
+        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败：找不到当前播放页控制器", DHAwemeID(aweme)];
+        return NO;
+    }
+    UIView *root = [(UIViewController *)vc view];
+    if (!root) {
+        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败：播放页无 view", DHAwemeID(aweme)];
+        return NO;
+    }
+    CGFloat w = root.bounds.size.width;
+    NSMutableArray *cands = [NSMutableArray array];
+    NSMutableArray *commentViews = [NSMutableArray array];
+    DHCollectViewsWithNameSubstring(root, @"Comment", commentViews);
+    for (UIView *cand in commentViews) {
+        CGPoint c = [cand.superview convertPoint:cand.center toView:root];
+        if (c.x < w * 0.6) continue; // right column only
+        [cands addObject:cand];
+    }
+    // Second try: any right-column UIControl whose tap action mentions comment.
+    if (!cands.count) {
+        NSMutableArray *controls = [NSMutableArray array];
+        DHFindViewsOfClass(root, [UIControl class], controls);
+        for (UIControl *ctl in controls) {
+            CGPoint c = [ctl.superview convertPoint:ctl.center toView:root];
+            if (c.x < w * 0.7) continue;
+            for (id target in ctl.allTargets) {
+                NSArray *actions = [ctl actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
+                for (NSString *sel in actions) {
+                    if ([[sel lowercaseString] containsString:@"comment"]) { [cands addObject:ctl]; break; }
+                }
+                if (cands.count && cands.lastObject == ctl) break;
+            }
+        }
+    }
+    // Third try: position — the second action button down the right
+    // rail, skipping the author avatar at the top.
+    if (!cands.count) {
+        NSMutableArray *controls = [NSMutableArray array];
+        DHFindViewsOfClass(root, [UIControl class], controls);
+        NSMutableArray *right = [NSMutableArray array];
+        for (UIControl *ctl in controls) {
+            CGPoint c = [ctl.superview convertPoint:ctl.center toView:root];
+            if (c.x > w * 0.7) [right addObject:ctl];
+        }
+        [right sortUsingComparator:^NSComparisonResult(id aObj, id bObj) {
+            UIControl *a = (UIControl *)aObj;
+            UIControl *b = (UIControl *)bObj;
+            CGFloat ya = [a.superview convertPoint:a.center toView:root].y;
+            CGFloat yb = [b.superview convertPoint:b.center toView:root].y;
+            return ya < yb ? NSOrderedAscending : (ya > yb ? NSOrderedDescending : NSOrderedSame);
+        }];
+        NSMutableArray *actionButtons = [NSMutableArray array];
+        for (UIControl *ctl in right) {
+            NSString *low = [NSStringFromClass([ctl class]) lowercaseString];
+            if ([low containsString:@"avatar"] || [low containsString:@"head"]) continue;
+            [actionButtons addObject:ctl];
+        }
+        if (actionButtons.count >= 2) [cands addObject:actionButtons[1]];
+    }
+    for (UIView *cand in cands) {
+        id vm = DHValueForKeySafe(cand, @"viewModel");
+        if (!vm) vm = DHIvarValue(cand, "viewModel");
+        if (vm && [vm respondsToSelector:@selector(onCommentButtonClicked:)]) {
+            @try {
+                [vm onCommentButtonClicked:cand];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击评论按钮 %@（viewModel onCommentButtonClicked:）", DHAwemeID(aweme), NSStringFromClass([cand class])];
+                return YES;
+            } @catch (NSException *e) {}
+        }
+        if ([cand isKindOfClass:[UIControl class]]) {
+            @try {
+                [(UIControl *)cand sendActionsForControlEvents:UIControlEventTouchUpInside];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击评论按钮 %@（sendActions）", DHAwemeID(aweme), NSStringFromClass([cand class])];
+                return YES;
+            } @catch (NSException *e) {}
+        }
+    }
+    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败：右栏未找到评论按钮", DHAwemeID(aweme)];
+    return NO;
+}
+
 // Returns YES only if the action was actually dispatched. A failure
 // (nil viewModel / nil aweme) returns NO so the caller does not
 // occupy the long-press dedupe window and records the cause.
@@ -5613,48 +5831,25 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         if (interactorModel && aweme && interactorModel != aweme) interactor = nil;
     }
     if ([action isEqualToString:@"comment"]) {
-        // v1.8: DYYY's performCommentAction on the CURRENT
-        // interaction VC (found via the responder chain from the
-        // gesture view). The receiver IS the current video's
-        // controller, so the panel can never show another video's
-        // comments. The global dhInteractor (last-wins) is only a
-        // fallback, and only when its model is the current aweme —
-        // v1.7 trusted it first, which is how a stale video's
-        // comments could open.
+        // v1.14 (3): simulate tapping the CURRENT playing page's
+        // right-rail comment button (DHOpenCommentBySimulatedTap) —
+        // the same idea as v1.8's share opener. The button belongs
+        // to the current video's page, so the panel can only show
+        // the current video's comments. performCommentAction on the
+        // interaction VC is ONLY the fallback when no button is
+        // found. showCommentPanelWithParams: (which takes no aweme)
+        // and the interactor path are gone — both could open a
+        // reused controller's stale comments.
+        if (DHOpenCommentBySimulatedTap(interactionView, aweme)) return YES;
         id vc = DHInteractionVCFromObject(sourceObj);
         if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
         NSString *aid = DHAwemeID(aweme);
         if (vc && [vc respondsToSelector:@selector(performCommentAction)]) {
             @try {
                 [vc performCommentAction];
-                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=performCommentAction（当前播放页VC）", aid];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=performCommentAction（模拟点击未命中，当前播放页VC）", aid];
                 return YES;
             } @catch (NSException *e) {}
-        }
-        if (interactor) {
-            id im = DHValueForKeySafe(interactor, @"model");
-            BOOL same = (im && aweme && im == aweme);
-            if (!same && im && aweme) {
-                NSString *s1 = DHValueForKeySafe(im, @"shareURL");
-                NSString *s2 = DHValueForKeySafe(aweme, @"shareURL");
-                same = [s1 isKindOfClass:[NSString class]] && [s1 isEqualToString:s2];
-            }
-            if (same && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
-                @try {
-                    [interactor onCommentButtonClicked:nil];
-                    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=interactor.onCommentButtonClicked（model已校验是当前视频）", aid];
-                    return YES;
-                } @catch (NSException *e) {}
-            }
-        }
-        if (vc && [vc respondsToSelector:@selector(showCommentPanelWithParams:)]) {
-            @try {
-                Class paramsCls = NSClassFromString(@"AWECommentPanelParams");
-                id params = paramsCls ? [[paramsCls alloc] initWithScene:0] : nil;
-                [vc showCommentPanelWithParams:params];
-                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=showCommentPanelWithParams（当前播放页VC，无aweme参数）", aid];
-                return YES;
-            } @catch (NSException *e) { return NO; }
         }
         dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败", aid];
         return NO;
@@ -6601,25 +6796,27 @@ static void DHOpenSettingsFrom(id settingsVC) {
     %orig;
     dhCommentListVC = self;
     dhSeenCommentListVC = [NSStringFromClass(object_getClass(self)) copy];
-    dhOriginalSections = nil;
-    dhOriginalVM = nil;
-    dhLastSortMode = nil;
-    dhLastSortOutput = nil;
+    // v1.14 (3): same reset as viewDidAppear (see below) — a fresh
+    // list VC starts with no sort cache at all.
+    DHResetCommentSortCache();
+    dhCommentPanelAppearedAt = 0;
     dhSortButtonPositioned = NO;
     dhCurrentTabIndex = -1;
-    // v1.7 (F): new panel open — the first page is not loaded yet.
-    dhSortFirstPageReady = NO;
-    dhSortLastSectionCount = 0;
-    dhSortStableApplyCount = 0;
-    dhSortDeferredPending = NO;
-    dhCommentPanelAppearedAt = 0;
 }
 // v1.5: panel visibility gates the sort — closing the panel must
 // never trigger a full re-sort / model read (see DHApplySortToViewModel).
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
+    // v1.14 (3): the list VC / VM is REUSED across videos — this
+    // hook fires on every panel open, viewDidLoad does not. Reset
+    // the sort cache here so the next apply re-captures the
+    // original list from the CURRENT video's comments instead of
+    // writing back the previous video's (that is how "切视频还是
+    // 同一个评论" happened). Record the open in the probe too.
+    DHResetCommentSortCache();
     dhCommentPanelVisible = YES;
     dhCommentPanelAppearedAt = [[NSDate date] timeIntervalSince1970];
+    DHRecordCommentPanelOpenedProbe();
 }
 - (void)viewWillDisappear:(BOOL)arg1 {
     dhCommentPanelVisible = NO;
