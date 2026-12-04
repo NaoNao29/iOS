@@ -7,7 +7,43 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.7 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.8 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.8 changes (see DYYY_CHECK_v18.md / TWEAK_CHECK_v18.md):
+// (A) Gesture action picker: dhPickGestureForZone no longer uses a
+// 15-row UIAlertController actionSheet (too tall, top cut off).
+// It now opens a custom bottom sheet: max 60% of screen height,
+// scrollable UITableView, current action marked ✓, tap to pick
+// and dismiss.
+// (B) Open comment: DHPerformGestureAction "comment" no longer
+// trusts the global dhInteractor (last-wins, can be a stale
+// video's interactor). It finds the CURRENT
+// AWEPlayInteractionViewController via the responder chain from
+// the gesture root view and calls DYYY's performCommentAction
+// (no params — the receiver IS the current video's controller);
+// interactor onCommentButtonClicked: is only a fallback when its
+// model is the current aweme. Every open records awemeId +
+// method in dhCommentOpenProbe.
+// (C) Open share: "share" now simulates tapping the share button
+// below the favorite button in the right column: the share
+// element view is found in the current interaction VC's right
+// container (class name contains "Share") and its viewModel's
+// onShareButtonTapped: is invoked with the button view itself;
+// a UIControl whose action contains "Share" is the second try.
+// showSharePanel (DYYY) / transferToShareList /
+// onShareButtonTapped: are fallbacks only. Method used + avatar
+// bar probe are recorded.
+// (D) Download / save-current-image per DYYY: the album branch in
+// downloadAweme: is NO LONGER gated by the "图文保存全部图片"
+// switch (that switch only controls save-all); a gesture download
+// on an album always saves the current image. DHAlbumImagesOfAweme
+// also tries the "_albumImages" ivar (DYYY's prefer-ivar read).
+// Video address stays h264URL.originURLList first (DYYY).
+// (E) GIF stickers: downloaded files are magic-byte sniffed
+// (GIF8 / RIFF-WEBP / PNG / JPEG / ftyp-heic) so a GIF URL with
+// no .gif suffix is no longer saved as a .jpg static image; the
+// PHAssetCreationRequest failure fallback retries a GIF file
+// once before degrading to a single decoded frame. Sticker
+// format + size are recorded in dhStickerProbe.
 // v1.7 changes:
 // (A) Share scan: DHCollectButtonViews only collects real buttons
 // (UIControl / AWEButton) — a container whose first UILabel reads
@@ -274,6 +310,11 @@ static void DHShowSortPanelFromButton(UIButton *sender);
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
+// v1.8 forward declarations.
+static id DHCurrentPlayInteractionVC(UIView *fromView);
+static NSString *DHAwemeID(id aweme);
+static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme);
+static NSString *DHFileFormatAtPath(NSString *path);
 
 // ---------- minimal Douyin interfaces (only signatures confirmed in the
 // static headers under ~/workspace/douyin/*_headers/ — grep-verified) ----------
@@ -327,6 +368,16 @@ static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons
 @property (nonatomic, strong) AWEAwemeModel *model;
 - (void)showCommentPanelWithParams:(id)arg1;
 - (void)showSharePanel;
+- (void)performCommentAction;
+@end
+
+// v1.8: the right-column share element's view model. Its
+// onShareButtonTapped: is the handler a tap on the share button
+// (below the favorite button) invokes — confirmed in
+// gesture_headers/AWEPlayInteractionShareElementViewModel.h.
+@interface AWEPlayInteractionShareElementViewModel : NSObject
+- (void)onShareButtonTapped:(id)arg1;
+- (void)p_showSharePanelWithEnterMethod:(NSString *)arg1 shareButton:(id)arg2;
 @end
 
 @interface AWEAwemePlayInteractionInteractor : NSObject
@@ -508,6 +559,10 @@ static NSString *dhGestureLastHitControl = nil;
 // v1.6: saves (split probes, preview cache, sticker capture).
 static NSString *dhHomeSaveProbe = nil;
 static NSString *dhAlbumSaveProbe = nil;
+// v1.8 probes: open-comment identity, sticker format, last download aweme.
+static NSString *dhCommentOpenProbe = nil;
+static NSString *dhStickerProbe = nil;
+static NSString *dhLastDownloadAwemeID = nil;
 static NSString *dhPreviewSaveProbe = nil;
 static NSString *dhLivePhotoProbe = nil;
 static NSString *dhCommentShowProbe = nil;
@@ -708,7 +763,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.7\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.8\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -765,7 +820,7 @@ static NSString *DHDiagnosisReport(void) {
         dhShareApplyProbe ?: @"（未应用过）",
         dhShareOpenProbe ?: @"（未用手势打开过分享）"];
     [r appendString:@"\n【下载 / 保存】\n"];
-    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
+    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n表情格式探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
         dhDownloadProbe ?: @"（未下载过）",
         dhHomeSaveProbe ?: @"（未保存过）",
         dhAlbumSaveProbe ?: @"（未保存过）",
@@ -774,6 +829,8 @@ static NSString *DHDiagnosisReport(void) {
         dhPreviewSaveProbe ?: @"（未打开过预览页）",
         dhLivePhotoProbe ?: @"（无实况）",
         dhChatSaveProbe ?: @"（未保存过）",
+        dhCommentOpenProbe ?: @"（未用手势打开过评论）",
+        dhStickerProbe ?: @"（未保存过表情包）",
         dhAwemeSourceProbe ?: @"（未取过）",
         (long)dhCurrentImageIndexSeen];
     if (dhDownloadProbeLines.count) {
@@ -1002,6 +1059,10 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, assign) BOOL failed;
 @property (nonatomic, assign) BOOL cancelled;
 @property (nonatomic, copy) NSString *failReason;
+// v1.8: magic-byte sniffed format (gif/webp/png/jpg/heic) of the
+// downloaded file, and whether the GIF retry already ran.
+@property (nonatomic, copy) NSString *fileFormat;
+@property (nonatomic, assign) BOOL gifRetried;
 @property (nonatomic, weak) id batch;
 @end
 @implementation DHDownloadTaskState
@@ -1615,6 +1676,10 @@ static NSString *DHAlbumImageURLString(id img) {
 // with any of these non-empty is an album, even when awemeType
 // is not 68 or albumImages itself is empty.
 static NSArray *DHAlbumImagesOfAweme(id aweme) {
+    // v1.8: also try the "_albumImages" ivar first (DYYY reads the
+    // ivar before the property — DYYYValuePreferringIvar).
+    NSArray *ivarList = DHIvarValue(aweme, "_albumImages");
+    if ([ivarList isKindOfClass:[NSArray class]] && ivarList.count) return ivarList;
     for (NSString *key in @[@"albumImages", @"images", @"album", @"imageList"]) {
         NSArray *list = DHValueForKeySafe(aweme, key);
         if ([list isKindOfClass:[NSArray class]] && list.count) return list;
@@ -1703,8 +1768,9 @@ static NSInteger DHArrayCount(id v) {
         }
         if (!success && state.tmpPath.length) [[NSFileManager defaultManager] removeItemAtPath:state.tmpPath error:nil];
     }
-    NSString *line = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=%@",
-        state.label ?: @"", DHURLHostHint(state.urlString), (long)state.httpStatus,
+    NSString *line = [NSString stringWithFormat:@"%@ awemeId=%@ 来源=%@ url=%@ http=%ld 格式=%@ 结果=%@",
+        state.label ?: @"", dhLastDownloadAwemeID ?: @"?", dhAwemeSourceProbe ?: @"?",
+        DHURLHostHint(state.urlString), (long)state.httpStatus, state.fileFormat ?: @"?",
         state.cancelled ? @"已取消" : (success ? @"已保存到相册" : (reason ?: @"失败"))];
     DHAppendDownloadProbeLine(line);
     if (!success && reason && [reason containsString:@"相册权限"]) DHShowToast(@"请在系统设置里允许抖音访问相册后重试");
@@ -1748,10 +1814,30 @@ static NSInteger DHArrayCount(id v) {
             [[NSFileManager defaultManager] removeItemAtPath:state.tmpPath error:nil];
             [self dhFinishTaskState:state success:YES reason:nil];
         } else {
+            // v1.8: PhotoKit rejected the file-resource save. If the
+            // bytes are actually a GIF, retry once with a proper
+            // ".gif" file — the download path may have named it
+            // ".jpg" before the v1.8 sniff, and a GIF stored as jpg
+            // loses its animation. Only after that retry fails do
+            // we degrade to a single decoded frame (and say so).
+            NSData *data = [NSData dataWithContentsOfFile:state.tmpPath];
+            NSString *fmt = data ? DHFileFormatAtPath(state.tmpPath) : nil;
+            if ([fmt isEqualToString:@"gif"] && !state.gifRetried) {
+                state.gifRetried = YES;
+                state.saving = NO;
+                NSString *gifPath = [[state.tmpPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"gif"];
+                NSError *copyErr = nil;
+                [[NSFileManager defaultManager] removeItemAtPath:gifPath error:nil];
+                if ([[NSFileManager defaultManager] copyItemAtPath:state.tmpPath toPath:gifPath error:&copyErr]) {
+                    dhStickerProbe = [NSString stringWithFormat:@"表情包 格式=gif 大小=%lld字节 相册拒收原文件，已按.gif重试", (long long)data.length];
+                    state.tmpPath = gifPath;
+                    [self dhSaveFileForState:state];
+                    return;
+                }
+            }
             // Fallback: decode one frame and save as a plain image
             // (covers webp/heic the file-resource path rejects).
             // Loses animation — recorded in the probe, not hidden.
-            NSData *data = [NSData dataWithContentsOfFile:state.tmpPath];
             UIImage *img = data ? [UIImage imageWithData:data] : nil;
             if (img) {
                 UIImageWriteToSavedPhotosAlbum(img, self, @selector(image:didFinishSavingWithError:contextInfo:), (void *)CFBridgingRetain(state));
@@ -1826,6 +1912,19 @@ static NSInteger DHArrayCount(id v) {
     if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpPath] error:&moveError]) {
         [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"移临时文件失败 %@", moveError.localizedDescription]];
         return;
+    }
+    // v1.8: sniff the real format from magic bytes and rename the
+    // temp file to match. Sticker/image URLs often carry no usable
+    // extension, and a GIF named ".jpg" is stored as a static image.
+    if (!state.isVideo) {
+        NSString *sniffed = DHFileFormatAtPath(tmpPath);
+        state.fileFormat = sniffed ?: ext;
+        if (sniffed.length && ![sniffed isEqualToString:ext]) {
+            NSString *fixed = [[tmpPath stringByDeletingPathExtension] stringByAppendingPathExtension:sniffed];
+            if ([[NSFileManager defaultManager] moveItemAtPath:tmpPath toPath:fixed error:nil]) tmpPath = fixed;
+        }
+    } else {
+        state.fileFormat = @"mp4";
     }
     state.tmpPath = tmpPath;
     state.finishedDownload = YES;
@@ -1926,7 +2025,12 @@ static NSInteger DHArrayCount(id v) {
     // case, so other albums fell through to the video==nil branch
     // and toasted "没有可下载的视频". A gesture download on an
     // album saves the CURRENT image, not the whole album.
-    if (DHSaveAlbumEnabled()) {
+    // v1.8: the album branch is NOT gated by the "图文保存全部图片"
+    // switch any more. That switch only controls the save-ALL path;
+    // a gesture download on an album must always save the current
+    // image — with the gate, a user who had the switch off got
+    // "没有可下载的视频" on every album (v1.7 bug, screenshot 3).
+    {
         NSNumber *type = DHValueForKeySafe(aweme, @"awemeType");
         NSArray *album = DHAlbumImagesOfAweme(aweme);
         if (album && ([type longLongValue] == 68 || !DHValueForKeySafe(aweme, @"video"))) {
@@ -2086,6 +2190,8 @@ static BOOL DHDownloadAweme(id aweme, UIViewController *fromVC) {
     }
     // Identity probe for the dhInteractor stale check: shareURL tail
     // + whether music has an audio URL (a silent-video downgrade).
+    // v1.8: also record the aweme id + source for the download probe.
+    dhLastDownloadAwemeID = DHAwemeID(aweme);
     NSString *shareURL = DHValueForKeySafe(aweme, @"shareURL");
     id music = DHValueForKeySafe(aweme, @"music");
     NSString *musicURL = DHOriginURLString(DHValueForKeySafe(music, @"playURL"));
@@ -2135,6 +2241,7 @@ static void DHSaveEmoticonModel(id model) {
         return;
     }
     dhChatSaveProbe = [NSString stringWithFormat:@"表情预览 来源=%@ url=%@", source, DHURLHostHint(urlString)];
+    dhStickerProbe = [NSString stringWithFormat:@"聊天表情 来源=%@ url=%@（格式见最近下载记录）", source, DHURLHostHint(urlString)];
     DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
 }
 
@@ -2251,6 +2358,11 @@ static BOOL DHHandleCommentLongPressSave(id element) {
         }
         if (urlString.length) {
             dhCommentSaveProbe = [NSString stringWithFormat:@"评论表情 来源=%@ url=%@ 选中图%ld张 主评论图%ld张", source, DHURLHostHint(urlString), (long)selImages, (long)mainImages];
+            // v1.8: the real format/size is recorded when the file
+            // lands (magic-byte sniff in the download delegate);
+            // the finish line carries 格式=gif/webp/… so a GIF
+            // saved as a static image is visible in the report.
+            dhStickerProbe = [NSString stringWithFormat:@"评论表情 来源=%@ url=%@（格式见最近下载记录）", source, DHURLHostHint(urlString)];
             DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
             return YES;
         }
@@ -2529,6 +2641,12 @@ static void DHSaveStickerView(UIView *view) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (success) {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 已保存到相册", (long)(frames.count > 1 ? frames.count : 1)];
+                    // v1.8: this rebuild path re-encodes frames with a
+                    // uniform delay (per-frame delays are not exposed
+                    // by UIImage). If the animation looks wrong, the
+                    // original-file download path (magic-byte sniff)
+                    // is the one to use — its format is in 最近下载记录.
+                    dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 均匀延时 已保存到相册", (long)(frames.count > 1 ? frames.count : 1)];
                     DHShowToast(@"已保存到相册");
                 } else {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 存相册失败 %@", phError.localizedDescription];
@@ -3693,6 +3811,56 @@ static BOOL DHPanelShowing(void) {
 // Stale guard: if the interactor model and the VC model exist but
 // disagree (different shareURL), the interactor is stale and the VC
 // model wins; the disagreement is recorded for diagnosis.
+// v1.8: sniff the real format of a downloaded file from its magic
+// bytes. Douyin sticker/image URLs often carry no usable extension
+// (or a ".image" placeholder), so the URL suffix cannot be trusted
+// — a GIF saved as ".jpg" comes out a static image. Returns one of
+// gif / webp / png / jpg / heic, or nil when unrecognised.
+static NSString *DHFileFormatAtPath(NSString *path) {
+    if (!path.length) return nil;
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return nil;
+    NSData *head = [fh readDataOfLength:16];
+    [fh closeFile];
+    if (head.length < 4) return nil;
+    const unsigned char *b = (const unsigned char *)head.bytes;
+    if (head.length >= 6 && memcmp(b, "GIF8", 4) == 0) return @"gif";
+    if (head.length >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    if (head.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
+        if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
+            memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
+    }
+    return nil;
+}
+
+// v1.8: the AWEPlayInteractionViewController that owns the view a
+// gesture landed on, found by walking the responder chain. This is
+// the CURRENT video's controller — unlike DHFindViewControllerNamed,
+// which returns the first match in the whole window tree and can
+// hand back an old video's controller.
+static id DHCurrentPlayInteractionVC(UIView *fromView) {
+    UIResponder *r = (UIResponder *)fromView;
+    while (r) {
+        if ([NSStringFromClass([r class]) isEqualToString:@"AWEPlayInteractionViewController"]) return r;
+        r = r.nextResponder;
+    }
+    return DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
+}
+
+// v1.8: short identity of an aweme for probes (awemeId, fallbacks).
+static NSString *DHAwemeID(id aweme) {
+    for (NSString *key in @[@"awemeId", @"awemeID", @"aid", @"id"]) {
+        id v = DHValueForKeySafe(aweme, key);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+        if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    }
+    NSString *url = DHValueForKeySafe(aweme, @"shareURL");
+    if ([url isKindOfClass:[NSString class]] && url.length > 20) return [url substringFromIndex:url.length - 20];
+    return @"?";
+}
+
 static id DHCurrentAweme(UIView *interactionView) {
     id m = DHValueForKeySafe(interactionView, @"model");
     if (m) {
@@ -3733,6 +3901,11 @@ static id DHCurrentAweme(UIView *interactionView) {
 // v1.7 (G): 0.8s after a gesture opens the share panel, record
 // whether the contact avatar bar is actually on screen
 // (ShareContactListView / collectionView in the key window).
+// v1.8: how the gesture opened the share panel (simulated tap /
+// showSharePanel / transfer / onShareButtonTapped), kept so the
+// 0.8s avatar-bar probe can include it instead of overwriting it.
+static NSString *dhShareOpenMethod = nil;
+
 static void DHRecordShareOpenProbe(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIWindow *win = DHKeyWindow();
@@ -3742,9 +3915,99 @@ static void DHRecordShareOpenProbe(void) {
             DHCountViewsWithNameSubstring(win, @"ShareContactListView", &contactViews, &contactHidden, nil);
             DHCountViewsWithNameSubstring(win, @"UICollectionView", &collectionViews, &collectionHidden, nil);
         }
-        dhShareOpenProbe = [NSString stringWithFormat:@"手势打开分享 0.8s后头像栏 ShareContactListView=%ld个（隐藏%ld个） collectionView=%ld个（隐藏%ld个）",
+        dhShareOpenProbe = [NSString stringWithFormat:@"手势打开分享 方式=%@ 0.8s后头像栏 ShareContactListView=%ld个（隐藏%ld个） collectionView=%ld个（隐藏%ld个）",
+            dhShareOpenMethod ?: @"?",
             (long)contactViews, (long)contactHidden, (long)collectionViews, (long)collectionHidden];
     });
+}
+
+// v1.8: collect views whose class name contains a substring.
+static void DHCollectViewsWithNameSubstring(UIView *root, NSString *sub, NSMutableArray *out) {
+    if (!root || !sub || !out) return;
+    if ([NSStringFromClass([root class]) containsString:sub]) [out addObject:root];
+    for (UIView *v in root.subviews) DHCollectViewsWithNameSubstring(v, sub, out);
+}
+
+// v1.8: simulate tapping the share button below the favorite button.
+// The share element lives in the current interaction VC's right
+// column (class name contains "Share"); a real tap on it invokes
+// its viewModel's onShareButtonTapped: with the button view itself,
+// so invoking that handler with the button is the same call.
+// Second try: a right-column UIControl whose action mentions
+// "Share". Returns YES only if a tap was actually dispatched.
+static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme) {
+    (void)aweme;
+    id vc = DHCurrentPlayInteractionVC(interactionView);
+    if (!vc || ![vc isKindOfClass:[UIViewController class]]) {
+        dhShareOpenMethod = @"模拟点击失败：找不到当前播放页控制器";
+        return NO;
+    }
+    UIView *root = [(UIViewController *)vc view];
+    if (!root) {
+        dhShareOpenMethod = @"模拟点击失败：播放页无 view";
+        return NO;
+    }
+    CGFloat w = root.bounds.size.width;
+    NSMutableArray *shareViews = [NSMutableArray array];
+    DHCollectViewsWithNameSubstring(root, @"Share", shareViews);
+    for (UIView *cand in shareViews) {
+        CGPoint c = [cand.superview convertPoint:cand.center toView:root];
+        if (c.x < w * 0.6) continue; // right column only (below favorite)
+        id vm = DHValueForKeySafe(cand, @"viewModel");
+        if (!vm) vm = DHIvarValue(cand, "viewModel");
+        if (vm && [vm respondsToSelector:@selector(onShareButtonTapped:)]) {
+            @try {
+                [vm onShareButtonTapped:cand];
+                dhShareOpenMethod = [NSString stringWithFormat:@"模拟点击分享按钮 %@（viewModel onShareButtonTapped:）", NSStringFromClass([cand class])];
+                return YES;
+            } @catch (NSException *e) {}
+        }
+        if (vm && [vm respondsToSelector:@selector(p_showSharePanelWithEnterMethod:shareButton:)]) {
+            @try {
+                [vm p_showSharePanelWithEnterMethod:@"click" shareButton:cand];
+                dhShareOpenMethod = [NSString stringWithFormat:@"模拟点击分享按钮 %@（p_showSharePanelWithEnterMethod:）", NSStringFromClass([cand class])];
+                return YES;
+            } @catch (NSException *e) {}
+        }
+        if ([cand isKindOfClass:[UIControl class]]) {
+            @try {
+                [(UIControl *)cand sendActionsForControlEvents:UIControlEventTouchUpInside];
+                dhShareOpenMethod = [NSString stringWithFormat:@"模拟点击分享按钮 %@（sendActions）", NSStringFromClass([cand class])];
+                return YES;
+            } @catch (NSException *e) {}
+        }
+    }
+    // Second try: any right-column UIControl whose action mentions Share.
+    NSMutableArray *controls = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UIControl class], controls);
+    NSMutableArray *right = [NSMutableArray array];
+    for (UIControl *ctl in controls) {
+        CGPoint c = [ctl.superview convertPoint:ctl.center toView:root];
+        if (c.x > w * 0.7) [right addObject:ctl];
+    }
+    [right sortUsingComparator:^NSComparisonResult(id aObj, id bObj) {
+        UIControl *a = (UIControl *)aObj;
+        UIControl *b = (UIControl *)bObj;
+        CGFloat ya = [a.superview convertPoint:a.center toView:root].y;
+        CGFloat yb = [b.superview convertPoint:b.center toView:root].y;
+        return ya < yb ? NSOrderedAscending : (ya > yb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    for (UIControl *ctl in right) {
+        for (id target in ctl.allTargets) {
+            NSArray *actions = [ctl actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
+            for (NSString *sel in actions) {
+                if ([[sel lowercaseString] containsString:@"share"]) {
+                    @try {
+                        [ctl sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        dhShareOpenMethod = [NSString stringWithFormat:@"模拟点击右栏分享按钮 %@（action %@）", NSStringFromClass([ctl class]), sel];
+                        return YES;
+                    } @catch (NSException *e) {}
+                }
+            }
+        }
+    }
+    dhShareOpenMethod = @"模拟点击失败：右栏未找到分享按钮";
+    return NO;
 }
 
 // Returns YES only if the action was actually dispatched. A failure
@@ -3759,44 +4022,89 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         if (interactorModel && aweme && interactorModel != aweme) interactor = nil;
     }
     if ([action isEqualToString:@"comment"]) {
-        if (interactor && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
-            @try { [interactor onCommentButtonClicked:nil]; return YES; } @catch (NSException *e) { return NO; }
+        // v1.8: DYYY's performCommentAction on the CURRENT
+        // interaction VC (found via the responder chain from the
+        // gesture view). The receiver IS the current video's
+        // controller, so the panel can never show another video's
+        // comments. The global dhInteractor (last-wins) is only a
+        // fallback, and only when its model is the current aweme —
+        // v1.7 trusted it first, which is how a stale video's
+        // comments could open.
+        id vc = DHCurrentPlayInteractionVC(interactionView);
+        NSString *aid = DHAwemeID(aweme);
+        if (vc && [vc respondsToSelector:@selector(performCommentAction)]) {
+            @try {
+                [vc performCommentAction];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=performCommentAction（当前播放页VC）", aid];
+                return YES;
+            } @catch (NSException *e) {}
         }
-        AWEPlayInteractionViewController *vc = (AWEPlayInteractionViewController *)DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
+        if (interactor) {
+            id im = DHValueForKeySafe(interactor, @"model");
+            BOOL same = (im && aweme && im == aweme);
+            if (!same && im && aweme) {
+                NSString *s1 = DHValueForKeySafe(im, @"shareURL");
+                NSString *s2 = DHValueForKeySafe(aweme, @"shareURL");
+                same = [s1 isKindOfClass:[NSString class]] && [s1 isEqualToString:s2];
+            }
+            if (same && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
+                @try {
+                    [interactor onCommentButtonClicked:nil];
+                    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=interactor.onCommentButtonClicked（model已校验是当前视频）", aid];
+                    return YES;
+                } @catch (NSException *e) {}
+            }
+        }
         if (vc && [vc respondsToSelector:@selector(showCommentPanelWithParams:)]) {
             @try {
                 Class paramsCls = NSClassFromString(@"AWECommentPanelParams");
                 id params = paramsCls ? [[paramsCls alloc] initWithScene:0] : nil;
                 [vc showCommentPanelWithParams:params];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=showCommentPanelWithParams（当前播放页VC，无aweme参数）", aid];
                 return YES;
             } @catch (NSException *e) { return NO; }
         }
+        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败", aid];
         return NO;
     }
     if ([action isEqualToString:@"share"]) {
-        // v1.7 (G): open the CONTACT panel directly. The old
-        // onShareButtonTapped: opens the outer share panel (icon
-        // row for 日常/私信/群, no avatar bar). The contact panel
-        // is +transferToShareListWithModel: on
-        // AWEIMShareServiceUtils (class method, hook-verified in
-        // v1.5/v1.6); only fall back to onShareButtonTapped:
-        // when it cannot be called. The avatar bar is probed
-        // 0.8s after opening (see DHRecordShareOpenProbe).
+        // v1.8: simulate tapping the share button below the
+        // favorite button (right column) — DHOpenShareBySimulatedTap
+        // invokes the button's own tap handler with the button
+        // itself. Fallbacks, in order: DYYY's showSharePanel on the
+        // current interaction VC, then transferToShareListWithModel:,
+        // then onShareButtonTapped:. The avatar bar is probed 0.8s
+        // after opening (see DHRecordShareOpenProbe).
+        if (DHOpenShareBySimulatedTap(interactionView, aweme)) {
+            DHRecordShareOpenProbe();
+            return YES;
+        }
+        id vc = DHCurrentPlayInteractionVC(interactionView);
+        if (vc && [vc respondsToSelector:@selector(showSharePanel)]) {
+            @try {
+                [vc showSharePanel];
+                dhShareOpenMethod = @"showSharePanel（当前播放页VC，模拟点击未命中）";
+                DHRecordShareOpenProbe();
+                return YES;
+            } @catch (NSException *e) {}
+        }
         Class utilsCls = NSClassFromString(@"AWEIMShareServiceUtils");
         if (aweme && utilsCls && [utilsCls respondsToSelector:@selector(transferToShareListWithModel:)]) {
             @try {
                 void (*msgSendVoid)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
                 msgSendVoid(utilsCls, @selector(transferToShareListWithModel:), aweme);
+                dhShareOpenMethod = @"transferToShareListWithModel:（模拟点击、showSharePanel都未命中）";
                 DHRecordShareOpenProbe();
                 return YES;
             } @catch (NSException *e) {}
         }
         if (interactor && [interactor respondsToSelector:@selector(onShareButtonTapped:)]) {
-            @try { [interactor onShareButtonTapped:nil]; DHRecordShareOpenProbe(); return YES; } @catch (NSException *e) { return NO; }
-        }
-        AWEPlayInteractionViewController *vc = (AWEPlayInteractionViewController *)DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
-        if (vc && [vc respondsToSelector:@selector(showSharePanel)]) {
-            @try { [vc showSharePanel]; DHRecordShareOpenProbe(); return YES; } @catch (NSException *e) { return NO; }
+            @try {
+                [interactor onShareButtonTapped:nil];
+                dhShareOpenMethod = @"onShareButtonTapped:（最后兜底）";
+                DHRecordShareOpenProbe();
+                return YES;
+            } @catch (NSException *e) { return NO; }
         }
         return NO;
     }
@@ -4135,6 +4443,121 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 // ---------- our own settings page (pushed from the Settings top row; modal fallback via DHOpenSettingsFrom) ----------
+// ---------- v1.8: gesture action picker (scrollable bottom sheet) ----------
+// dhPickGestureForZone used to present a UIAlertController actionSheet
+// with 14 actions + cancel (15 rows). On iPhone that sheet is taller
+// than the usable height, so its top is cut off and it covers the
+// whole settings page (screenshot, v1.7 feedback 1). This sheet caps
+// its height at 60% of the screen and scrolls the action list.
+@interface DHGestureActionPickerViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, assign) NSInteger zone;
+@property (nonatomic, assign) BOOL isLongPress;
+@property (nonatomic, weak) UITableViewController *settingsVC;
+@property (nonatomic, strong) UIView *sheetView;
+@property (nonatomic, strong) UITableView *tableView;
+@end
+
+@implementation DHGestureActionPickerViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    self.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    UIButton *dim = [UIButton buttonWithType:UIButtonTypeCustom];
+    dim.frame = self.view.bounds;
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    [dim addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:dim];
+
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    NSArray *actions = DHAllActions();
+    CGFloat rowH = 48;
+    CGFloat titleH = 52;
+    CGFloat cancelH = 52;
+    CGFloat contentH = titleH + actions.count * rowH + cancelH;
+    CGFloat sheetH = MIN(contentH, screen.height * 0.6);
+    CGFloat y = screen.height - sheetH;
+    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, y, screen.width, sheetH)];
+    sheet.backgroundColor = [UIColor systemBackgroundColor];
+    sheet.layer.cornerRadius = 20;
+    sheet.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    sheet.clipsToBounds = YES;
+    [self.view addSubview:sheet];
+    self.sheetView = sheet;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, screen.width, titleH)];
+    title.text = [NSString stringWithFormat:@"%ld区 %@", (long)self.zone, self.isLongPress ? @"长按" : @"双击"];
+    title.font = [UIFont boldSystemFontOfSize:17];
+    title.textAlignment = NSTextAlignmentCenter;
+    title.textColor = [UIColor labelColor];
+    [sheet addSubview:title];
+
+    UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, titleH, screen.width, sheetH - titleH - cancelH) style:UITableViewStylePlain];
+    tv.dataSource = self;
+    tv.delegate = self;
+    tv.rowHeight = rowH;
+    tv.showsVerticalScrollIndicator = YES;
+    tv.backgroundColor = [UIColor systemBackgroundColor];
+    [sheet addSubview:tv];
+    self.tableView = tv;
+
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    cancel.frame = CGRectMake(0, sheetH - cancelH, screen.width, cancelH);
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:17];
+    [cancel setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [cancel addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
+    [sheet addSubview:cancel];
+    UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, sheetH - cancelH, screen.width, 0.5)];
+    sep.backgroundColor = [UIColor separatorColor];
+    [sheet addSubview:sep];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    CGRect f = self.sheetView.frame;
+    self.sheetView.frame = CGRectOffset(f, 0, f.size.height);
+    [UIView animateWithDuration:0.25 animations:^{
+        self.sheetView.frame = f;
+    }];
+}
+
+- (void)dhDismiss {
+    CGRect f = self.sheetView.frame;
+    [UIView animateWithDuration:0.2 animations:^{
+        self.sheetView.frame = CGRectOffset(f, 0, f.size.height);
+    } completion:^(BOOL finished) {
+        [self dismissViewControllerAnimated:NO completion:nil];
+    }];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)DHAllActions().count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"DHGestureActionCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+    NSString *action = DHAllActions()[(NSUInteger)indexPath.row];
+    cell.textLabel.text = DHActionDisplayName(action);
+    cell.textLabel.textAlignment = NSTextAlignmentCenter;
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.accessoryType = [action isEqualToString:DHGestureAction(self.zone, self.isLongPress)] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSString *action = DHAllActions()[(NSUInteger)indexPath.row];
+    DHSetGestureAction(self.zone, self.isLongPress, action);
+    [self.settingsVC.tableView reloadData];
+    [self dhDismiss];
+}
+
+@end
+
 @interface DHSettingsViewController : UITableViewController
 @end
 
@@ -4329,22 +4752,15 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 - (void)dhPickGestureForZone:(NSInteger)zone isLongPress:(BOOL)isLongPress {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:
-        [NSString stringWithFormat:@"%ld区 %@", (long)zone, isLongPress ? @"长按" : @"双击"]
-        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSString *current = DHGestureAction(zone, isLongPress);
-    for (NSString *action in DHAllActions()) {
-        NSString *title = DHActionDisplayName(action);
-        if ([action isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            DHSetGestureAction(zone, isLongPress, action);
-            [self.tableView reloadData];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    // v1.8: custom scrollable bottom sheet (max 60% screen height).
+    // The old UIAlertController actionSheet had 15 rows and its top
+    // was cut off while covering the whole settings page.
+    DHGestureActionPickerViewController *picker = [[DHGestureActionPickerViewController alloc] init];
+    picker.zone = zone;
+    picker.isLongPress = isLongPress;
+    picker.settingsVC = self;
+    picker.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    [self presentViewController:picker animated:NO completion:nil];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -5298,7 +5714,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.7");
+    NSLog(@"[DouyinHelper] loaded v1.8");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
