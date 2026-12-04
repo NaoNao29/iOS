@@ -8564,6 +8564,19 @@ static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
 @end
 @interface AWEElementStackView : UIStackView
 @end
+// v1.6 precedent again: the three Swift like/dislike components
+// are only forward-declared by Logos, so the confirm handlers'
+// re-entrant calls ([weakSelf likeButtonTapped] etc.) do not
+// compile without these declarations.
+@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI24CommentCellLikeComponent : NSObject
+- (void)likeButtonTapped;
+@end
+@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellOldLikeComponent : NSObject
+- (void)singleTapAction;
+@end
+@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellDislikeComponent : NSObject
+- (void)disLikeButtonTapped;
+@end
 
 static char kDHHiddenByUsKey;
 static BOOL dhLikeConfirmBypass = NO;
