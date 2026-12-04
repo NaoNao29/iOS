@@ -4,7 +4,42 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.4 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.5 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.5 changes (see DOWNLOAD_CHECK_v15.md / SHARE_CHECK_v15.md):
+// (A) Share: 11 trigger points — factory +shareListViewControllerWithModel:
+// (records the VC class actually built), +transferToShareListWithModel:,
+// -p_openSharePanelWithTransferModel:config:, half-screen container
+// initWithRootViewController: / viewDidAppear: / viewWillLayoutSubviews
+// (it has NO viewDidLayoutSubviews — never hook a method that does not
+// exist), outer container viewDidLayoutSubviews, panel VC viewDidAppear:,
+// plus a 0.5s keyWindow tick (four-level funnel, 3-miss disarm, 60s cap,
+// main queue only, no NSTimer). Probe is now written on every scan
+// attempt (gate pass/fail, per-attribute gate results, factory VC class,
+// titleLabel.text, parent chain, appear/layout counters, startup stamp).
+// Widening converts both buttons into bottomButtonView coordinates
+// first (they may live in different superviews), then converts back.
+// (B) Download: aweme now comes from dhInteractor.model (the long-press
+// entries' rootView is a plain container view with no model, so the old
+// code silently returned on aweme==nil). Video URL is h264URL.
+// originURLList first (DYYY: no playwm->play replacement anywhere —
+// h264URL itself is the watermark-free address); HTTP status is
+// checked; UISaveVideoAtPathToSavedPhotosAlbum runs on the main queue;
+// success/failure always toast + go to the diagnosis probe. Album
+// (awemeType==68) saves every image, watermarkFreeUrlList first.
+// (C) Four new watermark-free saves, all switches in the settings
+// second page: album images (gesture "强行下载视频"档, same slot),
+// comment images (SaveImageElement hook, params.selectdComment only —
+// context.selectdComment does NOT exist in 41.4.0), comment stickers
+// (same element, sticker first), chat stickers (emoticon preview
+// button + long-press bubble menu item; only the two overloads WITH
+// menuPanelOptions exist — the legacy one does not, and is not hooked).
+// (D) Comment-sort perf: default mode skips reorder; re-sort only when
+// the mode changed or sections grew; model reads cached per pass;
+// sort button positioned once; share scan no longer runs on every VC
+// layout (class-name prefilter); diag button installed once; closing
+// the comment panel never triggers a full re-sort.
+// (E) Gestures: a configured non-default action that actually runs
+// fires one medium haptic (switch in settings, default on).
 // v1.4 changes (see GESTURE_CHECK_v14.md / SHARE_CHECK_v14.md /
 // SETTINGS_CELL_CHECK_v14.md):
 // (A) Sort button is now a 28x28 SF Symbol icon (arrow.up.arrow.down,
@@ -99,8 +134,20 @@ static void DHApplySortToViewModel(id vm);
 static void DHInstallSortButton(id innerVC);
 static void DHRepositionSortButton(void);
 static void DHApplyShareButtons(id vc);
+static void DHApplyShareButtonsFrom(id vc, NSString *trigger);
+static void DHArmShareTick(NSString *trigger);
 static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView);
 static void DHDownloadAweme(id aweme, UIViewController *fromVC);
+static void DHDownloadURLStringToPhotos(NSString *urlString, BOOL isVideo, NSString *label);
+static id DHDownloadHelperShared(void);
+static BOOL DHHandleCommentLongPressSave(id element);
+static void DHSaveChatStickerFromCell(id cell);
+static void DHSaveEmoticonModel(id model);
+static BOOL DHGestureHapticsEnabled(void);
+static BOOL DHSaveAlbumEnabled(void);
+static BOOL DHSaveCommentImageEnabled(void);
+static BOOL DHSaveCommentStickerEnabled(void);
+static BOOL DHSaveChatStickerEnabled(void);
 static void DHLogHookClasses(NSString *when);
 static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
 static NSString *DHDiagnosisReport(void);
@@ -272,6 +319,36 @@ static __weak UIButton *dhDiagButton = nil;
 static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
+static BOOL dhSortButtonPositioned = NO;
+static BOOL dhCommentPanelVisible = NO;
+// v1.5: share probe (every scan attempt) + factory/container counters.
+static NSInteger dhShareScanAttempts = 0;
+static NSInteger dhShareGatePasses = 0;
+static NSString *dhShareFactoryVCName = nil;
+static NSString *dhShareTitleText = nil;
+static NSString *dhShareContentVCName = nil;
+static NSString *dhShareParentChain = nil;
+static NSString *dhShareLastTrigger = nil;
+static NSInteger dhShareContactLayoutCount = 0;
+static NSInteger dhShareContainerAppearCount = 0;
+static NSInteger dhShareContainerLayoutCount = 0;
+static BOOL dhShareTickArmed = NO;
+static NSInteger dhShareTickCount = 0;
+static NSInteger dhShareTickMisses = 0;
+static NSTimeInterval dhStartupTime = 0;
+// v1.5: download / save probes.
+static NSString *dhDownloadProbe = nil;
+static NSString *dhCommentSaveProbe = nil;
+static NSString *dhChatSaveProbe = nil;
+// v1.5: perf timings (ms).
+static double dhSortLastMs = -1;
+static double dhPageHookLastMs = -1;
+static double dhPageHookMaxMs = 0;
+// v1.5: sort cache + last applied output (skip no-op re-sorts).
+static NSMutableDictionary *dhModelCache = nil;
+static NSString *dhLastSortMode = nil;
+static NSArray *dhLastSortOutput = nil;
+static const NSInteger kDHEmoticonSaveTag = 987002;
 // -1 = tab unknown yet: show the button by default (v1.0 hid it when
 // currentTab's meaning was unconfirmed). Only hide after a tab switch
 // is actually observed.
@@ -295,6 +372,32 @@ static BOOL DHCommentSortEnabled(void) {
 static BOOL DHShareHideEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperHideCreateGroup"] == nil) return YES;
     return [DHDefaults() boolForKey:@"DouyinHelperHideCreateGroup"];
+}
+
+// v1.5: new save switches (all default on) + gesture haptics (default on).
+static BOOL DHSaveAlbumEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperSaveAlbumEnabled"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperSaveAlbumEnabled"];
+}
+
+static BOOL DHSaveCommentImageEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperSaveCommentImageEnabled"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperSaveCommentImageEnabled"];
+}
+
+static BOOL DHSaveCommentStickerEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperSaveCommentStickerEnabled"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperSaveCommentStickerEnabled"];
+}
+
+static BOOL DHSaveChatStickerEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperSaveChatStickerEnabled"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperSaveChatStickerEnabled"];
+}
+
+static BOOL DHGestureHapticsEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperGestureHapticsEnabled"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperGestureHapticsEnabled"];
 }
 
 static NSString *DHSortMode(void) {
@@ -386,7 +489,16 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
             @"AWEPlayInteractionSpeedController",
             @"AWEPlayInteractionLongPressPanelController",
             @"AWESettingsTableViewController",
-            @"AWESettingBaseViewController"
+            @"AWESettingBaseViewController",
+            // v1.5 share triggers + save entries.
+            @"AWEIMShareServiceUtils",
+            @"AWEIMShareModuleService",
+            @"AWEIMHalfScreenContainerViewController",
+            @"AWESharePanelContainerViewController",
+            @"AWESharePanelViewController",
+            @"_TtC33AWECommentLongPressPanelSwiftImpl37CommentLongPressPanelSaveImageElement",
+            @"AWEIMEmoticonPreviewV2",
+            @"AWEIMCustomMenuComponent"
         ];
     }
     return names;
@@ -406,7 +518,8 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.4\n\n", dv ?: @"?"];
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.5\n启动时间: %@\n\n", dv ?: @"?",
+        dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
         Class cls = objc_getClass([name UTF8String]);
@@ -433,11 +546,31 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentModelsRead, dhCommentDiggAllZero ? @"是" : @"否",
         dhCommentProbe ?: @"（未探查）"];
     [r appendString:@"\n【分享】\n"];
-    [r appendFormat:@"开关（隐藏建群）: %@\n找到的按钮数: %ld\n建群+分别配对: %@\n隐藏/扩宽应用次数: %ld\n",
+    [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n门通过: %ld 次\n找到的按钮数: %ld\n建群+分别配对: %@\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n面板标题: %@\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@\n",
         DHShareHideEnabled() ? @"开" : @"关",
+        (long)dhShareScanAttempts, (long)dhShareGatePasses,
         (long)dhShareCandidatesFound,
         dhSharePairFound ? @"是" : @"否",
-        (long)dhShareApplyCount];
+        (long)dhShareApplyCount,
+        dhShareLastTrigger ?: @"（无）",
+        dhShareFactoryVCName ?: @"（未见工厂调用）",
+        dhShareTitleText ?: @"（未知）",
+        dhShareContentVCName ?: @"（未知）",
+        dhShareParentChain ?: @"（未知）",
+        (long)dhShareContactLayoutCount,
+        (long)dhShareContainerAppearCount,
+        (long)dhShareContainerLayoutCount,
+        (long)dhShareTickCount, (long)dhShareTickMisses,
+        dhShareTickArmed ? @"是" : @"否"];
+    [r appendString:@"\n【下载 / 保存】\n"];
+    [r appendFormat:@"下载探查: %@\n评论保存探查: %@\n聊天表情探查: %@\n",
+        dhDownloadProbe ?: @"（未下载过）",
+        dhCommentSaveProbe ?: @"（未保存过）",
+        dhChatSaveProbe ?: @"（未保存过）"];
+    [r appendString:@"\n【性能】\n"];
+    [r appendFormat:@"最近一次排序耗时: %@\n最近一次页面切换hook耗时: %.2f ms（最大 %.2f ms）\n",
+        dhSortLastMs < 0 ? @"（未跑过）" : [NSString stringWithFormat:@"%.2f ms", dhSortLastMs],
+        dhPageHookLastMs < 0 ? -1 : dhPageHookLastMs, dhPageHookMaxMs];
     [r appendString:@"\n【分享按钮清单】\n"];
     [r appendFormat:@"%@\n", dhShareProbe ?: @"（未打开过分享面板）"];
     [r appendString:@"\n【设置页】\n"];
@@ -609,71 +742,220 @@ static void DHInstallDiagButton(void) {
 }
 
 // ---------- download helper (strong download) ----------
+// v1.5 (DOWNLOAD_CHECK_v15.md §3): the old code took aweme from
+// interactionView.model — the long-press entries pass the top VC's
+// plain container view, which has no model, so aweme was nil and
+// DHDownloadAweme returned silently. Callers must now resolve the
+// aweme via DHCurrentAweme (interactor.model first). Video URL is
+// h264URL.originURLList first (DYYY: h264URL itself is the
+// watermark-free address; no playwm->play replacement anywhere in
+// DYYY). HTTP status is checked, UISaveVideo runs on the main queue,
+// and every outcome toasts + writes dhDownloadProbe.
 @interface DHDownloadHelper : NSObject
 - (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC;
+- (void)downloadAlbumImages:(id)aweme;
 - (void)video:(NSString *)videoPath didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
 @end
+
+// First usable NSString in an AWEURLModel's originURLList; falls back
+// to URLList (same list under another accessor, per §2.5 item 2).
+static NSString *DHOriginURLString(id urlModel) {
+    if (!urlModel) return nil;
+    NSArray *list = DHValueForKeySafe(urlModel, @"originURLList");
+    if (![list isKindOfClass:[NSArray class]] || !list.count) {
+        @try { list = [urlModel URLList]; } @catch (NSException *e) { list = nil; }
+    }
+    if (![list isKindOfClass:[NSArray class]]) return nil;
+    for (id u in list) {
+        if ([u isKindOfClass:[NSString class]] && [(NSString *)u length]) return (NSString *)u;
+    }
+    return nil;
+}
+
+static NSString *DHURLHostHint(NSString *urlString) {
+    if (![urlString isKindOfClass:[NSString class]]) return @"(nil)";
+    NSString *hint = [urlString substringToIndex:MIN(80, urlString.length)];
+    return hint;
+}
+
+// Generic download-to-Photos: NSURLSession -> tmp file -> Photos.
+// isVideo: UISaveVideoAtPathToSavedPhotosAlbum (main queue).
+// image: PHAssetCreationRequest with the file as-is (keeps the
+// original bytes; a webp/heic that Photos will not take as a file
+// falls back to UIImageWriteToSavedPhotosAlbum of the decoded frame).
+static void DHDownloadURLStringToPhotos(NSString *urlString, BOOL isVideo, NSString *label) {
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        DHShowToast(@"拿不到下载地址");
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) { DHShowToast(@"下载地址无效"); return; }
+    NSString *ext = isVideo ? @"mp4" : (url.pathExtension.length ? url.pathExtension : @"jpg");
+    NSString *shortLabel = label ?: (isVideo ? @"视频" : @"图片");
+    DHShowToast([NSString stringWithFormat:@"开始下载%@…", shortLabel]);
+    NSURLSession *session = [NSURLSession sharedSession];
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = 0;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) status = [(NSHTTPURLResponse *)response statusCode];
+        if (error || !location || (status >= 400)) {
+            dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld error=%@ 结果=下载失败",
+                shortLabel, DHURLHostHint(urlString), (long)status, error ? error.localizedDescription : @"(无location)"];
+            DHShowToast([NSString stringWithFormat:@"%@下载失败%@", shortLabel, status >= 400 ? [NSString stringWithFormat:@"（HTTP %ld）", (long)status] : @""]);
+            return;
+        }
+        NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"douyinhelper_%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], ext]];
+        NSError *moveError = nil;
+        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+        if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpPath] error:&moveError]) {
+            dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=移临时文件失败 %@",
+                shortLabel, DHURLHostHint(urlString), (long)status, moveError.localizedDescription];
+            DHShowToast(@"保存失败");
+            return;
+        }
+        if (isVideo) {
+            // UISaveVideoAtPathToSavedPhotosAlbum must run on the main
+            // queue (v1.4 called it on the download callback thread,
+            // where its completion selector may never fire).
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UISaveVideoAtPathToSavedPhotosAlbum(tmpPath, DHDownloadHelperShared(), @selector(video:didFinishSavingWithError:contextInfo:), NULL);
+            });
+            dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=已下载，正在存相册",
+                shortLabel, DHURLHostHint(urlString), (long)status];
+            return;
+        }
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+            [req addResourceWithType:PHAssetResourceTypePhoto fileURL:[NSURL fileURLWithPath:tmpPath] options:nil];
+        } completionHandler:^(BOOL success, NSError *phError) {
+            if (success) {
+                dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=已保存到相册",
+                    shortLabel, DHURLHostHint(urlString), (long)status];
+                DHShowToast(@"已保存到相册");
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+            } else {
+                // Fallback: decode one frame and save as a plain image
+                // (covers webp/heic the file-resource path rejects).
+                NSData *data = [NSData dataWithContentsOfFile:tmpPath];
+                UIImage *img = data ? [UIImage imageWithData:data] : nil;
+                if (img) {
+                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil);
+                    dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=文件入库失败，已按解码图片保存 (%@)",
+                        shortLabel, DHURLHostHint(urlString), (long)status, phError.localizedDescription];
+                    DHShowToast(@"已保存到相册");
+                } else {
+                    dhDownloadProbe = [NSString stringWithFormat:@"%@ url=%@ http=%ld 结果=存相册失败 %@",
+                        shortLabel, DHURLHostHint(urlString), (long)status, phError.localizedDescription];
+                    DHShowToast(@"保存到相册失败");
+                }
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+            }
+        }];
+    }];
+    [task resume];
+}
 
 @implementation DHDownloadHelper
 
 - (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC {
     id video = DHValueForKeySafe(aweme, @"video");
-    if (!video) { DHShowToast(@"拿不到视频地址"); return; }
-    // Best quality first: highest-bitrate playAddr, then official
-    // downloadURL, then the playURL the player is using.
-    NSString *urlString = nil;
-    NSArray *bitrateModels = DHValueForKeySafe(video, @"bitrateModels");
-    NSNumber *bestBitrate = nil;
-    id bestModel = nil;
-    for (id bm in bitrateModels) {
-        NSNumber *br = DHValueForKeySafe(bm, @"bitrate");
-        if ([br isKindOfClass:[NSNumber class]] && (!bestBitrate || [br longLongValue] > [bestBitrate longLongValue])) {
-            bestBitrate = br;
-            bestModel = bm;
-        }
-    }
-    if (bestModel) {
-        id playAddr = DHValueForKeySafe(bestModel, @"playAddr");
-        urlString = [[playAddr valueForKey:@"URLList"] firstObject];
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        id downloadURL = DHValueForKeySafe(video, @"downloadURL");
-        urlString = [[downloadURL valueForKey:@"URLList"] firstObject];
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        id playURL = DHValueForKeySafe(video, @"playURL");
-        urlString = [[playURL valueForKey:@"URLList"] firstObject];
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+    if (!video) {
+        dhDownloadProbe = @"视频 aweme.video=nil 结果=拿不到视频地址";
         DHShowToast(@"拿不到视频地址");
         return;
     }
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) { DHShowToast(@"视频地址无效"); return; }
-    DHShowToast(@"开始下载视频…");
-    NSURLSession *session = [NSURLSession sharedSession];
-    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
-        if (error || !location) {
-            DHShowToast(@"下载失败");
+    // Album (awemeType==68): the gesture "强行下载视频" slot saves
+    // every image instead (same slot, no new action — task §3).
+    if (DHSaveAlbumEnabled()) {
+        NSNumber *type = DHValueForKeySafe(aweme, @"awemeType");
+        NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
+        if ([type longLongValue] == 68 && [album isKindOfClass:[NSArray class]] && album.count > 0) {
+            [self downloadAlbumImages:aweme];
             return;
         }
-        NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"douyinhelper_%lld.mp4", (long long)[[NSDate date] timeIntervalSince1970]]];
-        NSError *moveError = nil;
-        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-        if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpPath] error:&moveError]) {
-            DHShowToast(@"保存失败");
-            return;
+    }
+    // Video: h264URL.originURLList first (DYYY, watermark-free),
+    // then playURL.originURLList, then downloadURL.originURLList.
+    // The old highest-bitrate playAddr was a playwm (watermarked)
+    // address and is no longer the first choice.
+    NSString *urlString = DHOriginURLString(DHValueForKeySafe(video, @"h264URL"));
+    NSString *source = @"h264URL.originURLList";
+    if (!urlString.length) {
+        urlString = DHOriginURLString(DHValueForKeySafe(video, @"playURL"));
+        source = @"playURL.originURLList";
+    }
+    if (!urlString.length) {
+        urlString = DHOriginURLString(DHValueForKeySafe(video, @"downloadURL"));
+        source = @"downloadURL.originURLList";
+    }
+    BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        dhDownloadProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ 结果=拿不到视频地址", source, prevent ? @"YES" : @"NO"];
+        DHShowToast(@"拿不到视频地址");
+        return;
+    }
+    dhDownloadProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
+        source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
+    DHDownloadURLStringToPhotos(urlString, YES, @"视频");
+}
+
+- (void)downloadAlbumImages:(id)aweme {
+    NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
+    if (![album isKindOfClass:[NSArray class]] || !album.count) {
+        DHShowToast(@"这条不是图文");
+        return;
+    }
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    NSInteger livePhotoSkipped = 0;
+    for (id img in album) {
+        // Watermark-free list first (41.4.0 has it; DYYY never used
+        // it), then urlList skipping ".image" placeholder URLs.
+        NSArray *freeList = DHValueForKeySafe(img, @"watermarkFreeUrlList");
+        NSString *picked = nil;
+        NSString *pickedFrom = nil;
+        if ([freeList isKindOfClass:[NSArray class]]) {
+            for (id u in freeList) {
+                if ([u isKindOfClass:[NSString class]] && [(NSString *)u length]) { picked = u; pickedFrom = @"watermarkFreeUrlList"; break; }
+            }
         }
-        UISaveVideoAtPathToSavedPhotosAlbum(tmpPath, self, @selector(video:didFinishSavingWithError:contextInfo:), NULL);
-    }];
-    [task resume];
+        if (!picked) {
+            NSArray *urlList = DHValueForKeySafe(img, @"urlList");
+            if ([urlList isKindOfClass:[NSArray class]]) {
+                for (id u in urlList) {
+                    if (![u isKindOfClass:[NSString class]] || ![(NSString *)u length]) continue;
+                    if ([[(NSString *)u pathExtension] isEqualToString:@"image"]) continue;
+                    picked = u; pickedFrom = @"urlList"; break;
+                }
+                if (!picked && urlList.count) {
+                    id first = urlList[0];
+                    if ([first isKindOfClass:[NSString class]]) { picked = first; pickedFrom = @"urlList[0]"; }
+                }
+            }
+        }
+        if (DHValueForKeySafe(img, @"clipVideo")) livePhotoSkipped++;
+        if (picked) [urls addObject:picked];
+        else dhDownloadProbe = [NSString stringWithFormat:@"图文 第%lu张无可用地址（%@）", (unsigned long)urls.count, pickedFrom ?: @"无urlList"];
+    }
+    if (!urls.count) {
+        dhDownloadProbe = @"图文 结果=没有一张图拿到地址";
+        DHShowToast(@"拿不到图片地址");
+        return;
+    }
+    dhDownloadProbe = [NSString stringWithFormat:@"图文 共%lu张 拿到地址%lu张 实况图%ld张（只存图片，视频部分暂不合成） 结果=开始下载",
+        (unsigned long)album.count, (unsigned long)urls.count, (long)livePhotoSkipped];
+    DHShowToast([NSString stringWithFormat:@"开始保存 %lu 张图片…", (unsigned long)urls.count]);
+    for (NSUInteger i = 0; i < urls.count; i++) {
+        NSString *label = [NSString stringWithFormat:@"图片%lu/%lu", (unsigned long)(i + 1), (unsigned long)urls.count];
+        DHDownloadURLStringToPhotos(urls[i], NO, label);
+    }
 }
 
 - (void)video:(NSString *)videoPath didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo {
     if (error) {
+        dhDownloadProbe = [NSString stringWithFormat:@"视频 结果=存相册失败 %@", error.localizedDescription];
         DHShowToast(@"保存到相册失败");
     } else {
+        dhDownloadProbe = @"视频 结果=已保存到相册";
         DHShowToast(@"已保存到相册");
         [[NSFileManager defaultManager] removeItemAtPath:videoPath error:nil];
     }
@@ -681,7 +963,7 @@ static void DHInstallDiagButton(void) {
 
 @end
 
-static DHDownloadHelper *DHDownloadHelperShared(void) {
+static id DHDownloadHelperShared(void) {
     static DHDownloadHelper *helper = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ helper = [[DHDownloadHelper alloc] init]; });
@@ -689,7 +971,14 @@ static DHDownloadHelper *DHDownloadHelperShared(void) {
 }
 
 static void DHDownloadAweme(id aweme, UIViewController *fromVC) {
-    if (!aweme) return;
+    if (!aweme) {
+        // v1.5: never fail silently — the old code returned here with
+        // no toast and no probe, which is why "long-press download
+        // does nothing" was undiagnosable.
+        dhDownloadProbe = @"视频 aweme=nil 结果=拿不到当前视频";
+        DHShowToast(@"拿不到当前视频");
+        return;
+    }
     BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
     if (!prevent) {
         [DHDownloadHelperShared() downloadAweme:aweme fromViewController:fromVC];
@@ -705,6 +994,185 @@ static void DHDownloadAweme(id aweme, UIViewController *fromVC) {
     }]];
     UIViewController *vc = fromVC ?: DHTopViewController();
     [vc presentViewController:alert animated:YES completion:nil];
+}
+
+// ---------- comment / chat sticker saves (v1.5) ----------
+// Comment images + stickers share the long-press menu's own
+// SaveImageElement (DYYY §1.3 entry B). The 41.4.0 context has NO
+// selectdComment method — only context.params.selectdComment
+// (DOWNLOAD_CHECK_v15 §2.3); calling [context selectdComment] would
+// throw unrecognized selector, so it is never called here.
+static void DHSaveEmoticonModel(id model) {
+    if (!model) { DHShowToast(@"拿不到表情"); return; }
+    NSString *urlString = DHValueForKeySafe(model, @"animate_url");
+    NSString *source = @"animate_url";
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        urlString = DHValueForKeySafe(model, @"static_url");
+        source = @"static_url";
+    }
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        urlString = DHOriginURLString(DHValueForKeySafe(model, @"animateURLModel"));
+        source = @"animateURLModel.originURLList";
+    }
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        dhChatSaveProbe = @"表情预览 模型无可用地址";
+        DHShowToast(@"拿不到表情地址");
+        return;
+    }
+    dhChatSaveProbe = [NSString stringWithFormat:@"表情预览 来源=%@ url=%@", source, DHURLHostHint(urlString)];
+    DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+}
+
+static void DHSaveChatStickerFromCell(id cell) {
+    if (!DHSaveChatStickerEnabled()) return;
+    id ctx = DHValueForKeySafe(cell, @"currentContext");
+    id message = DHValueForKeySafe(ctx, @"message");
+    Class giphyCls = NSClassFromString(@"AWEIMGiphyMessage");
+    if (!giphyCls || ![message isKindOfClass:giphyCls]) {
+        dhChatSaveProbe = @"聊天长按 非表情消息，未保存";
+        DHShowToast(@"这条不是表情包");
+        return;
+    }
+    NSString *urlString = DHOriginURLString(DHValueForKeySafe(message, @"giphyURL"));
+    NSString *source = @"giphyURL.originURLList";
+    if (!urlString.length) {
+        urlString = DHValueForKeySafe(message, @"animateURL");
+        source = @"animateURL";
+    }
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        urlString = DHValueForKeySafe(message, @"displayIconURL");
+        source = @"displayIconURL";
+    }
+    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+        dhChatSaveProbe = @"聊天长按 表情消息无可用地址";
+        DHShowToast(@"拿不到表情地址");
+        return;
+    }
+    dhChatSaveProbe = [NSString stringWithFormat:@"聊天长按 来源=%@ url=%@", source, DHURLHostHint(urlString)];
+    DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+}
+
+// v1.5: append a "保存表情" item to a chat bubble menu list, but
+// only for sticker (AWEIMGiphyMessage) messages. The menu model is
+// built via NSClassFromString + KVC — its superclass is not
+// statically resolvable, so it is never declared here. Only the two
+// overloads WITH menuPanelOptions exist in 41.4.0 (the legacy one
+// without it does not); the hooks below cover exactly those two.
+static id DHChatMenuListByAddingSave(id menuItemList, id cell) {
+    if (!DHSaveChatStickerEnabled()) return menuItemList;
+    if (![menuItemList isKindOfClass:[NSArray class]]) return menuItemList;
+    id ctx = DHValueForKeySafe(cell, @"currentContext");
+    id message = DHValueForKeySafe(ctx, @"message");
+    Class giphyCls = NSClassFromString(@"AWEIMGiphyMessage");
+    if (!giphyCls || ![message isKindOfClass:giphyCls]) return menuItemList;
+    Class modelCls = NSClassFromString(@"AWEIMCustomMenuModel");
+    if (!modelCls) return menuItemList;
+    id item = [[modelCls alloc] init];
+    if (!item) return menuItemList;
+    [item setValue:@"保存表情" forKey:@"title"];
+    [item setValue:@"im_emoticon_interactive_tab_new" forKey:@"imageName"];
+    [item setValue:@"保存表情" forKey:@"trackerName"];
+    __weak id weakCell = cell;
+    [item setValue:[^(id _unused) {
+        id c = weakCell;
+        if (c) DHSaveChatStickerFromCell(c);
+    } copy] forKey:@"willPerformMenuActionSelectorBlock"];
+    NSMutableArray *list = [(NSArray *)menuItemList mutableCopy];
+    [list addObject:item];
+    return [list copy];
+}
+
+static NSInteger DHIntegerIvarValue(id obj, const char *ivarName) {
+    if (!obj || !ivarName) return -1;
+    Class cls = object_getClass(obj);
+    while (cls) {
+        Ivar ivar = class_getInstanceVariable(cls, ivarName);
+        if (ivar) {
+            ptrdiff_t off = ivar_getOffset(ivar);
+            return *(NSInteger *)((char *)obj + off);
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return -1;
+}
+
+static BOOL DHHandleCommentLongPressSave(id element) {
+    id context = DHValueForKeySafe(element, @"commentPageContext");
+    id params = DHValueForKeySafe(context, @"params");
+    id comment = DHValueForKeySafe(params, @"selectdComment");
+    if (!comment) comment = DHValueForKeySafe(params, @"mainComment");
+    if (!comment) return NO;
+    // Sticker first (DYYY priority: sticker -> audio -> image).
+    id sticker = DHValueForKeySafe(comment, @"sticker");
+    if (sticker && DHSaveCommentStickerEnabled()) {
+        NSString *urlString = DHOriginURLString(DHValueForKeySafe(sticker, @"animateURLModel"));
+        NSString *source = @"animateURLModel.originURLList";
+        if (!urlString.length) {
+            urlString = DHOriginURLString(DHValueForKeySafe(sticker, @"staticURLModel"));
+            source = @"staticURLModel.originURLList";
+        }
+        if (urlString.length) {
+            dhCommentSaveProbe = [NSString stringWithFormat:@"评论表情 来源=%@ url=%@", source, DHURLHostHint(urlString)];
+            DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+            return YES;
+        }
+    }
+    NSArray *imageList = DHValueForKeySafe(comment, @"imageList");
+    if ([imageList isKindOfClass:[NSArray class]] && imageList.count && DHSaveCommentImageEnabled()) {
+        // Single-image mode when long-pressed from the big-image
+        // viewer (params.extraParams["is_pic_inflow"] == 1).
+        BOOL inflow = NO;
+        id extra = DHValueForKeySafe(params, @"extraParams");
+        if ([extra isKindOfClass:[NSDictionary class]]) inflow = [[extra objectForKey:@"is_pic_inflow"] integerValue] == 1;
+        NSArray *targets = imageList;
+        if (inflow) {
+            id feedVC = DHFindViewControllerNamed(@"_TtC28AWECommentMediaFeedSwfitImpl34CommentMediaFeedCellViewController");
+            NSInteger idx = feedVC ? DHIntegerIvarValue(feedVC, "currentIndexInMultiImageList") : -1;
+            if (idx >= 0 && idx < (NSInteger)imageList.count) targets = @[imageList[(NSUInteger)idx]];
+        }
+        NSInteger liveSkipped = 0;
+        NSInteger got = 0;
+        for (id img in targets) {
+            if (DHValueForKeySafe(img, @"livePhotoModel")) liveSkipped++;
+            NSString *u = DHOriginURLString(DHValueForKeySafe(img, @"originUrl"));
+            if (!u.length) u = DHOriginURLString(DHValueForKeySafe(img, @"mediumUrl"));
+            if (!u.length) u = DHOriginURLString(DHValueForKeySafe(img, @"downloadUrl"));
+            if (u.length) {
+                got++;
+                DHDownloadURLStringToPhotos(u, NO, @"评论图片");
+            }
+        }
+        dhCommentSaveProbe = [NSString stringWithFormat:@"评论图片 共%lu张 拿到%ld张 实况%ld张（只存图片，视频部分暂不合成）",
+            (unsigned long)targets.count, (long)got, (long)liveSkipped];
+        return got > 0;
+    }
+    return NO;
+}
+
+// Chat emoticon preview download button target. The model is kept
+// as an associated object on the button (the preview object itself
+// is an NSObject, not a view — the button lives on its container).
+static char kDHEmoticonModelKey;
+
+@interface DHChatSaveHelper : NSObject
+- (void)emoticonSaveTapped:(UIButton *)sender;
+@end
+
+@implementation DHChatSaveHelper
+
+- (void)emoticonSaveTapped:(UIButton *)sender {
+    if (!DHSaveChatStickerEnabled()) return;
+    id model = objc_getAssociatedObject(sender, &kDHEmoticonModelKey);
+    DHSaveEmoticonModel(model);
+}
+
+@end
+
+static DHChatSaveHelper *DHChatSaveHelperShared(void) {
+    static DHChatSaveHelper *helper = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ helper = [[DHChatSaveHelper alloc] init]; });
+    return helper;
 }
 
 // ---------- comment sort ----------
@@ -725,17 +1193,30 @@ static id DHCommentModelFromObject(id obj) {
 
 static id DHCommentModelFromSectionVM(id sectionVM) {
     if (!sectionVM) return nil;
-    if ([sectionVM respondsToSelector:@selector(diggCount)]) return sectionVM;
-    NSArray *models = DHValueForKeySafe(sectionVM, @"modelsArray");
-    if (![models isKindOfClass:[NSArray class]]) models = DHIvarValue(sectionVM, "_modelsArray");
-    if ([models isKindOfClass:[NSArray class]]) {
-        for (id el in models) {
-            id model = DHCommentModelFromObject(el);
-            if (model) return model;
-        }
-        return nil;
+    // v1.5 perf: model reads are cached for one apply pass (the
+    // comparator + probe + rebuild used to walk ivar/KVC 3-4x per
+    // section). The cache is rebuilt at the start of every
+    // DHApplySortToViewModel call, so it can never go stale.
+    if (dhModelCache) {
+        id cached = dhModelCache[[NSValue valueWithNonretainedObject:sectionVM]];
+        if (cached) return cached == (id)[NSNull null] ? nil : cached;
     }
-    return DHCommentModelFromObject(sectionVM);
+    id found = nil;
+    if ([sectionVM respondsToSelector:@selector(diggCount)]) found = sectionVM;
+    else {
+        NSArray *models = DHValueForKeySafe(sectionVM, @"modelsArray");
+        if (![models isKindOfClass:[NSArray class]]) models = DHIvarValue(sectionVM, "_modelsArray");
+        if ([models isKindOfClass:[NSArray class]]) {
+            for (id el in models) {
+                id model = DHCommentModelFromObject(el);
+                if (model) { found = model; break; }
+            }
+        } else {
+            found = DHCommentModelFromObject(sectionVM);
+        }
+    }
+    if (dhModelCache) dhModelCache[[NSValue valueWithNonretainedObject:sectionVM]] = found ?: (id)[NSNull null];
+    return found;
 }
 
 // v1.3 probe (feeds the diagnosis report): how many section VMs yield
@@ -852,6 +1333,15 @@ static void DHApplySortToViewModel(id vm) {
     // AWEBaseListViewModel is shared by many lists — only ever touch the
     // comment panel's view model (see DHIsCommentViewModel).
     if (!DHIsCommentViewModel(vm)) return;
+    // v1.5 close path: when the comment panel is closing / closed,
+    // never run a full re-sort or model read — just let it go.
+    // (dhCommentPanelVisible is set by the CommentViewController
+    // viewDidAppear/viewWillDisappear hooks; the first apply after
+    // viewDidLoad runs before appear, so allow it when no original
+    // list has been captured yet.)
+    if (!dhCommentPanelVisible && dhOriginalVM == vm && dhOriginalSections) return;
+    CFAbsoluteTime sortStart = CFAbsoluteTimeGetCurrent();
+    dhModelCache = [NSMutableDictionary dictionary];
     // v1.2 (B): remember the VM the first time we see it, so switching
     // the sort mode later does not depend on KVC reaching "viewModel"
     // on the (Swift) list view controller.
@@ -860,7 +1350,7 @@ static void DHApplySortToViewModel(id vm) {
     dhSortApplyCount++;
     NSLog(@"[DouyinHelper] apply sort mode=%@ vm=%@", DHSortMode(), NSStringFromClass([vm class]));
     NSArray *current = [vm sectionViewModelsArray];
-    if (!current) return;
+    if (!current) { dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0; return; }
     if (dhOriginalVM != vm) {
         dhOriginalVM = vm;
         dhOriginalSections = [current copy];
@@ -883,8 +1373,25 @@ static void DHApplySortToViewModel(id vm) {
         }
         if (grew) dhOriginalSections = [merged copy];
     }
+    // v1.5 perf: "抖音默认" skips the reorder logic entirely, and a
+    // re-sort is skipped when the mode did not change and the list is
+    // already exactly the output of the last apply. Model reads
+    // (probe) only happen when we actually have work to do.
+    NSString *mode = DHSortMode();
+    BOOL sortOff = !DHCommentSortEnabled();
+    if ((sortOff || [mode isEqualToString:kDHSortModeDefault]) &&
+        [current isEqualToArray:dhOriginalSections]) {
+        dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
+        return;
+    }
+    if (!sortOff && ![mode isEqualToString:kDHSortModeDefault] &&
+        [mode isEqualToString:dhLastSortMode] && dhLastSortOutput &&
+        [current isEqualToArray:dhLastSortOutput]) {
+        dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
+        return;
+    }
     DHUpdateCommentProbe(dhOriginalSections);
-    if (!DHCommentSortEnabled()) {
+    if (sortOff) {
         if (dhOriginalVM == vm && dhOriginalSections) {
             if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
                 dhApplyingSort = YES;
@@ -892,15 +1399,18 @@ static void DHApplySortToViewModel(id vm) {
                 dhApplyingSort = NO;
             }
         }
+        dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
         return;
     }
-    NSString *mode = DHSortMode();
     if ([mode isEqualToString:kDHSortModeDefault]) {
         if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
             dhApplyingSort = YES;
             dhSortWriteCount++; @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
             dhApplyingSort = NO;
         }
+        dhLastSortMode = kDHSortModeDefault;
+        dhLastSortOutput = dhOriginalSections;
+        dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
         return;
     }
     NSArray *reordered = DHReorderedSections(dhOriginalSections, mode);
@@ -913,6 +1423,7 @@ static void DHApplySortToViewModel(id vm) {
         for (id item in reordered) if (DHCommentModelFromSectionVM(item)) got++;
         if (got != want) {
             NSLog(@"[DouyinHelper] likes reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
+            dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
             return;
         }
     }
@@ -921,6 +1432,9 @@ static void DHApplySortToViewModel(id vm) {
         dhSortWriteCount++; @try { [vm replaceBySectionViewModels:reordered]; } @catch (NSException *e) {}
         dhApplyingSort = NO;
     }
+    dhLastSortMode = [mode copy];
+    dhLastSortOutput = [reordered copy];
+    dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
 }
 
 static void DHApplyCurrentSort(void) {
@@ -1003,6 +1517,21 @@ static void DHApplyCurrentSort(void) {
     [DHDefaults() synchronize];
 }
 
+// v1.5: one handler for the save/haptics switches (tag 101-105).
+- (void)saveSwitchChanged:(UISwitch *)sender {
+    NSString *key = nil;
+    switch (sender.tag) {
+        case 101: key = @"DouyinHelperSaveAlbumEnabled"; break;
+        case 102: key = @"DouyinHelperSaveCommentImageEnabled"; break;
+        case 103: key = @"DouyinHelperSaveCommentStickerEnabled"; break;
+        case 104: key = @"DouyinHelperSaveChatStickerEnabled"; break;
+        case 105: key = @"DouyinHelperGestureHapticsEnabled"; break;
+        default: return;
+    }
+    [DHDefaults() setBool:sender.isOn forKey:key];
+    [DHDefaults() synchronize];
+}
+
 @end
 
 static DHSortHelper *DHSortHelperShared(void) {
@@ -1053,8 +1582,13 @@ static void DHInstallSortButton(id innerVC) {
     }
     if (![rootView isKindOfClass:[UIView class]]) return;
     // Already installed in this hierarchy?
-    if ([rootView viewWithTag:kDHSortButtonTag]) {
-        dhSortButton = (UIButton *)[rootView viewWithTag:kDHSortButtonTag];
+    UIButton *existing = (UIButton *)[rootView viewWithTag:kDHSortButtonTag];
+    if (existing) {
+        // A button from a previous panel does not count as
+        // positioned in this hierarchy.
+        if (existing != dhSortButton) dhSortButtonPositioned = NO;
+        dhSortButton = existing;
+        DHRepositionSortButton();
         return;
     }
     UIButton *sortBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1076,6 +1610,7 @@ static void DHInstallSortButton(id innerVC) {
     sortBtn.frame = CGRectMake(w - 72, 8, 28, 28);
     [rootView addSubview:sortBtn];
     dhSortButton = sortBtn;
+    dhSortButtonPositioned = NO;
     // Unknown tab = show the button (v1.0 hid it when currentTab's
     // meaning was unconfirmed). Log currentTab for diagnosis only.
     sortBtn.hidden = !DHCommentSortEnabled();
@@ -1090,6 +1625,9 @@ static void DHInstallSortButton(id innerVC) {
 }
 
 static void DHRepositionSortButton(void) {
+    // v1.5 perf: position once — the old code re-scanned the whole
+    // top row on every layout pass of the comment panel.
+    if (dhSortButtonPositioned) return;
     UIButton *sortBtn = dhSortButton;
     id innerVC = dhInnerVC;
     if (!sortBtn || !innerVC) return;
@@ -1120,6 +1658,7 @@ static void DHRepositionSortButton(void) {
     } else {
         sortBtn.frame = CGRectMake(w - 72, 8, 28, 28);
     }
+    dhSortButtonPositioned = YES;
     sortBtn.hidden = !DHCommentSortEnabled() || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
 
@@ -1261,7 +1800,49 @@ static void DHRecordShareProbe(id vc, UIView *vcView, UIView *container,
     dhShareProbe = [p copy];
 }
 
+// v1.5 (SHARE_CHECK_v15 §5.3): probe is written on EVERY scan
+// attempt — gate pass or fail — so a silent gate can no longer hide.
+// The full button list (DHRecordShareProbe) is still only built when
+// candidates exist.
+static void DHRecordShareScan(id vc, UIView *vcView, UIView *bottomButtonView,
+                              NSArray *buttons, UIView *sendButton, BOOL gate, NSString *trigger) {
+    dhShareScanAttempts++;
+    if (gate) dhShareGatePasses++;
+    dhShareLastTrigger = [trigger copy];
+    id titleLabel = DHValueForKeySafe(vc, @"titleLabel");
+    if ([titleLabel isKindOfClass:[UILabel class]] && [(UILabel *)titleLabel text].length) {
+        dhShareTitleText = [[(UILabel *)titleLabel text] copy];
+    }
+    NSMutableArray<NSString *> *chain = [NSMutableArray array];
+    id p = vc;
+    while (p && [p respondsToSelector:@selector(parentViewController)]) {
+        @try { p = [p parentViewController]; } @catch (NSException *e) { p = nil; }
+        if (!p) break;
+        [chain addObject:NSStringFromClass([p class])];
+        if (chain.count >= 8) break;
+    }
+    dhShareParentChain = chain.count ? [chain componentsJoinedByString:@" > "] : @"(顶层)";
+    id content = DHValueForKeySafe(vc, @"contentViewController");
+    if ([content isKindOfClass:[UIViewController class]]) {
+        dhShareContentVCName = [NSStringFromClass([content class]) copy];
+    }
+    if (!gate) {
+        dhShareProbe = [NSString stringWithFormat:
+            @"扫描 %@：门未通过（bottomButtons=%@ sendButton=%@ bottomButtonView=%@）\n触发=%@ 标题=%@ 父链=%@\n",
+            NSStringFromClass([vc class]),
+            ([buttons isKindOfClass:[NSArray class]] ? [NSString stringWithFormat:@"数组%lu个", (unsigned long)[(NSArray *)buttons count]] : @"nil"),
+            [sendButton isKindOfClass:[UIView class]] ? @"有" : @"nil",
+            [bottomButtonView isKindOfClass:[UIView class]] ? @"有" : @"nil",
+            trigger ?: @"?", dhShareTitleText ?: @"(未知)", dhShareParentChain];
+    }
+    (void)vcView;
+}
+
 static void DHApplyShareButtons(id vc) {
+    DHApplyShareButtonsFrom(vc, @"通用");
+}
+
+static void DHApplyShareButtonsFrom(id vc, NSString *trigger) {
     if (!vc) return;
     // v1.2 (D): confirmed by SHARE_CHECK_v12.md — the panel IS
     // AWEIMShareContactListViewController and the buttons are held by
@@ -1274,15 +1855,7 @@ static void DHApplyShareButtons(id vc) {
     UIView *bottomButtonView = DHValueForKeySafe(vc, @"bottomButtonView");
     if (![bottomButtonView isKindOfClass:[UIView class]]) bottomButtonView = DHIvarValue(vc, "_bottomButtonView");
     UIView *container = [bottomButtonView isKindOfClass:[UIView class]] ? bottomButtonView : vcView;
-    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
     NSArray *buttons = DHValueForKeySafe(vc, @"bottomButtons");
-    if ([buttons isKindOfClass:[NSArray class]]) {
-        for (id b in buttons) {
-            if ([b isKindOfClass:[UIView class]] && ![candidates containsObject:b]) [candidates addObject:b];
-        }
-    }
-    if ([container isKindOfClass:[UIView class]]) DHCollectButtonViews(container, candidates);
-    if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, candidates);
     // v1.4 (E): this runs for EVERY view controller (generic
     // viewDidLayoutSubviews hook). Only a VC that actually has the
     // share panel's bottomButtons / sendButton / bottomButtonView
@@ -1293,7 +1866,17 @@ static void DHApplyShareButtons(id vc) {
     BOOL isSharePanel = ([buttons isKindOfClass:[NSArray class]] && [(NSArray *)buttons count] > 0) ||
         [sendButton isKindOfClass:[UIView class]] ||
         [bottomButtonView isKindOfClass:[UIView class]];
+    // v1.5: record the attempt before any early return.
+    DHRecordShareScan(vc, vcView, bottomButtonView, buttons, sendButton, isSharePanel, trigger);
     if (!isSharePanel) return;
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    if ([buttons isKindOfClass:[NSArray class]]) {
+        for (id b in buttons) {
+            if ([b isKindOfClass:[UIView class]] && ![candidates containsObject:b]) [candidates addObject:b];
+        }
+    }
+    if ([container isKindOfClass:[UIView class]]) DHCollectButtonViews(container, candidates);
+    if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, candidates);
     if (candidates.count == 0) return;
     dhShareCandidatesFound = (NSInteger)candidates.count;
     dhSharePairFound = NO;
@@ -1375,31 +1958,77 @@ static void DHApplyShareButtons(id vc) {
     dhSeenShareVC = [NSStringFromClass([vc class]) copy];
     NSLog(@"[DouyinHelper] share: hiding '%@', widening '%@'", DHButtonTitle(createGroupBtn), DHButtonTitle(sendBtn));
     createGroupBtn.hidden = YES;
-    UIView *parent = sendBtn.superview ?: container;
-    CGFloat left = MIN(createGroupBtn.frame.origin.x, sendBtn.frame.origin.x);
-    CGFloat right = MAX(CGRectGetMaxX(createGroupBtn.frame), CGRectGetMaxX(sendBtn.frame));
-    // If the frames are still 0 (layout not done yet), widen to the
-    // parent's full width instead of doing nothing.
-    if (right - left <= 0 && parent) {
-        left = 0;
-        right = parent.bounds.size.width;
+    // v1.5 (SHARE_CHECK_v15 §5.4): the two buttons need not share a
+    // superview (send lives in sendButtonContainerView). Unify both
+    // frames into bottomButtonView (or vc.view) coordinates, take
+    // MIN/MAX there, then convert the target rect back into the send
+    // button's own superview before writing the frame.
+    UIView *base = [bottomButtonView isKindOfClass:[UIView class]] ? bottomButtonView : vcView;
+    CGFloat targetWidth = 0;
+    if (createGroupBtn.superview && sendBtn.superview && [base isKindOfClass:[UIView class]]) {
+        CGRect cg = [createGroupBtn.superview convertRect:createGroupBtn.frame toView:base];
+        CGRect sg = [sendBtn.superview convertRect:sendBtn.frame toView:base];
+        CGFloat left = MIN(CGRectGetMinX(cg), CGRectGetMinX(sg));
+        CGFloat right = MAX(CGRectGetMaxX(cg), CGRectGetMaxX(sg));
+        targetWidth = right - left;
+        if (targetWidth > 0) {
+            CGRect targetInBase = CGRectMake(left, CGRectGetMinY(sg), targetWidth, CGRectGetHeight(sg));
+            sendBtn.frame = [base convertRect:targetInBase toView:sendBtn.superview];
+        }
+    } else {
+        UIView *parent = sendBtn.superview ?: container;
+        CGFloat left = MIN(createGroupBtn.frame.origin.x, sendBtn.frame.origin.x);
+        CGFloat right = MAX(CGRectGetMaxX(createGroupBtn.frame), CGRectGetMaxX(sendBtn.frame));
+        targetWidth = right - left;
+        if (targetWidth > 0) {
+            CGRect f = sendBtn.frame;
+            f.origin.x = left;
+            f.size.width = targetWidth;
+            sendBtn.frame = f;
+        }
+        (void)parent;
     }
-    CGRect f = sendBtn.frame;
-    f.origin.x = left;
-    f.size.width = right - left;
-    sendBtn.frame = f;
+    // If the frames are still 0 (layout not done yet), widen to the
+    // parent's full width instead of doing nothing — but only once
+    // the parent has a real width; otherwise wait for the next
+    // layout/tick to re-apply.
+    if (targetWidth <= 0) {
+        UIView *parent = sendBtn.superview ?: container;
+        if (parent && parent.bounds.size.width > 0) {
+            CGRect f = sendBtn.frame;
+            f.origin.x = 0;
+            f.size.width = parent.bounds.size.width;
+            sendBtn.frame = f;
+            targetWidth = parent.bounds.size.width;
+        } else {
+            return;
+        }
+    }
     // If Auto Layout is in play, widen the send button's width constraint
     // and zero the hidden button's width constraint (best effort).
     @try {
-        for (NSLayoutConstraint *c in parent.constraints) {
-            if (c.firstItem == sendBtn && c.firstAttribute == NSLayoutAttributeWidth) c.constant = right - left;
+        UIView *constraintParent = sendBtn.superview ?: container;
+        for (NSLayoutConstraint *c in constraintParent.constraints) {
+            if (c.firstItem == sendBtn && c.firstAttribute == NSLayoutAttributeWidth) c.constant = targetWidth;
             if (c.firstItem == createGroupBtn && c.firstAttribute == NSLayoutAttributeWidth) c.constant = 0;
         }
         for (NSLayoutConstraint *c in sendBtn.constraints) {
-            if (c.firstAttribute == NSLayoutAttributeWidth) c.constant = right - left;
+            if (c.firstAttribute == NSLayoutAttributeWidth) c.constant = targetWidth;
         }
     } @catch (NSException *e) {}
     dhShareApplyCount++;
+    // v1.5 (§5.3 item 12): re-read the frame 0.3s later — if Auto
+    // Layout put it back, the probe says so instead of guessing.
+    __weak UIView *weakSend = sendBtn;
+    CGFloat wantWidth = targetWidth;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *s = weakSend;
+        if (!s) return;
+        if (fabs(s.frame.size.width - wantWidth) > 1.0) {
+            NSLog(@"[DouyinHelper] share: widen reverted (now %.0f, want %.0f, translatesAutoresizingMask=%d)",
+                s.frame.size.width, wantWidth, (int)s.translatesAutoresizingMaskIntoConstraints);
+        }
+    });
 }
 
 // ---------- four-zone gestures ----------
@@ -1440,9 +2069,29 @@ static BOOL DHPanelShowing(void) {
     return NO;
 }
 
+// v1.5: resolve the current aweme. The old code read
+// interactionView.model only; the long-press entries pass the top
+// VC's plain container view (no model), so aweme was nil. The
+// interactor's model is the reliable source (captured in init /
+// setupContext); the play-interaction VC is the last fallback.
+static id DHCurrentAweme(UIView *interactionView) {
+    id m = DHValueForKeySafe(interactionView, @"model");
+    if (m) return m;
+    if (dhInteractor) {
+        id im = DHValueForKeySafe(dhInteractor, @"model");
+        if (im) return im;
+    }
+    id vc = DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
+    if (vc) {
+        id vm = DHValueForKeySafe(vc, @"model");
+        if (vm) return vm;
+    }
+    return nil;
+}
+
 static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView) {
     if ([action isEqualToString:@"default"]) return;
-    id aweme = DHValueForKeySafe(interactionView, @"model");
+    id aweme = DHCurrentAweme(interactionView);
     id interactor = dhInteractor;
     if (interactor) {
         id interactorModel = DHValueForKeySafe(interactor, @"model");
@@ -1551,7 +2200,7 @@ static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         return;
     }
     if ([action isEqualToString:@"download"]) {
-        DHDownloadAweme(aweme, DHTopViewController());
+        DHDownloadAweme(DHCurrentAweme(interactionView), DHTopViewController());
         return;
     }
 }
@@ -1594,6 +2243,15 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
     dhGestureLast = [NSString stringWithFormat:@"%@ %ld区 %@",
         isLongPress ? @"长按" : @"双击", (long)zone, DHActionDisplayName(action)];
     DHPerformGestureAction(action, point, rootView);
+    // v1.5: one medium haptic when a configured non-default action
+    // actually ran. Default actions (passed to native) and blocked
+    // gestures never reach this line, so they never vibrate.
+    if (DHGestureHapticsEnabled()) {
+        static UIImpactFeedbackGenerator *dhHapticGen = nil;
+        if (!dhHapticGen) dhHapticGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackGeneratorStyleMedium];
+        [dhHapticGen prepare];
+        [dhHapticGen impactOccurred];
+    }
     return YES;
 }
 
@@ -1634,11 +2292,93 @@ static void DHRecordRecentPage(NSString *clsName) {
 
 static void DHScanShareThrottled(id vc) {
     if (!vc) return;
+    // v1.5 perf: the generic layout hook fires for every VC. Only
+    // share-related VCs get a scan here; everything else returns
+    // after a cheap class-name check (the old code walked the whole
+    // view tree of every VC on every layout pass).
+    NSString *name = NSStringFromClass([vc class]);
+    if (![name containsString:@"Share"] && ![name containsString:@"HalfScreen"]) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (vc == dhShareLastVC && now - dhShareLastScan < 0.5) return;
     dhShareLastScan = now;
     dhShareLastVC = vc;
-    DHApplyShareButtons(vc);
+    DHApplyShareButtonsFrom(vc, @"通用布局");
+}
+
+// v1.5 (SHARE_CHECK_v15 §5.2): keyWindow 0.5s tick, four-level
+// funnel. Level 1 (every tick, VC tree only, no view walk): find the
+// contact-list VC and apply directly. Level 2: a container was found
+// but not the contact VC — apply to its contentViewController.
+// Level 3 (only if 1+2 missed): whole-window text gate, early exit,
+// 300 nodes / 12 levels hard cap; only a hit runs a full scan.
+// Disarm after 3 consecutive misses, or 120 ticks (60s) total.
+// Background: not armed. Uses dispatch_after self-renewal, no NSTimer.
+static BOOL DHWindowHasShareText(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return NO;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:@[win, @0]];
+    NSInteger seen = 0;
+    while (stack.count) {
+        NSArray *pair = stack.lastObject;
+        [stack removeLastObject];
+        UIView *v = pair[0];
+        NSInteger depth = [pair[1] integerValue];
+        if (++seen > 300 || depth > 12) return NO;
+        NSString *t = nil;
+        if ([v isKindOfClass:[UILabel class]]) t = [(UILabel *)v text];
+        else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v currentTitle];
+        if (t.length && ([t containsString:@"分享给"] || [t containsString:@"分别发送"] || [t containsString:@"建群"])) return YES;
+        for (UIView *sub in v.subviews) [stack addObject:@[sub, @(depth + 1)]];
+    }
+    return NO;
+}
+
+static void DHShareTick(void) {
+    if (!dhShareTickArmed) return;
+    if (!DHShareHideEnabled() ||
+        [UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+        dhShareTickArmed = NO;
+        return;
+    }
+    dhShareTickCount++;
+    if (dhShareTickCount > 120) { dhShareTickArmed = NO; return; }
+    UIViewController *root = DHKeyWindow().rootViewController;
+    id contactVC = DHFindVC(root, @"AWEIMShareContactListViewController");
+    if (contactVC) {
+        dhShareTickMisses = 0;
+        DHApplyShareButtonsFrom(contactVC, @"keyWindow tick L1");
+    } else {
+        id container = DHFindVC(root, @"AWEIMHalfScreenContainerViewController");
+        if (!container) container = DHFindVC(root, @"AWESharePanelContainerViewController");
+        if (container) {
+            dhShareTickMisses = 0;
+            id content = DHValueForKeySafe(container, @"contentViewController");
+            DHApplyShareButtonsFrom(content ?: container, @"keyWindow tick L2");
+        } else if (DHWindowHasShareText()) {
+            dhShareTickMisses = 0;
+            id top = DHTopViewController();
+            if (top) DHApplyShareButtonsFrom(top, @"keyWindow tick L3");
+        } else {
+            dhShareTickMisses++;
+            if (dhShareTickMisses >= 3) { dhShareTickArmed = NO; return; }
+        }
+    }
+    if (!dhShareTickArmed) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHShareTick();
+    });
+}
+
+static void DHArmShareTick(NSString *trigger) {
+    if (dhShareTickArmed) return;
+    if (!DHShareHideEnabled()) return;
+    dhShareTickArmed = YES;
+    dhShareTickCount = 0;
+    dhShareTickMisses = 0;
+    dhShareLastTrigger = [trigger copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHShareTick();
+    });
 }
 
 // ---------- our own settings page (pushed from the Settings top row; modal fallback via DHOpenSettingsFrom) ----------
@@ -1683,12 +2423,12 @@ static void DHScanShareThrottled(id vc) {
     name.textColor = [UIColor labelColor];
     [card addSubview:name];
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.4";
+    ver.text = @"抖音助手 · v1.5";
     ver.font = [UIFont systemFontOfSize:13];
     ver.textColor = [UIColor secondaryLabelColor];
     [card addSubview:ver];
     UILabel *sum = [[UILabel alloc] initWithFrame:CGRectMake(82, 60, w - 32 - 82 - 14, 18)];
-    sum.text = @"评论排序 · 分享去建群 · 四区手势";
+    sum.text = @"评论排序 · 分享去建群 · 四区手势 · 无水印保存";
     sum.font = [UIFont systemFontOfSize:13];
     sum.textColor = [UIColor secondaryLabelColor];
     [card addSubview:sum];
@@ -1705,24 +2445,30 @@ static void DHScanShareThrottled(id vc) {
     }
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
     if (section == 1) return 1;
-    return 8;
+    if (section == 2) return 8;
+    if (section == 3) return 4;
+    return 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"评论排序";
     if (section == 1) return @"分享";
-    return @"四区手势（双击 / 长按）";
+    if (section == 2) return @"四区手势（双击 / 长按）";
+    if (section == 3) return @"保存（无水印）";
+    return @"其他";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"开启后，评论面板顶部会出现排序图标；选中的排序会一直保持，直到下次手动切换。";
     if (section == 1) return @"多选联系人时，底部只留“分别发送”，并拉宽到整行。";
-    return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
+    if (section == 2) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
+    if (section == 3) return @"图文用手势“强行下载视频”保存全部原图；评论图片/表情在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。";
+    return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。";
 }
 
 - (NSString *)zoneLabel:(NSInteger)row {
@@ -1762,6 +2508,37 @@ static void DHScanShareThrottled(id vc) {
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = DHShareHideEnabled();
         [sw addTarget:DHSortHelperShared() action:@selector(shareSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (indexPath.section == 3) {
+        // v1.5: watermark-free saves, all in this section.
+        NSArray *titles = @[@"图文保存全部图片", @"评论图片保存", @"评论表情保存", @"聊天表情保存"];
+        NSArray *details = @[@"手势“强行下载视频”时，图文存全部原图",
+                             @"评论长按菜单保存原图",
+                             @"评论长按菜单保存表情包",
+                             @"聊天长按菜单 / 表情预览页保存"];
+        NSArray *icons = @[@"photo.stack", @"photo", @"face.smiling", @"arrow.down.circle"];
+        NSArray *tags = @[@101, @102, @103, @104];
+        cell.textLabel.text = titles[indexPath.row];
+        cell.detailTextLabel.text = details[indexPath.row];
+        cell.imageView.image = [UIImage systemImageNamed:icons[indexPath.row]];
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.tag = [tags[indexPath.row] integerValue];
+        if (indexPath.row == 0) sw.on = DHSaveAlbumEnabled();
+        else if (indexPath.row == 1) sw.on = DHSaveCommentImageEnabled();
+        else if (indexPath.row == 2) sw.on = DHSaveCommentStickerEnabled();
+        else sw.on = DHSaveChatStickerEnabled();
+        [sw addTarget:DHSortHelperShared() action:@selector(saveSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if (indexPath.section == 4) {
+        cell.textLabel.text = @"手势震动";
+        cell.detailTextLabel.text = @"执行已配置的手势动作时震动一次";
+        cell.imageView.image = [UIImage systemImageNamed:@"waveform"];
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.tag = 105;
+        sw.on = DHGestureHapticsEnabled();
+        [sw addTarget:DHSortHelperShared() action:@selector(saveSwitchChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
@@ -2035,7 +2812,20 @@ static void DHOpenSettingsFrom(id settingsVC) {
     dhSeenCommentListVC = [NSStringFromClass(object_getClass(self)) copy];
     dhOriginalSections = nil;
     dhOriginalVM = nil;
+    dhLastSortMode = nil;
+    dhLastSortOutput = nil;
+    dhSortButtonPositioned = NO;
     dhCurrentTabIndex = -1;
+}
+// v1.5: panel visibility gates the sort — closing the panel must
+// never trigger a full re-sort / model read (see DHApplySortToViewModel).
+- (void)viewDidAppear:(BOOL)arg1 {
+    %orig;
+    dhCommentPanelVisible = YES;
+}
+- (void)viewWillDisappear:(BOOL)arg1 {
+    dhCommentPanelVisible = NO;
+    %orig;
 }
 - (void)viewDidLayoutSubviews {
     %orig;
@@ -2155,24 +2945,150 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %hook AWEIMShareContactListViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    DHApplyShareButtons(self);
+    dhShareContactLayoutCount++;
+    DHApplyShareButtonsFrom(self, @"联系人VC布局");
 }
 - (void)setBottomButtons:(NSArray *)arg1 {
     %orig;
-    DHApplyShareButtons(self);
+    DHApplyShareButtonsFrom(self, @"setBottomButtons");
 }
 // v1.2 (D): Douyin re-titles/re-enables the send button here on every
 // selection change, which can undo our hide/widen — re-apply after it.
 - (void)updateSendButtonWithSelectdCount:(NSUInteger)arg1 {
     %orig;
-    DHApplyShareButtons(self);
+    DHApplyShareButtonsFrom(self, @"选人改标题");
 }
 // v1.4 (E): also re-apply after updateSendButtonState (header:
 // - updateSendButtonState // v16@0:8), which can re-title the send
 // button without going through updateSendButtonWithSelectdCount:.
 - (void)updateSendButtonState {
     %orig;
-    DHApplyShareButtons(self);
+    DHApplyShareButtonsFrom(self, @"updateSendButtonState");
+}
+%end
+
+// v1.5 (SHARE_CHECK_v15 §5.1): factory + container + outer-panel
+// triggers. The factory hook records the VC class actually built
+// (three-way choice) — that alone settles whether the contact-list
+// VC is ever created on this device.
+%hook AWEIMShareServiceUtils
++ (id)shareListViewControllerWithModel:(id)arg1 {
+    id vc = %orig;
+    dhShareFactoryVCName = vc ? [NSStringFromClass([vc class]) copy] : @"(nil)";
+    if (vc) DHApplyShareButtonsFrom(vc, @"工厂");
+    DHArmShareTick(@"工厂");
+    return vc;
+}
++ (void)transferToShareListWithModel:(id)arg1 {
+    %orig;
+    dhShareLastTrigger = @"transferToShareList";
+    DHArmShareTick(@"transferToShareList");
+}
+%end
+
+%hook AWEIMShareModuleService
+- (void)p_openSharePanelWithTransferModel:(id)arg1 config:(id)arg2 {
+    %orig;
+    dhShareLastTrigger = @"p_openSharePanel";
+    DHArmShareTick(@"p_openSharePanel");
+}
+%end
+
+%hook AWEIMHalfScreenContainerViewController
+- (id)initWithRootViewController:(id)arg1 {
+    id result = %orig;
+    dhShareContentVCName = arg1 ? [NSStringFromClass([arg1 class]) copy] : @"(nil)";
+    dhShareLastTrigger = @"容器init";
+    DHArmShareTick(@"容器init");
+    return result;
+}
+- (void)viewDidAppear:(BOOL)arg1 {
+    %orig;
+    dhShareContainerAppearCount++;
+    id content = DHValueForKeySafe(self, @"contentViewController");
+    if (content) {
+        dhShareContentVCName = [NSStringFromClass([content class]) copy];
+        DHApplyShareButtonsFrom(content, @"容器出现");
+    } else {
+        DHApplyShareButtonsFrom(self, @"容器出现");
+    }
+    DHArmShareTick(@"容器出现");
+}
+// NOTE: this class has viewWillLayoutSubviews but NO
+// viewDidLayoutSubviews — never hook a method that does not exist.
+- (void)viewWillLayoutSubviews {
+    %orig;
+    dhShareContainerLayoutCount++;
+    id content = DHValueForKeySafe(self, @"contentViewController");
+    if (content) DHApplyShareButtonsFrom(content, @"容器布局");
+}
+%end
+
+%hook AWESharePanelContainerViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    id vc = DHFindViewControllerNamed(@"AWEIMShareContactListViewController");
+    if (vc) DHApplyShareButtonsFrom(vc, @"外层布局");
+    DHArmShareTick(@"外层布局");
+}
+%end
+
+%hook AWESharePanelViewController
+- (void)viewDidAppear:(BOOL)arg1 {
+    %orig;
+    id vc = DHFindViewControllerNamed(@"AWEIMShareContactListViewController");
+    if (vc) DHApplyShareButtonsFrom(vc, @"外层出现");
+    DHArmShareTick(@"外层出现");
+}
+%end
+
+// v1.5: comment long-press menu — our own save runs instead of the
+// native one when it handles a sticker/image; otherwise %orig keeps
+// the native "保存到相册" behaviour.
+%hook _TtC33AWECommentLongPressPanelSwiftImpl37CommentLongPressPanelSaveImageElement
+- (void)elementTapped {
+    if (DHHandleCommentLongPressSave(self)) return;
+    %orig;
+}
+%end
+
+// v1.5: chat emoticon preview — a download button on the preview
+// container (the preview object itself is an NSObject, not a view).
+%hook AWEIMEmoticonPreviewV2
+- (void)layoutSubviews {
+    %orig;
+    if (!DHSaveChatStickerEnabled()) return;
+    UIView *container = DHValueForKeySafe(self, @"container");
+    if (![container isKindOfClass:[UIView class]]) return;
+    UIButton *btn = (UIButton *)[container viewWithTag:kDHEmoticonSaveTag];
+    if (!btn) {
+        btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = kDHEmoticonSaveTag;
+        UIImage *icon = [UIImage systemImageNamed:@"arrow.down.circle"];
+        if (icon) [btn setImage:icon forState:UIControlStateNormal];
+        else [btn setTitle:@"↓" forState:UIControlStateNormal];
+        btn.tintColor = [UIColor labelColor];
+        [btn addTarget:DHChatSaveHelperShared() action:@selector(emoticonSaveTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [container addSubview:btn];
+    }
+    id model = DHValueForKeySafe(self, @"model");
+    if (model) objc_setAssociatedObject(btn, &kDHEmoticonModelKey, model, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat w = container.bounds.size.width;
+    if (w > 0) btn.frame = CGRectMake(w - 36, 8, 28, 28);
+}
+%end
+
+// v1.5: chat bubble long-press menu — append "保存表情" for sticker
+// messages only. Both hooked overloads carry menuPanelOptions; the
+// legacy overload without it does NOT exist in 41.4.0 and is not hooked.
+%hook AWEIMCustomMenuComponent
+- (void)msg_showMenuForBubbleFrameInScreen:(CGRect)arg1 tapLocationInScreen:(CGPoint)arg2 menuItemList:(id)arg3 menuPanelOptions:(NSUInteger)arg4 moreEmoticon:(BOOL)arg5 onCell:(id)arg6 extra:(id)arg7 {
+    id list = DHChatMenuListByAddingSave(arg3, arg6);
+    %orig(arg1, arg2, list, arg4, arg5, arg6, arg7);
+}
+- (void)msg_showMenuForBubbleFrameInScreen:(CGRect)arg1 highLocationInScreen:(CGPoint)arg2 lowLocationInScreen:(CGPoint)arg3 tryHighLocationFirst:(BOOL)arg4 menuItemList:(id)arg5 menuPanelOptions:(NSUInteger)arg6 onCell:(id)arg7 extra:(id)arg8 {
+    id list = DHChatMenuListByAddingSave(arg5, arg7);
+    %orig(arg1, arg2, arg3, arg4, list, arg6, arg7, arg8);
 }
 %end
 
@@ -2347,7 +3263,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %hook UIViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
-    DHInstallDiagButton();
+    // v1.5 perf: keep this hook light — class-name checks first,
+    // no view-tree walks. The diag button installs once (the helper
+    // itself is idempotent, but do not even call it when installed).
+    CFAbsoluteTime hookStart = CFAbsoluteTimeGetCurrent();
+    if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
     // Settings page: only the exact root class counts.
@@ -2366,9 +3286,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
     } else if ([clsName isEqualToString:@"AWEIMShareContactListViewController"]) {
         id shareSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            DHApplyShareButtons(shareSelf);
+            DHApplyShareButtonsFrom(shareSelf, @"出现回调");
         });
     }
+    dhPageHookLastMs = (CFAbsoluteTimeGetCurrent() - hookStart) * 1000.0;
+    if (dhPageHookLastMs > dhPageHookMaxMs) dhPageHookMaxMs = dhPageHookLastMs;
 }
 - (void)viewDidLayoutSubviews {
     %orig;
@@ -2380,7 +3302,8 @@ static void DHOpenSettingsFrom(id settingsVC) {
 // hook symbols generated from the %hook blocks above) =================
 %ctor {
     %init;
-    NSLog(@"[DouyinHelper] loaded v1.4");
+    dhStartupTime = [[NSDate date] timeIntervalSince1970];
+    NSLog(@"[DouyinHelper] loaded v1.5");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
