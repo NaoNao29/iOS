@@ -7,7 +7,48 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.12 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.13 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.13 changes (on v1.12, from the user's 09:58:16 UTC report —
+// still headed v1.9 but with v1.12 hex/ct probe fields — plus the
+// download-toast video and the sort-panel/button/settings dark-mode
+// follow-ups; DY778 https://github.com/jijiang2333/DY778 was
+// reviewed first as a reference: it covers message recall / live
+// helpers / playback only (tested on Douyin 39.9.0), with NO comment
+// sorting, NO share-panel work, NO watermark-free save, NO AVIF and
+// NO sticker-to-GIF code — its GIF code only reads frame delays for
+// display, and its toast is a dark capsule with no red progress bar,
+// so none of its code is adopted for the v1.13 focus items; the
+// user's video is the authority for the toast):
+// (A) AVIF still failing (73563 bytes, ct=image/vvic, hex ftyp
+// vvic, ImageIO 0 frames, YYImageDecoder 0 frames, PH 3302): the
+// sniff table only knew ftypavif/avis, not vvic — now recognised as
+// AVIF; the failure probe records the ImageIO verdict and the first
+// 64 bytes, and the recovery chain gains a last resort: the image
+// already displayed on screen (the album page's UIImageView holds a
+// decoded image even when the downloaded bytes decode to nothing).
+// (B) Stickers still not GIF: the original file is HEIF this time
+// (121665 bytes, ct=image/heif) — the v1.12 webp/avif-only
+// pre-transcode gate missed it. The gate now covers heic too, so
+// webp/avif/heic all go decode-frames -> rebuild-GIF first; a batch
+// that lands as GIF reports "已保存 GIF", and a 1-frame original
+// says so in the probe instead of pretending it is a GIF.
+// (C) Download capsule restyled to the user's video: top-centre
+// white translucent capsule, spinner + "正在保存 x/y  NN%", red
+// progress bar at the capsule bottom, batch counts by total;
+// finish is a green check + "已保存" (GIF batches: "已保存 GIF"),
+// failure "✕ 保存失败" + short reason, still auto-dismissing.
+// (D) Sort panel rebuilt: true liquid glass (material style picked
+// from the key window's trait, so it stays dark glass in dark mode
+// even inside Douyin's light-forced hierarchies), anchored below
+// the button by converting the button's own rect, capsule rows
+// (210pt, 40pt rows, 14pt, current row ✓ + bold + blue tint),
+// small title, and a small glass triangle pointing at the button
+// (flips down when the panel flips above). The sort button itself
+// follows the window trait too (dark glass + white icon in dark
+// mode, light glass + black icon in light mode). Settings page,
+// gesture picker and diagnosis page force their appearance to the
+// window trait as well. Share hide/widen untouched (user-confirmed
+// working) — regression only.
 // v1.12 changes (on v1.11, from the user's v1.9 diagnosis report —
 // the report itself is v1.9, so v1.10/v1.11 fixes are NOT yet
 // confirmed by the user; nothing from v1.10/v1.11 is reverted):
@@ -444,6 +485,10 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
 static NSString *DHStickerModelURLString(id comment, NSString **sourceOut);
 // v1.12 forward declarations.
 static NSString *DHHexHeadString(NSData *data);
+// v1.13 forward declarations.
+static NSString *DHHexHeadStringN(NSData *data, NSUInteger n);
+static NSString *DHImageIODiagString(NSData *data);
+static UIImage *DHLargestDisplayedImage(NSString **infoOut);
 static NSString *DHExtensionForMIMEType(NSString *mime);
 static NSString *DHDelayListSummary(NSArray *delays);
 static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NSString **noteOut, void (^completion)(BOOL success, NSString *reason));
@@ -717,6 +762,7 @@ static NSString *dhDownloadBranchProbe = nil;
 // inside the comment panel root view, so they vanish with it).
 static UIView *dhSortPanelView = nil;
 static UIButton *dhSortPanelMask = nil;
+static UIView *dhSortPanelTriangle = nil;
 static NSMutableArray<NSString *> *dhDownloadProbeLines = nil;
 static __weak id dhMediaFeedVC = nil;
 static __weak id dhMediaFeedCellVC = nil;
@@ -1050,6 +1096,38 @@ static UIWindow *DHKeyWindow(void) {
     return found;
 }
 
+// v1.13: Douyin forces some of its own view hierarchies (comment
+// panel, settings pages) to light appearance, so a systemMaterial
+// blur / labelColor inside them renders light even when the system
+// is in dark mode. The key window's trait is the ground truth: pick
+// the material style and the icon tint from it, and force the
+// affected views to match it.
+static BOOL DHWindowIsDark(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return NO;
+    return win.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+}
+static UIBlurEffect *DHEffectForWindowMode(void) {
+    if (@available(iOS 13.0, *)) {
+        return [UIBlurEffect effectWithStyle:DHWindowIsDark() ? UIBlurEffectStyleSystemMaterialDark : UIBlurEffectStyleSystemMaterialLight];
+    }
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+}
+static void DHMatchWindowAppearance(UIView *view) {
+    if (!view) return;
+    if (@available(iOS 13.0, *)) {
+        UIUserInterfaceStyle want = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        if (view.traitCollection.userInterfaceStyle != want) view.overrideUserInterfaceStyle = want;
+    }
+}
+static void DHMatchWindowAppearanceForVC(UIViewController *vc) {
+    if (!vc) return;
+    if (@available(iOS 13.0, *)) {
+        UIUserInterfaceStyle want = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        if (vc.traitCollection.userInterfaceStyle != want) vc.overrideUserInterfaceStyle = want;
+    }
+}
+
 static UIViewController *DHTopViewController(void) {
     UIViewController *vc = DHKeyWindow().rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
@@ -1098,7 +1176,7 @@ static void DHShowToast(NSString *text) {
         capsule.clipsToBounds = YES;
         capsule.layer.borderWidth = 0.5;
         capsule.layer.borderColor = [UIColor separatorColor].CGColor;
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
         blur.frame = capsule.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         blur.layer.cornerRadius = h / 2;
@@ -1226,6 +1304,10 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, copy) NSString *contentType;
 @property (nonatomic, assign) BOOL stickerWebpPreTried;
 @property (nonatomic, assign) BOOL contentTypeRetried;
+// v1.13: set when this task's bytes actually landed as a GIF (so
+// the finish capsule can say "✓ 已保存 GIF" instead of a generic
+// "已保存到相册" for sticker batches).
+@property (nonatomic, assign) BOOL savedAsGIF;
 @property (nonatomic, weak) id batch;
 @end
 @implementation DHDownloadTaskState
@@ -1256,6 +1338,10 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) UILabel *cardTitleLabel;
 @property (nonatomic, strong) UIProgressView *cardProgressView;
+// v1.13: spinner (downloading) and green check circle (finished)
+// inside the capsule, per the user's video.
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UIView *checkView;
 @property (nonatomic, assign) BOOL cardFinished;
 @end
 @implementation DHDownloadBatch
@@ -1301,10 +1387,15 @@ static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
         // dismiss it, success auto-dismisses. (Supersedes the v1.6
         // 104pt card and the "≤300 wide, ~76 high" draft size.)
         CGFloat h = 30;
-        NSString *initial = [NSString stringWithFormat:@"%@下载中 0%%", batch.label ?: @"下载"];
+        // v1.13: the capsule now looks like the user's video — a
+        // top-centre white translucent capsule with a spinner and
+        // "正在保存 x/y  NN%", a red progress bar at its bottom.
+        NSString *initial = batch.isLivePhotoPair
+            ? @"正在保存 1/1  0%"
+            : [NSString stringWithFormat:@"正在保存 1/%ld  0%%", (long)MAX(batch.totalCount, 1)];
         UIFont *capsuleFont = [UIFont systemFontOfSize:13];
         CGFloat textW = [initial sizeWithAttributes:@{NSFontAttributeName: capsuleFont}].width;
-        CGFloat w = MIN(MAX(textW + 32, 200), 280);
+        CGFloat w = MIN(MAX(textW + 32 + 20, 200), 280);
         if (w > win.bounds.size.width - 40) w = win.bounds.size.width - 40;
         // v1.9: capsule at the TOP (below the status bar).
         CGFloat safeTop = 0;
@@ -1314,23 +1405,44 @@ static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
         capsule.clipsToBounds = YES;
         capsule.layer.borderWidth = 0.5;
         capsule.layer.borderColor = [UIColor separatorColor].CGColor;
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
         blur.frame = capsule.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         blur.layer.cornerRadius = h / 2;
         blur.clipsToBounds = YES;
         [capsule addSubview:blur];
         UIView *content = blur.contentView;
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, w - 28, 22)];
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.frame = CGRectMake(12, 7, 16, 16);
+        spinner.color = [UIColor grayColor];
+        [spinner startAnimating];
+        [content addSubview:spinner];
+        batch.spinner = spinner;
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(32, 0, w - 46, 22)];
         title.font = capsuleFont;
         title.textColor = [UIColor labelColor];
         title.textAlignment = NSTextAlignmentCenter;
         title.text = initial;
         [content addSubview:title];
         batch.cardTitleLabel = title;
+        // Green check circle, shown on success (video: green check
+        // + "已保存"); hidden while downloading.
+        UIView *check = [[UIView alloc] initWithFrame:CGRectMake(12, 6, 18, 18)];
+        check.backgroundColor = [UIColor systemGreenColor];
+        check.layer.cornerRadius = 9;
+        check.clipsToBounds = YES;
+        check.hidden = YES;
+        UILabel *checkMark = [[UILabel alloc] initWithFrame:check.bounds];
+        checkMark.text = @"✓";
+        checkMark.textColor = [UIColor whiteColor];
+        checkMark.font = [UIFont boldSystemFontOfSize:12];
+        checkMark.textAlignment = NSTextAlignmentCenter;
+        [check addSubview:checkMark];
+        [content addSubview:check];
+        batch.checkView = check;
         UIProgressView *pv = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
         pv.frame = CGRectMake(14, 25, w - 28, 2);
-        pv.progressTintColor = [UIColor systemBlueColor];
+        pv.progressTintColor = [UIColor systemRedColor];
         pv.trackTintColor = [UIColor systemFillColor];
         pv.layer.cornerRadius = 1;
         pv.clipsToBounds = YES;
@@ -1389,17 +1501,18 @@ static void DHDownloadBatchUpdateCard(DHDownloadBatch *batch) {
     if (fabs(fraction - batch.lastFraction) < 0.01 && now - batch.lastUIUpdate < 0.1) return;
     batch.lastFraction = fraction;
     batch.lastUIUpdate = now;
-    // v1.7 capsule: one line — label + percent (+ n/m for a
-    // multi-image batch). A Live Photo pair counts as 1, so it
-    // never shows "第 x/2 张" here.
+    // v1.13 capsule (user's video): one line — "正在保存 x/y  NN%".
+    // x is the item currently being saved (completed + 1, capped at
+    // the total), y the batch total. A Live Photo pair counts as 1,
+    // so it never shows "第 x/2 张" here.
     NSString *title = nil;
     if (batch.isLivePhotoPair) {
-        title = [NSString stringWithFormat:@"%@ %.0f%%", batch.label ?: @"实况照片", fraction * 100];
-    } else if (batch.totalCount > 1) {
-        title = [NSString stringWithFormat:@"%@ %ld/%ld · %.0f%%", batch.label ?: @"图片",
-            (long)batch.completedCount + 1, (long)batch.totalCount, fraction * 100];
+        title = [NSString stringWithFormat:@"正在保存 1/1  %.0f%%", fraction * 100];
     } else {
-        title = [NSString stringWithFormat:@"%@ %.0f%%", batch.label ?: @"下载", fraction * 100];
+        NSInteger cur = batch.completedCount + 1;
+        if (cur < 1) cur = 1;
+        if (cur > batch.totalCount) cur = batch.totalCount;
+        title = [NSString stringWithFormat:@"正在保存 %ld/%ld  %.0f%%", (long)cur, (long)batch.totalCount, fraction * 100];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
@@ -1436,12 +1549,22 @@ static void DHDownloadBatchFinishCard(DHDownloadBatch *batch) {
     DHAppendDownloadProbeLine(summary);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
+        [batch.spinner stopAnimating];
+        batch.spinner.hidden = YES;
         [batch.cardProgressView setProgress:(success ? 1.0f : batch.lastFraction) animated:YES];
         if (success) {
-            // v1.7 (C): a Live Photo pair counts as 1.
-            if (batch.isLivePhotoPair) batch.cardTitleLabel.text = @"✓ 已保存 1 张实况照片";
-            else if (batch.totalCount > 1) batch.cardTitleLabel.text = [NSString stringWithFormat:@"✓ 已保存 %ld 张", (long)batch.succeededCount];
-            else batch.cardTitleLabel.text = @"✓ 已保存到相册";
+            // v1.13 (video): green check + "已保存"; the red bar
+            // goes away at completion. A Live Photo pair counts as
+            // 1 (v1.7); a batch that landed as GIF says so.
+            batch.checkView.hidden = NO;
+            batch.cardProgressView.hidden = YES;
+            BOOL allStickersGIF = batch.succeededCount > 0;
+            for (DHDownloadTaskState *s in batch.tasks) {
+                if (![s.label isEqualToString:@"表情包"] || !s.savedAsGIF) { allStickersGIF = NO; break; }
+            }
+            if (allStickersGIF) batch.cardTitleLabel.text = @"已保存 GIF";
+            else if (batch.isLivePhotoPair) batch.cardTitleLabel.text = @"已保存 1 张实况照片";
+            else batch.cardTitleLabel.text = @"已保存";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 DHDownloadBatchRemoveCard(batch);
             });
@@ -1451,9 +1574,27 @@ static void DHDownloadBatchFinishCard(DHDownloadBatch *batch) {
                 DHDownloadBatchRemoveCard(batch);
             });
         } else {
-            batch.cardTitleLabel.text = @"✕ 下载失败";
-            // v1.11: auto-dismiss after 2.5s; the reason is in the
+            // v1.13: "✕ 保存失败" + the first failure reason when
+            // it fits the capsule; the full reason stays in the
             // diagnosis probe ("图片保存探查" / "最近下载记录").
+            NSString *failReason = nil;
+            for (DHDownloadTaskState *s in batch.tasks) {
+                if (s.failed && s.failReason.length) { failReason = s.failReason; break; }
+            }
+            NSString *title = @"✕ 保存失败";
+            if (failReason.length) {
+                UIFont *f = [UIFont systemFontOfSize:13];
+                CGFloat maxW = batch.card.bounds.size.width - 32;
+                NSString *shortReason = failReason;
+                while (shortReason.length > 1) {
+                    NSString *cand = [NSString stringWithFormat:@"✕ 保存失败：%@", shortReason];
+                    if ([cand sizeWithAttributes:@{NSFontAttributeName: f}].width <= maxW) { title = cand; break; }
+                    shortReason = [shortReason substringToIndex:shortReason.length - 1];
+                }
+                if ([title isEqualToString:@"✕ 保存失败"] && shortReason.length) title = [NSString stringWithFormat:@"✕ 保存失败：%@", shortReason];
+            }
+            batch.cardTitleLabel.text = title;
+            // v1.11: auto-dismiss after 2.5s.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 DHDownloadBatchRemoveCard(batch);
             });
@@ -1465,7 +1606,9 @@ static void DHDownloadBatchSetSavingPhase(DHDownloadBatch *batch) {
     if (!batch || batch.cardFinished) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
-        batch.cardTitleLabel.text = @"正在存入相册…";
+        // v1.13: same "正在保存 x/y  NN%" line, at 100%.
+        if (batch.isLivePhotoPair) batch.cardTitleLabel.text = @"正在保存 1/1  100%";
+        else batch.cardTitleLabel.text = [NSString stringWithFormat:@"正在保存 %ld/%ld  100%%", (long)batch.totalCount, (long)batch.totalCount];
         [batch.cardProgressView setProgress:1.0f animated:YES];
     });
 }
@@ -1746,6 +1889,7 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
 - (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
 - (void)progressCardPanned:(UIPanGestureRecognizer *)pan;
 - (void)progressCardTapped:(UITapGestureRecognizer *)tap;
+- (void)dhTrySaveDisplayedImageForState:(DHDownloadTaskState *)state data:(NSData *)data fmt:(NSString *)fmt phError:(NSError *)phError transcodeReason:(NSString *)transcodeReason decodeNote:(NSString *)decodeNote;
 @end
 
 // Live Photo pair download: two tasks in one batch/card; synthesis
@@ -2015,14 +2159,15 @@ static NSInteger DHArrayCount(id v) {
     // report: 287868 bytes, format=webp, 已保存到相册 — but the
     // album then holds a webp, not the GIF the user asked for), and
     // the v1.11 transcode fallback never ran. For label 表情包 +
-    // webp/avif, transcode to GIF FIRST (ImageIO, then
+    // webp/avif/heic (v1.13: the 09:58:16 UTC report's sticker
+    // was HEIF, not webp), transcode to GIF FIRST (ImageIO, then
     // YYImageDecoder frames); only when nothing can decode the
     // bytes at all fall through to the direct save, and the probe
     // records why the GIF route died.
     if ([state.label isEqualToString:@"表情包"] && !state.stickerWebpPreTried) {
         NSData *preData = [NSData dataWithContentsOfFile:state.tmpPath];
         NSString *preFmt = preData ? DHFileFormatAtPath(state.tmpPath) : nil;
-        if (([preFmt isEqualToString:@"webp"] || [preFmt isEqualToString:@"avif"]) && preData.length) {
+        if (([preFmt isEqualToString:@"webp"] || [preFmt isEqualToString:@"avif"] || [preFmt isEqualToString:@"heic"]) && preData.length) {
             state.stickerWebpPreTried = YES;
             __block NSString *preNote = nil;
             __weak typeof(self) weakSelf = self;
@@ -2030,7 +2175,12 @@ static NSInteger DHArrayCount(id v) {
                 typeof(self) strongSelf = weakSelf;
                 if (!strongSelf) return;
                 if (ok) {
-                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@→GIF %@", preFmt, reason ?: @"已保存"];
+                    // v1.13: only a real GIF rebuild counts as GIF —
+                    // a 1-frame original lands as JPEG and must not
+                    // be reported as "→GIF".
+                    BOOL isGIF = [reason containsString:@"动图"];
+                    state.savedAsGIF = isGIF;
+                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@→%@ %@", preFmt, isGIF ? @"GIF" : @"静态图（仅1帧，转不成GIF）", reason ?: @"已保存"];
                     [strongSelf dhFinishTaskState:state success:YES reason:reason];
                 } else {
                     // Nothing decoded it: fall through to the direct
@@ -2072,6 +2222,7 @@ static NSInteger DHArrayCount(id v) {
                 fileBytes = [sz longLongValue];
             }
             NSString *urlHead = state.urlString.length > 40 ? [state.urlString substringToIndex:40] : (state.urlString ?: @"?");
+            NSString *imageIODiag = DHImageIODiagString(data);
             // v1.12: a bare "格式=?" tells the next failure nothing.
             // Record the first 16 bytes as hex and the HTTP
             // Content-Type (v1.9 case: 48539 bytes, format=?, code
@@ -2081,9 +2232,14 @@ static NSInteger DHArrayCount(id v) {
             // for 3302 is just "未能完成操作").
             NSString *fullErr = phError.description ?: phError.localizedDescription ?: @"?";
             if (fullErr.length > 300) fullErr = [[fullErr substringToIndex:300] stringByAppendingString:@"…"];
-            dhImageSaveProbe = [NSString stringWithFormat:@"图片保存 url=%@ http=%ld 字节=%lld 格式=%@ ct=%@ hex=%@ 直存失败 code=%ld %@",
-                urlHead, (long)state.httpStatus, fileBytes, fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data),
-                (long)phError.code, fullErr];
+            // v1.13: 64-byte hex (a truncated file shows in the
+            // head), the ImageIO verdict, and the expected byte
+            // count (state.bytesExpected, -1 when unknown) so a
+            // truncated download can be told from a complete file
+            // ImageIO refuses.
+            dhImageSaveProbe = [NSString stringWithFormat:@"图片保存 url=%@ http=%ld 字节=%lld 期望=%lld 格式=%@ ct=%@ hex64=%@ 直存失败 code=%ld %@ %@",
+                urlHead, (long)state.httpStatus, fileBytes, (long long)state.bytesExpected, fmt ?: @"?", state.contentType ?: @"?", DHHexHeadStringN(data, 64),
+                (long)phError.code, fullErr, imageIODiag];
             if ([fmt isEqualToString:@"gif"] && !state.gifRetried) {
                 state.gifRetried = YES;
                 state.saving = NO;
@@ -2110,13 +2266,13 @@ static NSInteger DHArrayCount(id v) {
                         // Content-Type extension retry, then the
                         // single decoded frame, then one precise
                         // reason (see dhImageSaveFallbackAfterTranscode).
-                        [strongSelf dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:reason decodeNote:decodeNote];
+                        [strongSelf dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:reason decodeNote:[NSString stringWithFormat:@"%@；%@", decodeNote ?: @"无解码记录", imageIODiag]];
                     }
                 });
                 if (tookOver) return;
                 // Transcode did not take over (nothing decoded the
                 // bytes): same chain, synchronously.
-                [self dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:nil decodeNote:decodeNote];
+                [self dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:nil decodeNote:[NSString stringWithFormat:@"%@；%@", decodeNote ?: @"无解码记录", imageIODiag]];
                 return;
             }
             [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ ct=%@ hex=%@ code=%ld %@；下载到 0 字节）", fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data), (long)phError.code, phError.localizedDescription ?: @"?"]];
@@ -2158,8 +2314,47 @@ static NSInteger DHArrayCount(id v) {
     if (img) {
         UIImageWriteToSavedPhotosAlbum(img, self, @selector(image:didFinishSavingWithError:contextInfo:), (void *)CFBridgingRetain(state));
     } else {
-        [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ ct=%@ hex=%@ code=%ld %@；解码：%@；%@）", fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data), (long)phError.code, phError.localizedDescription ?: @"?", decodeNote ?: @"无解码记录", transcodeReason ?: @"转码未接管"]];
+        // v1.13: last resort — the image already on screen. The
+        // downloaded bytes decode to nothing (the 09:58:16 UTC
+        // AVIF: ImageIO 0 frames, YYImageDecoder 0 frames), but the
+        // album page's UIImageView already holds a decoded image.
+        [self dhTrySaveDisplayedImageForState:state data:data fmt:fmt phError:phError transcodeReason:transcodeReason decodeNote:decodeNote];
     }
+}
+
+// v1.13: last resort for an image whose downloaded bytes decode to
+// nothing — save the image already displayed on screen as JPEG.
+// Runs on the main queue (it walks the view hierarchy). Either
+// finishes the task with success, or with one precise reason that
+// includes the decode chain, so the next report can tell a
+// truncated download from an undecodable-but-complete file.
+- (void)dhTrySaveDisplayedImageForState:(DHDownloadTaskState *)state data:(NSData *)data fmt:(NSString *)fmt phError:(NSError *)phError transcodeReason:(NSString *)transcodeReason decodeNote:(NSString *)decodeNote {
+    if (!state) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *info = nil;
+        UIImage *displayed = DHLargestDisplayedImage(&info);
+        if (!displayed) {
+            dhImageSaveProbe = [dhImageSaveProbe stringByAppendingFormat:@" 屏幕取图兜底=%@", info ?: @"?"];
+            [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ ct=%@ hex=%@ code=%ld %@；解码：%@；%@；屏幕取图：%@）", fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data), (long)phError.code, phError.localizedDescription ?: @"?", decodeNote ?: @"无解码记录", transcodeReason ?: @"转码未接管", info ?: @"?"]];
+            return;
+        }
+        NSData *jpgData = UIImageJPEGRepresentation(displayed, 0.92);
+        if (!jpgData.length) {
+            [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@；解码：%@；屏幕取图：%@ 但转JPEG失败）", fmt ?: @"?", decodeNote ?: @"无解码记录", info ?: @"?"]];
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        DHSaveRawDataToPhotosQuiet(jpgData, @"public.jpeg", ^(BOOL success, NSError *error) {
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (success) {
+                dhImageSaveProbe = [dhImageSaveProbe stringByAppendingFormat:@" 屏幕取图兜底=已保存（%@，JPEG %lld字节）", info ?: @"?", (long long)jpgData.length];
+                [strongSelf dhFinishTaskState:state success:YES reason:@"已按JPEG保存（原文件解不出，用屏幕上已显示的图）"];
+            } else {
+                [strongSelf dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@；解码：%@；屏幕取图：%@，入库失败 code=%ld）", fmt ?: @"?", decodeNote ?: @"无解码记录", info ?: @"?", (long)error.code]];
+            }
+        });
+    });
 }
 
 - (void)dhMaybeSynthesizeLivePhotoForBatch:(DHDownloadBatch *)batch {
@@ -2946,12 +3141,13 @@ static NSString *DHFileFormatForData(NSData *data) {
         // v1.12: AVIF (Douyin's CDN serves it for some images) —
         // the old table returned nil for ftypavif, so the probe
         // said "格式=?" and the save died as "not an image".
-        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0) return @"avif";
+        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0 ||
+            memcmp(b + 8, "vvic", 4) == 0) return @"avif";
     }
     return nil;
 }
 
-// v1.12: first-16-bytes hex of downloaded data, so a "格式=?"
+// v1.12: first-16-bytes hex of downloaded data, so a "格式=?" "
 // failure can be identified from the diagnosis alone (ftypavif,
 // an HTML error page, a truncated file) instead of guessing.
 static NSString *DHHexHeadString(NSData *data) {
@@ -2961,6 +3157,75 @@ static NSString *DHHexHeadString(NSData *data) {
     NSMutableString *s = [NSMutableString stringWithCapacity:n * 3];
     for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02X%@", b[i], i + 1 < n ? @" " : @""];
     return [s copy];
+}
+
+// v1.13: first-N-bytes hex (the probe uses 64 for a failing image,
+// so a truncated file can be told from a complete one).
+static NSString *DHHexHeadStringN(NSData *data, NSUInteger n) {
+    if (!data.length) return @"(空)";
+    NSUInteger m = MIN(n, data.length);
+    const unsigned char *b = (const unsigned char *)data.bytes;
+    NSMutableString *s = [NSMutableString stringWithCapacity:m * 3];
+    for (NSUInteger i = 0; i < m; i++) [s appendFormat:@"%02X%@", b[i], i + 1 < m ? @" " : @""];
+    return [s copy];
+}
+
+// v1.13: what ImageIO itself says about downloaded bytes — source
+// count + type + pixel size. The 09:58:16 UTC report's AVIF decoded
+// to 0 frames in both ImageIO and YYImageDecoder; this line tells
+// the next report whether the bytes are undecodable, truncated, or
+// a complete file ImageIO simply refuses (e.g. a vvic brand it does
+// not know).
+static NSString *DHImageIODiagString(NSData *data) {
+    if (!data.length) return @"无数据";
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!src) return @"ImageIO无法创建解码源";
+    size_t count = CGImageSourceGetCount(src);
+    NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
+    NSDictionary *props = (__bridge_transfer NSDictionary *)CGImageSourceCopyProperties(src, NULL);
+    NSString *size = @"?";
+    if (props) {
+        NSNumber *w = props[(__bridge NSString *)kCGImagePropertyPixelWidth];
+        NSNumber *h = props[(__bridge NSString *)kCGImagePropertyPixelHeight];
+        if (w && h) size = [NSString stringWithFormat:@"%@x%@", w, h];
+    }
+    NSString *r = [NSString stringWithFormat:@"ImageIO %lu帧 type=%@ size=%@ 数据=%lld字节", (unsigned long)count, type ?: @"?", size, (long long)data.length];
+    CFRelease(src);
+    return r;
+}
+
+// v1.13: the largest currently displayed image on screen — the
+// last resort when downloaded bytes decode to nothing (the album
+// page's UIImageView already holds a decoded image). Walks the key
+// window for visible UIImageViews with an image and returns the
+// biggest one; *infoOut names its class and pixel size for the
+// probe, or why nothing was found.
+static UIImage *DHLargestDisplayedImage(NSString **infoOut) {
+    __block UIImage *best = nil;
+    __block CGFloat bestArea = 0;
+    __block NSString *bestInfo = nil;
+    UIWindow *win = DHKeyWindow();
+    if (!win) { if (infoOut) *infoOut = @"无keyWindow"; return nil; }
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UIImageView class]]) {
+            UIImageView *iv = (UIImageView *)v;
+            UIImage *img = iv.image;
+            if (img && !iv.hidden && iv.alpha > 0.01 && iv.window) {
+                CGFloat area = iv.bounds.size.width * iv.bounds.size.height;
+                if (area > bestArea) {
+                    bestArea = area;
+                    best = img;
+                    bestInfo = [NSString stringWithFormat:@"%@ %.0fx%.0f 图%.0fx%.0f", NSStringFromClass([v class]), iv.bounds.size.width, iv.bounds.size.height, img.size.width, img.size.height];
+                }
+            }
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    if (infoOut) *infoOut = best ? bestInfo : @"未找到可用的已显示图片";
+    return best;
 }
 
 // v1.12: file extension for an HTTP Content-Type, so a download
@@ -2977,6 +3242,7 @@ static NSString *DHExtensionForMIMEType(NSString *mime) {
     if ([m isEqualToString:@"image/heic"]) return @"heic";
     if ([m isEqualToString:@"image/heif"]) return @"heic";
     if ([m isEqualToString:@"image/avif"]) return @"avif";
+    if ([m isEqualToString:@"image/vvic"]) return @"avif";
     return nil;
 }
 
@@ -3172,7 +3438,8 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
     // v1.12: ImageIO may expose only the first frame of an animated
     // webp/avif — before flattening to JPEG, let the YYImage
     // decoder try to recover the real frame list.
-    if ([format isEqualToString:@"webp"] || [format isEqualToString:@"avif"]) {
+    // v1.13: heic too (animated HEIF stickers).
+    if ([format isEqualToString:@"webp"] || [format isEqualToString:@"avif"] || [format isEqualToString:@"heic"]) {
         NSString *yyNote = nil;
         if (DHTrySaveAnimatedDataViaYYDecoder(data, format, &yyNote, completion)) { CFRelease(src); return YES; }
         if (decodeNoteOut) *decodeNoteOut = [NSString stringWithFormat:@"ImageIO仅1帧；%@", yyNote ?: @"?"];
@@ -3190,7 +3457,10 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
     CGImageRelease(frame);
     if (!ok || !jpgData.length) return NO;
     DHSaveRawDataToPhotosQuiet(jpgData, @"public.jpeg", ^(BOOL success, NSError *error) {
-        if (success) completion(YES, [NSString stringWithFormat:@"已按JPEG保存（原格式%@相册不接受，已转码）", fmtLabel]);
+        // v1.13: a 1-frame original is a static image — say so
+        // (the sticker probe turns this into "仅1帧，转不成GIF"
+        // instead of pretending it is a GIF).
+        if (success) completion(YES, [NSString stringWithFormat:@"已按JPEG保存（原格式%@，仅1帧）", fmtLabel]);
         else completion(NO, [NSString stringWithFormat:@"转码入库失败 code=%ld %@", (long)error.code, error.localizedDescription ?: @"?"]);
     });
     return YES;
@@ -3205,7 +3475,12 @@ static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *so
     else if ([format isEqualToString:@"png"]) uti = @"public.png";
     else if ([format isEqualToString:@"jpg"]) uti = @"public.jpeg";
     else if ([format isEqualToString:@"heic"]) uti = @"public.heic";
-    if (!uti || [format isEqualToString:@"webp"]) {
+    // v1.13: this function only serves sticker original files
+    // (bd_webURL / animatedImageData), so heic/avif go through the
+    // transcode first too — a HEIF sticker must land as a GIF, not
+    // as a stored HEIF (09:58:16 UTC report: 121665 bytes heif,
+    // "已保存到相册" but not a GIF).
+    if (!uti || [format isEqualToString:@"webp"] || [format isEqualToString:@"heic"] || [format isEqualToString:@"avif"]) {
         // v1.11: webp (Douyin's usual sticker/image format) has no
         // PhotoKit UTI, and an unknown format may still decode —
         // transcode instead of refusing outright: animated -> GIF,
@@ -3218,7 +3493,7 @@ static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *so
         BOOL tookOver = DHTrySaveImageDataTranscoded(data, format, &decodeNote, ^(BOOL ok, NSString *reason) {
             if (ok) {
                 dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库=%@", sourceLabel ?: @"?", format ?: @"?", (long long)data.length, reason ?: @"已保存"];
-                DHShowToast(@"已保存到相册");
+                DHShowToast((ok && [reason containsString:@"动图"]) ? @"已保存 GIF" : @"已保存到相册");
             } else {
                 dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库=转码失败 %@，转重建", sourceLabel ?: @"?", format ?: @"?", (long long)data.length, reason ?: @"?"];
             }
@@ -3239,7 +3514,7 @@ static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *so
             if (success) {
                 dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库=原文件+UTI 已保存到相册",
                     sourceLabel ?: @"?", format ?: @"?", (long long)data.length];
-                DHShowToast(@"已保存到相册");
+                DHShowToast([format isEqualToString:@"gif"] ? @"已保存 GIF" : @"已保存到相册");
             } else {
                 dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库失败 %@",
                     sourceLabel ?: @"?", format ?: @"?", (long long)data.length, phError.localizedDescription ?: @"?"];
@@ -3404,9 +3679,9 @@ static void DHSaveStickerFramesExpectAnimated(UIImage *image, BOOL expectAnimate
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (success) {
                     BOOL singleStatic = expectAnimated && frameCount <= 1;
-                    dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 %@", (long)frameCount, singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存到相册"];
+                    dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 %@", (long)frameCount, singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存 GIF"];
                     dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ %@ 延时%@ GIF %lld字节 %@", (long)frameCount, frameSource ?: @"?", perFrame ? @"逐帧延时" : @"均匀延时", DHDelayListSummary(delays), gifBytes, singleStatic ? @"单帧（原动图取不到）" : @"已保存到相册"];
-                    DHShowToast(singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存到相册");
+                    DHShowToast(singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存 GIF");
                 } else {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 存相册失败 %@", phError.localizedDescription];
                     DHShowToast(@"保存到相册失败");
@@ -3608,7 +3883,7 @@ static void DHInstallStickerSaveBubbleButton(void) {
         btn.clipsToBounds = YES;
         btn.layer.borderWidth = 0.5;
         btn.layer.borderColor = [UIColor separatorColor].CGColor;
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
         blur.frame = btn.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         blur.layer.cornerRadius = h / 2;
@@ -4141,93 +4416,122 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
 
 static void DHDismissSortPanel(void) {
     if (dhSortPanelMask) { [dhSortPanelMask removeFromSuperview]; dhSortPanelMask = nil; }
+    if (dhSortPanelTriangle) { [dhSortPanelTriangle removeFromSuperview]; dhSortPanelTriangle = nil; }
     if (dhSortPanelView) { [dhSortPanelView removeFromSuperview]; dhSortPanelView = nil; }
 }
 
-// v1.9: custom sort panel anchored BELOW the sort button (right edge
-// aligned to the button's right edge), smaller than v1.6/v1.7:
-// 210pt wide, 40pt rows, 15pt centered text, iOS 27 liquid glass
-// (systemMaterial blur, 16pt corners). Lives inside the comment
-// panel root view, so it vanishes with the comment panel. The v1.7
-// UIAlertController actionSheet is deleted — on this device it
-// rendered as a big floating block, not a bottom sheet.
+// v1.13: sort panel rebuilt — true liquid glass, capsule rows, and
+// a small glass triangle pointing at the button (the v1.6 panel had
+// capsule rows; v1.7's actionSheet and v1.9's plain-text rows are
+// both gone). The panel is a UIVisualEffectView itself (not a plain
+// UIView holding one), so it can never render as an opaque
+// light-grey/white card; the material style is picked from the key
+// window's trait (DHEffectForWindowMode), because Douyin forces
+// some of its own hierarchies to light appearance and a plain
+// systemMaterial inside them renders light even in dark mode.
+// Anchored below the button by converting the button's own rect
+// into the root view (the old code used the container's frame,
+// which could sit in another coordinate space and leave the panel
+// floating mid-screen); right edge aligned to the button's right
+// edge; flips above the button when there is no room below, and
+// the triangle flips with it.
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender) return;
     DHDismissSortPanel();
-    UIView *container = dhSortButtonContainer;
     UIView *rootView = nil;
     if (dhInnerVC && [dhInnerVC respondsToSelector:@selector(view)]) {
         @try { rootView = [dhInnerVC view]; } @catch (NSException *e) { rootView = nil; }
     }
     if (![rootView isKindOfClass:[UIView class]]) rootView = sender.superview;
     if (![rootView isKindOfClass:[UIView class]]) return;
-    if (!container || ![container isDescendantOfView:rootView]) container = (UIView *)sender;
-    CGRect anchor = container.frame;
-    if (container != (UIView *)sender && container.superview != rootView) {
-        anchor = [container.superview convertRect:container.frame toView:rootView];
-    }
+    // Anchor from the button itself, in root-view coordinates.
+    CGRect anchor = [sender convertRect:sender.bounds toView:rootView];
     CGFloat panelW = 210;
-    CGFloat titleH = 34;
+    CGFloat titleH = 28;
     CGFloat rowH = 40;
+    CGFloat rowGap = 4;
     NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
-    CGFloat panelH = titleH + rowH * modes.count + 6;
+    CGFloat panelH = titleH + 4 + rowH * modes.count + rowGap * (modes.count - 1) + 8;
     CGFloat rootW = rootView.bounds.size.width;
     CGFloat rootH = rootView.bounds.size.height;
     CGFloat x = CGRectGetMaxX(anchor) - panelW;
     if (x < 8) x = 8;
     if (x + panelW > rootW - 8) x = rootW - panelW - 8;
+    BOOL below = YES;
     CGFloat y = CGRectGetMaxY(anchor) + 6;
-    if (y + panelH > rootH - 8) y = CGRectGetMinY(anchor) - 6 - panelH;
-    if (y < 8) y = 8;
+    if (y + panelH > rootH - 8) {
+        y = CGRectGetMinY(anchor) - 6 - panelH;
+        below = NO;
+    }
+    if (y < 8) { y = 8; below = YES; }
     UIButton *mask = [UIButton buttonWithType:UIButtonTypeCustom];
     mask.frame = rootView.bounds;
     mask.backgroundColor = [UIColor clearColor];
     [mask addTarget:DHSortHelperShared() action:@selector(sortPanelDismissTapped:) forControlEvents:UIControlEventTouchUpInside];
     [rootView addSubview:mask];
     dhSortPanelMask = mask;
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(x, y, panelW, panelH)];
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
+    panel.frame = CGRectMake(x, y, panelW, panelH);
     panel.layer.cornerRadius = 16;
-    panel.clipsToBounds = YES;
     panel.layer.borderWidth = 0.5;
     panel.layer.borderColor = [UIColor separatorColor].CGColor;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-    blur.frame = panel.bounds;
-    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    blur.layer.cornerRadius = 16;
-    blur.clipsToBounds = YES;
-    [panel addSubview:blur];
-    UIView *content = blur.contentView;
+    panel.clipsToBounds = YES;
+    DHMatchWindowAppearance(panel);
+    UIView *content = panel.contentView;
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, panelW, titleH)];
     title.text = @"评论排序";
-    title.font = [UIFont boldSystemFontOfSize:15];
-    title.textColor = [UIColor labelColor];
+    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor secondaryLabelColor];
     title.textAlignment = NSTextAlignmentCenter;
     [content addSubview:title];
     NSString *current = DHSortMode();
     for (NSUInteger idx = 0; idx < modes.count; idx++) {
         NSString *mode = modes[idx];
-        CGFloat ry = titleH + idx * rowH;
-        if (idx > 0) {
-            UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(14, ry, panelW - 28, 0.5)];
-            sep.backgroundColor = [UIColor separatorColor];
-            [content addSubview:sep];
-        }
+        CGFloat ry = titleH + 4 + idx * (rowH + rowGap);
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-        row.frame = CGRectMake(0, ry, panelW, rowH);
+        row.frame = CGRectMake(8, ry, panelW - 16, rowH);
         row.tag = 100 + (NSInteger)idx;
+        row.layer.cornerRadius = rowH / 2;
+        row.clipsToBounds = YES;
         NSString *t = DHSortModeDisplayName(mode);
         BOOL isCur = [mode isEqualToString:current];
         if (isCur) t = [@"✓ " stringByAppendingString:t];
         [row setTitle:t forState:UIControlStateNormal];
         [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        row.titleLabel.font = isCur ? [UIFont boldSystemFontOfSize:15] : [UIFont systemFontOfSize:15];
+        row.titleLabel.font = isCur ? [UIFont boldSystemFontOfSize:14] : [UIFont systemFontOfSize:14];
         row.titleLabel.textAlignment = NSTextAlignmentCenter;
+        if (isCur) row.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.16];
+        else row.backgroundColor = [UIColor tertiarySystemFillColor];
         [row addTarget:DHSortHelperShared() action:@selector(sortPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
         [content addSubview:row];
     }
     [rootView addSubview:panel];
     dhSortPanelView = panel;
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 按钮下方锚定（液态玻璃，210pt） 当前档=%@", DHSortModeDisplayName(current)];
+    // Small glass triangle pointing at the button, same material as
+    // the panel: a 16x10 effect view masked to a triangle, sitting
+    // on the panel edge nearest the button.
+    CGFloat triW = 16, triH = 10;
+    CGFloat triCX = CGRectGetMidX(anchor) - x;
+    if (triCX < 22) triCX = 22;
+    if (triCX > panelW - 22) triCX = panelW - 22;
+    UIView *tri = [[UIView alloc] initWithFrame:CGRectMake(x + triCX - triW / 2, below ? y - triH + 1 : y + panelH - 1, triW, triH)];
+    UIVisualEffectView *triBlur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
+    triBlur.frame = tri.bounds;
+    triBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [tri addSubview:triBlur];
+    DHMatchWindowAppearance(tri);
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (below) { CGPathMoveToPoint(path, NULL, 0, triH); CGPathAddLineToPoint(path, NULL, triW / 2, 0); CGPathAddLineToPoint(path, NULL, triW, triH); }
+    else { CGPathMoveToPoint(path, NULL, 0, 0); CGPathAddLineToPoint(path, NULL, triW / 2, triH); CGPathAddLineToPoint(path, NULL, triW, 0); }
+    CGPathCloseSubpath(path);
+    CAShapeLayer *triMask = [CAShapeLayer layer];
+    triMask.frame = tri.bounds;
+    triMask.path = path;
+    tri.layer.mask = triMask;
+    CGPathRelease(path);
+    [rootView addSubview:tri];
+    dhSortPanelTriangle = tri;
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 按钮%@方锚定（液态玻璃胶囊行，210pt，带小三角） 当前档=%@", below ? @"下" : @"上", DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
@@ -4244,6 +4548,29 @@ static UIButton *DHSortInnerButton(UIView *container) {
         for (UIView *sub in v.subviews) [stack addObject:sub];
     }
     return nil;
+}
+
+// v1.13: sort button follows the key window's dark/light mode, not
+// the comment panel's (possibly light-forced) trait: dark glass +
+// white icon in dark mode, light glass + black icon in light mode.
+// The container also gets a translucent base colour under the blur,
+// so the disc can never render as a solid light disc in dark mode
+// even if the blur fails to composite.
+static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
+    if (!container) return;
+    BOOL dark = DHWindowIsDark();
+    DHMatchWindowAppearance(container);
+    container.backgroundColor = dark ? [UIColor colorWithWhite:0 alpha:0.35] : [UIColor colorWithWhite:1 alpha:0.55];
+    UIVisualEffectView *blur = nil;
+    for (UIView *sub in container.subviews) {
+        if ([sub isKindOfClass:[UIVisualEffectView class]]) { blur = (UIVisualEffectView *)sub; break; }
+    }
+    if (blur) blur.effect = DHEffectForWindowMode();
+    if (btn) {
+        UIColor *iconColor = dark ? [UIColor whiteColor] : [UIColor blackColor];
+        btn.tintColor = iconColor;
+        [btn setTitleColor:iconColor forState:UIControlStateNormal];
+    }
 }
 
 static void DHInstallSortButton(id innerVC) {
@@ -4269,7 +4596,7 @@ static void DHInstallSortButton(id innerVC) {
     container.clipsToBounds = YES;
     container.layer.borderWidth = 0.5;
     container.layer.borderColor = [UIColor separatorColor].CGColor;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
     blur.frame = container.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [container addSubview:blur];
@@ -4281,8 +4608,6 @@ static void DHInstallSortButton(id innerVC) {
         [sortBtn setImage:[icon imageWithConfiguration:cfg] forState:UIControlStateNormal];
     }
     else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
-    sortBtn.tintColor = [UIColor labelColor];
-    [sortBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     sortBtn.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     [blur.contentView addSubview:sortBtn];
@@ -4293,6 +4618,7 @@ static void DHInstallSortButton(id innerVC) {
     [rootView addSubview:container];
     dhSortButtonContainer = container;
     dhSortButton = sortBtn;
+    DHApplySortButtonAppearance(container, sortBtn);
     dhSortButtonPositioned = NO;
     dhSortAnchorFrame = CGRectZero;
     container.hidden = !DHCommentSortEnabled();
@@ -4353,6 +4679,7 @@ static void DHRepositionSortButton(void) {
         container.layer.cornerRadius = 14;
         sortBtn.frame = container.bounds;
     }
+    DHApplySortButtonAppearance(container, sortBtn);
     dhSortButtonPositioned = YES;
     container.hidden = !DHCommentSortEnabled() || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
@@ -4862,7 +5189,9 @@ static NSString *DHFileFormatAtPath(NSString *path) {
         if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
             memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
         // v1.12: AVIF — see DHFileFormatForData.
-        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0) return @"avif";
+        // v1.13: "vvic" brand (09:58:16 UTC report) is AVIF too.
+        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0 ||
+            memcmp(b + 8, "vvic", 4) == 0) return @"avif";
     }
     return nil;
 }
@@ -5631,6 +5960,10 @@ static void DHArmShareTick(NSString *trigger) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v1.13: same window-trait match as the settings page (the
+    // picker inherits the settings page's possibly light-forced
+    // trait otherwise).
+    DHMatchWindowAppearanceForVC(self);
     self.view.backgroundColor = [UIColor clearColor];
     self.modalPresentationStyle = UIModalPresentationOverFullScreen;
     UIButton *dim = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -5659,7 +5992,7 @@ static void DHArmShareTick(NSString *trigger) {
     sheet.layer.borderWidth = 0.5;
     sheet.layer.borderColor = [UIColor separatorColor].CGColor;
     sheet.clipsToBounds = YES;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
     blur.frame = sheet.bounds;
     blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     blur.layer.cornerRadius = 24;
@@ -5755,6 +6088,13 @@ static void DHArmShareTick(NSString *trigger) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v1.13: follow the key window's dark/light mode — Douyin's
+    // settings navigation can force light appearance, which made
+    // this page render light in dark mode. All colours below are
+    // dynamic (systemBackground / grouped backgrounds / labelColor),
+    // so matching the trait is enough.
+    DHMatchWindowAppearanceForVC(self);
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
@@ -5783,7 +6123,7 @@ static void DHArmShareTick(NSString *trigger) {
     name.textColor = [UIColor labelColor];
     [card addSubview:name];
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.9";
+    ver.text = @"抖音助手 · v1.13";
     ver.font = [UIFont systemFontOfSize:13];
     ver.textColor = [UIColor secondaryLabelColor];
     [card addSubview:ver];
@@ -5966,6 +6306,8 @@ static void DHArmShareTick(NSString *trigger) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // v1.13: match the key window's dark/light mode.
+    DHMatchWindowAppearanceForVC(self);
     self.title = @"DouyinHelper 诊断";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -5976,6 +6318,8 @@ static void DHArmShareTick(NSString *trigger) {
         target:self action:@selector(dhCopy)];
     UITextView *tv = [[UITextView alloc] initWithFrame:self.view.bounds];
     tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.backgroundColor = [UIColor systemBackgroundColor];
+    tv.textColor = [UIColor labelColor];
     tv.editable = NO;
     tv.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     tv.text = DHDiagnosisReport();
@@ -6942,7 +7286,7 @@ static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.12");
+    NSLog(@"[DouyinHelper] loaded v1.13");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
