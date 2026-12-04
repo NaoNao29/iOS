@@ -4524,7 +4524,7 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
                 else completion(NO, [NSString stringWithFormat:@"原格式%@直存失败 code=%ld；JPEG入库也失败 code=%ld %@", fmtLabel, (long)error.code, (long)jpgError.code, jpgError.localizedDescription ?: @"?"]);
             });
         } else {
-            completion(NO, [NSString stringWithFormat:@"原格式%@直存失败 code=%ld；JPEG转码也失败", fmtLabel, (long)error.code, error.localizedDescription ?: @"?"]);
+            completion(NO, [NSString stringWithFormat:@"原格式%@直存失败 code=%ld；%@；JPEG转码也失败", fmtLabel, (long)error.code, error.localizedDescription ?: @"?"]);
         }
     });
     return YES;
@@ -11519,14 +11519,14 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
     DHArmShareTick(@"面板出现");
-    dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（generate过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass([self class]), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
-    DHShareMenuHideRowsInView(self.view);
+    dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（generate过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass(object_getClass(self)), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
+    DHShareMenuHideRowsInView(((UIViewController *)self).view);
 }
 - (void)viewDidLayoutSubviews {
     %orig;
     dhSharePanelLayoutCount++;
     DHApplyShareButtonsFrom(self, @"面板布局");
-    DHShareMenuHideRowsInView(self.view);
+    DHShareMenuHideRowsInView(((UIViewController *)self).view);
 }
 %end
 
@@ -13224,12 +13224,12 @@ static void DHFullscreenRefreshAll(void) {
 }
 %end
 %hook AFDFastSpeedView
-- (void)layoutSubviews { %orig; DHFullscreenSpeedSync(self); }
-- (void)didMoveToWindow { %orig; DHFullscreenSpeedSync(self); }
+- (void)layoutSubviews { %orig; DHFullscreenSpeedSync((UIView *)self); }
+- (void)didMoveToWindow { %orig; DHFullscreenSpeedSync((UIView *)self); }
 %end
 %hook AFDRoundRectangleBoxView
-- (void)layoutSubviews { %orig; DHFullscreenPureSync(self); }
-- (void)didMoveToWindow { %orig; DHFullscreenPureSync(self); }
+- (void)layoutSubviews { %orig; DHFullscreenPureSync((UIView *)self); }
+- (void)didMoveToWindow { %orig; DHFullscreenPureSync((UIView *)self); }
 %end
 %hook AWEDProgressFeedContainer
 - (UIView *)progressSliderUnderView {
@@ -13299,7 +13299,7 @@ static void DHFullscreenRefreshAll(void) {
 - (void)layoutSubviews {
     %orig;
     dhDurationContainerSeen++;
-    DHDurationLayoutContainer(self);
+    DHDurationLayoutContainer((UIView *)self);
 }
 %end
 
