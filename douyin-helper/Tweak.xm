@@ -8731,7 +8731,7 @@ static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme) {
     UIView *cand = DHFindCommentButton(interactionView, aweme);
     if (!cand) return NO;
     id vm = DHValueForKeySafe(cand, @"viewModel");
-    if (!vm) vm = DHIvarValue(cand, @"viewModel");
+    if (!vm) vm = DHIvarValue(cand, "viewModel");
     if (vm && [vm respondsToSelector:@selector(onCommentButtonClicked:)]) {
         @try {
             [vm onCommentButtonClicked:cand];
@@ -11801,7 +11801,7 @@ static NSString *DHTabBarButtonTabID(id btn) {
     Class coreCls = NSClassFromString(@"AWEDProgressCoreContainer");
     if (!coreCls) return;
     NSMutableArray *cores = [NSMutableArray array];
-    DHFindViewsOfClass(self, coreCls, cores);
+    DHFindViewsOfClass((UIView *)self, coreCls, cores);
     for (UIView *core in cores) DHUpdateDurationLabel(core, dhDurationLastTime, dhDurationLastDuration);
 }
 %end
@@ -11812,7 +11812,7 @@ static NSString *DHTabBarButtonTabID(id btn) {
     if (!DHShowDurationEnabled()) return;
     dhDurationHookCalls++;
     Class coreCls = NSClassFromString(@"AWEDProgressCoreContainer");
-    if (!coreCls || ![self isKindOfClass:[UIViewController class]]) return;
+    if (!coreCls || ![(id)self isKindOfClass:[UIViewController class]]) return;
     UIView *root = [(UIViewController *)self view];
     if (!root) return;
     NSMutableArray *cores = [NSMutableArray array];
