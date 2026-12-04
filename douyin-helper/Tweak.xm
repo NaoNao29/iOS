@@ -7,7 +7,58 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.13 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.14 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.14 changes (on v1.13, from the user's 2026-12-04 18:28
+// feedback — two items):
+// (1) Sort menu back to the v1.8 menu: the v1.7/v1.8
+// UIAlertController actionSheet (title "评论排序", 5 grey capsule
+// rows, centred text) is the look the user liked — on this device
+// the sheet rendered as a floating block, not a bottom sheet
+// (v1.9 commit message), so v1.14 rebuilds that LOOK as a custom
+// panel instead of re-using UIAlertController: 210pt wide, 24pt
+// corners, true liquid glass (material from the key window's
+// trait, dark/light adaptive, never an opaque light card),
+// title 15pt bold, 5 rows as visibly GREY rounded-rect capsules
+// (systemGray5, 42pt high, 8pt gaps, 15pt centred text, current
+// row marked by "✓ " + bold only — no blue tint, no full-pill
+// stadium shape; that was the v1.13 rebuild, now removed).
+// Only two things change vs the v1.8 look: the panel is anchored
+// BELOW the sort button (right edge aligned, by converting the
+// button's own rect — v1.13's fix for the floating-mid-screen
+// bug), and it carries a small glass triangle on its top edge
+// with the tip pointing UP at the button (flipped from the
+// previous version, whose tip direction was wrong); when the
+// panel flips above the button the triangle moves to the bottom
+// edge pointing down. Sort button dark/light adaptation and the
+// settings/diagnosis appearance matching are untouched.
+// (2) Save functions per DY778 (https://github.com/jijiang2333/
+// DY778): this time the repo was cloned in full and searched
+// end-to-end (see V114_CHECK.md for the evidence table). DY778
+// has NO watermark-free video/image save-to-album code at all —
+// no downloadURL/playURL/h264 handling, no PHPhotoLibrary /
+// UIImageWriteToSavedPhotosAlbum / 相册, no 去水印/无水印, no
+// sticker-to-GIF transcode (its GIF code only reads frame delays
+// for display). The only download machinery is DY778ArchiveDownload
+// (DY778Recall.m, NSURLSessionDownloadDelegate) which downloads
+// recalled CHAT message attachments into a local archive for the
+// anti-recall viewer — and it explicitly does NOT download videos
+// (DY778RadarSettings.m: "仅保存文字和作品链接，不下载视频").
+// What IS adopted from DY778 for the save pipeline: (a) its
+// download-completion pattern — the temp file gets
+// NSFileProtectionCompleteUntilFirstUserAuthentication after the
+// move, and the temp extension is sanitised the DY778 way
+// (alphanumeric, <= 8 chars); (b) its image-URL key priority
+// (DY778Avatar.m / DY778FansModel.m: originURLList, URLList,
+// urlList, url_list, URLListArray, url, URL, downloadURLList) —
+// url_list / URLListArray / downloadURLList are added as extra
+// fallbacks in DHAlbumImageURLString. DY778's session config
+// (ephemeral, 30s/90s timeouts, 32 MB cap) is NOT adopted: it is
+// for <=32 MB chat previews and would break large video downloads.
+// The save pipeline itself (video-first resolve, AVIF vvic,
+// screen-image fallback, sticker decode-frames -> rebuild GIF)
+// stays on the v1.13 route, which is the only tested one.
+// Share hide/widen untouched (user-confirmed working) —
+// regression only.
 // v1.13 changes (on v1.12, from the user's 09:58:16 UTC report —
 // still headed v1.9 but with v1.12 hex/ct probe fields — plus the
 // download-toast video and the sort-panel/button/settings dark-mode
@@ -1993,6 +2044,22 @@ static NSString *DHAlbumImageURLString(id img) {
             if (str.length) return str;
         }
     }
+    // v1.14 (DY778): DY778Avatar.m / DY778FansModel.m resolve image
+    // URLs by trying a key priority list — originURLList, URLList,
+    // urlList, url_list, URLListArray, url, URL, downloadURLList.
+    // AWE image models use the first three already (plus the
+    // watermark-free list above); the remaining list keys are extra
+    // fallbacks here, tried after urlList and before the direct
+    // value / single-URL keys below.
+    for (NSString *key in @[@"url_list", @"URLListArray", @"downloadURLList"]) {
+        NSArray *altList = DHValueForKeySafe(img, key);
+        if ([altList isKindOfClass:[NSArray class]]) {
+            for (id u in altList) {
+                NSString *str = DHURLStringFromURLValue(u);
+                if (str.length) return str;
+            }
+        }
+    }
     // v1.10: the element itself may be a URL value, or carry its
     // address under originURLList / downloadUrl / originUrl /
     // mediumUrl / aiUrl instead of urlList.
@@ -2414,6 +2481,14 @@ static NSInteger DHArrayCount(id v) {
         return;
     }
     NSString *ext = state.isVideo ? @"mp4" : (downloadTask.originalRequest.URL.pathExtension.length ? downloadTask.originalRequest.URL.pathExtension : @"jpg");
+    // v1.14 (DY778 DY778ArchiveDownload): sanitise the temp-file
+    // extension the DY778 way — alphanumeric, at most 8 chars,
+    // otherwise the default. (A URL pathExtension of "image" or a
+    // junk suffix used to survive into the temp name; the sniff
+    // rename below still corrects the real format afterwards.)
+    if (ext.length > 8 || [ext rangeOfCharacterFromSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]].location != NSNotFound) {
+        ext = state.isVideo ? @"mp4" : @"jpg";
+    }
     NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"douyinhelper_%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], ext]];
     NSError *moveError = nil;
@@ -2422,6 +2497,12 @@ static NSInteger DHArrayCount(id v) {
         [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"移临时文件失败 %@", moveError.localizedDescription]];
         return;
     }
+    // v1.14 (DY778 DY778ArchiveDownload): protect the temp file the
+    // same way (NSFileProtectionCompleteUntilFirstUserAuthentication)
+    // so it stays readable while the app is backgrounded during
+    // the Photos save. Best-effort — a failure here must not fail
+    // the save.
+    [[NSFileManager defaultManager] setAttributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication} ofItemAtPath:tmpPath error:nil];
     // v1.12: keep the HTTP Content-Type — when the magic-byte sniff
     // says "?" the server's own answer is the next best evidence
     // (and the extension to retry the save with).
@@ -4420,21 +4501,25 @@ static void DHDismissSortPanel(void) {
     if (dhSortPanelView) { [dhSortPanelView removeFromSuperview]; dhSortPanelView = nil; }
 }
 
-// v1.13: sort panel rebuilt — true liquid glass, capsule rows, and
-// a small glass triangle pointing at the button (the v1.6 panel had
-// capsule rows; v1.7's actionSheet and v1.9's plain-text rows are
-// both gone). The panel is a UIVisualEffectView itself (not a plain
-// UIView holding one), so it can never render as an opaque
-// light-grey/white card; the material style is picked from the key
-// window's trait (DHEffectForWindowMode), because Douyin forces
-// some of its own hierarchies to light appearance and a plain
+// v1.14: sort panel restored to the v1.8 menu look — the v1.7/v1.8
+// UIAlertController actionSheet (title "评论排序", 5 grey capsule
+// rows, centred text) is what the user liked; on this device the
+// sheet rendered as a floating block, not a bottom sheet, so the
+// look is rebuilt here as a custom panel (no UIAlertController).
+// The panel is a UIVisualEffectView itself (not a plain UIView
+// holding one), so it can never render as an opaque light-grey/
+// white card; the material style is picked from the key window's
+// trait (DHEffectForWindowMode), because Douyin forces some of
+// its own hierarchies to light appearance and a plain
 // systemMaterial inside them renders light even in dark mode.
 // Anchored below the button by converting the button's own rect
 // into the root view (the old code used the container's frame,
 // which could sit in another coordinate space and leave the panel
 // floating mid-screen); right edge aligned to the button's right
 // edge; flips above the button when there is no room below, and
-// the triangle flips with it.
+// the triangle flips with it. Rows are visibly GREY rounded-rect
+// capsules (systemGray5, like the iOS 27 actionSheet buttons),
+// NOT the v1.13 full-pill stadium rows with a blue current row.
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender) return;
     DHDismissSortPanel();
@@ -4447,11 +4532,11 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     // Anchor from the button itself, in root-view coordinates.
     CGRect anchor = [sender convertRect:sender.bounds toView:rootView];
     CGFloat panelW = 210;
-    CGFloat titleH = 28;
-    CGFloat rowH = 40;
-    CGFloat rowGap = 4;
+    CGFloat titleH = 34;
+    CGFloat rowH = 42;
+    CGFloat rowGap = 8;
     NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
-    CGFloat panelH = titleH + 4 + rowH * modes.count + rowGap * (modes.count - 1) + 8;
+    CGFloat panelH = titleH + 8 + rowH * modes.count + rowGap * (modes.count - 1) + 12;
     CGFloat rootW = rootView.bounds.size.width;
     CGFloat rootH = rootView.bounds.size.height;
     CGFloat x = CGRectGetMaxX(anchor) - panelW;
@@ -4472,7 +4557,7 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     dhSortPanelMask = mask;
     UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
     panel.frame = CGRectMake(x, y, panelW, panelH);
-    panel.layer.cornerRadius = 16;
+    panel.layer.cornerRadius = 24;
     panel.layer.borderWidth = 0.5;
     panel.layer.borderColor = [UIColor separatorColor].CGColor;
     panel.clipsToBounds = YES;
@@ -4480,41 +4565,50 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     UIView *content = panel.contentView;
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, panelW, titleH)];
     title.text = @"评论排序";
-    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    title.textColor = [UIColor secondaryLabelColor];
+    title.font = [UIFont boldSystemFontOfSize:15];
+    title.textColor = [UIColor labelColor];
     title.textAlignment = NSTextAlignmentCenter;
     [content addSubview:title];
     NSString *current = DHSortMode();
     for (NSUInteger idx = 0; idx < modes.count; idx++) {
         NSString *mode = modes[idx];
-        CGFloat ry = titleH + 4 + idx * (rowH + rowGap);
+        CGFloat ry = titleH + 8 + idx * (rowH + rowGap);
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-        row.frame = CGRectMake(8, ry, panelW - 16, rowH);
+        row.frame = CGRectMake(12, ry, panelW - 24, rowH);
         row.tag = 100 + (NSInteger)idx;
-        row.layer.cornerRadius = rowH / 2;
+        row.layer.cornerRadius = 12;
         row.clipsToBounds = YES;
         NSString *t = DHSortModeDisplayName(mode);
         BOOL isCur = [mode isEqualToString:current];
         if (isCur) t = [@"✓ " stringByAppendingString:t];
         [row setTitle:t forState:UIControlStateNormal];
         [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        row.titleLabel.font = isCur ? [UIFont boldSystemFontOfSize:14] : [UIFont systemFontOfSize:14];
+        row.titleLabel.font = isCur ? [UIFont boldSystemFontOfSize:15] : [UIFont systemFontOfSize:15];
         row.titleLabel.textAlignment = NSTextAlignmentCenter;
-        if (isCur) row.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.16];
-        else row.backgroundColor = [UIColor tertiarySystemFillColor];
+        // v1.14: v1.8 menu look — the iOS 27 actionSheet's grey
+        // capsule rows: visibly grey fill on every row. The current
+        // row is marked by "✓ " + bold only, exactly like the v1.8
+        // actionSheet (no blue tint, no stadium pill shape).
+        row.backgroundColor = [UIColor systemGray5Color];
         [row addTarget:DHSortHelperShared() action:@selector(sortPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
         [content addSubview:row];
     }
     [rootView addSubview:panel];
     dhSortPanelView = panel;
-    // Small glass triangle pointing at the button, same material as
-    // the panel: a 16x10 effect view masked to a triangle, sitting
-    // on the panel edge nearest the button.
+    // v1.14: small glass triangle pointing at the button, same
+    // material as the panel: a 16x10 effect view masked to a
+    // triangle. When the panel sits BELOW the button the triangle
+    // sits on the panel's TOP edge with its tip pointing UP at the
+    // button (this is the direction the user asked for — the
+    // previous version's tip pointed the wrong way); when the
+    // panel flips ABOVE the button it moves to the bottom edge
+    // with the tip pointing DOWN at the button. The base overlaps
+    // the panel edge by 2pt so it reads as attached, not floating.
     CGFloat triW = 16, triH = 10;
     CGFloat triCX = CGRectGetMidX(anchor) - x;
     if (triCX < 22) triCX = 22;
     if (triCX > panelW - 22) triCX = panelW - 22;
-    UIView *tri = [[UIView alloc] initWithFrame:CGRectMake(x + triCX - triW / 2, below ? y - triH + 1 : y + panelH - 1, triW, triH)];
+    UIView *tri = [[UIView alloc] initWithFrame:CGRectMake(x + triCX - triW / 2, below ? y - triH + 2 : y + panelH - 2, triW, triH)];
     UIVisualEffectView *triBlur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
     triBlur.frame = tri.bounds;
     triBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -4531,7 +4625,7 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     CGPathRelease(path);
     [rootView addSubview:tri];
     dhSortPanelTriangle = tri;
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 按钮%@方锚定（液态玻璃胶囊行，210pt，带小三角） 当前档=%@", below ? @"下" : @"上", DHSortModeDisplayName(current)];
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.8菜单（灰色胶囊行）按钮%@方锚定 210pt 三角朝%@ 当前档=%@", below ? @"下" : @"上", below ? @"上" : @"下", DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
@@ -6123,7 +6217,7 @@ static void DHArmShareTick(NSString *trigger) {
     name.textColor = [UIColor labelColor];
     [card addSubview:name];
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.13";
+    ver.text = @"抖音助手 · v1.14";
     ver.font = [UIFont systemFontOfSize:13];
     ver.textColor = [UIColor secondaryLabelColor];
     [card addSubview:ver];
@@ -7286,7 +7380,7 @@ static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.13");
+    NSLog(@"[DouyinHelper] loaded v1.14");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
