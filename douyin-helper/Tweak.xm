@@ -7,7 +7,46 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.6 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.7 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.7 changes:
+// (A) Share scan: DHCollectButtonViews only collects real buttons
+// (UIControl / AWEButton) — a container whose first UILabel reads
+// "建群"/"分别发送" no longer swallows the scan; the bottomButtons
+// pairing loop only accepts a title containing "建群" as the
+// create-group button. Apply still runs on every layout.
+// (B) Gestures: "打开分享" now opens the contact panel directly via
+// AWEIMShareServiceUtils +transferToShareListWithModel: (aweme),
+// falling back to onShareButtonTapped:; the avatar bar is probed
+// 0.8s after opening.
+// (C) Live Photo counts as 1: finish capsule says "✓ 已保存 1 张实况
+// 照片", update capsule never shows "第 x/2 张" for a pair.
+// (D) Comment sticker save: elementShouldShow now reads
+// commentPageContext.params.selectdComment (fallbacks:
+// param.selectdComment, params.mainComment) and also shows for
+// decoratedEmojiInfo; the UIMenu fallback no longer requires
+// DHPanelShowing().
+// (E) Albums: video==nil + any non-empty image list (albumImages /
+// images / album / imageList) counts as an album; a gesture
+// download on an album saves the CURRENT image (currentImageIndex
+// 1-based, first image as fallback), never "没有可下载的视频".
+// (F) Comment counts: no reorder until the first page has loaded
+// (0.5s after viewDidAppear, or the section count unchanged
+// across two applies, with a deferred re-apply); default/likes
+// write-backs must match the original comment count, filter
+// write-backs must be a subset of the loaded original list; every
+// write-back records 原始/当前/写回 counts; a filter matching
+// fewer than 3 loaded comments toasts once.
+// (G) Sort: button icon shrunk to 0.45x; the panel is back to a
+// UIAlertController actionSheet with iOS 27 liquid glass
+// (systemMaterial, 24pt corners, labelColor actions, centered,
+// iPad popover anchored to the button). The v1.6 custom small
+// panel (DHSortPanelHelper / DHDismissSortPanel) is deleted.
+// (H) Download prompts are one 30pt liquid-glass capsule
+// (systemMaterial, cornerRadius = height/2, width fits the text,
+// 200-280pt): one line of small text + a thin progress bar tucked
+// at the capsule bottom. No cancel/retry/close buttons — tap the
+// capsule to dismiss, success auto-dismisses. This supersedes
+// the v1.6 104pt card and the "≤300 wide, ~76 high" draft size.
 // v1.6 changes (see SHARE_CHECK_v16.md / SAVE_CHECK_v16.md /
 // GESTURE_UI_CHECK_v16.md; DYYY re-cloned to ~/workspace/douyin/dyyy-ref/
 // and re-verified before writing):
@@ -232,7 +271,6 @@ static void DHSaveStickerView(UIView *view);
 static BOOL DHPanelShowing(void);
 static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
-static void DHDismissSortPanel(void);
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
@@ -377,6 +415,16 @@ static NSArray *dhOriginalSections = nil;
 static __weak id dhOriginalVM = nil;
 static __weak id dhCurrentVM = nil;
 static BOOL dhSortRetryPending = NO;
+// v1.7 (F): first-page gate — do not reorder until the first page
+// has loaded (0.5s after the panel appeared, or the section count
+// is unchanged across two applies). Plus a per-write-back probe.
+static NSTimeInterval dhCommentPanelAppearedAt = 0;
+static BOOL dhSortFirstPageReady = NO;
+static NSUInteger dhSortLastSectionCount = 0;
+static NSInteger dhSortStableApplyCount = 0;
+static BOOL dhSortDeferredPending = NO;
+static NSString *dhSortWriteProbe = nil;
+static NSString *dhSortFewToastKey = nil;
 // ---------- diagnosis state (v1.3): what actually happened at runtime ----------
 static NSString *dhSeenSettingsVC = nil;
 static NSString *dhSeenShareVC = nil;
@@ -446,6 +494,7 @@ static NSInteger dhShareContainerInitCount = 0;
 static NSString *dhShareTickDisarmReason = nil;
 static NSString *dhShareTickArmedBy = nil;
 static NSString *dhShareApplyProbe = nil;
+static NSString *dhShareOpenProbe = nil;
 // v1.6: gestures (last-10 event ring, dedupe, panel close time).
 static NSMutableArray<NSString *> *dhGestureEvents = nil;
 static NSInteger dhGestureLongDedupedCount = 0;
@@ -475,8 +524,6 @@ static NSInteger dhCurrentImageIndexSeen = -1;
 static NSInteger dhPreviewSaveCount = 0;
 // v1.6: sort panel.
 static __weak UIView *dhSortButtonContainer = nil;
-static __weak UIView *dhSortPanelView = nil;
-static __weak UIView *dhSortPanelMask = nil;
 static CGRect dhSortAnchorFrame = CGRectZero;
 // v1.5: perf timings (ms).
 static double dhSortLastMs = -1;
@@ -661,7 +708,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.6\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.7\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -688,8 +735,9 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"读到模型数: %ld\ndiggCount 全 0: %@\n探查: %@\n",
         (long)dhCommentModelsRead, dhCommentDiggAllZero ? @"是" : @"否",
         dhCommentProbe ?: @"（未探查）"];
+    [r appendFormat:@"写回: %@\n", dhSortWriteProbe ?: @"（未写回过）"];
     [r appendString:@"\n【分享】\n"];
-    [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n找到目标对: %@\n找到的按钮数: %ld\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n",
+    [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n找到目标对: %@\n找到的按钮数: %ld\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n手势打开分享: %@\n",
         DHShareHideEnabled() ? @"开" : @"关",
         (long)dhShareScanAttempts,
         dhSharePairFound ? @"是" : @"否",
@@ -714,7 +762,8 @@ static NSString *DHDiagnosisReport(void) {
         dhShareTickArmed ? @"是" : @"否",
         dhShareTickArmedBy ?: @"（无）",
         dhShareTickDisarmReason ?: @"（未停用）",
-        dhShareApplyProbe ?: @"（未应用过）"];
+        dhShareApplyProbe ?: @"（未应用过）",
+        dhShareOpenProbe ?: @"（未用手势打开过分享）"];
     [r appendString:@"\n【下载 / 保存】\n"];
     [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
         dhDownloadProbe ?: @"（未下载过）",
@@ -822,25 +871,40 @@ static void DHShowToast(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = DHKeyWindow();
         if (!win) return;
-        UILabel *label = [[UILabel alloc] init];
+        // v1.7: a 30pt liquid-glass capsule — width fits the text
+        // (200-280pt), cornerRadius = height/2, systemMaterial,
+        // 0.5pt separator border, labelColor text, adaptive
+        // light/dark. One line, 13pt, centered.
+        UIFont *font = [UIFont systemFontOfSize:13];
+        CGFloat textW = [text sizeWithAttributes:@{NSFontAttributeName: font}].width;
+        CGFloat w = MIN(MAX(textW + 32, 200), 280);
+        if (w > win.bounds.size.width - 40) w = win.bounds.size.width - 40;
+        CGFloat h = 30;
+        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - 160, w, h)];
+        capsule.layer.cornerRadius = h / 2;
+        capsule.clipsToBounds = YES;
+        capsule.layer.borderWidth = 0.5;
+        capsule.layer.borderColor = [UIColor separatorColor].CGColor;
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        blur.frame = capsule.bounds;
+        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        blur.layer.cornerRadius = h / 2;
+        blur.clipsToBounds = YES;
+        [capsule addSubview:blur];
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, w - 32, h)];
         label.text = text;
-        label.textColor = [UIColor whiteColor];
-        label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
-        label.font = [UIFont systemFontOfSize:14];
+        label.textColor = [UIColor labelColor];
+        label.font = font;
         label.textAlignment = NSTextAlignmentCenter;
-        label.layer.cornerRadius = 8;
-        label.clipsToBounds = YES;
-        CGSize size = [text sizeWithAttributes:@{NSFontAttributeName: label.font}];
-        CGFloat w = MIN(size.width + 32, win.bounds.size.width - 40);
-        label.frame = CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - 160, w, 36);
-        label.alpha = 0;
-        [win addSubview:label];
+        [blur.contentView addSubview:label];
+        capsule.alpha = 0;
+        [win addSubview:capsule];
         [UIView animateWithDuration:0.25 animations:^{
-            label.alpha = 1;
+            capsule.alpha = 1;
         } completion:^(BOOL finished) {
             [UIView animateWithDuration:0.3 delay:1.6 options:0 animations:^{
-                label.alpha = 0;
-            } completion:^(BOOL done) { [label removeFromSuperview]; }];
+                capsule.alpha = 0;
+            } completion:^(BOOL done) { [capsule removeFromSuperview]; }];
         }];
     });
 }
@@ -911,11 +975,13 @@ static void DHInstallDiagButton(void) {
     dhDiagButton = btn;
 }
 
-// ---------- v1.6 download progress pipeline ----------
+// ---------- v1.7 download progress pipeline (capsule) ----------
 // Dedicated NSURLSession with NSURLSessionDownloadDelegate (the old
 // sharedSession + completionHandler route can never report progress),
-// one draggable progress card per batch, two phases (downloading /
-// saving to Photos), max 3 concurrent downloads per batch.
+// one 30pt liquid-glass capsule per batch (v1.7: one line of small
+// text + a thin progress bar at the capsule bottom), two phases
+// (downloading / saving to Photos), max 3 concurrent downloads
+// per batch. No cancel/retry/close buttons in the capsule.
 static char kDHDownloadBatchKey;
 static NSURLSession *dhDownloadSession = nil;
 static NSMutableSet *dhDownloadBatches = nil;
@@ -965,13 +1031,7 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, assign) CGFloat lastFraction;
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) UILabel *cardTitleLabel;
-@property (nonatomic, strong) UILabel *cardPercentLabel;
 @property (nonatomic, strong) UIProgressView *cardProgressView;
-@property (nonatomic, strong) UILabel *cardSubtitleLabel;
-@property (nonatomic, strong) UIButton *cardCancelButton;
-@property (nonatomic, strong) UIButton *cardRetryButton;
-@property (nonatomic, strong) UIButton *cardCloseButton;
-@property (nonatomic, strong) UIActivityIndicatorView *cardSpinner;
 @property (nonatomic, assign) BOOL cardFinished;
 @end
 @implementation DHDownloadBatch
@@ -999,10 +1059,6 @@ static void DHAppendDownloadProbeLine(NSString *line) {
     while (dhDownloadProbeLines.count > 5) [dhDownloadProbeLines removeObjectAtIndex:0];
 }
 
-static NSString *DHByteCountString(long long bytes) {
-    if (bytes < 0) return @"?";
-    return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
-}
 
 static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
     if (!batch || batch.card) return;
@@ -1010,89 +1066,60 @@ static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
         UIWindow *win = DHKeyWindow();
         if (!win) {
             DHShowToast([NSString stringWithFormat:@"开始下载%@…", batch.label ?: @""]);
-            DHAppendDownloadProbeLine(@"进度卡片：无 keyWindow，已回退 toast");
+            DHAppendDownloadProbeLine(@"进度胶囊：无 keyWindow，已回退 toast");
             return;
         }
-        CGFloat w = MIN(win.bounds.size.width - 32, 340);
-        CGFloat h = 104;
+        // v1.7: one 30pt liquid-glass capsule — width fits the text
+        // (200-280pt), cornerRadius = height/2, systemMaterial,
+        // 0.5pt separator border, adaptive light/dark. One line of
+        // small text + a thin progress bar tucked at the capsule
+        // bottom. No cancel/retry/close buttons: tap the capsule to
+        // dismiss it, success auto-dismisses. (Supersedes the v1.6
+        // 104pt card and the "≤300 wide, ~76 high" draft size.)
+        CGFloat h = 30;
+        NSString *initial = [NSString stringWithFormat:@"%@下载中 0%%", batch.label ?: @"下载"];
+        UIFont *capsuleFont = [UIFont systemFontOfSize:13];
+        CGFloat textW = [initial sizeWithAttributes:@{NSFontAttributeName: capsuleFont}].width;
+        CGFloat w = MIN(MAX(textW + 32, 200), 280);
+        if (w > win.bounds.size.width - 40) w = win.bounds.size.width - 40;
         CGFloat safeBottom = 0;
         if (@available(iOS 11.0, *)) safeBottom = win.safeAreaInsets.bottom;
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - safeBottom - 16 - h, w, h)];
-        card.layer.cornerRadius = 16;
-        card.layer.shadowColor = [UIColor blackColor].CGColor;
-        card.layer.shadowOpacity = 0.25;
-        card.layer.shadowRadius = 8;
-        card.layer.shadowOffset = CGSizeMake(0, 2);
+        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - safeBottom - 16 - h, w, h)];
+        capsule.layer.cornerRadius = h / 2;
+        capsule.clipsToBounds = YES;
+        capsule.layer.borderWidth = 0.5;
+        capsule.layer.borderColor = [UIColor separatorColor].CGColor;
         UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        blur.frame = card.bounds;
+        blur.frame = capsule.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.layer.cornerRadius = 16;
+        blur.layer.cornerRadius = h / 2;
         blur.clipsToBounds = YES;
-        [card addSubview:blur];
+        [capsule addSubview:blur];
         UIView *content = blur.contentView;
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 10, w - 90, 20)];
-        title.font = [UIFont boldSystemFontOfSize:14];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, w - 28, 22)];
+        title.font = capsuleFont;
         title.textColor = [UIColor labelColor];
-        title.text = batch.label ?: @"下载";
+        title.textAlignment = NSTextAlignmentCenter;
+        title.text = initial;
         [content addSubview:title];
         batch.cardTitleLabel = title;
-        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-        cancel.frame = CGRectMake(w - 70, 6, 54, 28);
-        [cancel setTitle:@"取消" forState:UIControlStateNormal];
-        cancel.titleLabel.font = [UIFont systemFontOfSize:14];
-        [cancel setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        [cancel addTarget:DHDownloadHelperShared() action:@selector(progressCardCancelTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [content addSubview:cancel];
-        batch.cardCancelButton = cancel;
         UIProgressView *pv = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-        pv.frame = CGRectMake(16, 40, w - 32, 5);
+        pv.frame = CGRectMake(14, 25, w - 28, 2);
         pv.progressTintColor = [UIColor systemBlueColor];
         pv.trackTintColor = [UIColor systemFillColor];
-        pv.layer.cornerRadius = 2.5;
+        pv.layer.cornerRadius = 1;
         pv.clipsToBounds = YES;
         [content addSubview:pv];
         batch.cardProgressView = pv;
-        UILabel *pct = [[UILabel alloc] initWithFrame:CGRectMake(16, 50, 64, 18)];
-        pct.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
-        pct.textColor = [UIColor labelColor];
-        pct.text = @"0%";
-        [content addSubview:pct];
-        batch.cardPercentLabel = pct;
-        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(84, 50, w - 100, 18)];
-        sub.font = [UIFont systemFontOfSize:12];
-        sub.textColor = [UIColor secondaryLabelColor];
-        sub.textAlignment = NSTextAlignmentRight;
-        sub.text = @"准备下载…";
-        [content addSubview:sub];
-        batch.cardSubtitleLabel = sub;
-        UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-        spin.frame = CGRectMake(w - 32, 72, 20, 20);
-        spin.hidesWhenStopped = YES;
-        [content addSubview:spin];
-        batch.cardSpinner = spin;
-        UIButton *retry = [UIButton buttonWithType:UIButtonTypeSystem];
-        retry.frame = CGRectMake(w - 148, 70, 60, 28);
-        [retry setTitle:@"重试" forState:UIControlStateNormal];
-        retry.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-        retry.hidden = YES;
-        [retry addTarget:DHDownloadHelperShared() action:@selector(progressCardRetryTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [content addSubview:retry];
-        batch.cardRetryButton = retry;
-        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-        close.frame = CGRectMake(w - 80, 70, 64, 28);
-        [close setTitle:@"关闭" forState:UIControlStateNormal];
-        close.titleLabel.font = [UIFont systemFontOfSize:14];
-        close.hidden = YES;
-        [close addTarget:DHDownloadHelperShared() action:@selector(progressCardCloseTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [content addSubview:close];
-        batch.cardCloseButton = close;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:DHDownloadHelperShared() action:@selector(progressCardTapped:)];
+        [capsule addGestureRecognizer:tap];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:DHDownloadHelperShared() action:@selector(progressCardPanned:)];
-        [card addGestureRecognizer:pan];
-        objc_setAssociatedObject(card, &kDHDownloadBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [win addSubview:card];
-        batch.card = card;
-        card.alpha = 0;
-        [UIView animateWithDuration:0.2 animations:^{ card.alpha = 1; }];
+        [capsule addGestureRecognizer:pan];
+        objc_setAssociatedObject(capsule, &kDHDownloadBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [win addSubview:capsule];
+        batch.card = capsule;
+        capsule.alpha = 0;
+        [UIView animateWithDuration:0.2 animations:^{ capsule.alpha = 1; }];
     });
 }
 
@@ -1133,44 +1160,26 @@ static CGFloat DHDownloadBatchFraction(DHDownloadBatch *batch, long long *outWri
 static void DHDownloadBatchUpdateCard(DHDownloadBatch *batch) {
     if (!batch || batch.cardFinished) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    long long written = 0, expected = 0;
-    BOOL allKnown = YES;
-    CGFloat fraction = DHDownloadBatchFraction(batch, &written, &expected, &allKnown);
+    CGFloat fraction = DHDownloadBatchFraction(batch, NULL, NULL, NULL);
     if (fabs(fraction - batch.lastFraction) < 0.01 && now - batch.lastUIUpdate < 0.1) return;
     batch.lastFraction = fraction;
     batch.lastUIUpdate = now;
-    // 0.5s sliding-window speed.
-    if (now - batch.lastSpeedTime >= 0.5) {
-        NSTimeInterval dt = now - batch.lastSpeedTime;
-        if (dt > 0) batch.lastSpeed = (double)(written - batch.lastSpeedBytes) / dt;
-        batch.lastSpeedTime = now;
-        batch.lastSpeedBytes = written;
-    }
-    double speed = batch.lastSpeed;
-    NSString *subtitle = nil;
-    if (allKnown && expected > 0) {
-        if (speed > 0) {
-            double eta = (double)(expected - written) / speed;
-            subtitle = [NSString stringWithFormat:@"已下载 %@ / 共 %@ · %@/s · 剩余约 %.0f 秒",
-                DHByteCountString(written), DHByteCountString(expected),
-                DHByteCountString((long long)speed), eta];
-        } else {
-            subtitle = [NSString stringWithFormat:@"已下载 %@ / 共 %@", DHByteCountString(written), DHByteCountString(expected)];
-        }
+    // v1.7 capsule: one line — label + percent (+ n/m for a
+    // multi-image batch). A Live Photo pair counts as 1, so it
+    // never shows "第 x/2 张" here.
+    NSString *title = nil;
+    if (batch.isLivePhotoPair) {
+        title = [NSString stringWithFormat:@"%@ %.0f%%", batch.label ?: @"实况照片", fraction * 100];
+    } else if (batch.totalCount > 1) {
+        title = [NSString stringWithFormat:@"%@ %ld/%ld · %.0f%%", batch.label ?: @"图片",
+            (long)batch.completedCount + 1, (long)batch.totalCount, fraction * 100];
     } else {
-        subtitle = [NSString stringWithFormat:@"已下载 %@%@", DHByteCountString(written),
-            batch.totalCount > 1 ? [NSString stringWithFormat:@" · 第 %ld/%ld 张", (long)batch.completedCount + 1, (long)batch.totalCount] : @""];
+        title = [NSString stringWithFormat:@"%@ %.0f%%", batch.label ?: @"下载", fraction * 100];
     }
-    NSString *title = batch.label;
-    if (batch.totalCount > 1) title = [NSString stringWithFormat:@"%@ %ld/%ld", batch.label ?: @"图片", (long)batch.completedCount + 1, (long)batch.totalCount];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
         [batch.cardProgressView setProgress:fraction animated:YES];
-        batch.cardPercentLabel.text = [NSString stringWithFormat:@"%.0f%%", fraction * 100];
-        batch.cardSubtitleLabel.text = subtitle;
         batch.cardTitleLabel.text = title;
-        if (!allKnown) [batch.cardSpinner startAnimating];
-        else [batch.cardSpinner stopAnimating];
     });
 }
 
@@ -1186,8 +1195,9 @@ static void DHDownloadBatchRemoveCard(DHDownloadBatch *batch) {
     });
 }
 
-// Final card state. Success/cancel auto-dismiss in 1.8s; failure
-// stays with retry/close. Called once per batch.
+// Final capsule state. Success/cancel auto-dismiss in 1.8s/1.5s;
+// failure stays until the capsule is tapped (no retry/close
+// buttons in the capsule). Called once per batch.
 static void DHDownloadBatchFinishCard(DHDownloadBatch *batch) {
     if (!batch || batch.cardFinished) return;
     batch.cardFinished = YES;
@@ -1200,31 +1210,23 @@ static void DHDownloadBatchFinishCard(DHDownloadBatch *batch) {
     DHAppendDownloadProbeLine(summary);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
-        [batch.cardSpinner stopAnimating];
         [batch.cardProgressView setProgress:(success ? 1.0f : batch.lastFraction) animated:YES];
-        batch.cardCancelButton.hidden = YES;
         if (success) {
-            batch.cardTitleLabel.text = [NSString stringWithFormat:@"✓ 已保存到相册%@", batch.totalCount > 1 ? [NSString stringWithFormat:@"（%ld 张）", (long)batch.succeededCount] : @""];
-            batch.cardPercentLabel.text = @"100%";
-            batch.cardSubtitleLabel.text = summary;
+            // v1.7 (C): a Live Photo pair counts as 1.
+            if (batch.isLivePhotoPair) batch.cardTitleLabel.text = @"✓ 已保存 1 张实况照片";
+            else if (batch.totalCount > 1) batch.cardTitleLabel.text = [NSString stringWithFormat:@"✓ 已保存 %ld 张", (long)batch.succeededCount];
+            else batch.cardTitleLabel.text = @"✓ 已保存到相册";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 DHDownloadBatchRemoveCard(batch);
             });
         } else if (allCancelled) {
-            batch.cardTitleLabel.text = [NSString stringWithFormat:@"已取消（已保存 %ld/%ld 张）", (long)batch.succeededCount, (long)batch.totalCount];
-            batch.cardSubtitleLabel.text = summary;
+            batch.cardTitleLabel.text = @"已取消";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 DHDownloadBatchRemoveCard(batch);
             });
         } else {
-            NSString *reason = nil;
-            for (DHDownloadTaskState *s in batch.tasks) {
-                if (s.failed && s.failReason.length) { reason = s.failReason; break; }
-            }
             batch.cardTitleLabel.text = @"✕ 下载失败";
-            batch.cardSubtitleLabel.text = reason ?: @"下载失败";
-            batch.cardRetryButton.hidden = NO;
-            batch.cardCloseButton.hidden = NO;
+            // Stays until tapped — the reason is in the diagnosis probe.
         }
     });
 }
@@ -1234,10 +1236,7 @@ static void DHDownloadBatchSetSavingPhase(DHDownloadBatch *batch) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!batch.card) return;
         batch.cardTitleLabel.text = @"正在存入相册…";
-        batch.cardSubtitleLabel.text = @"下载完成，正在存入相册";
         [batch.cardProgressView setProgress:1.0f animated:YES];
-        batch.cardPercentLabel.text = @"100%";
-        [batch.cardSpinner startAnimating];
     });
 }
 
@@ -1516,9 +1515,7 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
 - (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
 - (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
 - (void)progressCardPanned:(UIPanGestureRecognizer *)pan;
-- (void)progressCardCancelTapped:(UIButton *)sender;
-- (void)progressCardRetryTapped:(UIButton *)sender;
-- (void)progressCardCloseTapped:(UIButton *)sender;
+- (void)progressCardTapped:(UITapGestureRecognizer *)tap;
 @end
 
 // Live Photo pair download: two tasks in one batch/card; synthesis
@@ -1613,6 +1610,22 @@ static NSString *DHAlbumImageURLString(id img) {
     return nil;
 }
 
+// v1.7 (E): the first non-empty image list on an aweme, trying
+// albumImages / images / album / imageList. A video==nil aweme
+// with any of these non-empty is an album, even when awemeType
+// is not 68 or albumImages itself is empty.
+static NSArray *DHAlbumImagesOfAweme(id aweme) {
+    for (NSString *key in @[@"albumImages", @"images", @"album", @"imageList"]) {
+        NSArray *list = DHValueForKeySafe(aweme, key);
+        if ([list isKindOfClass:[NSArray class]] && list.count) return list;
+    }
+    return nil;
+}
+
+static NSInteger DHArrayCount(id v) {
+    return [v isKindOfClass:[NSArray class]] ? (NSInteger)[(NSArray *)v count] : 0;
+}
+
 @implementation DHDownloadHelper
 
 - (NSURLSession *)dhSession {
@@ -1671,15 +1684,6 @@ static NSString *DHAlbumImageURLString(id img) {
     return nil;
 }
 
-- (DHDownloadBatch *)dhBatchForCardSubview:(UIView *)view {
-    UIView *v = view;
-    while (v) {
-        id b = objc_getAssociatedObject(v, &kDHDownloadBatchKey);
-        if (b) return b;
-        v = v.superview;
-    }
-    return nil;
-}
 
 - (void)dhFinishTaskState:(DHDownloadTaskState *)state success:(BOOL)success reason:(NSString *)reason {
     DHDownloadBatch *batch = (DHDownloadBatch *)state.batch;
@@ -1793,49 +1797,6 @@ static NSString *DHAlbumImageURLString(id img) {
     });
 }
 
-- (void)dhRetryBatch:(DHDownloadBatch *)batch {
-    if (!batch) return;
-    @synchronized (batch) {
-        NSMutableArray *retry = [NSMutableArray array];
-        NSMutableArray *kept = [NSMutableArray array];
-        for (DHDownloadTaskState *s in batch.tasks) {
-            if (s.failed) [retry addObject:@{@"url": s.urlString ?: @"", @"isVideo": @(s.isVideo), @"label": s.label ?: @""}];
-            else [kept addObject:s];
-        }
-        if (!retry.count) return;
-        batch.tasks = kept;
-        batch.failedCount = 0;
-        batch.completedCount = (NSInteger)kept.count;
-        batch.cardFinished = NO;
-        for (NSDictionary *item in retry) [batch.pending addObject:item];
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        batch.cardRetryButton.hidden = YES;
-        batch.cardCloseButton.hidden = YES;
-        batch.cardCancelButton.hidden = NO;
-        batch.cardSubtitleLabel.text = @"重新下载…";
-    });
-    [self dhStartNextPendingForBatch:batch];
-}
-
-- (void)dhCancelBatch:(DHDownloadBatch *)batch {
-    if (!batch) return;
-    @synchronized (batch) {
-        for (DHDownloadTaskState *s in batch.tasks) {
-            if (!s.done && s.task) {
-                s.cancelled = YES;
-                [s.task cancel];
-            }
-        }
-        NSInteger pendingCount = batch.pending.count;
-        [batch.pending removeAllObjects];
-        batch.completedCount += pendingCount;
-        batch.cancelledCount += pendingCount;
-    }
-    DHDownloadBatchUpdateCard(batch);
-    if (batch.completedCount >= batch.totalCount) DHDownloadBatchFinishCard(batch);
-}
-
 // ---------- NSURLSessionDownloadDelegate ----------
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
     DHDownloadTaskState *state = [self dhStateForTask:downloadTask];
@@ -1921,18 +1882,12 @@ static NSString *DHAlbumImageURLString(id img) {
     }
 }
 
-- (void)progressCardCancelTapped:(UIButton *)sender {
-    DHDownloadBatch *batch = [self dhBatchForCardSubview:sender];
-    if (batch) [self dhCancelBatch:batch];
-}
-
-- (void)progressCardRetryTapped:(UIButton *)sender {
-    DHDownloadBatch *batch = [self dhBatchForCardSubview:sender];
-    if (batch) [self dhRetryBatch:batch];
-}
-
-- (void)progressCardCloseTapped:(UIButton *)sender {
-    DHDownloadBatch *batch = [self dhBatchForCardSubview:sender];
+// v1.7: tap the capsule to dismiss it (no buttons in the capsule).
+// The download keeps running in the background; the finish state
+// is recorded in the diagnosis probe.
+- (void)progressCardTapped:(UITapGestureRecognizer *)tap {
+    UIView *card = tap.view;
+    DHDownloadBatch *batch = card ? objc_getAssociatedObject(card, &kDHDownloadBatchKey) : nil;
     if (batch) DHDownloadBatchRemoveCard(batch);
 }
 
@@ -1964,13 +1919,25 @@ static NSString *DHAlbumImageURLString(id img) {
 }
 
 - (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC {
-    // v1.6: album FIRST. v1.5 checked video==nil first, so a pure
-    // album (video==nil) could never reach the album branch.
+    // v1.7 (E): album FIRST, with the widened test — type==68 +
+    // albumImages is the strict case, but a video==nil aweme with
+    // ANY non-empty image list (albumImages / images / album /
+    // imageList) is also an album. v1.6 only accepted the strict
+    // case, so other albums fell through to the video==nil branch
+    // and toasted "没有可下载的视频". A gesture download on an
+    // album saves the CURRENT image, not the whole album.
     if (DHSaveAlbumEnabled()) {
         NSNumber *type = DHValueForKeySafe(aweme, @"awemeType");
-        NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
-        if ([type longLongValue] == 68 && [album isKindOfClass:[NSArray class]] && album.count > 0) {
-            [self downloadAlbumImages:aweme];
+        NSArray *album = DHAlbumImagesOfAweme(aweme);
+        if (album && ([type longLongValue] == 68 || !DHValueForKeySafe(aweme, @"video"))) {
+            dhHomeSaveProbe = [NSString stringWithFormat:@"图文 awemeType=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=%@ 结果=保存当前图片",
+                DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
+                (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
+                (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
+                (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
+                (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
+                DHValueForKeySafe(aweme, @"video") ? @"有" : @"nil"];
+            DHSaveCurrentAlbumImage(aweme);
             return;
         }
     }
@@ -1983,9 +1950,13 @@ static NSString *DHAlbumImageURLString(id img) {
         BOOL isAds = [DHValueForKeySafe(aweme, @"isAds") boolValue] ||
             DHValueForKeySafe(aweme, @"adInfo") != nil;
         BOOL isDuet = [DHValueForKeySafe(aweme, @"isDuetSing") boolValue];
-        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 awemeType=%@ isLive=%@ isAds=%@ isDuetSing=%@ 结果=video=nil",
+        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 awemeType=%@ isLive=%@ isAds=%@ isDuetSing=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=nil 结果=video=nil（图文判定已查过四类图片列表，均为空）",
             DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
-            isLive ? @"YES" : @"NO", isAds ? @"YES" : @"NO", isDuet ? @"YES" : @"NO"];
+            isLive ? @"YES" : @"NO", isAds ? @"YES" : @"NO", isDuet ? @"YES" : @"NO",
+            (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
+            (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
+            (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
+            (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList"))];
         DHShowToast((isLive || isAds) ? @"这条没有可下载的视频（可能是直播或广告）" : @"拿不到视频地址");
         return;
     }
@@ -2021,7 +1992,9 @@ static NSString *DHAlbumImageURLString(id img) {
 }
 
 - (void)downloadAlbumImages:(id)aweme {
-    NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
+    // v1.7 (E): widened image list. Kept for a future "保存全部图片"
+    // action; the gesture download now saves the current image.
+    NSArray *album = DHAlbumImagesOfAweme(aweme);
     if (![album isKindOfClass:[NSArray class]] || !album.count) {
         DHShowToast(@"这条不是图文");
         return;
@@ -2071,7 +2044,7 @@ static NSString *DHAlbumImageURLString(id img) {
 // 0-based here; the caller resolves currentImageIndex (1-based,
 // DYYY-verified) and records the raw value for diagnosis.
 - (void)downloadAlbumImageAtIndex:(id)aweme index:(NSInteger)idx {
-    NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
+    NSArray *album = DHAlbumImagesOfAweme(aweme);
     if (![album isKindOfClass:[NSArray class]] || !album.count) {
         DHShowToast(@"这条不是图文");
         return;
@@ -2358,16 +2331,17 @@ static void DHSaveCurrentAlbumImage(id aweme) {
         return;
     }
     NSNumber *type = DHValueForKeySafe(aweme, @"awemeType");
-    NSArray *album = DHValueForKeySafe(aweme, @"albumImages");
-    if ([type longLongValue] != 68 || ![album isKindOfClass:[NSArray class]] || !album.count) {
+    // v1.7 (E): widened image list — type==68 is no longer required.
+    NSArray *album = DHAlbumImagesOfAweme(aweme);
+    if (!album) {
         DHShowToast(@"这条不是图文");
         return;
     }
     NSInteger raw = [DHValueForKeySafe(aweme, @"currentImageIndex") integerValue];
     dhCurrentImageIndexSeen = raw;
     NSInteger idx = (raw >= 1 && raw <= (NSInteger)album.count) ? raw - 1 : 0;
-    dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 currentImageIndex=%ld（按1-based取） 取第%ld/%lu张",
-        (long)raw, (long)idx + 1, (unsigned long)album.count];
+    dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 awemeType=%@ currentImageIndex=%ld（按1-based取） 取第%ld/%lu张",
+        DHValueForKeySafe(aweme, @"awemeType") ?: @"?", (long)raw, (long)idx + 1, (unsigned long)album.count];
     [DHDownloadHelperShared() downloadAlbumImageAtIndex:aweme index:idx];
 }
 
@@ -2744,6 +2718,23 @@ static BOOL DHIsCommentViewModel(id vm) {
     return NO;
 }
 
+// v1.7 (F): count comment sections in an array, for the
+// write-back probe (原始/当前/写回).
+static NSUInteger DHCommentSectionCount(NSArray *sections) {
+    NSUInteger n = 0;
+    for (id item in sections) if (DHCommentModelFromSectionVM(item)) n++;
+    return n;
+}
+
+// v1.7 (F): record every write-back (or skipped write-back) with
+// the original / current / written-back comment counts.
+static void DHRecordSortWrite(NSString *mode, NSArray *orig, NSArray *cur, NSArray *written, BOOL skipped) {
+    dhSortWriteProbe = [NSString stringWithFormat:@"%@ 档=%@ 原始=%lu 当前=%lu 写回=%lu",
+        skipped ? @"跳过写回" : @"写回",
+        mode ?: @"?", (unsigned long)DHCommentSectionCount(orig),
+        (unsigned long)DHCommentSectionCount(cur), (unsigned long)DHCommentSectionCount(written)];
+}
+
 static void DHApplySortToViewModel(id vm) {
     if (!vm || ![vm respondsToSelector:@selector(sectionViewModelsArray)]) return;
     // AWEBaseListViewModel is shared by many lists — only ever touch the
@@ -2770,6 +2761,12 @@ static void DHApplySortToViewModel(id vm) {
     if (dhOriginalVM != vm) {
         dhOriginalVM = vm;
         dhOriginalSections = [current copy];
+        // v1.7 (F): a new view model means a new first page.
+        dhSortFirstPageReady = NO;
+        dhSortLastSectionCount = 0;
+        dhSortStableApplyCount = 0;
+        dhSortDeferredPending = NO;
+        dhCommentPanelAppearedAt = 0;
     } else if (dhOriginalSections) {
         // v1.2 (A): a new page may arrive via replaceBySectionViewModels: /
         // setSectionViewModelsArray: with a LARGER current array. The old
@@ -2795,6 +2792,38 @@ static void DHApplySortToViewModel(id vm) {
     // (probe) only happen when we actually have work to do.
     NSString *mode = DHSortMode();
     BOOL sortOff = !DHCommentSortEnabled();
+    // v1.7 (F): do not reorder until the first page has loaded —
+    // either 0.5s after the panel appeared, or the section count
+    // is unchanged across two consecutive applies. Otherwise a
+    // filter mode drops not-yet-loaded comments and the list looks
+    // truncated (e.g. 6538 shown as 2). A deferred re-apply is
+    // scheduled once so the sort still lands after the page loads.
+    if (!dhSortFirstPageReady) {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        BOOL timeReady = dhCommentPanelAppearedAt > 0 && (now - dhCommentPanelAppearedAt) >= 0.5;
+        BOOL countStable = NO;
+        if (current.count > 0 && current.count == dhSortLastSectionCount) {
+            dhSortStableApplyCount++;
+            countStable = dhSortStableApplyCount >= 1;
+        } else {
+            dhSortStableApplyCount = 0;
+        }
+        dhSortLastSectionCount = current.count;
+        if (timeReady || countStable) {
+            dhSortFirstPageReady = YES;
+        } else {
+            if (!dhSortDeferredPending) {
+                dhSortDeferredPending = YES;
+                __weak id weakVM = vm;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    dhSortDeferredPending = NO;
+                    if (weakVM) DHApplySortToViewModel(weakVM);
+                });
+            }
+            dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
+            return;
+        }
+    }
     if ((sortOff || [mode isEqualToString:kDHSortModeDefault]) &&
         [current isEqualToArray:dhOriginalSections]) {
         dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
@@ -2810,6 +2839,7 @@ static void DHApplySortToViewModel(id vm) {
     if (sortOff) {
         if (dhOriginalVM == vm && dhOriginalSections) {
             if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
+                DHRecordSortWrite(mode, dhOriginalSections, current, dhOriginalSections, NO);
                 dhApplyingSort = YES;
                 dhSortWriteCount++; @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
                 dhApplyingSort = NO;
@@ -2819,7 +2849,10 @@ static void DHApplySortToViewModel(id vm) {
         return;
     }
     if ([mode isEqualToString:kDHSortModeDefault]) {
+        // Default writes dhOriginalSections itself, so its length
+        // matches the original comment count by construction.
         if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
+            DHRecordSortWrite(mode, dhOriginalSections, current, dhOriginalSections, NO);
             dhApplyingSort = YES;
             dhSortWriteCount++; @try { [vm replaceBySectionViewModels:dhOriginalSections]; } @catch (NSException *e) {}
             dhApplyingSort = NO;
@@ -2839,11 +2872,35 @@ static void DHApplySortToViewModel(id vm) {
         for (id item in reordered) if (DHCommentModelFromSectionVM(item)) got++;
         if (got != want) {
             NSLog(@"[DouyinHelper] likes reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
+            DHRecordSortWrite(mode, dhOriginalSections, current, reordered, YES);
             dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
             return;
         }
     }
+    // v1.7 (F): a filter write-back must be a subset of the loaded
+    // original list — never write a section the original list does
+    // not contain. And a filter matching fewer than 3 loaded
+    // comments toasts once (more may load on scroll). The toast is
+    // shortened so it fits the 30pt capsule on one line.
+    if (![mode isEqualToString:kDHSortModeLikes] && ![mode isEqualToString:kDHSortModeDefault]) {
+        for (id item in reordered) {
+            if (![dhOriginalSections containsObject:item]) {
+                DHRecordSortWrite(mode, dhOriginalSections, current, reordered, YES);
+                dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
+                return;
+            }
+        }
+        NSUInteger kept = DHCommentSectionCount(reordered);
+        if (kept < 3) {
+            NSString *key = [NSString stringWithFormat:@"%@-%lu", mode, (unsigned long)kept];
+            if (![key isEqualToString:dhSortFewToastKey ?: @""]) {
+                dhSortFewToastKey = key;
+                DHShowToast([NSString stringWithFormat:@"只有 %lu 条符合该分类，下滑可加载更多", (unsigned long)kept]);
+            }
+        }
+    }
     if (![reordered isEqualToArray:current] && !dhApplyingSort) {
+        DHRecordSortWrite(mode, dhOriginalSections, current, reordered, NO);
         dhApplyingSort = YES;
         dhSortWriteCount++; @try { [vm replaceBySectionViewModels:reordered]; } @catch (NSException *e) {}
         dhApplyingSort = NO;
@@ -2890,9 +2947,10 @@ static void DHApplyCurrentSort(void) {
 @implementation DHSortHelper
 
 - (void)sortButtonTapped:(UIButton *)sender {
-    // v1.6: custom small panel under the button (route A). The old
-    // UIAlertController actionSheet always slides up from the bottom
-    // on iPhone — its popover anchor is dead code there.
+    // v1.7: UIAlertController actionSheet with iOS 27 liquid glass
+    // (see DHShowSortPanelFromButton). The v1.6 custom small panel
+    // is deleted; the actionSheet's popover anchor only matters on
+    // iPad, where it points at the sort button.
     DHShowSortPanelFromButton(sender);
 }
 
@@ -2967,161 +3025,61 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
     }];
 }
 
-// ---------- v1.6 sort panel: custom small panel under the button ----------
-// UIAlertController actionSheet on iPhone always slides up from the
-// bottom — its popoverPresentationController anchor is dead code
-// there. The panel below is a plain UIView on the key window:
-// button's bottom edge + 8pt, right-aligned with the button,
-// ~176-192pt wide, 37pt rows, 15pt font; flips above the button
-// when there is not enough space below. Titles, order, the ✓
-// prefix and the tap handler are unchanged from the old sheet.
-static char kDHSortPanelModeKey;
-
-@interface DHSortPanelHelper : NSObject
-- (void)sortPanelRowTapped:(UIButton *)sender;
-- (void)sortPanelCancelTapped:(UIButton *)sender;
-- (void)sortPanelMaskTapped:(UITapGestureRecognizer *)tap;
-@end
-
-@implementation DHSortPanelHelper
-
-- (void)sortPanelRowTapped:(UIButton *)sender {
-    NSString *mode = objc_getAssociatedObject(sender, &kDHSortPanelModeKey);
-    if (![mode isKindOfClass:[NSString class]] || !mode.length) mode = kDHSortModeDefault;
-    DHSetSortMode(mode);
-    DHApplyCurrentSort();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        DHApplyCurrentSort();
-    });
-    DHDismissSortPanel();
-}
-
-- (void)sortPanelCancelTapped:(UIButton *)sender {
-    DHDismissSortPanel();
-}
-
-- (void)sortPanelMaskTapped:(UITapGestureRecognizer *)tap {
-    DHDismissSortPanel();
-}
-
-@end
-
-static DHSortPanelHelper *DHSortPanelHelperShared(void) {
-    static DHSortPanelHelper *helper = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ helper = [[DHSortPanelHelper alloc] init]; });
-    return helper;
-}
-
-static void DHDismissSortPanel(void) {
-    UIView *panel = dhSortPanelView;
-    UIView *mask = dhSortPanelMask;
-    dhSortPanelView = nil;
-    dhSortPanelMask = nil;
-    if (!panel && !mask) return;
-    [UIView animateWithDuration:0.15 animations:^{
-        panel.alpha = 0;
-        mask.alpha = 0;
-    } completion:^(BOOL done) {
-        [panel removeFromSuperview];
-        [mask removeFromSuperview];
-    }];
-}
+// ---------- v1.7 sort panel: UIAlertController actionSheet ----------
+// The v1.6 custom small UIView panel (DHSortPanelHelper /
+// DHDismissSortPanel, mask + rows + cancel) is deleted; the panel is
+// a UIAlertController actionSheet again (see DHShowSortPanelFromButton),
+// with iOS 27 liquid glass applied after presentation.
 
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender) return;
-    DHDismissSortPanel();
-    UIWindow *win = DHKeyWindow();
-    if (!win) return;
-    CGRect btnRect = [sender convertRect:sender.bounds toView:win];
+    // v1.7: back to a UIAlertController actionSheet (5 modes + cancel),
+    // with iOS 27 liquid glass: systemMaterial blur behind the sheet,
+    // 24pt corners, labelColor action titles, centered text (native).
+    // iPad anchors the popover to the sort button; on iPhone the
+    // sheet slides up from the bottom and the cancel row stays
+    // visible as its own section.
+    UIViewController *topVC = DHTopViewController();
+    if (!topVC) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
     NSString *current = DHSortMode();
-    UIFont *rowFont = [UIFont systemFontOfSize:15];
-    CGFloat maxText = 0;
     for (NSString *mode in modes) {
-        NSString *t = [@"✓ " stringByAppendingString:DHSortModeDisplayName(mode)];
-        CGFloat w = [t sizeWithAttributes:@{NSFontAttributeName: rowFont}].width;
-        maxText = MAX(maxText, w);
-    }
-    CGFloat panelW = MIN(MAX(maxText + 48, 176), 192);
-    CGFloat rowH = 37;
-    CGFloat panelH = rowH * 6 + 5 * 0.5 + 1;
-    CGFloat safeBottom = 0;
-    if (@available(iOS 11.0, *)) safeBottom = win.safeAreaInsets.bottom;
-    CGFloat top = CGRectGetMaxY(btnRect) + 8;
-    BOOL flipped = NO;
-    if (top + panelH > win.bounds.size.height - safeBottom - 8) {
-        top = CGRectGetMinY(btnRect) - 8 - panelH;
-        flipped = YES;
-    }
-    CGFloat x = CGRectGetMaxX(btnRect) - panelW;
-    if (x < 8) x = 8;
-    if (top < 8) top = 8;
-    UIView *mask = [[UIView alloc] initWithFrame:win.bounds];
-    mask.backgroundColor = [UIColor clearColor];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:DHSortPanelHelperShared() action:@selector(sortPanelMaskTapped:)];
-    [mask addGestureRecognizer:tap];
-    [win addSubview:mask];
-    dhSortPanelMask = mask;
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(x, top, panelW, panelH)];
-    panel.layer.cornerRadius = 13;
-    panel.clipsToBounds = YES;
-    panel.layer.shadowColor = [UIColor blackColor].CGColor;
-    panel.layer.shadowOpacity = 0.2;
-    panel.layer.shadowRadius = 10;
-    panel.layer.shadowOffset = CGSizeMake(0, 4);
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-    blur.frame = panel.bounds;
-    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [panel addSubview:blur];
-    UIView *content = blur.contentView;
-    CGFloat y = 0;
-    for (NSUInteger i = 0; i < modes.count; i++) {
-        NSString *mode = modes[i];
-        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
-        row.frame = CGRectMake(0, y, panelW, rowH);
         NSString *title = DHSortModeDisplayName(mode);
         if ([mode isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
-        [row setTitle:title forState:UIControlStateNormal];
-        [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        row.titleLabel.font = rowFont;
-        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        row.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
-        objc_setAssociatedObject(row, &kDHSortPanelModeKey, mode, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [row addTarget:DHSortPanelHelperShared() action:@selector(sortPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [content addSubview:row];
-        y += rowH;
-        if (i < modes.count - 1) {
-            UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(16, y, panelW - 16, 0.5)];
-            sep.backgroundColor = [UIColor separatorColor];
-            [content addSubview:sep];
-            y += 0.5;
-        }
+        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            DHSetSortMode(mode);
+            DHApplyCurrentSort();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DHApplyCurrentSort();
+            });
+        }];
+        @try { [action setValue:[UIColor labelColor] forKey:@"titleTextColor"]; } @catch (NSException *e) {}
+        [sheet addAction:action];
     }
-    UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, y, panelW, 0.5)];
-    sep.backgroundColor = [UIColor separatorColor];
-    [content addSubview:sep];
-    y += 1;
-    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-    cancel.frame = CGRectMake(0, y, panelW, rowH);
-    [cancel setTitle:@"取消" forState:UIControlStateNormal];
-    [cancel setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
-    cancel.titleLabel.font = rowFont;
-    cancel.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    cancel.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
-    [cancel addTarget:DHSortPanelHelperShared() action:@selector(sortPanelCancelTapped:) forControlEvents:UIControlEventTouchUpInside];
-    [content addSubview:cancel];
-    [win addSubview:panel];
-    dhSortPanelView = panel;
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 frame=(%.0f,%.0f,%.0f,%.0f) 按钮 rect=(%.0f,%.0f,%.0f,%.0f) 翻转到上方=%@ 当前档=%@",
-        panel.frame.origin.x, panel.frame.origin.y, panel.frame.size.width, panel.frame.size.height,
-        btnRect.origin.x, btnRect.origin.y, btnRect.size.width, btnRect.size.height,
-        flipped ? @"是" : @"否", DHSortModeDisplayName(current)];
-    panel.alpha = 0;
-    panel.transform = CGAffineTransformMakeScale(0.95, 0.95);
-    [UIView animateWithDuration:0.18 animations:^{
-        panel.alpha = 1;
-        panel.transform = CGAffineTransformIdentity;
+    UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil];
+    @try { [cancel setValue:[UIColor secondaryLabelColor] forKey:@"titleTextColor"]; } @catch (NSException *e) {}
+    [sheet addAction:cancel];
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = sender;
+        pop.sourceRect = sender.bounds;
+        pop.permittedArrowDirections = UIPopoverArrowDirectionAny;
+    }
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 actionSheet（液态玻璃） 当前档=%@", DHSortModeDisplayName(current)];
+    [topVC presentViewController:sheet animated:YES completion:^{
+        // Liquid glass over the sheet: systemMaterial blur, 24pt
+        // corners, adaptive light/dark.
+        UIView *sheetView = sheet.view;
+        if (!sheetView) return;
+        sheetView.layer.cornerRadius = 24;
+        sheetView.clipsToBounds = YES;
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        blur.frame = sheetView.bounds;
+        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        blur.layer.cornerRadius = 24;
+        blur.clipsToBounds = YES;
+        [sheetView insertSubview:blur atIndex:0];
     }];
 }
 
@@ -3170,7 +3128,11 @@ static void DHInstallSortButton(id innerVC) {
     [container addSubview:blur];
     UIButton *sortBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     UIImage *icon = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
-    if (icon) [sortBtn setImage:icon forState:UIControlStateNormal];
+    if (icon) {
+        // v1.7: same small icon as the reposition path (0.45x).
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:28 * 0.45 weight:UIImageSymbolWeightRegular];
+        [sortBtn setImage:[icon imageWithConfiguration:cfg] forState:UIControlStateNormal];
+    }
     else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
     sortBtn.tintColor = [UIColor labelColor];
     [sortBtn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
@@ -3230,7 +3192,7 @@ static void DHRepositionSortButton(void) {
             sortBtn.frame = container.bounds;
             UIImage *icon = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
             if (icon) {
-                UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:size * 0.57 weight:UIImageSymbolWeightRegular];
+                UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:size * 0.45 weight:UIImageSymbolWeightRegular];
                 [sortBtn setImage:[icon imageWithConfiguration:cfg] forState:UIControlStateNormal];
             }
         } else {
@@ -3317,16 +3279,17 @@ static NSString *DHNormalizedTitle(NSString *title) {
     return t;
 }
 
+// v1.7 (A): only REAL buttons are collected (UIControl or
+// AWEButton). The old title branch collected any container
+// whose first UILabel read "建群"/"分别发送" — and DHButtonTitle
+// returns exactly that for a container — so the container
+// holding both buttons was collected as a candidate and the
+// real buttons were never reached.
 static void DHCollectButtonViews(UIView *root, NSMutableArray<UIView *> *out) {
     if (!root) return;
     if (DHIsButtonView(root)) {
         [out addObject:root];
         return; // do not descend into a button's internals
-    }
-    NSString *title = DHNormalizedTitle(DHButtonTitle(root));
-    if ([title containsString:@"建群"] || [title containsString:@"分别发送"]) {
-        [out addObject:root];
-        return;
     }
     for (UIView *sub in root.subviews) DHCollectButtonViews(sub, out);
 }
@@ -3491,7 +3454,7 @@ for (id b in (NSArray *)buttons) {
 if (![b isKindOfClass:[UIView class]]) continue;
 if (b == sendBtn) continue;
 NSString *nt = DHNormalizedTitle(DHButtonTitle((UIView *)b));
-if ([nt containsString:@"建群"] ||!createGroupBtn) createGroupBtn = (UIView *)b;
+if ([nt containsString:@"建群"]) { createGroupBtn = (UIView *)b; break; }
 }
 }
 if (!createGroupBtn) {
@@ -3592,6 +3555,7 @@ dhShareApplyCount++;
 // (before / right after / 0.3s recheck) for the diagnosis.
 CGFloat sendAfterWidth = sendBtn.frame.size.width;
 __weak UIView *weakSend = sendBtn;
+__weak UIView *weakGroup = createGroupBtn;
 __weak id weakVC = vc;
 __weak UIView *weakVCView = vcView;
 CGFloat wantWidth = targetWidth;
@@ -3604,12 +3568,14 @@ if ([rv isKindOfClass:[UIView class]]) {
 DHCountViewsWithNameSubstring(rv, @"ShareContactListView", &contactAfter, nil, nil);
 DHCountViewsWithNameSubstring(rv, @"UICollectionView", &collectionAfter, nil, nil);
 }
-dhShareApplyProbe = [NSString stringWithFormat:@"应用 %@：应用前 send宽=%.0f group宽=%.0f 头像栏 contact=%ld collection=%ld；应用后即刻 send宽=%.0f；0.3s复核 send宽=%.0f（目标%.0f，差%.0f，translatesAutoresizingMask=%d） 头像栏 contact=%ld collection=%ld",
+dhShareApplyProbe = [NSString stringWithFormat:@"应用 %@：应用前 send宽=%.0f group宽=%.0f 头像栏 contact=%ld collection=%ld；应用后即刻 send宽=%.0f；0.3s复核 send宽=%.0f（目标%.0f，差%.0f，translatesAutoresizingMask=%d） 头像栏 contact=%ld collection=%ld 建群hidden=%@ send框=(%.0f,%.0f,%.0f,%.0f) 目标按钮数=%ld",
 trigger?: @"?", sendBefore.size.width, groupBefore.size.width,
 (long)contactBefore, (long)collectionBefore,
 sendAfterWidth, s.frame.size.width, wantWidth, fabs(s.frame.size.width - wantWidth),
 (int)s.translatesAutoresizingMaskIntoConstraints,
-(long)contactAfter, (long)collectionAfter];
+(long)contactAfter, (long)collectionAfter,
+weakGroup.hidden ? @"是" : @"否", s.frame.origin.x, s.frame.origin.y, s.frame.size.width, s.frame.size.height,
+(long)dhShareCandidatesFound];
 (void)weakVC;
 if (fabs(s.frame.size.width - wantWidth) > 1.0) {
 NSLog(@"[DouyinHelper] share: widen reverted (now %.0f, want %.0f, translatesAutoresizingMask=%d)",
@@ -3764,6 +3730,23 @@ static id DHCurrentAweme(UIView *interactionView) {
     return nil;
 }
 
+// v1.7 (G): 0.8s after a gesture opens the share panel, record
+// whether the contact avatar bar is actually on screen
+// (ShareContactListView / collectionView in the key window).
+static void DHRecordShareOpenProbe(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *win = DHKeyWindow();
+        NSInteger contactViews = 0, contactHidden = 0;
+        NSInteger collectionViews = 0, collectionHidden = 0;
+        if (win) {
+            DHCountViewsWithNameSubstring(win, @"ShareContactListView", &contactViews, &contactHidden, nil);
+            DHCountViewsWithNameSubstring(win, @"UICollectionView", &collectionViews, &collectionHidden, nil);
+        }
+        dhShareOpenProbe = [NSString stringWithFormat:@"手势打开分享 0.8s后头像栏 ShareContactListView=%ld个（隐藏%ld个） collectionView=%ld个（隐藏%ld个）",
+            (long)contactViews, (long)contactHidden, (long)collectionViews, (long)collectionHidden];
+    });
+}
+
 // Returns YES only if the action was actually dispatched. A failure
 // (nil viewModel / nil aweme) returns NO so the caller does not
 // occupy the long-press dedupe window and records the cause.
@@ -3791,12 +3774,29 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         return NO;
     }
     if ([action isEqualToString:@"share"]) {
+        // v1.7 (G): open the CONTACT panel directly. The old
+        // onShareButtonTapped: opens the outer share panel (icon
+        // row for 日常/私信/群, no avatar bar). The contact panel
+        // is +transferToShareListWithModel: on
+        // AWEIMShareServiceUtils (class method, hook-verified in
+        // v1.5/v1.6); only fall back to onShareButtonTapped:
+        // when it cannot be called. The avatar bar is probed
+        // 0.8s after opening (see DHRecordShareOpenProbe).
+        Class utilsCls = NSClassFromString(@"AWEIMShareServiceUtils");
+        if (aweme && utilsCls && [utilsCls respondsToSelector:@selector(transferToShareListWithModel:)]) {
+            @try {
+                void (*msgSendVoid)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+                msgSendVoid(utilsCls, @selector(transferToShareListWithModel:), aweme);
+                DHRecordShareOpenProbe();
+                return YES;
+            } @catch (NSException *e) {}
+        }
         if (interactor && [interactor respondsToSelector:@selector(onShareButtonTapped:)]) {
-            @try { [interactor onShareButtonTapped:nil]; return YES; } @catch (NSException *e) { return NO; }
+            @try { [interactor onShareButtonTapped:nil]; DHRecordShareOpenProbe(); return YES; } @catch (NSException *e) { return NO; }
         }
         AWEPlayInteractionViewController *vc = (AWEPlayInteractionViewController *)DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
         if (vc && [vc respondsToSelector:@selector(showSharePanel)]) {
-            @try { [vc showSharePanel]; return YES; } @catch (NSException *e) { return NO; }
+            @try { [vc showSharePanel]; DHRecordShareOpenProbe(); return YES; } @catch (NSException *e) { return NO; }
         }
         return NO;
     }
@@ -4176,7 +4176,7 @@ static void DHArmShareTick(NSString *trigger) {
     name.textColor = [UIColor labelColor];
     [card addSubview:name];
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.6";
+    ver.text = @"抖音助手 · v1.7";
     ver.font = [UIFont systemFontOfSize:13];
     ver.textColor = [UIColor secondaryLabelColor];
     [card addSubview:ver];
@@ -4569,16 +4569,24 @@ static void DHOpenSettingsFrom(id settingsVC) {
     dhLastSortOutput = nil;
     dhSortButtonPositioned = NO;
     dhCurrentTabIndex = -1;
+    // v1.7 (F): new panel open — the first page is not loaded yet.
+    dhSortFirstPageReady = NO;
+    dhSortLastSectionCount = 0;
+    dhSortStableApplyCount = 0;
+    dhSortDeferredPending = NO;
+    dhCommentPanelAppearedAt = 0;
 }
 // v1.5: panel visibility gates the sort — closing the panel must
 // never trigger a full re-sort / model read (see DHApplySortToViewModel).
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
     dhCommentPanelVisible = YES;
+    dhCommentPanelAppearedAt = [[NSDate date] timeIntervalSince1970];
 }
 - (void)viewWillDisappear:(BOOL)arg1 {
     dhCommentPanelVisible = NO;
     dhCommentPanelClosedAt = [[NSDate date] timeIntervalSince1970];
+    dhCommentPanelAppearedAt = 0;
     %orig;
 }
 - (void)viewDidLayoutSubviews {
@@ -4852,16 +4860,21 @@ static void DHOpenSettingsFrom(id settingsVC) {
         dhCommentShowProbe = @"elementShouldShow=原生YES";
         return YES;
     }
-    id param = DHValueForKeySafe(self, @"param");
-    id comment = nil;
-    // v1.6 fix: [param selectdComment] does not compile — the
-    // selector is not declared anywhere visible (DOWNLOAD_CHECK_v15
-    // §2.3: only context.params.selectdComment exists). Read it the
-    // same way the rest of the file does, via KVC.
-    if ([param isKindOfClass:[NSObject class]]) {
+    // v1.7 (D): read the comment the SAME way
+    // DHHandleCommentLongPressSave does —
+    // element.commentPageContext.params.selectdComment — with
+    // fallbacks to param.selectdComment, then params.mainComment.
+    // The old code only read self.param, which can miss the
+    // comment and return NO, so the menu item never appeared.
+    id context = DHValueForKeySafe(self, @"commentPageContext");
+    id params = DHValueForKeySafe(context, @"params");
+    id comment = DHValueForKeySafe(params, @"selectdComment");
+    if (!comment) {
+        id param = DHValueForKeySafe(self, @"param");
         comment = DHValueForKeySafe(param, @"selectdComment");
     }
-    BOOL hasSticker = NO, hasImage = NO, hasLive = NO;
+    if (!comment) comment = DHValueForKeySafe(params, @"mainComment");
+    BOOL hasSticker = NO, hasImage = NO, hasLive = NO, hasEmoji = NO;
     if ([comment isKindOfClass:[NSObject class]]) {
         id sticker = DHValueForKeySafe(comment, @"sticker");
         if (sticker) hasSticker = YES;
@@ -4872,6 +4885,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
                 if (DHValueForKeySafe(img, @"livePhotoModel")) { hasLive = YES; break; }
             }
         }
+        if ([DHValueForKeySafe(comment, @"decoratedEmojiInfo") count] > 0) hasEmoji = YES;
         // v1.6 fix: isContainLivePhoto is not declared anywhere
         // visible to the compiler (same undeclared-selector error
         // class as selectdComment above, hidden only because the
@@ -4881,9 +4895,9 @@ static void DHOpenSettingsFrom(id settingsVC) {
             if (liveFlag && [liveFlag boolValue]) hasLive = YES;
         }
     }
-    BOOL show = hasSticker || hasImage || hasLive;
-    dhCommentShowProbe = [NSString stringWithFormat:@"elementShouldShow 原生NO → %@（表情=%@ 图片=%@ 实况=%@）",
-        show ? @"放宽YES" : @"仍NO", hasSticker ? @"有" : @"无", hasImage ? @"有" : @"无", hasLive ? @"有" : @"无"];
+    BOOL show = hasSticker || hasImage || hasLive || hasEmoji;
+    dhCommentShowProbe = [NSString stringWithFormat:@"elementShouldShow 原生NO → %@（表情=%@ 图片=%@ 实况=%@ 装饰表情=%@）",
+        show ? @"放宽YES" : @"仍NO", hasSticker ? @"有" : @"无", hasImage ? @"有" : @"无", hasLive ? @"有" : @"无", hasEmoji ? @"有" : @"无"];
     return show;
 }
 - (void)elementTapped {
@@ -4912,7 +4926,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %hook UIMenu
 + (UIMenu *)menuWithTitle:(NSString *)title image:(UIImage *)image identifier:(UIMenuIdentifier)identifier options:(UIMenuOptions)options children:(NSArray<UIMenuElement *> *)children {
     UIMenu *menu = %orig;
-    if (DHPanelShowing() && dhTargetStickerView && children.count) {
+    // v1.7 (D): the DHPanelShowing() gate was too strict — the
+    // comment panel is not always the top VC when the sticker menu
+    // is built. A captured sticker view + a menu containing
+    // "添加到表情" is enough.
+    if (dhTargetStickerView && children.count) {
         BOOL hasAddSticker = NO, hasSave = NO;
         for (id el in children) {
             if (![el isKindOfClass:[UIAction class]]) continue;
@@ -5280,7 +5298,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.6");
+    NSLog(@"[DouyinHelper] loaded v1.7");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
