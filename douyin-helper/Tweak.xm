@@ -13762,14 +13762,16 @@ static BOOL DHFeedHUDAdjustFrame(UIView *view) {
     return YES;
 }
 static BOOL DHPrepareDetailTable(id controller) {
-    if (!controller || !controller.viewIfLoaded) return NO;
-    if (!controller.view.window || controller.view.window.windowLevel != UIWindowLevelNormal) return NO;
+    if (!controller) return NO;
+    UIViewController *vc = (UIViewController *)controller;
+    if (!vc.viewIfLoaded) return NO;
+    if (!vc.view.window || vc.view.window.windowLevel != UIWindowLevelNormal) return NO;
     UITableView *table = nil;
-    for (UIView *sub in controller.view.subviews) {
+    for (UIView *sub in vc.view.subviews) {
         if ([sub isKindOfClass:[UITableView class]] && DHFeedTableIsTable((UITableView *)sub)) { table = (UITableView *)sub; break; }
     }
     if (!table) return NO;
-    if (table.superview && table.superview != controller.view && ![table isDescendantOfView:controller.view]) return NO;
+    if (table.superview && table.superview != vc.view && ![table isDescendantOfView:vc.view]) return NO;
     if (table.transform.a != 1.0) return NO;
     return DHFeedTableAdjustFrame(table);
 }
@@ -14137,7 +14139,8 @@ static void DHBindLiveCardTable(UIViewController *controller) {
 static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return nativeHeight;
     UITableView *table = nil;
-    for (UIView *sub in controller.view.subviews) {
+    UIViewController *vc = (UIViewController *)controller;
+    for (UIView *sub in vc.view.subviews) {
         if ([sub isKindOfClass:[UITableView class]] && DHFeedTableIsTable((UITableView *)sub)) { table = (UITableView *)sub; break; }
     }
     if (!table) return nativeHeight;
@@ -14228,7 +14231,7 @@ static void DHPurePageSync(id page) {
         objc_setAssociatedObject(page, &kDKPureInsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
-    UIView *view = page.viewIfLoaded;
+    UIView *view = ((UIViewController *)page).viewIfLoaded;
     if (!view) return;
     // Find the bottom constraint of the page's view and zero it.
     CGFloat inset = 0;
@@ -14555,7 +14558,7 @@ static NSString *DHFeedCardStats(void) {
 %hook DHMusicCardController
 - (void)viewDidLayoutSubviews {
     %orig;
-    DHFeedCardFit((UIView *)self.view, DHFeedCardTypeMusic, YES);
+    DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeMusic, YES);
 }
 %end
 %end
@@ -14723,7 +14726,7 @@ static void DHApplyDetailBarBackground(UIView *bar) {
     UIView *fill = DHDetailBarFillView(bar);
     if (fill) {
         fill.backgroundColor = [UIColor clearColor];
-        dhFullscreenTransparentCount++;
+        dhFullscreenTransparentAppliedCount++;
     }
     if (bar.backgroundColor && CGColorGetAlpha(bar.backgroundColor.CGColor) > 0) bar.backgroundColor = [UIColor clearColor];
 }
@@ -15081,7 +15084,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 }
 - (void)didMoveToWindow {
     %orig;
-    if (self.window) DHPrivacyApplyBadge((UIView *)self);
+    if (((UIView *)self).window) DHPrivacyApplyBadge((UIView *)self);
 }
 %end
 
