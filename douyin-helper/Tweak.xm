@@ -7,7 +7,32 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.11 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.12 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.12 changes (on v1.11, from the user's v1.9 diagnosis report —
+// the report itself is v1.9, so v1.10/v1.11 fixes are NOT yet
+// confirmed by the user; nothing from v1.10/v1.11 is reverted):
+// (A) Stickers still not GIF: v1.9 report shows a sticker saved as
+// the ORIGINAL animated webp (287868 bytes, format=webp, 已保存到
+// 相册) — the download pipeline saves the file directly first,
+// and Photos accepts a .webp file, so the v1.11 transcode fallback
+// never runs. Now, for label 表情包 + webp/avif, the pipeline
+// transcodes to a real GIF BEFORE the direct save (ImageIO first,
+// then Douyin's bundled YYImageDecoder frame data — DYYY's
+// convertWebpToGifSafely route — because ImageIO may expose only
+// the first frame of an animated webp). Only when nothing can
+// decode the bytes at all does it fall through to the direct save,
+// and the probe records why the GIF route died. The "表情格式探查"
+// line now records original format, frame count, per-frame delays,
+// transcoded GIF bytes and the Photos result.
+// (B) Image save still failing (v1.9 report: 48539 bytes,
+// format=?, PHPhotosError 3302): the sniff table did not know AVIF
+// (ftypavif — now added), and the probe only said "格式=?". The
+// failure probe now records the first 16 bytes as hex and the HTTP
+// Content-Type, plus the FULL PH error description; the recovery
+// chain is ImageIO decode -> YYImageDecoder frames -> Content-Type
+// extension retry (a file with no/wrong extension is what 3302
+// often means) -> single decoded frame -> one precise reason with
+// hex head. Nothing in the share hide/widen code is touched.
 // v1.11 changes:
 // (A) Image save failure: the download pipeline saved a downloaded
 // image with PHAssetCreationRequest fileURL and, on rejection, fell
@@ -415,8 +440,14 @@ static NSString *DHAwemeID(id aweme);
 static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme);
 static NSString *DHFileFormatAtPath(NSString *path);
 static void DHSaveRawDataToPhotosQuiet(NSData *data, NSString *uti, void (^completion)(BOOL success, NSError *error));
-static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, void (^completion)(BOOL success, NSString *reason));
+static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSString **decodeNoteOut, void (^completion)(BOOL success, NSString *reason));
 static NSString *DHStickerModelURLString(id comment, NSString **sourceOut);
+// v1.12 forward declarations.
+static NSString *DHHexHeadString(NSData *data);
+static NSString *DHExtensionForMIMEType(NSString *mime);
+static NSString *DHDelayListSummary(NSArray *delays);
+static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NSString **noteOut, void (^completion)(BOOL success, NSString *reason));
+static NSUInteger DHAnimatedFramesFromImage(UIImage *image, NSArray **framesOut, NSArray **delaysOut, NSString **sourceOut);
 static id DHCommentForStickerView(UIView *view);
 
 // ---------- minimal Douyin interfaces (only signatures confirmed in the
@@ -1188,6 +1219,13 @@ static NSMutableSet *dhDownloadBatches = nil;
 // downloaded file, and whether the GIF retry already ran.
 @property (nonatomic, copy) NSString *fileFormat;
 @property (nonatomic, assign) BOOL gifRetried;
+// v1.12: HTTP Content-Type of the response (e.g. image/avif — the
+// sniff table may not know the bytes, but the server says what
+// they are), whether the sticker webp->GIF pre-transcode already
+// ran, and whether the Content-Type extension retry already ran.
+@property (nonatomic, copy) NSString *contentType;
+@property (nonatomic, assign) BOOL stickerWebpPreTried;
+@property (nonatomic, assign) BOOL contentTypeRetried;
 @property (nonatomic, weak) id batch;
 @end
 @implementation DHDownloadTaskState
@@ -1933,9 +1971,9 @@ static NSInteger DHArrayCount(id v) {
         }
         if (!success && state.tmpPath.length) [[NSFileManager defaultManager] removeItemAtPath:state.tmpPath error:nil];
     }
-    NSString *line = [NSString stringWithFormat:@"%@ awemeId=%@ 来源=%@ url=%@ http=%ld 字节=%lld 格式=%@ 结果=%@",
+    NSString *line = [NSString stringWithFormat:@"%@ awemeId=%@ 来源=%@ url=%@ http=%ld 字节=%lld 格式=%@ ct=%@ 结果=%@",
         state.label ?: @"", dhLastDownloadAwemeID ?: @"?", dhAwemeSourceProbe ?: @"?",
-        DHURLHostHint(state.urlString), (long)state.httpStatus, (long long)state.bytesWritten, state.fileFormat ?: @"?",
+        DHURLHostHint(state.urlString), (long)state.httpStatus, (long long)state.bytesWritten, state.fileFormat ?: @"?", state.contentType ?: @"?",
         state.cancelled ? @"已取消" : (success ? @"已保存到相册" : (reason ?: @"失败"))];
     DHAppendDownloadProbeLine(line);
     if (!success && reason && [reason containsString:@"相册权限"]) DHShowToast(@"请在系统设置里允许抖音访问相册后重试");
@@ -1971,6 +2009,44 @@ static NSInteger DHArrayCount(id v) {
         });
         return;
     }
+    // v1.12: a sticker must land as a real GIF, not as the original
+    // animated webp. Photos accepts a .webp file, so the direct
+    // fileURL save below would "succeed" and store webp (v1.9
+    // report: 287868 bytes, format=webp, 已保存到相册 — but the
+    // album then holds a webp, not the GIF the user asked for), and
+    // the v1.11 transcode fallback never ran. For label 表情包 +
+    // webp/avif, transcode to GIF FIRST (ImageIO, then
+    // YYImageDecoder frames); only when nothing can decode the
+    // bytes at all fall through to the direct save, and the probe
+    // records why the GIF route died.
+    if ([state.label isEqualToString:@"表情包"] && !state.stickerWebpPreTried) {
+        NSData *preData = [NSData dataWithContentsOfFile:state.tmpPath];
+        NSString *preFmt = preData ? DHFileFormatAtPath(state.tmpPath) : nil;
+        if (([preFmt isEqualToString:@"webp"] || [preFmt isEqualToString:@"avif"]) && preData.length) {
+            state.stickerWebpPreTried = YES;
+            __block NSString *preNote = nil;
+            __weak typeof(self) weakSelf = self;
+            BOOL tookOver = DHTrySaveImageDataTranscoded(preData, preFmt, &preNote, ^(BOOL ok, NSString *reason) {
+                typeof(self) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (ok) {
+                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@→GIF %@", preFmt, reason ?: @"已保存"];
+                    [strongSelf dhFinishTaskState:state success:YES reason:reason];
+                } else {
+                    // Nothing decoded it: fall through to the direct
+                    // save (may still store the original, or fail
+                    // with the full probe in the fallback below).
+                    dhStickerProbe = [NSString stringWithFormat:@"表情包 %@预转码失败 %@，改直存原文件", preFmt, reason ?: (preNote ?: @"?")];
+                    state.saving = NO;
+                    [strongSelf dhSaveFileForState:state];
+                }
+            });
+            if (tookOver) return;
+            // Not taken over (undecodable): fall through to the
+            // direct save below; the fallback records the chain.
+            dhStickerProbe = [NSString stringWithFormat:@"表情包 %@预转码未接管 %@，改直存原文件", preFmt, preNote ?: @"?"];
+        }
+    }
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
         PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
         [req addResourceWithType:PHAssetResourceTypePhoto fileURL:[NSURL fileURLWithPath:state.tmpPath] options:nil];
@@ -1996,9 +2072,18 @@ static NSInteger DHArrayCount(id v) {
                 fileBytes = [sz longLongValue];
             }
             NSString *urlHead = state.urlString.length > 40 ? [state.urlString substringToIndex:40] : (state.urlString ?: @"?");
-            dhImageSaveProbe = [NSString stringWithFormat:@"图片保存 url=%@ http=%ld 字节=%lld 格式=%@ 直存失败 code=%ld %@",
-                urlHead, (long)state.httpStatus, fileBytes, fmt ?: @"?",
-                (long)phError.code, phError.localizedDescription ?: @"?"];
+            // v1.12: a bare "格式=?" tells the next failure nothing.
+            // Record the first 16 bytes as hex and the HTTP
+            // Content-Type (v1.9 case: 48539 bytes, format=?, code
+            // 3302 — hex + Content-Type is what identifies whether
+            // the bytes are AVIF, an error page, or truncated), and
+            // the FULL PH error description (localizedDescription
+            // for 3302 is just "未能完成操作").
+            NSString *fullErr = phError.description ?: phError.localizedDescription ?: @"?";
+            if (fullErr.length > 300) fullErr = [[fullErr substringToIndex:300] stringByAppendingString:@"…"];
+            dhImageSaveProbe = [NSString stringWithFormat:@"图片保存 url=%@ http=%ld 字节=%lld 格式=%@ ct=%@ hex=%@ 直存失败 code=%ld %@",
+                urlHead, (long)state.httpStatus, fileBytes, fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data),
+                (long)phError.code, fullErr];
             if ([fmt isEqualToString:@"gif"] && !state.gifRetried) {
                 state.gifRetried = YES;
                 state.saving = NO;
@@ -2014,34 +2099,67 @@ static NSInteger DHArrayCount(id v) {
             }
             if (data.length) {
                 __weak typeof(self) weakSelf = self;
-                BOOL tookOver = DHTrySaveImageDataTranscoded(data, fmt, ^(BOOL ok, NSString *reason) {
+                __block NSString *decodeNote = nil;
+                BOOL tookOver = DHTrySaveImageDataTranscoded(data, fmt, &decodeNote, ^(BOOL ok, NSString *reason) {
                     typeof(self) strongSelf = weakSelf;
                     if (!strongSelf) return;
                     if (ok) {
                         [strongSelf dhFinishTaskState:state success:YES reason:reason];
                     } else {
-                        // Transcode could not decode: last resort is
-                        // the single decoded frame.
-                        UIImage *img = [UIImage imageWithData:data];
-                        if (img) {
-                            UIImageWriteToSavedPhotosAlbum(img, strongSelf, @selector(image:didFinishSavingWithError:contextInfo:), (void *)CFBridgingRetain(state));
-                        } else {
-                            [strongSelf dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ code=%ld %@；转码失败 %@）", fmt ?: @"?", (long)phError.code, phError.localizedDescription ?: @"?", reason ?: @"?"]];
-                        }
+                        // Transcode took over but the save failed:
+                        // Content-Type extension retry, then the
+                        // single decoded frame, then one precise
+                        // reason (see dhImageSaveFallbackAfterTranscode).
+                        [strongSelf dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:reason decodeNote:decodeNote];
                     }
                 });
                 if (tookOver) return;
+                // Transcode did not take over (nothing decoded the
+                // bytes): same chain, synchronously.
+                [self dhImageSaveFallbackAfterTranscode:state data:data fmt:fmt phError:phError transcodeReason:nil decodeNote:decodeNote];
+                return;
             }
-            // Last resort: decode one frame and save as a plain
-            // image. Loses animation — recorded in the probe.
-            UIImage *img = data ? [UIImage imageWithData:data] : nil;
-            if (img) {
-                UIImageWriteToSavedPhotosAlbum(img, self, @selector(image:didFinishSavingWithError:contextInfo:), (void *)CFBridgingRetain(state));
-            } else {
-                [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ code=%ld %@；下载到的不是图片或解码失败）", fmt ?: @"?", (long)phError.code, phError.localizedDescription ?: @"?"]];
-            }
+            [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ ct=%@ hex=%@ code=%ld %@；下载到 0 字节）", fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data), (long)phError.code, phError.localizedDescription ?: @"?"]];
         }
     }];
+}
+
+// v1.12: what runs after the transcode could not save the image —
+// either it took over and the save failed (transcodeReason set) or
+// nothing decoded the bytes at all (transcodeReason nil,
+// decodeNote names the cause). Order: (1) Content-Type extension
+// retry — a file with no (or a wrong) extension is what
+// PHPhotosError 3302 often means, because Photos cannot tell what
+// the bytes are; when the HTTP Content-Type names an image type,
+// rename to that extension and retry the direct save once;
+// (2) single decoded frame; (3) one precise failure reason with
+// hex head and Content-Type, so the next report can be told apart
+// without guessing.
+- (void)dhImageSaveFallbackAfterTranscode:(DHDownloadTaskState *)state data:(NSData *)data fmt:(NSString *)fmt phError:(NSError *)phError transcodeReason:(NSString *)transcodeReason decodeNote:(NSString *)decodeNote {
+    if (!state) return;
+    NSString *ctExt = DHExtensionForMIMEType(state.contentType);
+    if (ctExt.length && !state.contentTypeRetried) {
+        NSString *curExt = state.tmpPath.pathExtension.lowercaseString;
+        if (![curExt isEqualToString:ctExt]) {
+            state.contentTypeRetried = YES;
+            NSString *retryPath = [[state.tmpPath stringByDeletingPathExtension] stringByAppendingPathExtension:ctExt];
+            NSError *copyErr = nil;
+            [[NSFileManager defaultManager] removeItemAtPath:retryPath error:nil];
+            if ([[NSFileManager defaultManager] copyItemAtPath:state.tmpPath toPath:retryPath error:&copyErr]) {
+                dhImageSaveProbe = [dhImageSaveProbe stringByAppendingFormat:@" 按Content-Type %@改扩展名.%@重试", state.contentType, ctExt];
+                state.tmpPath = retryPath;
+                state.saving = NO;
+                [self dhSaveFileForState:state];
+                return;
+            }
+        }
+    }
+    UIImage *img = data ? [UIImage imageWithData:data] : nil;
+    if (img) {
+        UIImageWriteToSavedPhotosAlbum(img, self, @selector(image:didFinishSavingWithError:contextInfo:), (void *)CFBridgingRetain(state));
+    } else {
+        [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"存相册失败（格式=%@ ct=%@ hex=%@ code=%ld %@；解码：%@；%@）", fmt ?: @"?", state.contentType ?: @"?", DHHexHeadString(data), (long)phError.code, phError.localizedDescription ?: @"?", decodeNote ?: @"无解码记录", transcodeReason ?: @"转码未接管"]];
+    }
 }
 
 - (void)dhMaybeSynthesizeLivePhotoForBatch:(DHDownloadBatch *)batch {
@@ -2108,6 +2226,12 @@ static NSInteger DHArrayCount(id v) {
     if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:[NSURL fileURLWithPath:tmpPath] error:&moveError]) {
         [self dhFinishTaskState:state success:NO reason:[NSString stringWithFormat:@"移临时文件失败 %@", moveError.localizedDescription]];
         return;
+    }
+    // v1.12: keep the HTTP Content-Type — when the magic-byte sniff
+    // says "?" the server's own answer is the next best evidence
+    // (and the extension to retry the save with).
+    if ([downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        state.contentType = [(NSHTTPURLResponse *)downloadTask.response MIMEType];
     }
     // v1.8: sniff the real format from magic bytes and rename the
     // temp file to match. Sticker/image URLs often carry no usable
@@ -2819,8 +2943,56 @@ static NSString *DHFileFormatForData(NSData *data) {
     if (data.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
         if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
             memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
+        // v1.12: AVIF (Douyin's CDN serves it for some images) —
+        // the old table returned nil for ftypavif, so the probe
+        // said "格式=?" and the save died as "not an image".
+        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0) return @"avif";
     }
     return nil;
+}
+
+// v1.12: first-16-bytes hex of downloaded data, so a "格式=?"
+// failure can be identified from the diagnosis alone (ftypavif,
+// an HTML error page, a truncated file) instead of guessing.
+static NSString *DHHexHeadString(NSData *data) {
+    if (!data.length) return @"(空)";
+    NSUInteger n = MIN((NSUInteger)16, data.length);
+    const unsigned char *b = (const unsigned char *)data.bytes;
+    NSMutableString *s = [NSMutableString stringWithCapacity:n * 3];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02X%@", b[i], i + 1 < n ? @" " : @""];
+    return [s copy];
+}
+
+// v1.12: file extension for an HTTP Content-Type, so a download
+// whose bytes the sniff table does not know can still be saved
+// under the right extension (a file with no/wrong extension is
+// what PHPhotosError 3302 often means).
+static NSString *DHExtensionForMIMEType(NSString *mime) {
+    if (!mime.length) return nil;
+    NSString *m = mime.lowercaseString;
+    if ([m isEqualToString:@"image/gif"]) return @"gif";
+    if ([m isEqualToString:@"image/png"]) return @"png";
+    if ([m isEqualToString:@"image/jpeg"]) return @"jpg";
+    if ([m isEqualToString:@"image/webp"]) return @"webp";
+    if ([m isEqualToString:@"image/heic"]) return @"heic";
+    if ([m isEqualToString:@"image/heif"]) return @"heic";
+    if ([m isEqualToString:@"image/avif"]) return @"avif";
+    return nil;
+}
+
+// v1.12: compact per-frame-delay summary for the diagnosis probe
+// ("0.10,0.10,0.12…" — first 6 values, then an ellipsis when
+// there are more).
+static NSString *DHDelayListSummary(NSArray *delays) {
+    if (![delays isKindOfClass:[NSArray class]] || !delays.count) return @"?";
+    NSUInteger shown = MIN((NSUInteger)6, delays.count);
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = 0; i < shown; i++) {
+        if (i) [s appendString:@","];
+        [s appendFormat:@"%.2f", [delays[i] doubleValue]];
+    }
+    if (delays.count > shown) [s appendString:@"…"];
+    return [s copy];
 }
 
 // v1.10: save raw image bytes to Photos with an explicit UTI, so a
@@ -2845,6 +3017,80 @@ static void DHSaveRawDataToPhotosQuiet(NSData *data, NSString *uti, void (^compl
     }];
 }
 
+// v1.12: rebuild a real GIF from raw animated bytes with Douyin's
+// bundled YYImageDecoder (DYYY's convertWebpToGifSafely /
+// DYYYUtilsConvertAnimatedDataWithYYDecoder route, same
+// frameAtIndex:decodeForDisplay: + per-frame duration read).
+// ImageIO may decode a webp but expose only its first frame (or
+// none at all), so the ImageIO transcode alone can still land a
+// static image; the libwebp-backed YYImage decoder is the
+// authority for webp frames. The class is resolved at runtime via
+// NSClassFromString (no link-time dependency); frame image and
+// duration are read with the file's safe KVC helper, so a missing
+// selector degrades to "no frames" instead of a crash. Runs
+// synchronously like the ImageIO transcode below; the Photos save
+// itself stays async. Returns YES when it took over saving
+// (completion is then called exactly once with a probe-ready
+// reason); NO when the decoder class is missing or yields fewer
+// than 2 frames — *noteOut then carries the short cause for the
+// diagnosis probe.
+static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NSString **noteOut, void (^completion)(BOOL success, NSString *reason)) {
+    if (!data.length || !completion) { if (noteOut) *noteOut = @"无数据"; return NO; }
+    Class decoderClass = NSClassFromString(@"YYImageDecoder");
+    if (!decoderClass || ![decoderClass respondsToSelector:@selector(decoderWithData:scale:)]) {
+        if (noteOut) *noteOut = @"YYImageDecoder类缺失";
+        return NO;
+    }
+    id decoder = [(id)decoderClass decoderWithData:data scale:1.0];
+    NSUInteger frameCount = 0;
+    if ([decoder respondsToSelector:@selector(frameCount)]) frameCount = ((NSUInteger(*)(id, SEL))objc_msgSend)(decoder, @selector(frameCount));
+    if (frameCount == 0) {
+        if (noteOut) *noteOut = @"YYImageDecoder 0帧";
+        return NO;
+    }
+    if (frameCount == 1) {
+        // One frame is not an animation: leave it to the caller's
+        // single-frame JPEG path instead of building a 1-frame GIF.
+        if (noteOut) *noteOut = @"YYImageDecoder 仅1帧";
+        return NO;
+    }
+    NSMutableData *gifData = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)gifData, (CFStringRef)@"com.compuserve.gif", frameCount, NULL);
+    if (!dest) { if (noteOut) *noteOut = @"GIF目标创建失败"; return NO; }
+    NSDictionary *gifProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
+    CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)gifProps);
+    NSMutableArray<NSNumber *> *delays = [NSMutableArray arrayWithCapacity:frameCount];
+    NSUInteger added = 0;
+    SEL frameSel = NSSelectorFromString(@"frameAtIndex:decodeForDisplay:");
+    for (NSUInteger i = 0; i < frameCount; i++) {
+        id frameObj = nil;
+        if ([decoder respondsToSelector:frameSel]) frameObj = ((id(*)(id, SEL, NSUInteger, BOOL))objc_msgSend)(decoder, frameSel, i, YES);
+        UIImage *fImage = DHValueForKeySafe(frameObj, @"image");
+        if (![fImage isKindOfClass:[UIImage class]] || !fImage.CGImage) continue;
+        double delay = 0.1;
+        NSNumber *dNum = DHValueForKeySafe(frameObj, @"duration");
+        // DYYY's rule: a missing, non-finite or < 0.01s delay
+        // becomes the 0.1s default instead of a 0-delay frame.
+        if ([dNum isKindOfClass:[NSNumber class]] && isfinite(dNum.doubleValue) && dNum.doubleValue >= 0.01) delay = dNum.doubleValue;
+        [delays addObject:@(delay)];
+        NSDictionary *frameProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(delay)}};
+        CGImageDestinationAddImage(dest, fImage.CGImage, (__bridge CFDictionaryRef)frameProps);
+        added++;
+    }
+    BOOL ok = (added > 0) ? CGImageDestinationFinalize(dest) : NO;
+    CFRelease(dest);
+    if (!ok || !gifData.length) { if (noteOut) *noteOut = [NSString stringWithFormat:@"YYImageDecoder %lu帧但GIF重建失败", (unsigned long)frameCount]; return NO; }
+    NSString *fmtLabel = format ?: @"?";
+    NSString *delaySummary = DHDelayListSummary(delays);
+    NSUInteger savedFrames = added;
+    long long gifBytes = (long long)gifData.length;
+    DHSaveRawDataToPhotosQuiet(gifData, @"com.compuserve.gif", ^(BOOL success, NSError *error) {
+        if (success) completion(YES, [NSString stringWithFormat:@"已按动图保存（原格式%@→GIF，YYImageDecoder %lu帧，延时%@，GIF %lld字节）", fmtLabel, (unsigned long)savedFrames, delaySummary, gifBytes]);
+        else completion(NO, [NSString stringWithFormat:@"YYImageDecoder转码GIF入库失败 code=%ld %@", (long)error.code, error.localizedDescription ?: @"?"]);
+    });
+    return YES;
+}
+
 // v1.11: transcode image bytes ImageIO can decode but PhotoKit's
 // file-URL save rejects (webp/heic from Douyin's CDN — the usual
 // reason a plain image save ended in "存相册失败"). Animated
@@ -2853,12 +3099,26 @@ static void DHSaveRawDataToPhotosQuiet(NSData *data, NSString *uti, void (^compl
 // over saving (completion is then called exactly once with a short
 // reason for the probe); NO when the bytes cannot even be decoded
 // (caller falls back to the UIImage single-frame path).
-static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, void (^completion)(BOOL success, NSString *reason)) {
+static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSString **decodeNoteOut, void (^completion)(BOOL success, NSString *reason)) {
     if (!data.length || !completion) return NO;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    if (!src) return NO;
+    if (!src) {
+        // v1.12: ImageIO cannot even open the bytes — the YYImage
+        // decoder (libwebp-backed) is the second opinion before
+        // giving up. *decodeNoteOut names the cause either way.
+        NSString *yyNote = nil;
+        if (DHTrySaveAnimatedDataViaYYDecoder(data, format, &yyNote, completion)) return YES;
+        if (decodeNoteOut) *decodeNoteOut = [NSString stringWithFormat:@"ImageIO无法创建解码源；%@", yyNote ?: @"?"];
+        return NO;
+    }
     size_t count = CGImageSourceGetCount(src);
-    if (count == 0) { CFRelease(src); return NO; }
+    if (count == 0) {
+        CFRelease(src);
+        NSString *yyNote = nil;
+        if (DHTrySaveAnimatedDataViaYYDecoder(data, format, &yyNote, completion)) return YES;
+        if (decodeNoteOut) *decodeNoteOut = [NSString stringWithFormat:@"ImageIO 0帧；%@", yyNote ?: @"?"];
+        return NO;
+    }
     NSString *fmtLabel = format ?: @"?";
     if (count > 1) {
         NSMutableData *gifData = [NSMutableData data];
@@ -2866,6 +3126,9 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, void (^
         if (!dest) { CFRelease(src); return NO; }
         NSDictionary *gifProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
         CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)gifProps);
+        // v1.12: keep the per-frame delays for the probe.
+        NSMutableArray<NSNumber *> *delays = [NSMutableArray arrayWithCapacity:count];
+        NSUInteger added = 0;
         for (size_t i = 0; i < count; i++) {
             CGImageRef frame = CGImageSourceCreateImageAtIndex(src, i, NULL);
             if (!frame) continue;
@@ -2883,19 +3146,32 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, void (^
                 if (d.doubleValue > 0) delay = d.doubleValue;
                 CFRelease(props);
             }
+            [delays addObject:@(delay)];
             NSDictionary *frameProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(delay)}};
             CGImageDestinationAddImage(dest, frame, (__bridge CFDictionaryRef)frameProps);
             CGImageRelease(frame);
+            added++;
         }
         BOOL ok = CGImageDestinationFinalize(dest);
         CFRelease(dest);
         CFRelease(src);
         if (!ok || !gifData.length) return NO;
+        NSString *delaySummary = DHDelayListSummary(delays);
+        long long gifBytes = (long long)gifData.length;
+        NSUInteger savedFrames = added;
         DHSaveRawDataToPhotosQuiet(gifData, @"com.compuserve.gif", ^(BOOL success, NSError *error) {
-            if (success) completion(YES, [NSString stringWithFormat:@"已按动图保存（原格式%@→GIF，%zu帧）", fmtLabel, count]);
+            if (success) completion(YES, [NSString stringWithFormat:@"已按动图保存（原格式%@→GIF，ImageIO %lu帧，延时%@，GIF %lld字节）", fmtLabel, (unsigned long)savedFrames, delaySummary, gifBytes]);
             else completion(NO, [NSString stringWithFormat:@"动图转码入库失败 code=%ld %@", (long)error.code, error.localizedDescription ?: @"?"]);
         });
         return YES;
+    }
+    // v1.12: ImageIO may expose only the first frame of an animated
+    // webp/avif — before flattening to JPEG, let the YYImage
+    // decoder try to recover the real frame list.
+    if ([format isEqualToString:@"webp"] || [format isEqualToString:@"avif"]) {
+        NSString *yyNote = nil;
+        if (DHTrySaveAnimatedDataViaYYDecoder(data, format, &yyNote, completion)) { CFRelease(src); return YES; }
+        if (decodeNoteOut) *decodeNoteOut = [NSString stringWithFormat:@"ImageIO仅1帧；%@", yyNote ?: @"?"];
     }
     CGImageRef frame = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
@@ -2931,7 +3207,11 @@ static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *so
         // transcode instead of refusing outright: animated -> GIF,
         // still -> JPEG. NO means the caller falls back to frame
         // rebuild.
-        BOOL tookOver = DHTrySaveImageDataTranscoded(data, format, ^(BOOL ok, NSString *reason) {
+        // v1.12: the transcode now tries YYImageDecoder frames
+        // after ImageIO (see DHTrySaveImageDataTranscoded), and
+        // the probe keeps the decode cause when nothing worked.
+        __block NSString *decodeNote = nil;
+        BOOL tookOver = DHTrySaveImageDataTranscoded(data, format, &decodeNote, ^(BOOL ok, NSString *reason) {
             if (ok) {
                 dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库=%@", sourceLabel ?: @"?", format ?: @"?", (long long)data.length, reason ?: @"已保存"];
                 DHShowToast(@"已保存到相册");
@@ -2941,7 +3221,7 @@ static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *so
             if (completion) completion(ok);
         });
         if (tookOver) return;
-        dhStickerProbe = [NSString stringWithFormat:@"表情原文件 格式=%@ 大小=%lld字节 入库=相册不支持该格式且解码失败，转重建", format ?: @"?", (long long)data.length];
+        dhStickerProbe = [NSString stringWithFormat:@"表情原文件 格式=%@ 大小=%lld字节 入库=相册不支持该格式且解码失败（%@），转重建", format ?: @"?", (long long)data.length, decodeNote ?: @"?"];
         if (completion) completion(NO);
         return;
     }
@@ -2984,18 +3264,80 @@ static void DHDownloadStickerOriginalFile(NSURL *url, UIImage *fallbackImage) {
                 return;
             }
             NSString *fmt = DHFileFormatForData(data);
-            if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"] || [fmt isEqualToString:@"webp"]) {
+            if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"] || [fmt isEqualToString:@"webp"] || [fmt isEqualToString:@"avif"]) {
                 DHSaveImageDataToPhotos(data, fmt, @"bd_webURL原文件下载", ^(BOOL success) {
                     if (!success && fallbackImage) DHSaveStickerFramesExpectAnimated(fallbackImage, YES);
                 });
             } else {
-                dhStickerProbe = [NSString stringWithFormat:@"表情原文件下载 格式=%@ 大小=%lld字节 转重建", fmt ?: @"?", (long long)data.length];
+                dhStickerProbe = [NSString stringWithFormat:@"表情原文件下载 格式=%@ 大小=%lld字节 hex=%@ 转重建", fmt ?: @"?", (long long)data.length, DHHexHeadString(data)];
                 if (fallbackImage) DHSaveStickerFramesExpectAnimated(fallbackImage, YES);
                 else DHShowToast(@"表情格式暂不支持");
             }
         });
     }];
     [task resume];
+}
+
+// v1.12: frame list + per-frame delays for a decoded animated
+// image. YYImage/BDImage expose animatedImageFrameCount /
+// animatedImageFrameAtIndex: / animatedImageDurationAtIndex:
+// (DYYY's getDuration reads the same selectors); a plain UIImage
+// exposes images + duration. image.images is nil for
+// YYImage/BDImage, which is why the old rebuild always saved one
+// static frame for them. Returns the frame count (0 when the image
+// has no frames at all); *sourceOut names the route used.
+static NSUInteger DHAnimatedFramesFromImage(UIImage *image, NSArray **framesOut, NSArray **delaysOut, NSString **sourceOut) {
+    if (!image) return 0;
+    SEL countSel = NSSelectorFromString(@"animatedImageFrameCount");
+    SEL frameSel = NSSelectorFromString(@"animatedImageFrameAtIndex:");
+    SEL durSel = NSSelectorFromString(@"animatedImageDurationAtIndex:");
+    if ([image respondsToSelector:countSel] && [image respondsToSelector:frameSel]) {
+        NSUInteger n = ((NSUInteger(*)(id, SEL))objc_msgSend)(image, countSel);
+        if (n > 0) {
+            NSMutableArray *fs = [NSMutableArray arrayWithCapacity:n];
+            NSMutableArray *ds = [NSMutableArray arrayWithCapacity:n];
+            BOOL hasDur = [image respondsToSelector:durSel];
+            for (NSUInteger i = 0; i < n; i++) {
+                UIImage *f = ((UIImage *(*)(id, SEL, NSUInteger))objc_msgSend)(image, frameSel, i);
+                if (![f isKindOfClass:[UIImage class]]) continue;
+                [fs addObject:f];
+                double d = 0.1;
+                if (hasDur) {
+                    CGFloat dd = ((CGFloat(*)(id, SEL, NSUInteger))objc_msgSend)(image, durSel, i);
+                    if (isfinite(dd) && dd >= 0.01) d = dd;
+                }
+                [ds addObject:@(d)];
+            }
+            if (fs.count) {
+                if (framesOut) *framesOut = [fs copy];
+                if (delaysOut) *delaysOut = [ds copy];
+                if (sourceOut) *sourceOut = @"YYImage帧";
+                return fs.count;
+            }
+        }
+    }
+    NSArray *imgs = image.images;
+    if ([imgs isKindOfClass:[NSArray class]] && imgs.count) {
+        if (framesOut) *framesOut = imgs;
+        if (delaysOut) {
+            NSMutableArray *ds = [NSMutableArray arrayWithCapacity:imgs.count];
+            BOOL perFrame = [image respondsToSelector:durSel];
+            double uniform = (image.duration > 0 && imgs.count) ? image.duration / (double)imgs.count : 0.1;
+            for (NSUInteger i = 0; i < imgs.count; i++) {
+                double d = uniform;
+                if (perFrame) {
+                    CGFloat dd = 0;
+                    @try { dd = ((CGFloat(*)(id, SEL, NSUInteger))objc_msgSend)(image, durSel, i); } @catch (NSException *e) { dd = 0; }
+                    if (dd > 0.01) d = dd;
+                }
+                [ds addObject:@(d)];
+            }
+            *delaysOut = [ds copy];
+        }
+        if (sourceOut) *sourceOut = @"images";
+        return imgs.count;
+    }
+    return 0;
 }
 
 // v1.10: frame rebuild, extracted from DHSaveStickerView so the
@@ -3008,35 +3350,39 @@ static void DHDownloadStickerOriginalFile(NSURL *url, UIImage *fallbackImage) {
 // was saved.
 static void DHSaveStickerFramesExpectAnimated(UIImage *image, BOOL expectAnimated) {
     if (!image) { DHShowToast(@"拿不到表情图片"); return; }
-    NSArray *frames = image.images;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        // v1.12: frames via YYImage/BDImage selectors first —
+        // image.images is nil for them, which is why the old
+        // rebuild always saved one static frame.
+        NSArray *frames = nil;
+        NSArray *delays = nil;
+        NSString *frameSource = nil;
+        NSUInteger frameCount = DHAnimatedFramesFromImage(image, &frames, &delays, &frameSource);
+        if (!frameCount) { frames = @[image]; frameCount = 1; }
         NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"dh_sticker_%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], frames.count > 1 ? @"gif" : @"png"]];
+            [NSString stringWithFormat:@"dh_sticker_%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], frameCount > 1 ? @"gif" : @"png"]];
         BOOL ok = NO;
-        BOOL perFrame = NO;
-        SEL durSel = NSSelectorFromString(@"animatedImageDurationAtIndex:");
-        if (frames.count > 1 && [image respondsToSelector:durSel]) perFrame = YES;
-        if (frames.count > 1) {
-            CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmpPath], (CFStringRef)@"com.compuserve.gif", frames.count, NULL);
+        BOOL perFrame = (delays.count == frameCount && frameCount > 1);
+        long long gifBytes = 0;
+        if (frameCount > 1) {
+            CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmpPath], (CFStringRef)@"com.compuserve.gif", frameCount, NULL);
             if (dest) {
                 NSDictionary *gifProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
                 CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)gifProps);
                 NSTimeInterval dur = image.duration > 0 ? image.duration : 1.0;
-                double uniformDelay = dur / (double)frames.count;
-                for (NSUInteger fi = 0; fi < frames.count; fi++) {
+                double uniformDelay = dur / (double)frameCount;
+                for (NSUInteger fi = 0; fi < frameCount; fi++) {
                     UIImage *f = frames[fi];
-                    double delay = uniformDelay;
-                    if (perFrame) {
-                        @try {
-                            CGFloat d = ((CGFloat(*)(id, SEL, NSUInteger))objc_msgSend)(image, durSel, fi);
-                            if (d > 0) delay = d;
-                        } @catch (NSException *e) {}
-                    }
+                    double delay = perFrame ? [delays[fi] doubleValue] : uniformDelay;
                     NSDictionary *frameProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(delay)}};
                     if (f.CGImage) CGImageDestinationAddImage(dest, f.CGImage, (__bridge CFDictionaryRef)frameProps);
                 }
                 ok = CGImageDestinationFinalize(dest);
                 CFRelease(dest);
+                if (ok) {
+                    NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:tmpPath error:nil][NSFileSize];
+                    gifBytes = [sz longLongValue];
+                }
             }
         } else {
             NSData *data = UIImagePNGRepresentation(image);
@@ -3053,9 +3399,9 @@ static void DHSaveStickerFramesExpectAnimated(UIImage *image, BOOL expectAnimate
             [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (success) {
-                    BOOL singleStatic = expectAnimated && frames.count <= 1;
-                    dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 %@", (long)(frames.count > 1 ? frames.count : 1), singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存到相册"];
-                    dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ %@", (long)(frames.count > 1 ? frames.count : 1), perFrame ? @"逐帧延时" : @"均匀延时", singleStatic ? @"单帧（原动图取不到）" : @"已保存到相册"];
+                    BOOL singleStatic = expectAnimated && frameCount <= 1;
+                    dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 %@", (long)frameCount, singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存到相册"];
+                    dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ %@ 延时%@ GIF %lld字节 %@", (long)frameCount, frameSource ?: @"?", perFrame ? @"逐帧延时" : @"均匀延时", DHDelayListSummary(delays), gifBytes, singleStatic ? @"单帧（原动图取不到）" : @"已保存到相册"];
                     DHShowToast(singleStatic ? @"已存为静态图（原动图取不到）" : @"已保存到相册");
                 } else {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 存相册失败 %@", phError.localizedDescription];
@@ -3177,7 +3523,7 @@ static void DHSaveStickerView(UIView *view) {
     // Path 1 — original animated bytes on the image object.
     if (animData.length) {
         NSString *fmt = DHFileFormatForData(animData);
-        if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"] || [fmt isEqualToString:@"webp"]) {
+        if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"] || [fmt isEqualToString:@"webp"] || [fmt isEqualToString:@"avif"]) {
             DHSaveImageDataToPhotos(animData, fmt, @"animatedImageData原文件", ^(BOOL success) {
                 if (!success) DHSaveStickerFramesExpectAnimated(image, YES);
             });
@@ -4495,7 +4841,7 @@ static BOOL DHPanelShowing(void) {
 // bytes. Douyin sticker/image URLs often carry no usable extension
 // (or a ".image" placeholder), so the URL suffix cannot be trusted
 // — a GIF saved as ".jpg" comes out a static image. Returns one of
-// gif / webp / png / jpg / heic, or nil when unrecognised.
+// gif / webp / png / jpg / heic / avif, or nil when unrecognised.
 static NSString *DHFileFormatAtPath(NSString *path) {
     if (!path.length) return nil;
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
@@ -4511,6 +4857,8 @@ static NSString *DHFileFormatAtPath(NSString *path) {
     if (head.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
         if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
             memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
+        // v1.12: AVIF — see DHFileFormatForData.
+        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0) return @"avif";
     }
     return nil;
 }
@@ -6590,7 +6938,7 @@ static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.11");
+    NSLog(@"[DouyinHelper] loaded v1.12");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
