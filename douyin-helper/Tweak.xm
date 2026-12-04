@@ -7,7 +7,38 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.9 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.10 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.10 changes:
+// (A) Album/download resolution REBUILD (v1.9 still misjudged:
+// "保存当前图片" on an album post downloaded the NEXT video, or
+// said "这条不是图文" on a normal video). Root cause: v1.9's
+// DHCurrentPlayInteractionVC matched the class name EXACTLY, but
+// the live controller is a subclass, so the match missed and the
+// DHFindViewControllerNamed fallback returned the FIRST interaction
+// VC in the window tree — a preloaded neighbour cell. The hook's
+// own self is now source 0 (double-tap self IS the current base
+// VC; speed/panel self IS the firing cell's controller), the
+// gesture view's responder chain is source 1, and the window-wide
+// finder is never an aweme source any more. Decision order in
+// downloadAweme: is now STRICT album first (only _albumImages /
+// albumImages — the widened `images` list can be non-empty on a
+// plain video), then video URL, then the widened album list.
+// (B) Long-press speed is confined to a small central rectangle
+// (middle 30% wide, middle 20% high). Douyin's own speed hot area
+// is a big U-shape around the edges, so configured long-presses
+// almost always lost to native speed. Only a press inside the
+// central rect starts native speed; outside it the press follows
+// the four-zone config (custom action runs, default falls through
+// to the long-press menu — speed is never started there).
+// (C) GIF stickers: the old rebuild read `image.images`, which is
+// nil for YYImage/BDImage (frames live in `animatedImageData`),
+// so every GIF fell through to the single-frame PNG branch.
+// DHSaveStickerView now saves the ORIGINAL bytes first
+// (`animatedImageData`, else `bd_webURL` download — DYYY's
+// saveAnimatedSticker / saveHeifSticker read the same selectors),
+// stored with an explicit GIF UTI (DYYY saveGifToPhotoLibrary);
+// frame rebuild is only the last fallback, now with per-frame
+// delays via animatedImageDurationAtIndex:.
 // v1.9 changes:
 // (A) Gesture action picker: centered liquid-glass dialog (not a
 // bottom sheet, not an actionSheet) — screen-centered, side margins,
@@ -303,7 +334,7 @@ static void DHInstallSortButton(id innerVC);
 static void DHRepositionSortButton(void);
 static void DHApplyShareButtonsFrom(id vc, NSString *trigger);
 static void DHArmShareTick(NSString *trigger);
-static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView);
+static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView, id sourceObj);
 static BOOL DHDownloadAweme(id aweme, UIViewController *fromVC);
 static void DHDownloadURLStringToPhotos(NSString *urlString, BOOL isVideo, NSString *label);
 static id DHDownloadHelperShared(void);
@@ -328,11 +359,18 @@ static NSString *DHLivePhotoVideoURLString(id livePhotoModel);
 static NSString *DHOriginURLString(id urlModel);
 static NSString *DHURLStringFromURLValue(id value);
 static NSString *DHURLHostHint(NSString *urlString);
-static id DHCurrentAweme(UIView *interactionView);
+static id DHCurrentAwemeFromSource(id sourceObj, UIView *interactionView);
+static id DHInteractionVCFromObject(id obj);
+static NSArray *DHStrictAlbumImagesOfAweme(id aweme);
+static BOOL DHPointInSpeedRect(CGPoint point, CGSize size);
 static void DHSaveCurrentAlbumImage(id aweme);
 static void DHSaveCurrentPreviewImage(void);
 static void DHInstallPreviewSaveButton(id feedVC);
 static void DHSaveStickerView(UIView *view);
+static void DHSaveStickerFrames(UIImage *image);
+static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *sourceLabel, void (^completion)(BOOL success));
+static void DHDownloadStickerOriginalFile(NSURL *url, UIImage *fallbackImage);
+static NSString *DHFileFormatForData(NSData *data);
 static BOOL DHPanelShowing(void);
 static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
@@ -609,6 +647,9 @@ static NSString *dhAwemeSourceProbe = nil;
 // the sticker-bubble companion-button probe.
 static NSString *dhDownloadResolveProbe = nil;
 static NSString *dhStickerBubbleProbe = nil;
+// v1.10: long-press speed central-rect probe + download branch probe.
+static NSString *dhSpeedRectProbe = nil;
+static NSString *dhDownloadBranchProbe = nil;
 // v1.9: the anchored sort panel + its outside-tap mask (both live
 // inside the comment panel root view, so they vanish with it).
 static UIView *dhSortPanelView = nil;
@@ -875,8 +916,9 @@ static NSString *DHDiagnosisReport(void) {
         dhStickerProbe ?: @"（未保存过表情包）",
         dhAwemeSourceProbe ?: @"（未取过）",
         (long)dhCurrentImageIndexSeen];
-    [r appendFormat:@"下载解析: %@\n气泡按钮: %@\n",
+    [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
+        dhDownloadBranchProbe ?: @"（未下载过）",
         dhStickerBubbleProbe ?: @"（未探查）"];
     if (dhDownloadProbeLines.count) {
         [r appendString:@"最近下载记录:\n"];
@@ -908,6 +950,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhDoubleHookCount, (long)dhTapClickHookCount,
         (long)dhSpeedHookCount, (long)dhPanelHookCount,
         dhGestureProbe ?: @"（未探查）"];
+    [r appendFormat:@"长按倍速区: %@\n", dhSpeedRectProbe ?: @"（未长按过）"];
     if (dhGestureEvents.count) {
         [r appendString:@"最近手势事件（最近 10 条）:\n"];
         for (NSString *e in dhGestureEvents) [r appendFormat:@"%@\n", e];
@@ -1729,6 +1772,30 @@ static NSString *DHAlbumImageURLString(id img) {
             if (str.length) return str;
         }
     }
+    // v1.10: the element itself may be a URL value, or carry its
+    // address under originURLList / downloadUrl / originUrl /
+    // mediumUrl / aiUrl instead of urlList.
+    NSString *direct = DHURLStringFromURLValue(img);
+    if (direct.length) return direct;
+    for (NSString *key in @[@"downloadUrl", @"originUrl", @"mediumUrl", @"aiUrl"]) {
+        NSString *u = DHOriginURLString(DHValueForKeySafe(img, key));
+        if (u.length) return u;
+    }
+    return nil;
+}
+
+// v1.10: the STRICT album list — _albumImages ivar / albumImages
+// property only (DYYY reads the ivar first). The widened list
+// below also accepts `images` / `album` / `imageList`, which can
+// be non-empty on a plain video aweme, so the strict list is the
+// only one allowed to decide "is album" in downloadAweme:.
+static NSArray *DHStrictAlbumImagesOfAweme(id aweme) {
+    // v1.8: try the "_albumImages" ivar first (DYYY reads the
+    // ivar before the property — DYYYValuePreferringIvar).
+    NSArray *ivarList = DHIvarValue(aweme, "_albumImages");
+    if ([ivarList isKindOfClass:[NSArray class]] && ivarList.count) return ivarList;
+    NSArray *list = DHValueForKeySafe(aweme, @"albumImages");
+    if ([list isKindOfClass:[NSArray class]] && list.count) return list;
     return nil;
 }
 
@@ -1737,11 +1804,9 @@ static NSString *DHAlbumImageURLString(id img) {
 // with any of these non-empty is an album, even when awemeType
 // is not 68 or albumImages itself is empty.
 static NSArray *DHAlbumImagesOfAweme(id aweme) {
-    // v1.8: also try the "_albumImages" ivar first (DYYY reads the
-    // ivar before the property — DYYYValuePreferringIvar).
-    NSArray *ivarList = DHIvarValue(aweme, "_albumImages");
-    if ([ivarList isKindOfClass:[NSArray class]] && ivarList.count) return ivarList;
-    for (NSString *key in @[@"albumImages", @"images", @"album", @"imageList"]) {
+    NSArray *strict = DHStrictAlbumImagesOfAweme(aweme);
+    if (strict) return strict;
+    for (NSString *key in @[@"images", @"album", @"imageList"]) {
         NSArray *list = DHValueForKeySafe(aweme, key);
         if ([list isKindOfClass:[NSArray class]] && list.count) return list;
     }
@@ -2090,12 +2155,27 @@ static NSInteger DHArrayCount(id v) {
     // reason, never two contradictory toasts.
     if (!aweme) {
         dhHomeSaveProbe = @"视频 aweme=nil 结果=拿不到当前视频";
+        dhDownloadBranchProbe = @"分支=失败（aweme=nil）";
         DHShowToast(@"拿不到当前视频，请重试一次");
         return;
     }
     DHDownloadResolveProbe(aweme, dhAwemeSourceProbe ?: @"downloadAweme:");
-    // 判据 1 — 视频：video 有地址就下视频。
     id video = DHValueForKeySafe(aweme, @"video");
+    // v1.10: ALBUM FIRST — strict list only. A video aweme's loose
+    // `images` list can be non-empty, so "有图就是图文" is only
+    // decided on _albumImages / albumImages (DYYY gates image
+    // content on awemeType==68 + albumImages the same way).
+    NSArray *strictAlbum = DHStrictAlbumImagesOfAweme(aweme);
+    if (strictAlbum.count) {
+        dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=图文（严格图文 %ld张，awemeType=%@）→ 保存当前图片",
+            (long)strictAlbum.count, DHValueForKeySafe(aweme, @"awemeType") ?: @"?"];
+        dhHomeSaveProbe = [NSString stringWithFormat:@"图文 awemeType=%@ 严格图文=%ld张 video=%@ 结果=保存当前图片",
+            DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
+            (long)strictAlbum.count, video ? @"有" : @"nil"];
+        DHSaveCurrentAlbumImage(aweme);
+        return;
+    }
+    // 判据 2 — 视频：video 有地址就下视频。
     NSString *urlString = nil;
     NSString *source = nil;
     if (video) {
@@ -2112,14 +2192,18 @@ static NSInteger DHArrayCount(id v) {
     }
     if (urlString.length) {
         BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
+        dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=视频 来源=%@ preventDownload=%@ url=%@",
+            source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
         dhHomeSaveProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
             source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
         DHDownloadURLStringToPhotos(urlString, YES, @"视频");
         return;
     }
-    // 判据 2 — 图文：图片列表非空才走存图片（同一 aweme 上读）。
+    // 判据 3 — 图文（放宽列表）：视频无地址，但放宽图片列表非空。
     NSArray *album = DHAlbumImagesOfAweme(aweme);
     if (album.count) {
+        dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=图文（放宽列表 %ld张，视频无地址）→ 保存当前图片",
+            (long)album.count];
         dhHomeSaveProbe = [NSString stringWithFormat:@"图文 awemeType=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=%@ 结果=保存当前图片（视频无地址）",
             DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
             (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
@@ -2146,6 +2230,9 @@ static NSInteger DHArrayCount(id v) {
         (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
         (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
         video ? @"有（地址全空）" : @"nil"];
+    dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=失败（视频无地址且无图片，awemeType=%@ isLive=%@ isAds=%@）",
+        DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
+        isLive ? @"YES" : @"NO", isAds ? @"YES" : @"NO"];
     if (!video) DHShowToast(@"没取到这条视频的数据，请重试一次");
     else if (isLive || isAds) DHShowToast(@"这条没有可下载的视频（可能是直播或广告）");
     else DHShowToast(@"视频地址为空");
@@ -2649,36 +2736,128 @@ static void DHSaveCurrentPreviewImage(void) {
     dhPreviewSaveCount++;
 }
 
-// ---------- v1.6: comment sticker long-press (UIMenu entry) ----------
-// The sticker view captured in CommentCellStickerComponent.
-// handleLongPressWithGes: is a YYAnimatedImageView (DYYY entry A).
-// Its UIImage may be animated (images array) — rebuild a GIF so the
-// saved sticker keeps moving; a single frame is saved as PNG.
-static void DHSaveStickerView(UIView *view) {
-    if (!view) {
-        DHShowToast(@"拿不到表情视图");
+// v1.10: sniff format from raw bytes (same magic table as
+// DHFileFormatAtPath, without touching the filesystem).
+static NSString *DHFileFormatForData(NSData *data) {
+    if (!data || data.length < 4) return nil;
+    const unsigned char *b = (const unsigned char *)data.bytes;
+    if (data.length >= 6 && memcmp(b, "GIF8", 4) == 0) return @"gif";
+    if (data.length >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    if (data.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
+        if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
+            memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
+    }
+    return nil;
+}
+
+// v1.10: save raw image bytes to Photos with an explicit UTI, so a
+// GIF keeps its animation. UIImageWriteToSavedPhotosAlbum and a
+// fileURL named ".jpg" both store a single static frame; DYYY's
+// saveGifToPhotoLibrary uses exactly this call
+// (addResourceWithType:Photo data: + UTI com.compuserve.gif).
+// Unsupported formats (webp) report NO via completion so the
+// caller can fall back to the frame rebuild.
+static void DHSaveImageDataToPhotos(NSData *data, NSString *format, NSString *sourceLabel, void (^completion)(BOOL success)) {
+    if (!data.length) {
+        if (completion) completion(NO);
         return;
     }
-    id img = DHValueForKeySafe(view, @"image");
-    if (![img isKindOfClass:[UIImage class]]) {
-        DHShowToast(@"拿不到表情图片");
+    NSString *uti = nil;
+    if ([format isEqualToString:@"gif"]) uti = @"com.compuserve.gif";
+    else if ([format isEqualToString:@"png"]) uti = @"public.png";
+    else if ([format isEqualToString:@"jpg"]) uti = @"public.jpeg";
+    else if ([format isEqualToString:@"heic"]) uti = @"public.heic";
+    if (!uti) {
+        dhStickerProbe = [NSString stringWithFormat:@"表情原文件 格式=%@ 大小=%lld字节 入库=相册不支持该格式，转重建", format ?: @"?", (long long)data.length];
+        if (completion) completion(NO);
         return;
     }
-    UIImage *image = (UIImage *)img;
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+        PHAssetResourceCreationOptions *opts = [[PHAssetResourceCreationOptions alloc] init];
+        opts.uniformTypeIdentifier = uti;
+        [req addResourceWithType:PHAssetResourceTypePhoto data:data options:opts];
+    } completionHandler:^(BOOL success, NSError *phError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (success) {
+                dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库=原文件+UTI 已保存到相册",
+                    sourceLabel ?: @"?", format ?: @"?", (long long)data.length];
+                DHShowToast(@"已保存到相册");
+            } else {
+                dhStickerProbe = [NSString stringWithFormat:@"表情原文件 来源=%@ 格式=%@ 大小=%lld字节 入库失败 %@",
+                    sourceLabel ?: @"?", format ?: @"?", (long long)data.length, phError.localizedDescription ?: @"?"];
+                DHShowToast(@"保存到相册失败");
+            }
+            if (completion) completion(success);
+        });
+    }];
+}
+
+// v1.10: download a sticker's original file (BDImage bd_webURL —
+// the same selector DYYY's saveHeifSticker reads) and save its
+// bytes with a UTI, never through UIImage. On an unsupported
+// format the fallback image is rebuilt into a GIF instead.
+static void DHDownloadStickerOriginalFile(NSURL *url, UIImage *fallbackImage) {
+    if (!url) {
+        if (fallbackImage) DHSaveStickerFrames(fallbackImage);
+        return;
+    }
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !data.length) {
+                dhStickerProbe = [NSString stringWithFormat:@"表情原文件下载 失败 %@ 大小=%lld字节，转重建", error.localizedDescription ?: @"?", (long long)data.length];
+                if (fallbackImage) DHSaveStickerFrames(fallbackImage);
+                else DHShowToast(@"表情保存失败");
+                return;
+            }
+            NSString *fmt = DHFileFormatForData(data);
+            if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"]) {
+                DHSaveImageDataToPhotos(data, fmt, @"bd_webURL原文件下载", ^(BOOL success) {
+                    if (!success && fallbackImage) DHSaveStickerFrames(fallbackImage);
+                });
+            } else {
+                dhStickerProbe = [NSString stringWithFormat:@"表情原文件下载 格式=%@ 大小=%lld字节 转重建", fmt ?: @"?", (long long)data.length];
+                if (fallbackImage) DHSaveStickerFrames(fallbackImage);
+                else DHShowToast(@"表情格式暂不支持");
+            }
+        });
+    }];
+    [task resume];
+}
+
+// v1.10: frame rebuild, extracted from DHSaveStickerView so the
+// original-file paths can fall back to it. Delays are per-frame
+// when the image exposes animatedImageDurationAtIndex: (DYYY's
+// getDuration reads the same selector); otherwise uniform.
+static void DHSaveStickerFrames(UIImage *image) {
+    if (!image) { DHShowToast(@"拿不到表情图片"); return; }
     NSArray *frames = image.images;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
             [NSString stringWithFormat:@"dh_sticker_%@.%@", [[NSProcessInfo processInfo] globallyUniqueString], frames.count > 1 ? @"gif" : @"png"]];
         BOOL ok = NO;
+        BOOL perFrame = NO;
+        SEL durSel = NSSelectorFromString(@"animatedImageDurationAtIndex:");
+        if (frames.count > 1 && [image respondsToSelector:durSel]) perFrame = YES;
         if (frames.count > 1) {
             CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmpPath], (CFStringRef)@"com.compuserve.gif", frames.count, NULL);
             if (dest) {
                 NSDictionary *gifProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFLoopCount: @0}};
                 CGImageDestinationSetProperties(dest, (__bridge CFDictionaryRef)gifProps);
                 NSTimeInterval dur = image.duration > 0 ? image.duration : 1.0;
-                double delay = dur / (double)frames.count;
-                NSDictionary *frameProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(delay)}};
-                for (UIImage *f in frames) {
+                double uniformDelay = dur / (double)frames.count;
+                for (NSUInteger fi = 0; fi < frames.count; fi++) {
+                    UIImage *f = frames[fi];
+                    double delay = uniformDelay;
+                    if (perFrame) {
+                        @try {
+                            CGFloat d = ((CGFloat(*)(id, SEL, NSUInteger))objc_msgSend)(image, durSel, fi);
+                            if (d > 0) delay = d;
+                        } @catch (NSException *e) {}
+                    }
+                    NSDictionary *frameProps = @{(__bridge NSString *)kCGImagePropertyGIFDictionary: @{(__bridge NSString *)kCGImagePropertyGIFDelayTime: @(delay)}};
                     if (f.CGImage) CGImageDestinationAddImage(dest, f.CGImage, (__bridge CFDictionaryRef)frameProps);
                 }
                 ok = CGImageDestinationFinalize(dest);
@@ -2700,12 +2879,7 @@ static void DHSaveStickerView(UIView *view) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (success) {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 已保存到相册", (long)(frames.count > 1 ? frames.count : 1)];
-                    // v1.8: this rebuild path re-encodes frames with a
-                    // uniform delay (per-frame delays are not exposed
-                    // by UIImage). If the animation looks wrong, the
-                    // original-file download path (magic-byte sniff)
-                    // is the one to use — its format is in 最近下载记录.
-                    dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 均匀延时 已保存到相册", (long)(frames.count > 1 ? frames.count : 1)];
+                    dhStickerProbe = [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ 已保存到相册", (long)(frames.count > 1 ? frames.count : 1), perFrame ? @"逐帧延时" : @"均匀延时"];
                     DHShowToast(@"已保存到相册");
                 } else {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 存相册失败 %@", phError.localizedDescription];
@@ -2714,6 +2888,57 @@ static void DHSaveStickerView(UIView *view) {
             });
         }];
     });
+}
+
+// ---------- v1.6: comment sticker long-press (UIMenu entry) ----------
+// The sticker view captured in CommentCellStickerComponent.
+// handleLongPressWithGes: is a YYAnimatedImageView (DYYY entry A).
+// v1.10: the old code rebuilt a GIF from `image.images` — but that
+// array is nil for YYImage/BDImage (frames live in
+// `animatedImageData`, and the original file URL in `bd_webURL`),
+// so every GIF fell through to the single-frame PNG branch
+// ("只保存了一帧"). Now the ORIGINAL bytes go first
+// (animatedImageData, else bd_webURL download — DYYY's
+// saveAnimatedSticker / saveHeifSticker read the same selectors),
+// stored with an explicit GIF UTI; frame rebuild is only the
+// last fallback, now with per-frame delays.
+static void DHSaveStickerView(UIView *view) {
+    if (!view) {
+        DHShowToast(@"拿不到表情视图");
+        return;
+    }
+    id img = DHValueForKeySafe(view, @"image");
+    if (![img isKindOfClass:[UIImage class]]) {
+        DHShowToast(@"拿不到表情图片");
+        return;
+    }
+    UIImage *image = (UIImage *)img;
+    // Path 1 — original animated bytes on the image object.
+    NSData *animData = nil;
+    if ([image respondsToSelector:@selector(animatedImageData)]) {
+        @try { animData = ((NSData *(*)(id, SEL))objc_msgSend)(image, @selector(animatedImageData)); } @catch (NSException *e) { animData = nil; }
+    }
+    if (animData.length) {
+        NSString *fmt = DHFileFormatForData(animData);
+        if ([fmt isEqualToString:@"gif"] || [fmt isEqualToString:@"png"] || [fmt isEqualToString:@"jpg"] || [fmt isEqualToString:@"heic"]) {
+            DHSaveImageDataToPhotos(animData, fmt, @"animatedImageData原文件", ^(BOOL success) {
+                if (!success) DHSaveStickerFrames(image);
+            });
+            return;
+        }
+        dhStickerProbe = [NSString stringWithFormat:@"表情原文件 格式=%@ 大小=%lld字节 转重建GIF", fmt ?: @"?", (long long)animData.length];
+    }
+    // Path 2 — original file URL on the image (BDImage bd_webURL).
+    NSURL *webURL = nil;
+    if ([image respondsToSelector:@selector(bd_webURL)]) {
+        @try { webURL = [image performSelector:@selector(bd_webURL)]; } @catch (NSException *e) { webURL = nil; }
+    }
+    if (webURL) {
+        DHDownloadStickerOriginalFile(webURL, image);
+        return;
+    }
+    // Path 3 — frame rebuild (last fallback).
+    DHSaveStickerFrames(image);
 }
 
 // v1.9: companion "保存表情包" capsule next to the "添加到表情"
@@ -4040,11 +4265,44 @@ static NSString *DHFileFormatAtPath(NSString *path) {
 // hand back an old video's controller.
 static id DHCurrentPlayInteractionVC(UIView *fromView) {
     UIResponder *r = (UIResponder *)fromView;
+    Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
     while (r) {
-        if ([NSStringFromClass([r class]) isEqualToString:@"AWEPlayInteractionViewController"]) return r;
+        // v1.10: isKindOfClass, not exact class-name equality — the
+        // live controller is usually a SUBCLASS (e.g. the feed base
+        // VC), and the exact match missed it, so the fallback
+        // DHFindViewControllerNamed returned the FIRST interaction
+        // VC in the window tree — often the NEXT preloaded video's.
+        if ((picCls && [r isKindOfClass:picCls]) ||
+            [NSStringFromClass([r class]) isEqualToString:@"AWEAwemeBaseViewController"]) return r;
         r = r.nextResponder;
     }
     return DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
+}
+
+// v1.10: the interaction VC that owns a gesture source object.
+// For the speed/panel controllers (plain NSObject controllers, one
+// instance per preloaded cell) the owning VC is reached through
+// the controller's own long-press gesture view — that view belongs
+// to the cell whose recognizer actually fired, so it can never be
+// a neighbour cell. A plain UIView/UIViewController source walks
+// its own responder chain. Returns nil when nothing is found.
+static id DHInteractionVCFromObject(id obj) {
+    if (!obj) return nil;
+    UIView *startView = nil;
+    if ([obj isKindOfClass:[UIView class]]) startView = (UIView *)obj;
+    else if ([obj isKindOfClass:[UIViewController class]]) startView = [(UIViewController *)obj view];
+    if (startView) return DHCurrentPlayInteractionVC(startView);
+    for (NSString *key in @[@"longPressFastSpeedGesture", @"realGesture", @"dislikeGesture"]) {
+        id gr = DHValueForKeySafe(obj, key);
+        if ([gr isKindOfClass:[UIGestureRecognizer class]]) {
+            UIView *gv = [(UIGestureRecognizer *)gr view];
+            if (gv) {
+                id vc = DHCurrentPlayInteractionVC(gv);
+                if (vc) return vc;
+            }
+        }
+    }
+    return nil;
 }
 
 // v1.8: short identity of an aweme for probes (awemeId, fallbacks).
@@ -4109,7 +4367,13 @@ static NSString *DHDownloadResolveProbe(id aweme, NSString *source) {
     id h264 = DHValueForKeySafe(video, @"h264URL");
     id play = DHValueForKeySafe(video, @"playURL");
     id dl = DHValueForKeySafe(video, @"downloadURL");
-    dhDownloadResolveProbe = [NSString stringWithFormat:@"来源=%@ awemeId=%@ 作者=%@ awemeType=%@ video=%@ h264=%ld play=%ld download=%ld albumImages=%ld images=%ld album=%ld imageList=%ld currentImageIndex=%@ 已校验=%@",
+    NSArray *strictAlbum = DHStrictAlbumImagesOfAweme(aweme);
+    NSString *imgURL1 = @"-";
+    if (strictAlbum.count) {
+        NSString *u = DHAlbumImageURLString(strictAlbum[0]);
+        if (u.length) imgURL1 = [u substringToIndex:MIN(40, u.length)];
+    }
+    dhDownloadResolveProbe = [NSString stringWithFormat:@"来源=%@ awemeId=%@ 作者=%@ awemeType=%@ video=%@ h264=%ld play=%ld download=%ld albumImages=%ld images=%ld album=%ld imageList=%ld strictAlbum=%ld 图1=%@ currentImageIndex=%@ 已校验=%@",
         source ?: @"?",
         DHAwemeID(aweme), nick,
         DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
@@ -4121,64 +4385,71 @@ static NSString *DHDownloadResolveProbe(id aweme, NSString *source) {
         (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
         (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
         (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
+        (long)strictAlbum.count, imgURL1,
         DHValueForKeySafe(aweme, @"currentImageIndex") ?: @"?",
         DHValidateAweme(aweme) ? @"是" : @"否"];
     return dhDownloadResolveProbe;
 }
 
-static id DHCurrentAweme(UIView *interactionView) {
-    // v1.9 REBUILD. DYYY reads the aweme off the CURRENT
-    // AWEPlayInteractionViewController ([self awemeModel] in
-    // onPlayer:didDoubleClick:) — that is source ①. The old code
-    // never asked the VC for "awemeModel" (only "model") and
-    // trusted interactionView.model / interactor.model first, so a
-    // stale or wrong object could pass: video==nil AND album==nil
-    // on a normal video, and the two branches then blamed each
-    // other ("这条不是图文" + "没有可下载的视频"). Every candidate
-    // is now validated (has a video URL or an album); a candidate
-    // with neither is rejected and the next source is tried. The
-    // video and album branches both read from the ONE accepted
-    // aweme afterwards — never two different objects.
+static id DHCurrentAwemeFromSource(id sourceObj, UIView *interactionView) {
+    // v1.10 REBUILD of the resolution order. v1.9 trusted
+    // DHCurrentPlayInteractionVC, but that helper matched the class
+    // name EXACTLY — the live controller is a subclass, so the match
+    // missed and the DHFindViewControllerNamed fallback returned the
+    // FIRST interaction VC in the window tree, i.e. a preloaded
+    // neighbour cell. On a video post the neighbour is usually the
+    // current video by luck (video download "worked"); on an album
+    // post the album cell has no interaction VC of its own, so the
+    // neighbour video's aweme was returned — "保存当前图片" then
+    // either downloaded that NEXT video (video-first order) or,
+    // when the neighbour was stale, said "这条不是图文". The hook's
+    // own self is now source 0 (the double-tap hook's self IS the
+    // current base VC; the speed/panel hooks' self IS the firing
+    // cell's controller), the gesture view's responder chain is
+    // source 1, and the window-wide finder is NEVER a source any
+    // more. Every candidate is validated (has a video URL or an
+    // album); a candidate with neither is rejected.
     NSMutableArray *tried = [NSMutableArray array];
-    id vc = DHCurrentPlayInteractionVC(interactionView);
-    id cand = DHValueForAwemeModel(vc);
+    id cand = DHValueForAwemeModel(sourceObj);
     if (cand) {
         if (DHValidateAweme(cand)) {
-            dhAwemeSourceProbe = @"① 播放页VC.awemeModel（DYYY，已校验）";
+            dhAwemeSourceProbe = @"⓪ hook self（已校验）";
             DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
             return cand;
         }
-        [tried addObject:@"①VC.awemeModel（无视频地址、无图片，已拒）"];
-    } else {
-        [tried addObject:@"①VC.awemeModel（空）"];
+        [tried addObject:@"⓪hook self（无视频地址、无图片，已拒）"];
+    } else if (sourceObj) {
+        [tried addObject:@"⓪hook self（空）"];
     }
-    cand = DHValueForAwemeModel(interactionView);
+    id vc = DHInteractionVCFromObject(sourceObj);
+    if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
+    cand = DHValueForAwemeModel(vc);
     if (cand) {
         if (DHValidateAweme(cand)) {
-            dhAwemeSourceProbe = @"② interactionView（已校验）";
+            dhAwemeSourceProbe = @"① 手势链VC（已校验）";
             DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
             return cand;
         }
-        [tried addObject:@"②interactionView（无视频地址、无图片，已拒）"];
+        [tried addObject:@"①手势链VC（无视频地址、无图片，已拒）"];
     } else {
-        [tried addObject:@"②interactionView（空）"];
+        [tried addObject:@"①手势链VC（空）"];
     }
     cand = DHValueForAwemeModel(dhInteractor);
     if (cand) {
         if (DHValidateAweme(cand)) {
-            dhAwemeSourceProbe = @"③ interactor（已校验）";
+            dhAwemeSourceProbe = @"② interactor（已校验）";
             DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
             return cand;
         }
-        [tried addObject:@"③interactor（无视频地址、无图片，已拒）"];
+        [tried addObject:@"②interactor（无视频地址、无图片，已拒）"];
     } else {
-        [tried addObject:@"③interactor（空）"];
+        [tried addObject:@"②interactor（空）"];
     }
     // Nothing validated: return the first non-nil candidate anyway
     // so the caller can report ONE precise reason, but mark it
     // rejected — the download branches must not guess from it.
-    id first = DHValueForAwemeModel(vc);
-    if (!first) first = DHValueForAwemeModel(interactionView);
+    id first = DHValueForAwemeModel(sourceObj);
+    if (!first) first = DHValueForAwemeModel(vc);
     if (!first) first = DHValueForAwemeModel(dhInteractor);
     dhAwemeSourceProbe = [NSString stringWithFormat:@"全未通过校验：%@（interactor=%@ VC=%@）",
         [tried componentsJoinedByString:@"；"], dhInteractor ? @"有" : @"nil", vc ? @"有" : @"否"];
@@ -4301,9 +4572,9 @@ static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme) {
 // Returns YES only if the action was actually dispatched. A failure
 // (nil viewModel / nil aweme) returns NO so the caller does not
 // occupy the long-press dedupe window and records the cause.
-static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView) {
+static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView, id sourceObj) {
     if ([action isEqualToString:@"default"]) return NO;
-    id aweme = DHCurrentAweme(interactionView);
+    id aweme = DHCurrentAwemeFromSource(sourceObj, interactionView);
     id interactor = dhInteractor;
     if (interactor) {
         id interactorModel = DHValueForKeySafe(interactor, @"model");
@@ -4318,7 +4589,8 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         // fallback, and only when its model is the current aweme —
         // v1.7 trusted it first, which is how a stale video's
         // comments could open.
-        id vc = DHCurrentPlayInteractionVC(interactionView);
+        id vc = DHInteractionVCFromObject(sourceObj);
+        if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
         NSString *aid = DHAwemeID(aweme);
         if (vc && [vc respondsToSelector:@selector(performCommentAction)]) {
             @try {
@@ -4367,7 +4639,8 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
             DHRecordShareOpenProbe();
             return YES;
         }
-        id vc = DHCurrentPlayInteractionVC(interactionView);
+        id vc = DHInteractionVCFromObject(sourceObj);
+        if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
         if (vc && [vc respondsToSelector:@selector(showSharePanel)]) {
             @try {
                 [vc showSharePanel];
@@ -4476,10 +4749,10 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         return NO;
     }
     if ([action isEqualToString:@"download"]) {
-        return DHDownloadAweme(DHCurrentAweme(interactionView), DHTopViewController());
+        return DHDownloadAweme(DHCurrentAwemeFromSource(sourceObj, interactionView), DHTopViewController());
     }
     if ([action isEqualToString:@"saveimage"]) {
-        id a = DHCurrentAweme(interactionView);
+        id a = DHCurrentAwemeFromSource(sourceObj, interactionView);
         if (!a) return NO;
         DHSaveCurrentAlbumImage(a);
         return YES;
@@ -4498,7 +4771,7 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
 // (report: measure first, 0.35-0.5s for now, cap 0.5s); a failed
 // action does not occupy the window; a deduped press is counted and
 // logged instead of silently returning YES.
-static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongPress) {
+static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongPress, id sourceObj) {
     if (![rootView isKindOfClass:[UIView class]]) return NO;
     CGSize size = rootView.bounds.size;
     if (size.width <= 0 || size.height <= 0) {
@@ -4537,7 +4810,7 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
                 (long)zone, DHActionDisplayName(action), now - dhGestureLastLongHandled, (long)dhGestureLongDedupedCount]);
             return YES;
         }
-        BOOL ok = DHPerformGestureAction(action, point, rootView);
+        BOOL ok = DHPerformGestureAction(action, point, rootView, sourceObj);
         if (!ok) {
             DHRecordGestureEvent([NSString stringWithFormat:@"长按 %ld区 %@ 执行失败（未占去重窗口，可立刻重试）",
                 (long)zone, DHActionDisplayName(action)]);
@@ -4548,7 +4821,7 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
         dhGestureLastLongAction = [action copy];
         dhGestureLongCount++;
     } else {
-        BOOL ok = DHPerformGestureAction(action, point, rootView);
+        BOOL ok = DHPerformGestureAction(action, point, rootView, sourceObj);
         if (!ok) {
             DHRecordGestureEvent([NSString stringWithFormat:@"双击 %ld区 %@ 执行失败",
                 (long)zone, DHActionDisplayName(action)]);
@@ -5662,9 +5935,12 @@ static void DHOpenSettingsFrom(id settingsVC) {
             if ([t containsString:@"保存到相册"]) hasSave = YES;
         }
         if (hasAddSticker && !hasSave) {
-            UIView *target = dhTargetStickerView;
+            // v1.10: resolve the captured view at TAP time, not
+            // menu-build time — the old capture could be nil when
+            // the long-press capture missed, and the item then did
+            // nothing.
             UIAction *saveAction = [UIAction actionWithTitle:@"保存到相册" image:nil identifier:nil handler:^(__kindof UIAction *action) {
-                DHSaveStickerView(target);
+                DHSaveStickerView(dhTargetStickerView);
             }];
             NSMutableArray *newChildren = [children mutableCopy];
             [newChildren addObject:saveAction];
@@ -5851,7 +6127,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
             %orig;
             return;
         }
-        if (DHHandleGestureAtPoint(rootView, point, NO)) return;
+        if (DHHandleGestureAtPoint(rootView, point, NO, self)) return;
     } else {
         dhDoubleNoPointCount++;
         dhGestureProbe = @"双击：无落点（单击未先到 / 参数无点），跳过";
@@ -5860,21 +6136,49 @@ static void DHOpenSettingsFrom(id settingsVC) {
 }
 %end
 
+// v1.10: native long-press speed lives only in a small central
+// rectangle (middle 30% wide, middle 20% high). Douyin's own
+// speed hot area is a big U-shape around the edges
+// (AWEFeedLongPressSpeedUHotAreaGeometryProvider), so a
+// configured long-press almost always lost to native speed.
+static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
+    if (size.width <= 0 || size.height <= 0) return NO;
+    return point.x >= size.width * 0.35 && point.x <= size.width * 0.65 &&
+           point.y >= size.height * 0.40 && point.y <= size.height * 0.60;
+}
+
 %hook AWEPlayInteractionSpeedController
 - (void)handleLongPressFastSpeedStart:(CGPoint)arg1 {
     dhSpeedHookCount++;
-    // v1.4 (D): v1.3 only swallowed the long press here without
-    // acting, so a configured long-press action never ran. Perform
-    // it (DHHandleGestureAtPoint dedupes against the menu
-    // controller firing for the same press) and skip %orig so the
-    // native 2x speed does not also start.
     UIView *rootView = DHTopViewController().view;
     if (!rootView) rootView = DHKeyWindow();
-    // v1.6: arg1 is passed through as rootView coordinates (v1.4
-    // behaviour). Its true coordinate space is still unverified —
-    // if long-press zones land in the wrong quadrant on device,
-    // this is the first suspect.
-    if (rootView && DHHandleGestureAtPoint(rootView, arg1, YES)) return;
+    if (rootView) {
+        if (DHPointInSpeedRect(arg1, rootView.bounds.size)) {
+            dhSpeedRectProbe = [NSString stringWithFormat:@"长按 (%.0f,%.0f) 在中央倍速区内 → 原生倍速", arg1.x, arg1.y];
+            DHRecordGestureEvent(@"长按 中央倍速区内 → 原生倍速");
+            %orig;
+            return;
+        }
+        dhSpeedRectProbe = [NSString stringWithFormat:@"长按 (%.0f,%.0f) 在中央倍速区外 → 按四区配置", arg1.x, arg1.y];
+        // v1.6: arg1 is passed through as rootView coordinates (v1.4
+        // behaviour). Its true coordinate space is still unverified —
+        // if long-press zones land in the wrong quadrant on device,
+        // this is the first suspect (the probe above records the
+        // raw point, so it can be checked).
+        if (DHHandleGestureAtPoint(rootView, arg1, YES, self)) return;
+        // Outside the rect and not handled (default action or a
+        // blocked point): do NOT start native speed. The long-press
+        // menu still arrives via showDislikeOnVideo: for default
+        // zones; a custom action already ran above.
+        DHRecordGestureEvent([NSString stringWithFormat:@"长按 (%.0f,%.0f) 区外未启动倍速（默认/被拦）", arg1.x, arg1.y]);
+        return;
+    }
+    %orig;
+}
+- (void)handleLongPressFastSpeedEnd:(CGPoint)arg1 {
+    // Native stop always runs, so speed started inside the rect is
+    // reliably stopped on finger lift (a no-op when never started).
+    DHRecordGestureEvent(@"长按结束（倍速停止）");
     %orig;
 }
 %end
@@ -5898,7 +6202,14 @@ static void DHOpenSettingsFrom(id settingsVC) {
             // v1.6: locationInView:nil is in window coordinates —
             // convert to rootView coordinates first.
             CGPoint p = [rootView convertPoint:point fromView:nil];
-            if (DHHandleGestureAtPoint(rootView, p, YES)) return;
+            if (DHPointInSpeedRect(p, rootView.bounds.size)) {
+                // Inside the central speed rect: pure native
+                // behaviour (speed already started in Start) — do
+                // not run a custom action on top of it.
+                %orig;
+                return;
+            }
+            if (DHHandleGestureAtPoint(rootView, p, YES, self)) return;
         }
     }
     %orig;
@@ -6021,7 +6332,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.9");
+    NSLog(@"[DouyinHelper] loaded v1.10");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
