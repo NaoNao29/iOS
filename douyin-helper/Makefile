@@ -5,6 +5,6 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = DouyinHelper
 DouyinHelper_FILES = Tweak.xm
 DouyinHelper_CFLAGS = -fobjc-arc
-DouyinHelper_FRAMEWORKS = UIKit Foundation Photos
+DouyinHelper_FRAMEWORKS = UIKit Foundation Photos AVFoundation ImageIO CoreMedia
 
 include $(THEOS_MAKE_PATH)/tweak.mk
