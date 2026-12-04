@@ -3041,7 +3041,11 @@ static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NS
         if (noteOut) *noteOut = @"YYImageDecoder类缺失";
         return NO;
     }
-    id decoder = [(id)decoderClass decoderWithData:data scale:1.0];
+    // The class is only ever reached via NSClassFromString; the
+    // factory call goes through objc_msgSend (this file's usual
+    // pattern for runtime-only selectors) so no interface
+    // declaration is needed.
+    id decoder = ((id(*)(id, SEL, NSData *, CGFloat))objc_msgSend)((id)decoderClass, @selector(decoderWithData:scale:), data, 1.0);
     NSUInteger frameCount = 0;
     if ([decoder respondsToSelector:@selector(frameCount)]) frameCount = ((NSUInteger(*)(id, SEL))objc_msgSend)(decoder, @selector(frameCount));
     if (frameCount == 0) {
