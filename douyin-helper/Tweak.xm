@@ -2052,13 +2052,6 @@ static UIBlurEffect *DHEffectForWindowMode(void) {
     }
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
-static void DHMatchWindowAppearance(UIView *view) {
-    if (!view) return;
-    if (@available(iOS 13.0, *)) {
-        UIUserInterfaceStyle want = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        if (view.traitCollection.userInterfaceStyle != want) view.overrideUserInterfaceStyle = want;
-    }
-}
 // v1.19 (item 4): the sort MENU is always the v1.8 light liquid
 // glass (the v1.8 UIAlertController actionSheet rendered light on
 // this device), whatever the system theme is. The sort BUTTON is
@@ -13671,7 +13664,6 @@ static void DHGlobalScaleRefreshAll(void) {
 // extends behind the tab bar and black shows through. The original
 // height is recorded once via assoc so fullscreen-off restores it.
 static char kDHFeedTableOrigHeightKey;
-static char kDHFeedTableIsTableKey;
 static char kDHFeedTablePinnedHeightKey;
 static BOOL DHFeedTableIsTable(UITableView *table) {
     if (![table isKindOfClass:[UITableView class]]) return NO;
