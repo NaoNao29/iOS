@@ -3777,7 +3777,18 @@ static void DHInstallPreviewSaveButton(id feedVC) {
     // Sit left of the rightmost top-row button (back/delete live
     // there); fall back to the top-right corner.
     CGFloat w = rootView.bounds.size.width;
-
+    CGFloat x = w > 0 ? w - 36 : [UIScreen mainScreen].bounds.size.width - 36;
+    CGFloat y = 8;
+    NSMutableArray<UIButton *> *top = [NSMutableArray array];
+    for (UIView *sub in rootView.subviews) {
+        if ([sub isKindOfClass:[UIButton class]] && sub != btn && sub.frame.origin.y < 120 && sub.frame.size.width > 0) [top addObject:(UIButton *)sub];
+    }
+    for (UIButton *b in top) {
+        if (CGRectGetMaxX(b.frame) > x + 28) x = CGRectGetMinX(b.frame) - 12 - 28;
+        if (b.frame.origin.y > 0 && b.frame.origin.y < 60) y = b.frame.origin.y;
+    }
+    btn.frame = CGRectMake(x, y, 28, 28);
+}
 
 static void DHSaveCurrentPreviewImage(void) {
     id feedVC = dhMediaFeedVC;
