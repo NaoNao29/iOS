@@ -1776,6 +1776,10 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, copy) NSArray<NSString *> *urlTags;
 @property (nonatomic, assign) NSInteger urlIndex;
 @property (nonatomic, copy) NSString *tag;
+// v1.13: set when this task's bytes actually landed as a GIF (so
+// the finish capsule can say "✓ 已保存 GIF" instead of a generic
+// "已保存到相册" for sticker batches).
+@property (nonatomic, assign) BOOL savedAsGIF;
 @property (nonatomic, weak) id batch;
 @end
 @implementation DHDownloadTaskState
@@ -5999,7 +6003,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     BOOL locked = [item[@"locked"] boolValue];
     cell.detailTextLabel.text = locked ? @"主频道/不可删除，不可隐藏" : ([item[@"present"] boolValue] ? @"在首页顶部隐藏该频道" : @"上次不在顶栏里");
     UISwitch *sw = [[UISwitch alloc] init];
-    sw.on = ![DHChannelHidden(item[@"id"])];
+    sw.on = !DHChannelHidden(item[@"id"]);
     sw.enabled = !locked;
     sw.tag = 910 + (int)indexPath.row;
     [sw addTarget:self action:@selector(channelSwitchChanged:) forControlEvents:UIControlEventValueChanged];
@@ -6043,7 +6047,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     cell.textLabel.text = item[@"title"];
     cell.detailTextLabel.text = @"关闭后在作品长按菜单里隐藏该项";
     UISwitch *sw = [[UISwitch alloc] init];
-    sw.on = ![DHWorkMenuHidden(item[@"id"])];
+    sw.on = !DHWorkMenuHidden(item[@"id"]);
     sw.tag = 920 + (int)indexPath.row;
     [sw addTarget:self action:@selector(workMenuSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = sw;
@@ -6086,7 +6090,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     cell.textLabel.text = item[@"title"];
     cell.detailTextLabel.text = @"关闭后在评论长按菜单里隐藏该项";
     UISwitch *sw = [[UISwitch alloc] init];
-    sw.on = ![DHCommentMenuHidden(item[@"id"])];
+    sw.on = !DHCommentMenuHidden(item[@"id"]);
     sw.tag = 930 + (int)indexPath.row;
     [sw addTarget:self action:@selector(commentMenuSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = sw;
@@ -6439,7 +6443,7 @@ static BOOL DHRectsClose(CGRect a, CGRect b) {
 // ---------- v1.16 (item 3): publish time & region (DYKiller PublishInfo, simplified) ----------
 // No GeoNames, no city-code tables: time from createTime, region from
 // ipAttribution (minus the "IP属地：" prefix), falling back to region.
-static const char kDHPublishBaseTextKey;
+static const char kDHPublishBaseTextKey = 0;
 
 static NSHashTable *DHPublishElements(void) {
     static NSHashTable *t = nil;
@@ -6521,7 +6525,7 @@ static void DHRefreshPublishInfo(void) {
 }
 
 // ---------- v1.16 (item 3): video duration (DYKiller Progress, "右端" style only) ----------
-static const char kDHDurationLabelKey;
+static const char kDHDurationLabelKey = 0;
 
 static NSString *DHFormatMMSS(double seconds) {
     if (!(seconds >= 0)) seconds = 0;
