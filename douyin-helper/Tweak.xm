@@ -7,7 +7,56 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.15 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.16 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.16 changes (from the user's 2026-12-04 20:12 request + 3 follow-ups — 6 items):
+// (1) DY778 "评论设置" copied from the user's real-device screenshots
+// (Fig 1 main page, Fig 2 comment-settings sub-page): the old 5 modes
+// (点赞数高的/图片/表情/语音/抖音默认) are replaced by DY778's 5 modes
+// (点赞最多/回复最多/时间最近/图片实况/恢复默认); sort icon stays left
+// of the expand button; choice remembered per work; only loaded
+// comments are reordered, re-sorted after loading more; 图片实况 is a
+// stable partition (image/live first, rest kept); pins keep their
+// positions, replies move with the main comment. New sub-page
+// DHCommentSettingsViewController mirrors Fig 2: 启用评论排序, 评论正文
+// 默认展开, 发布样式, 自定义蓝色符号 (AI《》/私信【】/链接{}/播放<>/对话
+// 「」/纯蓝色 — local display rendering only; DY778's publish-side
+// wire format is NOT in its open-source repo, see V116_CHECK.md).
+// DY778's repo was re-cloned in full and searched end-to-end AGAIN for
+// this version (keywords + hit counts in V116_CHECK.md): the released
+// TG build has the feature, the GitHub repo does not — implemented from
+// the screenshot text, not from copied code.
+// (2) Settings page restyled per DY778 Fig 1: InsetGrouped cards, teal
+// (#55CDB9) icons, title + status subtitle + chevron rows, nav rows
+// showing "已开启/未开启·功能摘要". All 11 sections' content kept,
+// plus a new section 11 界面精简. Header card removed (title stays in
+// the nav bar), dark/light adaptive kept.
+// (3) DYKiller copied (full clone, see V116_CHECK.md for the per-item
+// 41.4.0 evidence): 移除顶部频道, 作品长按菜单, 评论长按菜单,
+// 全屏显示 (v1.15-deferred 6.1, now done), 发布时间与地区,
+// 显示视频时长. New switches in the settings page.
+// (4) Four-zone gesture open-comment fixed: primary path is now the
+// validated interactor's commentViewModel onCommentButtonClicked:
+// (no fragile view search); simulated tap kept + extended (viewModel
+// class containing "Comment"); performCommentAction kept as fallback.
+// Any failure toasts the reason and records button/method/videoId in
+// the diagnosis probe. Also: a stale dhCommentPanelVisible (panel
+// closed but flag stuck) no longer blocks all gestures, and a failed
+// non-default gesture action toasts instead of failing silently.
+// (5) Media saving fully per DYKiller: candidate selection replaced
+// with DKSelect equivalents (image rank jpeg>heic/png>webp, exclude
+// .image/dy-water/-download-webp; video gears sorted area->bitrate,
+// isH265 0/1 only, bytevc2 excluded by URLKey, dedupe, h264URL then
+// playURL; album current index 1-based confirmed; clipType==4 ->
+// video; animated aweme -> LivePhoto; comment images origin->medium;
+// sticker deep key collection; network GIF first + strict block-walk
+// validation, then local transcode). The downloader now tries each
+// candidate URL in order (single pipeline, no parallel old path).
+// Diagnosis records the candidate tag + tried count per save.
+// (6) All new v1.16 features are gesture-triggerable: the action
+// picker gains 全屏显示/显示视频时长/发布时间与地区/切换评论排序/
+// 评论排序开关/正文展开开关/变身小丑开关/顶部频道开关/底栏开关;
+// toggles flip the switch and toast the result.
+// Share-hide code untouched (user confirmed working in v1.9).
 // v1.15 changes (from the user's 2026-12-04 19:12 request — 4 items):
 // (1) Comment sort rebuilt as a clean implementation: the session
 // is keyed by the panel's aweme id (DHSortEnsureSessionForVM), so
@@ -596,9 +645,7 @@ static void DHTabBarRemovalRefresh(void);
 static void DHProgressRefreshAll(void);
 static void DHClearNowPlayingIfBlocked(void);
 static UIImage *DHClownImage(void);
-static NSString *DHVideoURLForAweme(id aweme, NSString **sourceOut);
 static NSString *DHMusicURLForAweme(id aweme);
-static void DHDownloadVideoWithMusic(NSString *videoURL, NSString *musicURL);
 static BOOL DHVideoFileHasAudio(NSString *path);
 static NSString *DHVideoFileCodecName(NSString *path);
 static BOOL DHGIFDataIsValid(NSData *data);
@@ -612,6 +659,37 @@ static NSString *DHDelayListSummary(NSArray *delays);
 static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NSString **noteOut, void (^completion)(BOOL success, NSString *reason));
 static NSUInteger DHAnimatedFramesFromImage(UIImage *image, NSArray **framesOut, NSArray **delaysOut, NSString **sourceOut);
 static id DHCommentForStickerView(UIView *view);
+// v1.16 forward declarations (DYKiller candidate selection + item-3 catalogs).
+static NSArray<NSDictionary *> *DHSelectVideoCandidates(id video);
+static NSArray<NSDictionary *> *DHSelectImageCandidates(NSArray *urls, NSArray *free);
+static NSDictionary *DHSelectAlbumEntry(id img);
+static NSArray<NSString *> *DHAlbumImageCandidateURLs(id img);
+static NSArray<NSString *> *DHCommentImageCandidateURLs(id img);
+static NSArray<NSString *> *DHStickerCandidateURLs(id model);
+static void DHDownloadCandidatesToPhotos(NSArray<NSDictionary *> *candidates, BOOL isVideo, NSString *label, NSString *musicURL);
+static void DHDownloadLivePhotoCandidates(NSArray<NSDictionary *> *imageCandidates, NSArray<NSDictionary *> *videoCandidates, NSString *label);
+static NSArray *DHChannelCatalog(void);
+static void DHChannelRecord(NSArray *models, NSArray *channelIDs);
+static NSInteger DHChannelHiddenCount(void);
+static void DHSetAllTopChannelsHidden(BOOL hidden);
+static NSArray *DHWorkMenuCatalog(void);
+static void DHWorkMenuRecord(NSArray *groups);
+static NSArray *DHCommentMenuCatalog(void);
+static void DHCommentMenuRecord(NSArray *entries);
+static NSArray *DHWorkMenuFilter(NSArray *groups);
+static NSArray *DHCommentFilterSections(NSArray *sections);
+static NSArray *DHCommentFilterModels(NSArray *models);
+static void DHPublishInfoApplyToElement(id element);
+static void DHRefreshPublishInfo(void);
+static void DHUpdateDurationLabel(id container, double time, double duration);
+static BOOL DHFullscreenEnabled(void);
+static BOOL DHShowDurationEnabled(void);
+static BOOL DHShowPublishTimeEnabled(void);
+static BOOL DHShowPublishRegionEnabled(void);
+static BOOL DHCommentExpandEnabled(void);
+static BOOL DHBlueSymbolEnabled(NSInteger idx);
+static NSString *DHCommentSettingsStatusText(void);
+static void DHCommentModelDidSetExpanded(id model, BOOL expanded);
 // v1.14 forward declarations.
 static void DHResetCommentSortCache(void);
 static void DHRecordCommentPanelOpenedProbe(void);
@@ -637,6 +715,31 @@ static id DHValueForAwemeModel(id obj);
 - (void)setSectionViewModelsArray:(NSArray *)arg1;
 - (void)appendSectionViewModels:(NSArray *)arg1;
 - (void)updateBySectionViewModels:(NSArray *)arg1 animated:(BOOL)arg2;
+@end
+
+// v1.16 (item 3): DYKiller LongPressMenu / Progress / PublishInfo /
+// TopChannel / VideoFullscreen hook targets. Method names come
+// from the DYKiller clone (/tmp/dykiller-ref); 41.4.0 class
+// existence was verified by strings on AwemeCore (see V116_CHECK.md).
+@interface AWEBaseListSectionViewModel : NSObject
+- (void)replaceByModels:(NSArray *)arg1 animated:(BOOL)arg2 sync:(BOOL)arg3;
+@end
+
+@interface AWEFeedChannelManager : NSObject
+- (void)reloadChannelWithChannelModels:(NSArray *)arg1 currentChannelIDList:(NSArray *)arg2 reloadType:(NSInteger)arg3 selectedChannelID:(NSString *)arg4;
+@end
+
+@interface AWELongPressPanelTableViewController : UITableViewController
+- (void)setDataArray:(NSArray *)arg1;
+@end
+
+@interface AWEDProgressCoreContainer : UIView
+- (void)updateProgressSliderWithTime:(double)arg1 totalDuration:(double)arg2;
+@end
+
+@interface AWEPlayInteractionTimestampElement : NSObject
++ (BOOL)shouldActiveWithData:(id)arg1 context:(id)arg2;
+- (void)layoutElementView;
 @end
 
 @interface AWEBaseListViewController : UIViewController
@@ -759,9 +862,17 @@ static id DHValueForAwemeModel(id obj);
 // ---------- constants ----------
 static NSString *const kDHSortModeDefault = @"default";
 static NSString *const kDHSortModeLikes = @"likes";
-static NSString *const kDHSortModeImage = @"image";
-static NSString *const kDHSortModeEmoji = @"emoji";
-static NSString *const kDHSortModeVoice = @"voice";
+static NSString *const kDHSortModeReplies = @"replies";
+static NSString *const kDHSortModeTime = @"time";
+static NSString *const kDHSortModeImageLive = @"imagelive";
+// v1.16 (DY778 评论设置): blue-symbol marker pairs, index-aligned with
+// DHBlueSymbolNames. Index 5 ("纯蓝色") has no markers: when it is
+// on, a comment carrying any enabled marker renders fully blue.
+static NSArray<NSArray<NSString *> *> *DHBlueSymbolMarkers(void) {
+    static NSArray *m = nil;
+    if (!m) m = @[@[@"《", @"》"], @[@"【", @"】"], @[@"{", @"}"], @[@"<", @">"], @[@"「", @"」"], @[@"", @""]];
+    return m;
+}
 
 // ---------- state ----------
 static NSArray *dhOriginalSections = nil;
@@ -882,6 +993,23 @@ static NSString *dhAwemeSourceProbe = nil;
 // the sticker-bubble companion-button probe.
 static NSString *dhDownloadResolveProbe = nil;
 static NSString *dhStickerBubbleProbe = nil;
+// v1.16: comment text features (DY778 正文展开 + 蓝字).
+static NSMutableSet<NSString *> *dhManualCollapsedCommentIDs = nil;
+static NSMutableSet<NSString *> *dhExpandedCommentIDs = nil;
+static BOOL dhSettingExpandFromPlugin = NO;
+static NSInteger dhBlueColoredCount = 0;
+static NSString *dhCommentSettingsProbe = nil;
+// v1.16: item-3 probes + fullscreen cache.
+static NSString *dhTopChannelProbe = nil;
+static NSString *dhFullscreenProbe = nil;
+static NSString *dhPublishInfoProbe = nil;
+static NSString *dhDurationProbe = nil;
+static NSInteger dhFullscreenAdjustedCount = 0;
+static NSInteger dhPublishInfoAppliedCount = 0;
+static NSInteger dhDurationAppliedCount = 0;
+static BOOL dhFullscreenOnCached = NO;
+// v1.16 (item 4/6): last gesture-action failure reason (toasted, not silent).
+static NSString *dhLastActionFailure = nil;
 // v1.10: long-press speed central-rect probe + download branch probe.
 static NSString *dhSpeedRectProbe = nil;
 static NSString *dhDownloadBranchProbe = nil;
@@ -1036,6 +1164,76 @@ static BOOL DHCommentLiveNoWatermarkEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperCommentLiveNoWatermark"] == nil) return YES;
     return [DHDefaults() boolForKey:@"DouyinHelperCommentLiveNoWatermark"];
 }
+// ---------- v1.16 defaults (DY778 comment settings + DYKiller item 3) ----------
+// DY778's own defaults: sort OFF, expand OFF, blue symbols OFF, publish
+// style default text. DYKiller item-3 switches: all default OFF.
+static BOOL DHCommentExpandEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperCommentExpandEnabled"] == nil) return NO;
+    return [DHDefaults() boolForKey:@"DouyinHelperCommentExpandEnabled"];
+}
+static BOOL DHBlueSymbolEnabled(NSInteger idx) {
+    if (idx < 0 || idx > 5) return NO;
+    NSString *key = [NSString stringWithFormat:@"DouyinHelperBlueSymbol%ld", (long)idx];
+    if ([DHDefaults() objectForKey:key] == nil) return NO;
+    return [DHDefaults() boolForKey:key];
+}
+static NSArray<NSString *> *DHBlueSymbolNames(void) {
+    return @[@"AI 蓝字", @"私信蓝字", @"链接蓝字", @"播放蓝字", @"对话蓝字", @"纯蓝色"];
+}
+static NSString *DHPublishStyle(void) {
+    NSString *s = [DHDefaults() stringForKey:@"DouyinHelperCommentPublishStyle"];
+    return s.length ? s : @"default";
+}
+static NSString *DHPublishStyleDisplayName(NSString *style) {
+    if ([style isEqualToString:@"ai"]) return @"AI 蓝字《》";
+    if ([style isEqualToString:@"dm"]) return @"私信蓝字【】";
+    if ([style isEqualToString:@"link"]) return @"链接蓝字{}";
+    if ([style isEqualToString:@"play"]) return @"播放蓝字<>";
+    if ([style isEqualToString:@"chat"]) return @"对话蓝字「」";
+    if ([style isEqualToString:@"pure"]) return @"纯蓝色";
+    return @"默认文字";
+}
+static BOOL DHFullscreenEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreen"] == nil) return NO;
+    return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreen"];
+}
+static BOOL DHShowDurationEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDuration"] == nil) return NO;
+    return [DHDefaults() boolForKey:@"DouyinHelperShowVideoDuration"];
+}
+static BOOL DHShowPublishTimeEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperShowPublishTime"] == nil) return NO;
+    return [DHDefaults() boolForKey:@"DouyinHelperShowPublishTime"];
+}
+static BOOL DHShowPublishRegionEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperShowPublishRegion"] == nil) return NO;
+    return [DHDefaults() boolForKey:@"DouyinHelperShowPublishRegion"];
+}
+static BOOL DHChannelHidden(NSString *channelID) {
+    if (!channelID.length) return NO;
+    return [DHDefaults() boolForKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:channelID]];
+}
+static BOOL DHWorkMenuHidden(NSString *itemID) {
+    if (!itemID.length) return NO;
+    return [DHDefaults() boolForKey:[@"DouyinHelperHideWorkMenu." stringByAppendingString:itemID]];
+}
+static BOOL DHCommentMenuHidden(NSString *itemID) {
+    if (!itemID.length) return NO;
+    return [DHDefaults() boolForKey:[@"DouyinHelperHideCommentMenu." stringByAppendingString:itemID]];
+}
+// v1.16 (DY778 Fig 2 status line): "已开启·评论排序、正文展开与蓝字" etc.
+static NSString *DHCommentSettingsStatusText(void) {
+    BOOL sortOn = DHCommentSortEnabled();
+    BOOL expandOn = DHCommentExpandEnabled();
+    BOOL blueOn = NO;
+    for (NSInteger i = 0; i < 6; i++) if (DHBlueSymbolEnabled(i)) { blueOn = YES; break; }
+    if (!sortOn && !expandOn && !blueOn) return @"未开启";
+    NSMutableArray *parts = [NSMutableArray array];
+    if (sortOn) [parts addObject:@"评论排序"];
+    if (expandOn) [parts addObject:@"正文展开"];
+    if (blueOn) [parts addObject:@"蓝字"];
+    return [@"已开启·" stringByAppendingString:[parts componentsJoinedByString:@"、"]];
+}
 // 3-mode display values (DYKiller DKDisplayMode): 0 show / 1 hide / 2 remove.
 static NSInteger DHDisplayModeForKey(NSString *key) {
     return [[DHDefaults() objectForKey:key] integerValue];
@@ -1050,7 +1248,12 @@ static BOOL DHBottomBarHidden(NSString *tabID) {
 
 static NSString *DHSortMode(void) {
     NSString *m = [DHDefaults() stringForKey:@"DouyinHelperCommentSortMode"];
-    return m.length ? m : kDHSortModeDefault;
+    if (!m.length) return kDHSortModeDefault;
+    // v1.16: legacy v1.15 modes map onto DY778's modes (image -> image/
+    // live partition; emoji/voice filters are gone -> default).
+    if ([m isEqualToString:@"image"]) return kDHSortModeImageLive;
+    if ([m isEqualToString:@"emoji"] || [m isEqualToString:@"voice"]) return kDHSortModeDefault;
+    return m;
 }
 
 static void DHSetSortMode(NSString *mode) {
@@ -1074,7 +1277,10 @@ static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *actio
 
 static NSArray<NSString *> *DHAllActions(void) {
     return @[@"default", @"comment", @"share", @"favorite", @"like", @"follow",
-             @"next", @"prev", @"speed", @"mute", @"copylink", @"author", @"download", @"saveimage"];
+             @"next", @"prev", @"speed", @"mute", @"copylink", @"author", @"download", @"saveimage",
+             // v1.16 (item 6): every new v1.16 feature is gesture-triggerable.
+             @"fullscreen", @"duration", @"publishinfo", @"sortcycle",
+             @"sorttoggle", @"expandtoggle", @"clowntoggle", @"topchannel", @"bottombar"];
 }
 
 static NSString *DHActionDisplayName(NSString *action) {
@@ -1085,7 +1291,13 @@ static NSString *DHActionDisplayName(NSString *action) {
             @"favorite": @"收藏", @"like": @"点赞", @"follow": @"关注",
             @"next": @"下一条", @"prev": @"上一条", @"speed": @"倍速切换",
             @"mute": @"静音", @"copylink": @"复制链接", @"author": @"打开作者主页",
-            @"download": @"强行下载视频", @"saveimage": @"保存当前图片"
+            @"download": @"强行下载视频", @"saveimage": @"保存当前图片",
+            // v1.16 (item 6): new gesture actions for the copied features.
+            @"fullscreen": @"全屏显示（开关）", @"duration": @"显示视频时长（开关）",
+            @"publishinfo": @"发布时间与地区（开关）", @"sortcycle": @"切换评论排序",
+            @"sorttoggle": @"评论排序（开关）", @"expandtoggle": @"正文展开（开关）",
+            @"clowntoggle": @"变身小丑（开关）", @"topchannel": @"顶部频道（开关）",
+            @"bottombar": @"底栏项目（开关）"
         };
     }
     NSString *n = names[action];
@@ -1093,11 +1305,15 @@ static NSString *DHActionDisplayName(NSString *action) {
 }
 
 static NSString *DHSortModeDisplayName(NSString *mode) {
-    if ([mode isEqualToString:kDHSortModeLikes]) return @"点赞数高的";
-    if ([mode isEqualToString:kDHSortModeImage]) return @"图片";
-    if ([mode isEqualToString:kDHSortModeEmoji]) return @"表情";
-    if ([mode isEqualToString:kDHSortModeVoice]) return @"语音";
-    return @"抖音默认";
+    if ([mode isEqualToString:kDHSortModeLikes]) return @"点赞最多";
+    if ([mode isEqualToString:kDHSortModeReplies]) return @"回复最多";
+    if ([mode isEqualToString:kDHSortModeTime]) return @"时间最近";
+    if ([mode isEqualToString:kDHSortModeImageLive]) return @"图片实况";
+    return @"恢复默认";
+}
+// v1.16 (DY778 评论设置): the 5 modes in panel order.
+static NSArray<NSString *> *DHAllSortModes(void) {
+    return @[kDHSortModeLikes, kDHSortModeReplies, kDHSortModeTime, kDHSortModeImageLive, kDHSortModeDefault];
 }
 
 // ---------- runtime helpers ----------
@@ -1151,7 +1367,14 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
             @"CommentMediaFeedCellViewController",
             @"CommentCellStickerComponent",
             @"AWECommentMediaFeedNewLongPressComponent",
-            @"AWEIMCustomMenuComponent"
+            @"AWEIMCustomMenuComponent",
+            // v1.16 (item 3) hook targets.
+            @"AWEFeedChannelManager",
+            @"AWELongPressPanelTableViewController",
+            @"AWEBaseListSectionViewModel",
+            @"AWEDProgressCoreContainer",
+            @"AWEPlayInteractionTimestampElement",
+            @"AWECommentModel"
         ];
     }
     return names;
@@ -1171,7 +1394,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.9\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.16\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -1199,6 +1422,12 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentModelsRead, dhCommentDiggAllZero ? @"是" : @"否",
         dhCommentProbe ?: @"（未探查）"];
     [r appendFormat:@"写回: %@\n", dhSortWriteProbe ?: @"（未写回过）"];
+    [r appendFormat:@"正文展开: %@（已展开 %ld 条，手动收起 %ld 条）\n发布样式: %@\n蓝字状态: %@（已上色 %ld 次）\n",
+        DHCommentExpandEnabled() ? @"开" : @"关",
+        (long)dhExpandedCommentIDs.count, (long)dhManualCollapsedCommentIDs.count,
+        DHPublishStyleDisplayName(DHPublishStyle()),
+        DHCommentSettingsStatusText(),
+        (long)dhBlueColoredCount];
     [r appendString:@"\n【分享】\n"];
     [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n找到目标对: %@\n找到的按钮数: %ld\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n手势打开分享: %@\n",
         DHShareHideEnabled() ? @"开" : @"关",
@@ -1261,6 +1490,14 @@ static NSString *DHDiagnosisReport(void) {
         DHBottomBarHidden(@"homepage_profile") ? @"是" : @"否",
         DHBottomBarHidden(@"homepage_publish") ? @"是" : @"否"];
     [r appendFormat:@"排序会话视频: %@\n", dhSortSessionAwemeId ?: @"（未建立）"];
+    [r appendString:@"\n【v1.16 新功能】\n"];
+    [r appendFormat:@"顶部频道: %@\n全屏显示: %@（已调整 %ld 次）\n显示视频时长: %@（已应用 %ld 次）\n发布时间与地区: %@\n作品长按菜单目录: %lu 项\n评论长按菜单目录: %lu 项\n",
+        dhTopChannelProbe ?: @"（未打开过首页频道）",
+        DHFullscreenEnabled() ? @"开" : @"关", (long)dhFullscreenAdjustedCount,
+        DHShowDurationEnabled() ? @"开" : @"关", (long)dhDurationAppliedCount,
+        dhPublishInfoProbe ?: @"（未应用过）",
+        (unsigned long)DHWorkMenuCatalog().count,
+        (unsigned long)DHCommentMenuCatalog().count];
     [r appendString:@"\n【性能】\n"];
     [r appendFormat:@"最近一次排序耗时: %@\n最近一次页面切换hook耗时: %.2f ms（最大 %.2f ms）\n",
         dhSortLastMs < 0 ? @"（未跑过）" : [NSString stringWithFormat:@"%.2f ms", dhSortLastMs],
@@ -1531,10 +1768,14 @@ static NSMutableSet *dhDownloadBatches = nil;
 @property (nonatomic, copy) NSString *contentType;
 @property (nonatomic, assign) BOOL stickerWebpPreTried;
 @property (nonatomic, assign) BOOL contentTypeRetried;
-// v1.13: set when this task's bytes actually landed as a GIF (so
-// the finish capsule can say "✓ 已保存 GIF" instead of a generic
-// "已保存到相册" for sticker batches).
-@property (nonatomic, assign) BOOL savedAsGIF;
+// v1.16 (item 5): DYKiller-style candidate fallback chain — the
+// ordered candidate URLs for this item, their source tags
+// (e.g. "bitrate-1080p"/"watermarkFree"/"h264URL"), the index of
+// the URL currently being tried, and the tag of that URL.
+@property (nonatomic, copy) NSArray<NSString *> *urls;
+@property (nonatomic, copy) NSArray<NSString *> *urlTags;
+@property (nonatomic, assign) NSInteger urlIndex;
+@property (nonatomic, copy) NSString *tag;
 @property (nonatomic, weak) id batch;
 @end
 @implementation DHDownloadTaskState
@@ -2115,6 +2356,10 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
 - (void)image:(UIImage *)image didFinishSavingWithError:(NSError *)error contextInfo:(void *)contextInfo;
 - (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
 - (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label musicURL:(NSString *)musicURL;
+// v1.16 (item 5): enqueue with an ordered candidate-URL chain; the
+// engine tries urls[0], then urls[1], … until one saves.
+- (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urls:(NSArray<NSString *> *)urls tags:(NSArray<NSString *> *)tags isVideo:(BOOL)isVideo label:(NSString *)label tag:(NSString *)tag musicURL:(NSString *)musicURL;
+- (void)dhTryNextURLForState:(DHDownloadTaskState *)state reason:(NSString *)reason;
 - (void)dhMergeAudioForState:(DHDownloadTaskState *)state;
 - (void)progressCardPanned:(UIPanGestureRecognizer *)pan;
 - (void)progressCardTapped:(UITapGestureRecognizer *)tap;
@@ -2313,6 +2558,51 @@ static NSInteger DHArrayCount(id v) {
     [self dhStartNextPendingForBatch:batch];
 }
 
+// v1.16 (item 5): enqueue with an ordered candidate-URL chain.
+- (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urls:(NSArray<NSString *> *)urls tags:(NSArray<NSString *> *)tags isVideo:(BOOL)isVideo label:(NSString *)label tag:(NSString *)tag musicURL:(NSString *)musicURL {
+    if (!batch || !urls.count) return;
+    @synchronized (batch) {
+        NSMutableDictionary *item = [@{@"urls": [urls copy], @"tags": tags ?: @[], @"isVideo": @(isVideo), @"label": label ?: (isVideo ? @"视频" : @"图片"), @"tag": tag ?: @""} mutableCopy];
+        if (musicURL.length) item[@"music"] = musicURL;
+        [batch.pending addObject:item];
+    }
+    [self dhStartNextPendingForBatch:batch];
+}
+
+// v1.16 (item 5): try the next URL of this item's candidate chain;
+// reset the per-attempt fields and resume a new task. Bounded by
+// urls.count — when the chain is exhausted the caller finishes the
+// state as failed.
+- (void)dhTryNextURLForState:(DHDownloadTaskState *)state reason:(NSString *)reason {
+    state.urlIndex++;
+    state.urlString = state.urls[state.urlIndex];
+    state.tag = state.urlTags.count > state.urlIndex ? state.urlTags[state.urlIndex] : nil;
+    state.bytesWritten = 0;
+    state.bytesExpected = -1;
+    state.httpStatus = 0;
+    state.finishedDownload = NO;
+    state.saving = NO;
+    state.fileFormat = nil;
+    state.contentType = nil;
+    state.gifRetried = NO;
+    state.stickerWebpPreTried = NO;
+    state.contentTypeRetried = NO;
+    state.savedAsGIF = NO;
+    state.failReason = nil;
+    if (state.tmpPath.length) [[NSFileManager defaultManager] removeItemAtPath:state.tmpPath error:nil];
+    state.tmpPath = nil;
+    NSURL *url = [NSURL URLWithString:state.urlString];
+    if (!url) {
+        [self dhFinishTaskState:state success:NO reason:@"下载地址无效"];
+        return;
+    }
+    DHAppendDownloadProbeLine([NSString stringWithFormat:@"%@ 换候选地址 %ld/%lu（%@），上一个失败：%@",
+        state.label ?: @"", (long)state.urlIndex + 1, (unsigned long)state.urls.count, state.tag ?: @"?", reason ?: @"失败"]);
+    state.task = [[self dhSession] downloadTaskWithURL:url];
+    [state.task resume];
+    DHDownloadBatchUpdateCard((DHDownloadBatch *)state.batch);
+}
+
 - (void)dhStartNextPendingForBatch:(DHDownloadBatch *)batch {
     if (!batch) return;
     @synchronized (batch) {
@@ -2322,9 +2612,15 @@ static NSInteger DHArrayCount(id v) {
             NSDictionary *item = batch.pending[0];
             [batch.pending removeObjectAtIndex:0];
             NSString *urlString = item[@"url"];
+            NSArray *urls = item[@"urls"];
+            if (!urlString && urls.count) urlString = urls[0];
             NSURL *url = [NSURL URLWithString:urlString];
             DHDownloadTaskState *state = [[DHDownloadTaskState alloc] init];
             state.urlString = urlString;
+            state.urls = urls ?: (urlString ? @[urlString] : @[]);
+            state.urlTags = item[@"tags"] ?: @[];
+            state.urlIndex = 0;
+            state.tag = item[@"tag"];
             state.isVideo = [item[@"isVideo"] boolValue];
             state.label = item[@"label"];
             state.musicURL = item[@"music"];
@@ -2402,6 +2698,15 @@ static NSInteger DHArrayCount(id v) {
 - (void)dhFinishTaskState:(DHDownloadTaskState *)state success:(BOOL)success reason:(NSString *)reason {
     DHDownloadBatch *batch = (DHDownloadBatch *)state.batch;
     if (!batch) return;
+    // v1.16 (item 5): candidate fallback chain — on failure, try the
+    // next URL before counting this item as failed. Not for cancelled
+    // items, not for Live Photo pairs (their retry lives in
+    // task:didCompleteWithError:), not for permission denials.
+    if (!success && !state.cancelled && !batch.isLivePhotoPair && state.urlIndex + 1 < (NSInteger)state.urls.count
+        && !(reason && [reason containsString:@"相册权限"])) {
+        [self dhTryNextURLForState:state reason:reason];
+        return;
+    }
     @synchronized (batch) {
         if (state.done) return;
         state.done = YES;
@@ -2417,8 +2722,9 @@ static NSInteger DHArrayCount(id v) {
         }
         if (!success && state.tmpPath.length) [[NSFileManager defaultManager] removeItemAtPath:state.tmpPath error:nil];
     }
-    NSString *line = [NSString stringWithFormat:@"%@ awemeId=%@ 来源=%@ url=%@ http=%ld 字节=%lld 格式=%@ ct=%@ 结果=%@",
-        state.label ?: @"", dhLastDownloadAwemeID ?: @"?", dhAwemeSourceProbe ?: @"?",
+    NSString *line = [NSString stringWithFormat:@"%@ awemeId=%@ 来源=%@ 地址来源=%@ 尝试=%ld/%lu url=%@ http=%ld 字节=%lld 格式=%@ ct=%@ 结果=%@",
+        state.label ?: @"", dhLastDownloadAwemeID ?: @"?", dhAwemeSourceProbe ?: @"?", state.tag ?: @"?",
+        (long)state.urlIndex + 1, (unsigned long)MAX(state.urls.count, 1),
         DHURLHostHint(state.urlString), (long)state.httpStatus, (long long)state.bytesWritten, state.fileFormat ?: @"?", state.contentType ?: @"?",
         state.cancelled ? @"已取消" : (success ? @"已保存到相册" : (reason ?: @"失败"))];
     DHAppendDownloadProbeLine(line);
@@ -2797,6 +3103,12 @@ static NSInteger DHArrayCount(id v) {
         return;
     }
     if (batch && batch.isLivePhotoPair) {
+        // v1.16 (item 5): try the failed side's next candidate URL
+        // first; only when the chain is exhausted does the pair fail.
+        if (!state.cancelled && state.urlIndex + 1 < (NSInteger)state.urls.count) {
+            [self dhTryNextURLForState:state reason:error.localizedDescription];
+            return;
+        }
         // One side of a pair failed: the whole pair fails.
         for (DHDownloadTaskState *t in batch.tasks) {
             if (!t.done) {
@@ -2894,26 +3206,43 @@ static NSInteger DHArrayCount(id v) {
         DHSaveCurrentAlbumImage(aweme);
         return;
     }
-    // 判据 2 — 视频：video 有地址就下视频。v1.15: DYKiller 7a
-    // candidate order — bitrateModels sorted by resolution/bitrate
-    // (bytevc2 excluded), then h264URL, then playURL; downloadURL
-    // is never used (DYKiller has zero references to it, and it is
-    // not a watermark-free address).
-    NSString *urlString = nil;
-    NSString *source = nil;
+    // 判据 2 — 视频：video 有地址就下视频。v1.16 (item 5): DYKiller
+    // candidate chain — bitrateModels gears (bytevc2 excluded),
+    // then h264URL, then playURL; downloadURL is never used. The
+    // engine tries each candidate URL in order (DHSelectVideoCandidates
+    // + DHDownloadCandidatesToPhotos); a failure falls through to
+    // the next candidate instead of failing the item. Animated
+    // awemes (animatedImageVideoInfo != nil) are Live Photos, not
+    // videos: cover + video go through the pair batch.
     if (video) {
-        urlString = DHVideoURLForAweme(aweme, &source);
-    }
-    if (urlString.length) {
-        BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
-        dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=视频 来源=%@ preventDownload=%@ url=%@",
-            source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
-        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
-            source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
-        NSString *musicURL = DHMusicURLForAweme(aweme);
-        if (musicURL.length) DHDownloadVideoWithMusic(urlString, musicURL);
-        else DHDownloadURLStringToPhotos(urlString, YES, @"视频");
-        return;
+        id animInfo = DHValueForKeySafe(aweme, @"animatedImageVideoInfo");
+        if (animInfo) {
+            NSMutableArray *coverURLs = [NSMutableArray array];
+            for (id src in @[video, aweme]) {
+                NSString *c = DHOriginURLString(DHValueForKeySafe(src, @"coverURL"));
+                if (c.length && ![coverURLs containsObject:c]) [coverURLs addObject:c];
+            }
+            NSArray *imgCands = DHSelectImageCandidates(coverURLs, nil);
+            NSArray *vidCands = DHSelectVideoCandidates(video);
+            dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=动图实况 封面候选=%lu 视频候选=%lu",
+                (unsigned long)imgCands.count, (unsigned long)vidCands.count];
+            dhHomeSaveProbe = [NSString stringWithFormat:@"动图实况 封面候选=%lu 视频候选=%lu 结果=开始保存",
+                (unsigned long)imgCands.count, (unsigned long)vidCands.count];
+            DHDownloadLivePhotoCandidates(imgCands, vidCands, @"动图实况");
+            return;
+        }
+        NSArray *vidCands = DHSelectVideoCandidates(video);
+        if (vidCands.count) {
+            BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
+            NSString *firstURL = ((NSDictionary *)vidCands[0])[@"urls"][0];
+            dhDownloadBranchProbe = [NSString stringWithFormat:@"分支=视频 来源=%@（候选%lu组） preventDownload=%@ url=%@",
+                ((NSDictionary *)vidCands[0])[@"tag"], (unsigned long)vidCands.count, prevent ? @"YES" : @"NO", DHURLHostHint(firstURL)];
+            dhHomeSaveProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
+                ((NSDictionary *)vidCands[0])[@"tag"], prevent ? @"YES" : @"NO", DHURLHostHint(firstURL)];
+            NSString *musicURL = DHMusicURLForAweme(aweme);
+            DHDownloadCandidatesToPhotos(vidCands, YES, @"视频", musicURL);
+            return;
+        }
     }
     // 判据 3 — 图文（放宽列表）：视频无地址，但放宽图片列表非空。
     NSArray *album = DHAlbumImagesOfAweme(aweme);
@@ -2957,46 +3286,52 @@ static NSInteger DHArrayCount(id v) {
 - (void)downloadAlbumImages:(id)aweme {
     // v1.7 (E): widened image list. Kept for a future "保存全部图片"
     // action; the gesture download now saves the current image.
+    // v1.16 (item 5): DYKiller candidate chain via DHSelectAlbumEntry
+    // (clipType==4 -> video, clipVideo+images -> LivePhoto, else
+    // image); each image is enqueued with its full URL chain.
     NSArray *album = DHAlbumImagesOfAweme(aweme);
     if (![album isKindOfClass:[NSArray class]] || !album.count) {
         DHShowToast(@"这条不是图文");
         return;
     }
-    // Live-photo images go through their own pair batch (synthesis
-    // needs image+video together); plain images share one batch/card.
     NSInteger plainCount = 0;
     NSInteger liveCount = 0;
+    NSInteger videoCount = 0;
     NSInteger noAddrCount = 0;
     NSMutableArray<NSNumber *> *noAddrIdx = [NSMutableArray array];
     for (NSUInteger i = 0; i < album.count; i++) {
-        id img = album[i];
-        if (DHValueForKeySafe(img, @"clipVideo")) liveCount++;
-        else if (DHAlbumImageURLString(img)) plainCount++;
-        else { noAddrCount++; [noAddrIdx addObject:@(i + 1)]; }
+        NSDictionary *entry = DHSelectAlbumEntry(album[i]);
+        if (!entry) { noAddrCount++; [noAddrIdx addObject:@(i + 1)]; continue; }
+        if ([entry[@"kind"] isEqualToString:@"live"]) liveCount++;
+        else if ([entry[@"kind"] isEqualToString:@"video"]) videoCount++;
+        else plainCount++;
     }
-    dhAlbumSaveProbe = [NSString stringWithFormat:@"图文 共%lu张 普通%ld张 实况%ld张 无地址%ld张%@",
-        (unsigned long)album.count, (long)plainCount, (long)liveCount, (long)noAddrCount,
+    dhAlbumSaveProbe = [NSString stringWithFormat:@"图文 共%lu张 普通%ld张 实况%ld张 视频%ld张 无地址%ld张%@",
+        (unsigned long)album.count, (long)plainCount, (long)liveCount, (long)videoCount, (long)noAddrCount,
         noAddrIdx.count ? [NSString stringWithFormat:@"（第%@张）", [noAddrIdx componentsJoinedByString:@","]] : @""];
     if (plainCount > 0) {
         DHDownloadBatch *batch = DHDownloadBatchCreate(@"图片", plainCount);
         NSInteger n = 0;
         for (id img in album) {
-            if (DHValueForKeySafe(img, @"clipVideo")) continue;
-            NSString *picked = DHAlbumImageURLString(img);
-            if (!picked) continue;
+            NSDictionary *entry = DHSelectAlbumEntry(img);
+            if (!entry || ![entry[@"kind"] isEqualToString:@"image"]) continue;
+            NSArray *urls = DHAlbumImageCandidateURLs(img);
+            if (!urls.count) continue;
             n++;
             NSString *label = [NSString stringWithFormat:@"图片%ld/%ld", (long)n, (long)plainCount];
-            [self dhEnqueueDownloadForBatch:batch urlString:picked isVideo:NO label:label];
+            [self dhEnqueueDownloadForBatch:batch urls:urls tags:@[] isVideo:NO label:label tag:@"album-image" musicURL:nil];
         }
     }
     for (id img in album) {
-        id clip = DHValueForKeySafe(img, @"clipVideo");
-        if (!clip) continue;
-        NSString *picked = DHAlbumImageURLString(img);
-        if (!picked) continue;
-        DHDownloadLivePhotoFromClipVideo(clip, picked, @"实况照片");
+        NSDictionary *entry = DHSelectAlbumEntry(img);
+        if (!entry) continue;
+        if ([entry[@"kind"] isEqualToString:@"live"]) {
+            DHDownloadLivePhotoCandidates(entry[@"images"], entry[@"videos"], @"实况照片");
+        } else if ([entry[@"kind"] isEqualToString:@"video"]) {
+            DHDownloadCandidatesToPhotos(entry[@"videos"], YES, @"图文视频", nil);
+        }
     }
-    if (plainCount == 0 && liveCount == 0) {
+    if (plainCount == 0 && liveCount == 0 && videoCount == 0) {
         DHShowToast(@"拿不到图片地址");
         return;
     }
@@ -3014,19 +3349,23 @@ static NSInteger DHArrayCount(id v) {
     }
     if (idx < 0 || idx >= (NSInteger)album.count) idx = 0;
     id img = album[(NSUInteger)idx];
-    NSString *picked = DHAlbumImageURLString(img);
-    if (!picked) {
+    NSDictionary *entry = DHSelectAlbumEntry(img);
+    if (!entry) {
         dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 第%ld张无可用地址", (long)idx + 1];
         DHShowToast(@"拿不到图片地址");
         return;
     }
-    id clip = DHValueForKeySafe(img, @"clipVideo");
-    if (clip) {
-        DHDownloadLivePhotoFromClipVideo(clip, picked, @"当前实况");
+    if ([entry[@"kind"] isEqualToString:@"live"]) {
+        DHDownloadLivePhotoCandidates(entry[@"images"], entry[@"videos"], @"当前实况");
+        return;
+    }
+    if ([entry[@"kind"] isEqualToString:@"video"]) {
+        dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 第%ld/%lu张（视频） 结果=开始下载", (long)idx + 1, (unsigned long)album.count];
+        DHDownloadCandidatesToPhotos(entry[@"videos"], YES, @"当前视频", nil);
         return;
     }
     dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 第%ld/%lu张 结果=开始下载", (long)idx + 1, (unsigned long)album.count];
-    DHDownloadURLStringToPhotos(picked, NO, @"当前图片");
+    DHDownloadCandidatesToPhotos(entry[@"images"], NO, @"当前图片", nil);
 }
 
 @end
@@ -3087,24 +3426,17 @@ static BOOL DHDownloadAweme(id aweme, UIViewController *fromVC) {
 // throw unrecognized selector, so it is never called here.
 static void DHSaveEmoticonModel(id model) {
     if (!model) { DHShowToast(@"拿不到表情"); return; }
-    NSString *urlString = DHValueForKeySafe(model, @"animate_url");
-    NSString *source = @"animate_url";
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        urlString = DHValueForKeySafe(model, @"static_url");
-        source = @"static_url";
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        urlString = DHOriginURLString(DHValueForKeySafe(model, @"animateURLModel"));
-        source = @"animateURLModel.originURLList";
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+    // v1.16 (item 5): DYKiller deep collection — animate URLs first,
+    // then static; the engine tries each candidate in order.
+    NSArray *urls = DHStickerCandidateURLs(model);
+    if (!urls.count) {
         dhChatSaveProbe = @"表情预览 模型无可用地址";
         DHShowToast(@"拿不到表情地址");
         return;
     }
-    dhChatSaveProbe = [NSString stringWithFormat:@"表情预览 来源=%@ url=%@", source, DHURLHostHint(urlString)];
-    dhStickerProbe = [NSString stringWithFormat:@"聊天表情 来源=%@ url=%@（格式见最近下载记录）", source, DHURLHostHint(urlString)];
-    DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+    dhChatSaveProbe = [NSString stringWithFormat:@"表情预览 来源=DHStickerCandidateURLs（%lu个候选） url=%@", (unsigned long)urls.count, DHURLHostHint(urls[0])];
+    dhStickerProbe = [NSString stringWithFormat:@"聊天表情 来源=DHStickerCandidateURLs url=%@（格式见最近下载记录）", DHURLHostHint(urls[0])];
+    DHDownloadCandidatesToPhotos(@[@{@"urls": urls, @"tag": @"sticker"}], NO, @"表情包", nil);
 }
 
 static void DHSaveChatStickerFromCell(id cell) {
@@ -3117,23 +3449,15 @@ static void DHSaveChatStickerFromCell(id cell) {
         DHShowToast(@"这条不是表情包");
         return;
     }
-    NSString *urlString = DHOriginURLString(DHValueForKeySafe(message, @"giphyURL"));
-    NSString *source = @"giphyURL.originURLList";
-    if (!urlString.length) {
-        urlString = DHValueForKeySafe(message, @"animateURL");
-        source = @"animateURL";
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        urlString = DHValueForKeySafe(message, @"displayIconURL");
-        source = @"displayIconURL";
-    }
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
+    // v1.16 (item 5): DYKiller deep collection over the whole message.
+    NSArray *urls = DHStickerCandidateURLs(message);
+    if (!urls.count) {
         dhChatSaveProbe = @"聊天长按 表情消息无可用地址";
         DHShowToast(@"拿不到表情地址");
         return;
     }
-    dhChatSaveProbe = [NSString stringWithFormat:@"聊天长按 来源=%@ url=%@", source, DHURLHostHint(urlString)];
-    DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+    dhChatSaveProbe = [NSString stringWithFormat:@"聊天长按 来源=DHStickerCandidateURLs（%lu个候选） url=%@", (unsigned long)urls.count, DHURLHostHint(urls[0])];
+    DHDownloadCandidatesToPhotos(@[@{@"urls": urls, @"tag": @"sticker"}], NO, @"表情包", nil);
 }
 
 // v1.5: append a "保存表情" item to a chat bubble menu list, but
@@ -3207,26 +3531,18 @@ static BOOL DHHandleCommentLongPressSave(id element) {
     NSInteger selImages = [DHValueForKeySafe(selected, @"imageList") count];
     NSInteger mainImages = [DHValueForKeySafe(main, @"imageList") count];
     // Sticker first (DYYY priority: sticker -> audio -> image).
+    // v1.16 (item 5): DYKiller deep collection over the sticker model.
     id sticker = DHValueForKeySafe(comment, @"sticker");
     if (sticker && DHSaveCommentStickerEnabled()) {
-        NSString *urlString = DHOriginURLString(DHValueForKeySafe(sticker, @"animateURLModel"));
-        NSString *source = @"animateURLModel.originURLList";
-        if (!urlString.length) {
-            urlString = DHOriginURLString(DHValueForKeySafe(sticker, @"staticURLModel"));
-            source = @"staticURLModel.originURLList";
-        }
-        if (!urlString.length) {
-            urlString = DHOriginURLString(DHValueForKeySafe(sticker, @"thumbnailURLModel"));
-            source = @"thumbnailURLModel.originURLList";
-        }
-        if (urlString.length) {
-            dhCommentSaveProbe = [NSString stringWithFormat:@"评论表情 来源=%@ url=%@ 选中图%ld张 主评论图%ld张", source, DHURLHostHint(urlString), (long)selImages, (long)mainImages];
+        NSArray *urls = DHStickerCandidateURLs(sticker);
+        if (urls.count) {
+            dhCommentSaveProbe = [NSString stringWithFormat:@"评论表情 来源=DHStickerCandidateURLs（%lu个候选） url=%@ 选中图%ld张 主评论图%ld张", (unsigned long)urls.count, DHURLHostHint(urls[0]), (long)selImages, (long)mainImages];
             // v1.8: the real format/size is recorded when the file
             // lands (magic-byte sniff in the download delegate);
             // the finish line carries 格式=gif/webp/… so a GIF
             // saved as a static image is visible in the report.
-            dhStickerProbe = [NSString stringWithFormat:@"评论表情 来源=%@ url=%@（格式见最近下载记录）", source, DHURLHostHint(urlString)];
-            DHDownloadURLStringToPhotos(urlString, NO, @"表情包");
+            dhStickerProbe = [NSString stringWithFormat:@"评论表情 来源=DHStickerCandidateURLs url=%@（格式见最近下载记录）", DHURLHostHint(urls[0])];
+            DHDownloadCandidatesToPhotos(@[@{@"urls": urls, @"tag": @"sticker"}], NO, @"表情包", nil);
             return YES;
         }
         dhCommentSaveProbe = [NSString stringWithFormat:@"评论表情 表情无可用地址（animate/static/thumbnail 全空） 选中图%ld张", (long)selImages];
@@ -3255,12 +3571,16 @@ static BOOL DHHandleCommentLongPressSave(id element) {
             if (idx >= 0 && idx < (NSInteger)imageList.count) targets = @[imageList[(NSUInteger)idx]];
             else idx = -1;
         }
-        NSMutableArray<NSString *> *urls = [NSMutableArray array];
+        NSMutableArray<NSArray<NSString *> *> *urlChains = [NSMutableArray array];
         NSInteger liveCount = 0;
         NSMutableArray<NSDictionary *> *livePairs = [NSMutableArray array];
         for (id img in targets) {
             id live = DHValueForKeySafe(img, @"livePhotoModel");
-            NSString *u = DHCommentImageURLString(img);
+            // v1.16 (item 5): DYKiller order — originUrl first, then
+            // mediumUrl, downloadUrl, aiUrl, with the full
+            // originURLList of each; the engine tries the chain.
+            NSArray *imgURLs = DHCommentImageCandidateURLs(img);
+            NSString *u = imgURLs.firstObject;
             if (live) {
                 liveCount++;
                 NSString *vidURL = DHLivePhotoVideoURLString(live);
@@ -3272,14 +3592,14 @@ static BOOL DHHandleCommentLongPressSave(id element) {
                 if (u.length && vidURL.length) [livePairs addObject:@{@"image": u, @"video": vidURL}];
                 continue;
             }
-            if (u.length) [urls addObject:u];
+            if (u.length) [urlChains addObject:imgURLs];
         }
-        NSInteger got = (NSInteger)urls.count;
-        if (urls.count) {
-            DHDownloadBatch *batch = DHDownloadBatchCreate(@"评论图片", (NSInteger)urls.count);
-            for (NSUInteger i = 0; i < urls.count; i++) {
-                NSString *label = urls.count > 1 ? [NSString stringWithFormat:@"评论图片%lu/%lu", (unsigned long)i + 1, (unsigned long)urls.count] : @"评论图片";
-                [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urlString:urls[i] isVideo:NO label:label];
+        NSInteger got = (NSInteger)urlChains.count;
+        if (urlChains.count) {
+            DHDownloadBatch *batch = DHDownloadBatchCreate(@"评论图片", (NSInteger)urlChains.count);
+            for (NSUInteger i = 0; i < urlChains.count; i++) {
+                NSString *label = urlChains.count > 1 ? [NSString stringWithFormat:@"评论图片%lu/%lu", (unsigned long)i + 1, (unsigned long)urlChains.count] : @"评论图片";
+                [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urls:urlChains[i] tags:@[] isVideo:NO label:label tag:@"comment-image" musicURL:nil];
             }
         }
         for (NSDictionary *pair in livePairs) {
@@ -4348,64 +4668,175 @@ static void DHUpdateCommentProbe(NSArray *sections) {
         firstCls ?: @"?", direct ? @"是" : @"否", counts];
 }
 
-static BOOL DHCommentMatchesMode(id model, NSString *mode) {
-    if ([mode isEqualToString:kDHSortModeImage]) {
-        return [DHValueForKeySafe(model, @"imageList") count] > 0;
-    }
-    if ([mode isEqualToString:kDHSortModeEmoji]) {
-        return DHValueForKeySafe(model, @"sticker") != nil ||
-               [DHValueForKeySafe(model, @"decoratedEmojiInfo") count] > 0;
-    }
-    if ([mode isEqualToString:kDHSortModeVoice]) {
-        return DHValueForKeySafe(model, @"audioModel") != nil;
-    }
-    return YES;
+// v1.16 (DY778): image/live check for the 图片实况 partition.
+static BOOL DHCommentIsImageLive(id model) {
+    if ([DHValueForKeySafe(model, @"imageList") count] > 0) return YES;
+    if ([DHValueForKeySafe(model, @"isContainImage") boolValue]) return YES;
+    if ([DHValueForKeySafe(model, @"isContainLivePhoto") boolValue]) return YES;
+    return NO;
 }
 
-// Rebuild the section array: non-comment sections stay in place; comment
-// sections are replaced, in order, by the sorted/filtered comment sections.
+static BOOL DHCommentIsPin(id model) {
+    return [DHValueForKeySafe(model, @"isPin") boolValue];
+}
+
+// Rebuild the section array: pinned / special comments KEEP their
+// slots; only the non-pinned comment sections are reordered among
+// themselves, so the count never changes and nothing is ever filtered
+// out (the v1.15 filter modes and their <3 toast are gone). Replies
+// move with their main comment because each section VM carries its
+// main model + replies together.
+// - likes: diggCount desc. - replies: subCommentCount desc (fallback
+//   replyComments.count). - time: createTime desc. - imagelive: stable
+//   partition, image/live comments first in original order, then the
+//   rest in original order. - default: original order.
 static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     NSMutableArray *commentVMs = [NSMutableArray array];
     for (id vm in original) {
         if (DHCommentModelFromSectionVM(vm)) [commentVMs addObject:vm];
     }
-    NSArray *ordered = commentVMs;
+    if ([mode isEqualToString:kDHSortModeDefault]) return [original copy];
+    // Split pins (fixed slots) from sortable non-pins.
+    NSMutableArray *sortable = [NSMutableArray array];
+    for (id vm in commentVMs) {
+        if (!DHCommentIsPin(DHCommentModelFromSectionVM(vm))) [sortable addObject:vm];
+    }
+    NSArray *ordered = sortable;
     if ([mode isEqualToString:kDHSortModeLikes]) {
-        ordered = [commentVMs sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-            id ma = DHCommentModelFromSectionVM(a);
-            id mb = DHCommentModelFromSectionVM(b);
-            BOOL pa = [DHValueForKeySafe(ma, @"isPin") boolValue];
-            BOOL pb = [DHValueForKeySafe(mb, @"isPin") boolValue];
-            if (pa != pb) return pa ? NSOrderedAscending : NSOrderedDescending;
-            long long da = [DHValueForKeySafe(ma, @"diggCount") longLongValue];
-            long long db = [DHValueForKeySafe(mb, @"diggCount") longLongValue];
+        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            long long da = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"diggCount") longLongValue];
+            long long db = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"diggCount") longLongValue];
             if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
             return NSOrderedSame;
         }];
-    } else if (![mode isEqualToString:kDHSortModeDefault]) {
-        NSMutableArray *filtered = [NSMutableArray array];
-        for (id vm in commentVMs) {
-            if (DHCommentMatchesMode(DHCommentModelFromSectionVM(vm), mode)) [filtered addObject:vm];
+    } else if ([mode isEqualToString:kDHSortModeReplies]) {
+        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            id ma = DHCommentModelFromSectionVM(a);
+            id mb = DHCommentModelFromSectionVM(b);
+            long long ca = [DHValueForKeySafe(ma, @"subCommentCount") longLongValue];
+            if (ca == 0) ca = [DHValueForKeySafe(ma, @"replyComments") count];
+            long long cb = [DHValueForKeySafe(mb, @"subCommentCount") longLongValue];
+            if (cb == 0) cb = [DHValueForKeySafe(mb, @"replyComments") count];
+            if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    } else if ([mode isEqualToString:kDHSortModeTime]) {
+        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            long long ta = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"createTime") longLongValue];
+            long long tb = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"createTime") longLongValue];
+            if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    } else if ([mode isEqualToString:kDHSortModeImageLive]) {
+        NSMutableArray *first = [NSMutableArray array];
+        NSMutableArray *rest = [NSMutableArray array];
+        for (id vm in sortable) {
+            if (DHCommentIsImageLive(DHCommentModelFromSectionVM(vm))) [first addObject:vm];
+            else [rest addObject:vm];
         }
-        ordered = filtered;
+        ordered = [first arrayByAddingObjectsFromArray:rest];
     }
+    // Rebuild: pin slots keep their original VM; non-pin slots take
+    // the next VM from the reordered non-pin list, in order.
     NSMutableArray *result = [NSMutableArray array];
     NSUInteger idx = 0;
     for (id vm in original) {
-        if (DHCommentModelFromSectionVM(vm)) {
-            if (idx < ordered.count) [result addObject:ordered[idx++]];
-            // else: filtered out, drop this slot
-        } else {
-            [result addObject:vm];
-        }
+        id model = DHCommentModelFromSectionVM(vm);
+        if (!model) { [result addObject:vm]; continue; }
+        if (DHCommentIsPin(model)) { [result addObject:vm]; continue; }
+        if (idx < ordered.count) [result addObject:ordered[idx++]];
     }
     return [result copy];
+}
+
+// v1.16 (DY778 正文显示/蓝字): per-model text features, applied to
+// the models that are about to be written back. Runs on every apply;
+// first-sight tracking inside keeps it idempotent.
+static NSString *DHCommentIDString(id model) {
+    id cid = DHValueForKeySafe(model, @"commentID");
+    if ([cid respondsToSelector:@selector(stringValue)]) return [cid stringValue];
+    if ([cid isKindOfClass:[NSString class]]) return cid;
+    return nil;
+}
+
+static void DHColorizeBlueSymbolsInModel(id model) {
+    if (!model) return;
+    BOOL anyOn = NO;
+    for (NSInteger i = 0; i < 6; i++) if (DHBlueSymbolEnabled(i)) { anyOn = YES; break; }
+    if (!anyOn) return;
+    id dc = DHValueForKeySafe(model, @"displayContent");
+    if (![dc isKindOfClass:[NSAttributedString class]]) return;
+    NSMutableAttributedString *mut = [(NSAttributedString *)dc mutableCopy];
+    NSString *plain = mut.string;
+    if (!plain.length) return;
+    UIColor *blue = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0];
+    NSInteger colored = 0;
+    // "纯蓝色" on: the whole comment renders blue, not just the spans.
+    if (DHBlueSymbolEnabled(5)) {
+        [mut addAttribute:NSForegroundColorAttributeName value:blue range:NSMakeRange(0, plain.length)];
+        colored++;
+    } else {
+        for (NSInteger i = 0; i < 5; i++) {
+            if (!DHBlueSymbolEnabled(i)) continue;
+            NSArray *pair = DHBlueSymbolMarkers()[(NSUInteger)i];
+            NSString *open = pair[0], *close = pair[1];
+            NSUInteger searchFrom = 0;
+            while (searchFrom < plain.length) {
+                NSRange o = [plain rangeOfString:open options:0 range:NSMakeRange(searchFrom, plain.length - searchFrom)];
+                if (o.location == NSNotFound) break;
+                NSRange c = [plain rangeOfString:close options:0 range:NSMakeRange(NSMaxRange(o), plain.length - NSMaxRange(o))];
+                if (c.location == NSNotFound) break;
+                NSRange inner = NSMakeRange(NSMaxRange(o), c.location - NSMaxRange(o));
+                if (inner.length > 0) {
+                    [mut addAttribute:NSForegroundColorAttributeName value:blue range:inner];
+                    colored++;
+                }
+                searchFrom = NSMaxRange(c);
+            }
+        }
+    }
+    if (colored > 0) {
+        @try { [model setValue:mut forKey:@"displayContent"]; } @catch (NSException *e) {}
+        id pre = DHValueForKeySafe(model, @"preProcessedAttributedString");
+        if ([pre isKindOfClass:[NSAttributedString class]]) {
+            @try { [model setValue:mut forKey:@"preProcessedAttributedString"]; } @catch (NSException *e) {}
+        }
+        dhBlueColoredCount += colored;
+    }
+}
+
+static void DHApplyCommentTextFeaturesForModel(id model) {
+    if (!model) return;
+    NSString *cid = DHCommentIDString(model);
+    // Expand (DY778 正文显示): first sight only in this panel
+    // session; a model the user manually collapsed is recorded in
+    // dhManualCollapsedCommentIDs and never re-expanded here.
+    if (DHCommentExpandEnabled() && cid.length &&
+        ![dhManualCollapsedCommentIDs containsObject:cid] &&
+        ![dhExpandedCommentIDs containsObject:cid]) {
+        dhSettingExpandFromPlugin = YES;
+        @try {
+            [model setValue:@(YES) forKey:@"expanded"];
+            [model setValue:@(YES) forKey:@"forceExpand"];
+        } @catch (NSException *e) {}
+        dhSettingExpandFromPlugin = NO;
+        if (!dhExpandedCommentIDs) dhExpandedCommentIDs = [NSMutableSet set];
+        [dhExpandedCommentIDs addObject:cid];
+    }
+    DHColorizeBlueSymbolsInModel(model);
 }
 
 static BOOL DHIsCommentViewModel(id vm) {
     if (!vm) return NO;
     Class baseCls = NSClassFromString(@"AWEBaseListViewModel");
     if (baseCls && ![vm isKindOfClass:baseCls]) return NO;
+    // v1.16: the comment LONG-PRESS menu's list VM is also an
+    // AWEBaseListViewModel whose class name contains "Comment" — but
+    // it is NOT the comment list. Sorting must never touch it (the
+    // old code could write the comment list's sections into the
+    // menu). Reject it here, before the name check below.
+    NSString *earlyName = NSStringFromClass([vm class]);
+    if ([earlyName containsString:@"LongPressPanel"]) return NO;
     // v1.1: do NOT require the exact Swift class name. Accept the
     // comment list's own view model, a previously-seen one, or any
     // AWEBaseListViewModel subclass whose class name mentions Comment.
@@ -4461,6 +4892,10 @@ static void DHResetCommentSortCache(void) {
     dhSortLastSectionCount = 0;
     dhSortStableApplyCount = 0;
     dhSortDeferredPending = NO;
+    // v1.16: a new panel open forgets which comments were expanded
+    // or manually collapsed in the previous panel.
+    dhManualCollapsedCommentIDs = nil;
+    dhExpandedCommentIDs = nil;
 }
 
 // v1.14 (3): when the comment panel opens, record the video it
@@ -4634,6 +5069,14 @@ static void DHApplySortToViewModel(id vm) {
         return;
     }
     DHUpdateCommentProbe(dhOriginalSections);
+    // v1.16 (DY778 正文显示/蓝字): expand + colorize the models that
+    // are about to be written back. Runs on every apply (sort on or
+    // off — expand/blue are independent of the sort switch); the
+    // first-sight tracking inside keeps it idempotent.
+    for (id svm in dhOriginalSections) {
+        id sm = DHCommentModelFromSectionVM(svm);
+        if (sm) DHApplyCommentTextFeaturesForModel(sm);
+    }
     if (sortOff) {
         if (dhOriginalVM == vm && dhOriginalSections) {
             if (![current isEqualToArray:dhOriginalSections] && !dhApplyingSort) {
@@ -4661,40 +5104,19 @@ static void DHApplySortToViewModel(id vm) {
         return;
     }
     NSArray *reordered = DHReorderedSections(dhOriginalSections, mode);
-    // v1.2 (A) safety: in likes mode nothing is filtered, so the
-    // written-back array must contain exactly as many comment sections
-    // as dhOriginalSections does. If it does not, do not write it back.
-    if ([mode isEqualToString:kDHSortModeLikes]) {
+    // v1.2 (A) safety, generalized in v1.16: no mode filters anything
+    // out anymore, so the written-back array must contain exactly as
+    // many comment sections as dhOriginalSections does. If it does
+    // not, do not write it back.
+    {
         NSUInteger want = 0, got = 0;
         for (id item in dhOriginalSections) if (DHCommentModelFromSectionVM(item)) want++;
         for (id item in reordered) if (DHCommentModelFromSectionVM(item)) got++;
         if (got != want) {
-            NSLog(@"[DouyinHelper] likes reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
+            NSLog(@"[DouyinHelper] reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
             DHRecordSortWrite(mode, dhOriginalSections, current, reordered, YES);
             dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
             return;
-        }
-    }
-    // v1.7 (F): a filter write-back must be a subset of the loaded
-    // original list — never write a section the original list does
-    // not contain. And a filter matching fewer than 3 loaded
-    // comments toasts once (more may load on scroll). The toast is
-    // shortened so it fits the 30pt capsule on one line.
-    if (![mode isEqualToString:kDHSortModeLikes] && ![mode isEqualToString:kDHSortModeDefault]) {
-        for (id item in reordered) {
-            if (![dhOriginalSections containsObject:item]) {
-                DHRecordSortWrite(mode, dhOriginalSections, current, reordered, YES);
-                dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
-                return;
-            }
-        }
-        NSUInteger kept = DHCommentSectionCount(reordered);
-        if (kept < 3) {
-            NSString *key = [NSString stringWithFormat:@"%@-%lu", mode, (unsigned long)kept];
-            if (![key isEqualToString:dhSortFewToastKey ?: @""]) {
-                dhSortFewToastKey = key;
-                DHShowToast([NSString stringWithFormat:@"只有 %lu 条符合该分类，下滑可加载更多", (unsigned long)kept]);
-            }
         }
     }
     if (![reordered isEqualToArray:current] && !dhApplyingSort) {
@@ -4754,7 +5176,7 @@ static void DHApplyCurrentSort(void) {
 
 // v1.9: anchored sort-panel row tap — mode by tag, then dismiss.
 - (void)sortPanelRowTapped:(UIButton *)sender {
-    NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    NSArray *modes = DHAllSortModes();
     NSInteger idx = sender.tag - 100;
     if (idx < 0 || idx >= (NSInteger)modes.count) return;
     NSString *mode = modes[(NSUInteger)idx];
@@ -4819,6 +5241,19 @@ static void DHApplyCurrentSort(void) {
         case 212: key = @"DouyinHelperCommentImageNoWatermark"; break;
         case 213: key = @"DouyinHelperCommentLiveNoWatermark"; break;
         case 225: key = @"DouyinHelperProfileHideEmptyGuide"; break;
+        // v1.16: item-3 switches (226-229) + comment-settings switches (240-247).
+        case 226: key = @"DouyinHelperVideoFullscreen"; break;
+        case 227: key = @"DouyinHelperShowVideoDuration"; break;
+        case 228: key = @"DouyinHelperShowPublishTime"; break;
+        case 229: key = @"DouyinHelperShowPublishRegion"; break;
+        case 240: key = @"DouyinHelperCommentSortEnabled"; break;
+        case 241: key = @"DouyinHelperCommentExpandEnabled"; break;
+        case 242: key = @"DouyinHelperBlueSymbol0"; break;
+        case 243: key = @"DouyinHelperBlueSymbol1"; break;
+        case 244: key = @"DouyinHelperBlueSymbol2"; break;
+        case 245: key = @"DouyinHelperBlueSymbol3"; break;
+        case 246: key = @"DouyinHelperBlueSymbol4"; break;
+        case 247: key = @"DouyinHelperBlueSymbol5"; break;
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
@@ -4827,6 +5262,13 @@ static void DHApplyCurrentSort(void) {
     else if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
     else if (sender.tag == 225) DHProfileCleanRefreshAll();
+    else if (sender.tag == 226) dhFullscreenOnCached = sender.isOn;
+    else if (sender.tag == 228 || sender.tag == 229) DHRefreshPublishInfo();
+    else if (sender.tag == 240) {
+        if (dhSortButtonContainer) dhSortButtonContainer.hidden = !sender.isOn || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
+        else if (dhSortButton) dhSortButton.hidden = !sender.isOn || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
+        DHApplyCurrentSort();
+    } else if (sender.tag == 241 && sender.isOn) DHApplyCurrentSort();
 }
 
 @end
@@ -4884,6 +5326,10 @@ static UIColor *DHAccentColor(void) {
     if ([n isEqualToString:@"teal"]) return [UIColor colorWithRed:0x55/255.0 green:0xCD/255.0 blue:0xB9/255.0 alpha:1];
     return [UIColor colorWithRed:0x0A/255.0 green:0x84/255.0 blue:0xFF/255.0 alpha:1];
 }
+// v1.16 (DY778 Fig 1): settings-row icons are DY778's teal (#55CDB9).
+static UIColor *DHIconTintColor(void) {
+    return [UIColor colorWithRed:0x55/255.0 green:0xCD/255.0 blue:0xB9/255.0 alpha:1];
+}
 static void DHApplyAppearanceTheme(void) {
     NSString *theme = DHAppearanceTheme();
     UIUserInterfaceStyle style = UIUserInterfaceStyleUnspecified;
@@ -4936,70 +5382,11 @@ static UIImage *DHClownImage(void) {
 // bitrateModels (resolution desc, then bitrate desc, bytevc2
 // excluded) -> h264URL -> playURL. downloadURL is never used:
 // DYKiller has zero references to it.
-static NSString *DHVideoURLForAweme(id aweme, NSString **sourceOut) {
-    id video = DHValueForKeySafe(aweme, @"video");
-    if (!video) return nil;
-    NSArray *models = DHValueForKeySafe(video, @"bitrateModels");
-    if ([models isKindOfClass:[NSArray class]] && models.count) {
-        NSMutableArray *cands = [NSMutableArray array];
-        for (id m in models) {
-            id addr = DHValueForKeySafe(m, @"playAddr");
-            if (!addr) addr = DHValueForKeySafe(m, @"addr");
-            NSArray *urls = DHValueForKeySafe(addr, @"originURLList");
-            if (![urls isKindOfClass:[NSArray class]] || !urls.count) continue;
-            NSString *key = DHValueForKeySafe(addr, @"URLKey");
-            if (![key isKindOfClass:[NSString class]]) key = DHValueForKeySafe(addr, @"key");
-            if ([key isKindOfClass:[NSString class]] && [key containsString:@"bytevc2"]) continue;
-            id codecVal = DHValueForKeySafe(m, @"isH265");
-            if (!codecVal) codecVal = DHValueForKeySafe(m, @"codec");
-            if ([codecVal respondsToSelector:@selector(intValue)] && [codecVal intValue] == 2) continue;
-            NSString *url = DHOriginURLString(addr);
-            if (!url.length) continue;
-            if ([url containsString:@"watermark=1"]) continue;
-            NSNumber *w = DHValueForKeySafe(addr, @"imageWidth");
-            if (!w) w = DHValueForKeySafe(addr, @"width");
-            if (!w) w = DHValueForKeySafe(addr, @"w");
-            NSNumber *h = DHValueForKeySafe(addr, @"imageHeight");
-            if (!h) h = DHValueForKeySafe(addr, @"height");
-            if (!h) h = DHValueForKeySafe(addr, @"h");
-            NSNumber *br = DHValueForKeySafe(m, @"bitrate");
-            long area = (long)([w respondsToSelector:@selector(longValue)] ? [w longValue] : 0)
-                      * (long)([h respondsToSelector:@selector(longValue)] ? [h longValue] : 0);
-            long bitrate = [br respondsToSelector:@selector(longValue)] ? [br longValue] : 0;
-            [cands addObject:@{@"url": url, @"area": @(area), @"bitrate": @(bitrate), @"w": w ?: @0, @"h": h ?: @0}];
-        }
-        [cands sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            NSComparisonResult r = [b[@"area"] compare:a[@"area"]];
-            if (r != NSOrderedSame) return r;
-            return [b[@"bitrate"] compare:a[@"bitrate"]];
-        }];
-        if (cands.count) {
-            NSDictionary *best = cands[0];
-            if (sourceOut) *sourceOut = [NSString stringWithFormat:@"bitrateModels %@x%@", best[@"w"], best[@"h"]];
-            return best[@"url"];
-        }
-    }
-    for (NSString *k in @[@"h264URL", @"playURL"]) {
-        NSString *u = DHOriginURLString(DHValueForKeySafe(video, k));
-        if (u.length && ![u containsString:@"bytevc2"] && ![u containsString:@"watermark=1"]) {
-            if (sourceOut) *sourceOut = [NSString stringWithFormat:@"%@.originURLList", k];
-            return u;
-        }
-    }
-    return nil;
-}
 static NSString *DHMusicURLForAweme(id aweme) {
     id music = DHValueForKeySafe(aweme, @"music");
     if (!music) return nil;
     return DHOriginURLString(DHValueForKeySafe(music, @"playURL"));
 }
-static void DHDownloadVideoWithMusic(NSString *videoURL, NSString *musicURL) {
-    NSURL *url = [NSURL URLWithString:videoURL];
-    if (!url) { DHShowToast(@"下载地址无效"); return; }
-    DHDownloadBatch *batch = DHDownloadBatchCreate(@"视频", 1);
-    [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urlString:videoURL isVideo:YES label:@"视频" musicURL:musicURL];
-}
-
 // ---------- DYKiller 7b: codec precheck + audio presence ----------
 static BOOL DHVideoFileHasAudio(NSString *path) {
     if (!path.length) return NO;
@@ -5026,10 +5413,76 @@ static NSString *DHVideoFileCodecName(NSString *path) {
 // A GIF must start with GIF8, end with the 0x3B trailer, and the
 // frame count ImageIO sees must be >= 2. A stream that finalizes
 // but is truncated fails here instead of being saved half-broken.
+// v1.16 (item 5): DYKiller DK GIFBlockFrames port — walk the GIF
+// block structure (header, logical screen descriptor, optional
+// global color table, then image/extension blocks) and require it
+// to end at the Trailer byte. A file that merely starts with GIF8
+// and ends with 0x3B but has a truncated middle must not count.
+static BOOL DHGIFBlockWalk(NSData *data, size_t *framesOut) {
+    const unsigned char *b = (const unsigned char *)data.bytes;
+    size_t len = data.length;
+    size_t frames = 0;
+    if (len < 13 || memcmp(b, "GIF8", 4) != 0) return NO;
+    size_t p = 6;
+    // Logical Screen Descriptor: 7 bytes.
+    unsigned char packed = b[10];
+    p += 7;
+    if (packed & 0x80) {
+        size_t gctSize = 3 * (1 << ((packed & 0x07) + 1));
+        if (p + gctSize > len) return NO;
+        p += gctSize;
+    }
+    while (p < len) {
+        unsigned char tag = b[p];
+        if (tag == 0x3B) {
+            if (framesOut) *framesOut = frames;
+            return frames >= 1;
+        }
+        if (tag == 0x2C) {
+            // Image Descriptor: 10 bytes, optional local color table,
+            // then LZW minimum code size + data sub-blocks.
+            if (p + 10 > len) return NO;
+            unsigned char ipacked = b[p + 9];
+            p += 10;
+            if (ipacked & 0x80) {
+                size_t lctSize = 3 * (1 << ((ipacked & 0x07) + 1));
+                if (p + lctSize > len) return NO;
+                p += lctSize;
+            }
+            if (p >= len) return NO;
+            p++; // LZW minimum code size
+            while (p < len) {
+                unsigned char sz = b[p++];
+                if (sz == 0) break;
+                if (p + sz > len) return NO;
+                p += sz;
+            }
+            frames++;
+            continue;
+        }
+        if (tag == 0x21) {
+            // Extension: label + data sub-blocks.
+            if (p + 2 > len) return NO;
+            p += 2;
+            while (p < len) {
+                unsigned char sz = b[p++];
+                if (sz == 0) break;
+                if (p + sz > len) return NO;
+                p += sz;
+            }
+            continue;
+        }
+        return NO;
+    }
+    return NO;
+}
+
 static BOOL DHGIFDataIsValid(NSData *data) {
     if (!data || data.length < 6) return NO;
     if (memcmp(data.bytes, "GIF8", 4) != 0) return NO;
     if (((const unsigned char *)data.bytes)[data.length - 1] != 0x3B) return NO;
+    size_t blockFrames = 0;
+    if (!DHGIFBlockWalk(data, &blockFrames) || blockFrames < 2) return NO;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return NO;
     size_t count = CGImageSourceGetCount(src);
@@ -5313,9 +5766,10 @@ static NSString *DHStripCommentCopyName(NSString *s) {
 // sorting with the chosen mode until the user picks another one.
 // (DY778 has no sort code at all — see V115_CHECK.md — so this
 // is a clean rebuild of DouyinHelper's own proven engine:
-// DHReorderedSections / DHCommentModelFromSectionVM /
-// DHCommentMatchesMode, with the v1.14 disjoint-list guard kept
-// only as a safety net inside DHApplySortToViewModel.)
+// DHReorderedSections / DHCommentModelFromSectionVM, with the v1.14
+// disjoint-list guard kept only as a safety net inside
+// DHApplySortToViewModel. v1.16: modes are DY778's 5, pins keep
+// their slots, nothing is filtered out anymore.)
 static NSString *DHCommentPanelAwemeID(void) {
     id aweme = nil;
     if (dhCommentListVC) aweme = DHValueForAwemeModel(dhCommentListVC);
@@ -5347,6 +5801,7 @@ static UITableViewCell *DHSettingsSwitchCell(UITableView *tv, NSString *title, N
     cell.textLabel.text = title;
     cell.detailTextLabel.text = detail;
     cell.imageView.image = [UIImage systemImageNamed:icon ?: @"circle"];
+    cell.imageView.tintColor = DHIconTintColor();
     UISwitch *sw = (UISwitch *)cell.accessoryView;
     sw.on = on;
     sw.tag = tag;
@@ -5362,6 +5817,7 @@ static UITableViewCell *DHSettingsModeCell(UITableView *tv, NSString *title, NSS
     cell.textLabel.text = title;
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", detail, DHDisplayModeName(mode)];
     cell.imageView.image = [UIImage systemImageNamed:icon ?: @"circle"];
+    cell.imageView.tintColor = DHIconTintColor();
     return cell;
 }
 static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSString *value, NSString *icon) {
@@ -5374,6 +5830,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     cell.textLabel.text = title;
     cell.detailTextLabel.text = value;
     cell.imageView.image = [UIImage systemImageNamed:icon ?: @"circle"];
+    cell.imageView.tintColor = DHIconTintColor();
     return cell;
 }
 
@@ -5419,6 +5876,234 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 }
 @end
 
+// ---------- v1.16 (item 1): DY778 "评论设置" sub-page (Fig 2) ----------
+// Layout mirrors the screenshot: 评论排序 group (enable switch +
+// mode row + footnote), 正文显示 group (expand switch + footnote),
+// 评论文字样式 group (publish-style row), 自定义蓝色符号 group
+// (6 switches). Switch tags 240-247 are handled by
+// DHSortHelper.saveSwitchChanged:.
+@interface DHCommentSettingsViewController : UITableViewController
+@end
+@implementation DHCommentSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    DHMatchWindowAppearanceForVC(self);
+    self.title = @"评论设置";
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 2;
+    if (section == 1) return 1;
+    if (section == 2) return 1;
+    return 6;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"评论排序";
+    if (section == 1) return @"正文显示";
+    if (section == 2) return @"评论文字样式";
+    return @"自定义蓝色符号";
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞最多、回复最多、时间最近、图片实况或恢复默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片实况优先显示图片或实况评论，其余评论保留；置顶与特殊内容保留位置，回复随主评论移动。";
+    if (section == 1) return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。";
+    if (section == 2) return @"用于新发布的文字评论和回复。默认保持客户端文字样式，也可用自定义符号标记蓝色文字。";
+    return @"发布评论时，符号内的文字按所选样式渲染为蓝色（本机显示）。";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 0) {
+        return DHSettingsSwitchCell(tableView, @"启用评论排序", @"点赞最多·回复最多·时间最近·图片实况·恢复默认", @"arrow.up.arrow.down", DHCommentSortEnabled(), 240);
+    }
+    if (indexPath.section == 0) {
+        return DHSettingsNavCell(tableView, @"当前排序", DHSortModeDisplayName(DHSortMode()), @"line.3.horizontal.decrease.circle");
+    }
+    if (indexPath.section == 1) {
+        return DHSettingsSwitchCell(tableView, @"评论正文默认展开", @"长评论自动展开，保留原生展开与收起操作", @"text.alignleft", DHCommentExpandEnabled(), 241);
+    }
+    if (indexPath.section == 2) {
+        return DHSettingsNavCell(tableView, @"发布样式", DHPublishStyleDisplayName(DHPublishStyle()), @"textformat");
+    }
+    NSArray *titles = @[@"AI 蓝字", @"私信蓝字", @"链接蓝字", @"播放蓝字", @"对话蓝字", @"纯蓝色"];
+    NSArray *details = @[@"《文字》·AI 气泡标识", @"【文字】·纸飞机标识", @"{文字}·链条标识", @"<文字>·播放标识", @"「文字」·双对话气泡标识", @"全部蓝字用纯蓝色"];
+    return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], @"paintbrush", DHBlueSymbolEnabled(indexPath.row), 242 + indexPath.row);
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        [self dhPickSortMode];
+    } else if (indexPath.section == 2) {
+        [self dhPickPublishStyle];
+    }
+}
+- (void)dhPickSortMode {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *mode in DHAllSortModes()) {
+        NSString *title = DHSortModeDisplayName(mode);
+        if ([mode isEqualToString:DHSortMode()]) title = [@"✓ " stringByAppendingString:title];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            DHSetSortMode(mode);
+            DHApplyCurrentSort();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DHApplyCurrentSort();
+            });
+            [self.tableView reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)dhPickPublishStyle {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"发布样式" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *values = @[@"default", @"ai", @"dm", @"link", @"play", @"chat", @"pure"];
+    for (NSString *value in values) {
+        NSString *title = DHPublishStyleDisplayName(value);
+        if ([value isEqualToString:DHPublishStyle()]) title = [@"✓ " stringByAppendingString:title];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            [DHDefaults() setObject:value forKey:@"DouyinHelperCommentPublishStyle"];
+            [DHDefaults() synchronize];
+            [self.tableView reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+@end
+
+// ---------- v1.16 (item 3): top-channel settings sub-page ----------
+@interface DHChannelSettingsViewController : UITableViewController
+@end
+@implementation DHChannelSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    DHMatchWindowAppearanceForVC(self);
+    self.title = @"顶部频道";
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)DHChannelCatalog().count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *item = DHChannelCatalog()[indexPath.row];
+    static NSString *cid = @"DHChannelCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    cell.textLabel.text = item[@"title"];
+    BOOL locked = [item[@"locked"] boolValue];
+    cell.detailTextLabel.text = locked ? @"主频道/不可删除，不可隐藏" : ([item[@"present"] boolValue] ? @"在首页顶部隐藏该频道" : @"上次不在顶栏里");
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = ![DHChannelHidden(item[@"id"])];
+    sw.enabled = !locked;
+    sw.tag = 910 + (int)indexPath.row;
+    [sw addTarget:self action:@selector(channelSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+    return cell;
+}
+- (void)channelSwitchChanged:(UISwitch *)sw {
+    NSInteger idx = sw.tag - 910;
+    NSArray *cat = DHChannelCatalog();
+    if (idx < 0 || idx >= (NSInteger)cat.count) return;
+    [DHDefaults() setBool:!sw.on forKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:cat[idx][@"id"]]];
+    [DHDefaults() synchronize];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"在首页顶部的频道栏里隐藏选中的频道；主频道与不可删除的频道不会被隐藏。改动在下次打开首页时生效。";
+}
+@end
+
+// ---------- v1.16 (item 3): work long-press menu settings sub-page ----------
+@interface DHWorkMenuSettingsViewController : UITableViewController
+@end
+@implementation DHWorkMenuSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    DHMatchWindowAppearanceForVC(self);
+    self.title = @"作品长按菜单";
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)DHWorkMenuCatalog().count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *item = DHWorkMenuCatalog()[indexPath.row];
+    static NSString *cid = @"DHWorkMenuCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    cell.textLabel.text = item[@"title"];
+    cell.detailTextLabel.text = @"关闭后在作品长按菜单里隐藏该项";
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = ![DHWorkMenuHidden(item[@"id"])];
+    sw.tag = 920 + (int)indexPath.row;
+    [sw addTarget:self action:@selector(workMenuSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+    return cell;
+}
+- (void)workMenuSwitchChanged:(UISwitch *)sw {
+    NSInteger idx = sw.tag - 920;
+    NSArray *cat = DHWorkMenuCatalog();
+    if (idx < 0 || idx >= (NSInteger)cat.count) return;
+    [DHDefaults() setBool:!sw.on forKey:[@"DouyinHelperHideWorkMenu." stringByAppendingString:cat[idx][@"id"]]];
+    [DHDefaults() synchronize];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"首次打开作品长按菜单时自动记录菜单里的全部项目；这里的开关在下次打开菜单时生效。";
+}
+@end
+
+// ---------- v1.16 (item 3): comment long-press menu settings sub-page ----------
+@interface DHCommentMenuSettingsViewController : UITableViewController
+@end
+@implementation DHCommentMenuSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    DHMatchWindowAppearanceForVC(self);
+    self.title = @"评论长按菜单";
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)DHCommentMenuCatalog().count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *item = DHCommentMenuCatalog()[indexPath.row];
+    static NSString *cid = @"DHCommentMenuCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    cell.textLabel.text = item[@"title"];
+    cell.detailTextLabel.text = @"关闭后在评论长按菜单里隐藏该项";
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = ![DHCommentMenuHidden(item[@"id"])];
+    sw.tag = 930 + (int)indexPath.row;
+    [sw addTarget:self action:@selector(commentMenuSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+    return cell;
+}
+- (void)commentMenuSwitchChanged:(UISwitch *)sw {
+    NSInteger idx = sw.tag - 930;
+    NSArray *cat = DHCommentMenuCatalog();
+    if (idx < 0 || idx >= (NSInteger)cat.count) return;
+    [DHDefaults() setBool:!sw.on forKey:[@"DouyinHelperHideCommentMenu." stringByAppendingString:cat[idx][@"id"]]];
+    [DHDefaults() synchronize];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"首次打开评论长按菜单时自动记录菜单里的全部项目；这里的开关在下次打开菜单时生效。";
+}
+@end
+
 static void DHCollectButtons(UIView *view, NSMutableArray<UIButton *> *out) {
     if (!view) return;
     if ([view isKindOfClass:[UIButton class]]) [out addObject:(UIButton *)view];
@@ -5452,6 +6137,774 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
 
 // ---------- v1.9 sort panel: custom panel anchored below the button ----------
 // The v1.7 UIAlertController actionSheet is deleted; the panel is a
+// ============================================================
+// v1.16 — DY778 comment settings + DYKiller item 3 helpers.
+// Sources: DY778 Fig 1/Fig 2 screenshots (the GitHub repo has no
+// sort/blue-symbol code — see V116_CHECK.md); DYKiller full clone
+// /tmp/dykiller-ref (TopChannel, LongPressMenu, VideoFullscreen,
+// PublishInfo, Progress). All helpers use KVC/DHValueForKeySafe so
+// a missing field degrades to "not found" instead of a crash.
+// ============================================================
+
+// ---------- v1.16 (item 3): top-channel catalog (DYKiller TopChannel) ----------
+static NSArray *DHChannelCatalog(void) {
+    id stored = [DHDefaults() objectForKey:@"DouyinHelperTopChannelCatalog"];
+    if (![stored isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id entry in (NSArray *)stored) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        if ([entry[@"id"] isKindOfClass:[NSString class]] && [(NSString *)entry[@"id"] length]) [out addObject:entry];
+    }
+    return [out copy];
+}
+
+static void DHChannelRecord(NSArray *models, NSArray *channelIDs) {
+    // Port of DKTopChannelRecord: rebuild the catalog in the current
+    // top-bar order; channels missing from this reload are appended
+    // with present=NO.
+    NSMutableDictionary<NSString *, id> *modelByID = [NSMutableDictionary dictionary];
+    for (id model in models) {
+        id cid = DHValueForKeySafe(model, @"channelID");
+        if ([cid isKindOfClass:[NSString class]] && [(NSString *)cid length] && !modelByID[cid]) modelByID[cid] = model;
+    }
+    NSArray *old = DHChannelCatalog();
+    NSMutableDictionary<NSString *, NSDictionary *> *oldByID = [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in old) oldByID[entry[@"id"]] = entry;
+    NSMutableArray *catalog = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id channelID in channelIDs) {
+        if (![channelID isKindOfClass:[NSString class]] || [seen containsObject:channelID]) continue;
+        id model = modelByID[channelID];
+        if (!model) continue;
+        [seen addObject:channelID];
+        id titleVal = DHValueForKeySafe(model, @"title");
+        NSString *name = ([titleVal isKindOfClass:[NSString class]] && [(NSString *)titleVal length]) ? titleVal : channelID;
+        id oldTitle = oldByID[channelID][@"title"];
+        NSString *title = ([oldTitle isKindOfClass:[NSString class]] && [(NSString *)oldTitle length]) ? oldTitle : name;
+        // DYKiller DKModelLocked: missing deletable counts as
+        // deletable; locked only when deletable is explicitly NO,
+        // or the channel is the main tab.
+        id delVal = DHValueForKeySafe(model, @"deletable");
+        BOOL locked = (delVal && ![delVal boolValue]) || [DHValueForKeySafe(model, @"isMainTab") boolValue];
+        [catalog addObject:@{@"id": channelID, @"title": title, @"locked": @(locked), @"present": @YES}];
+    }
+    for (NSDictionary *entry in old) {
+        if (![seen containsObject:entry[@"id"]]) {
+            NSMutableDictionary *e = [entry mutableCopy];
+            e[@"present"] = @NO;
+            [catalog addObject:e];
+        }
+    }
+    if (![catalog isEqualToArray:old]) {
+        [DHDefaults() setObject:catalog forKey:@"DouyinHelperTopChannelCatalog"];
+        [DHDefaults() synchronize];
+    }
+}
+
+static NSInteger DHChannelHiddenCount(void) {
+    NSInteger n = 0;
+    for (NSDictionary *entry in DHChannelCatalog()) {
+        if ([entry[@"locked"] boolValue]) continue;
+        if (DHChannelHidden(entry[@"id"])) n++;
+    }
+    return n;
+}
+
+static void DHSetAllTopChannelsHidden(BOOL hidden) {
+    for (NSDictionary *entry in DHChannelCatalog()) {
+        if ([entry[@"locked"] boolValue]) continue;
+        [DHDefaults() setBool:hidden forKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:entry[@"id"]]];
+    }
+    [DHDefaults() synchronize];
+}
+
+// ---------- v1.16 (item 3): long-press menu catalogs (DYKiller LongPressMenu) ----------
+static NSArray *DHMenuCatalogForKey(NSString *key) {
+    id stored = [DHDefaults() objectForKey:key];
+    if (![stored isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id entry in (NSArray *)stored) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        if ([entry[@"id"] isKindOfClass:[NSString class]] && [(NSString *)entry[@"id"] length]) [out addObject:entry];
+    }
+    return [out copy];
+}
+
+static void DHMenuRecordForKey(NSString *key, NSArray *entries) {
+    if (!entries.count) return;
+    NSArray *old = DHMenuCatalogForKey(key);
+    NSMutableArray *merged = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *e in entries) {
+        if ([seen containsObject:e[@"id"]]) continue;
+        [seen addObject:e[@"id"]];
+        [merged addObject:e];
+    }
+    for (NSDictionary *e in old) if (![seen containsObject:e[@"id"]]) [merged addObject:e];
+    if (![merged isEqualToArray:old]) {
+        [DHDefaults() setObject:merged forKey:key];
+        [DHDefaults() synchronize];
+    }
+}
+
+static NSArray *DHWorkMenuCatalog(void) {
+    return DHMenuCatalogForKey(@"DouyinHelperWorkMenuCatalog");
+}
+
+static void DHWorkMenuRecord(NSArray *groups) {
+    NSMutableArray *entries = [NSMutableArray array];
+    for (id group in groups) {
+        id items = DHValueForKeySafe(group, @"groupArr");
+        if (![items isKindOfClass:[NSArray class]]) continue;
+        for (id item in (NSArray *)items) {
+            id itemID = DHValueForKeySafe(item, @"panelBizVMIdentifier");
+            if (![itemID isKindOfClass:[NSString class]] || ![(NSString *)itemID length]) continue;
+            id title = DHValueForKeySafe(item, @"describeString");
+            NSString *t = ([title isKindOfClass:[NSString class]] && [(NSString *)title length]) ? title : itemID;
+            [entries addObject:@{@"id": itemID, @"title": t}];
+        }
+    }
+    DHMenuRecordForKey(@"DouyinHelperWorkMenuCatalog", entries);
+}
+
+static id DHFeedMenuCopyGroup(id source, NSArray *items) {
+    Class cls = NSClassFromString(@"AWELongPressPanelViewGroupModel");
+    if (!cls || ![source isKindOfClass:cls]) return nil;
+    id group = [cls new];
+    if (!group) return nil;
+    @try {
+        [group setValue:DHValueForKeySafe(source, @"groupType") forKey:@"groupType"];
+        [group setValue:DHValueForKeySafe(source, @"isModern") forKey:@"isModern"];
+        [group setValue:DHValueForKeySafe(source, @"cellHeight") forKey:@"cellHeight"];
+        [group setValue:DHValueForKeySafe(source, @"hasMore") forKey:@"hasMore"];
+        id before = DHValueForKeySafe(source, @"groupArr");
+        long long rows = [DHValueForKeySafe(source, @"numberOfRowsInSection") longLongValue];
+        long long beforeCount = [before isKindOfClass:[NSArray class]] ? (long long)[(NSArray *)before count] : -1;
+        [group setValue:@(rows == beforeCount ? (long long)items.count : rows) forKey:@"numberOfRowsInSection"];
+        [group setValue:items forKey:@"groupArr"];
+    } @catch (NSException *e) { return nil; }
+    return group;
+}
+
+static NSArray *DHWorkMenuFilter(NSArray *groups) {
+    if (![groups isKindOfClass:[NSArray class]] || !groups.count) return groups;
+    BOOL anyHidden = NO;
+    NSMutableArray *out = [NSMutableArray array];
+    for (id group in groups) {
+        id items = DHValueForKeySafe(group, @"groupArr");
+        if (![items isKindOfClass:[NSArray class]]) { [out addObject:group]; continue; }
+        NSMutableArray *kept = [NSMutableArray array];
+        for (id item in (NSArray *)items) {
+            id itemID = DHValueForKeySafe(item, @"panelBizVMIdentifier");
+            if ([itemID isKindOfClass:[NSString class]] && DHWorkMenuHidden(itemID)) { anyHidden = YES; continue; }
+            [kept addObject:item];
+        }
+        if (kept.count == [(NSArray *)items count]) { [out addObject:group]; continue; }
+        if (kept.count == 0) continue;
+        id copy = DHFeedMenuCopyGroup(group, kept);
+        if (copy) [out addObject:copy];
+    }
+    if (!anyHidden) return groups;
+    if (!out.count) {
+        // All native items removed: keep the first groupType==0
+        // group's empty copy as the panel structure (DYKiller).
+        for (id group in groups) {
+            if ([DHValueForKeySafe(group, @"groupType") integerValue] == 0) {
+                id empty = DHFeedMenuCopyGroup(group, @[]);
+                if (empty) return @[empty];
+            }
+        }
+        return groups;
+    }
+    return [out copy];
+}
+
+static NSArray *DHCommentMenuCatalog(void) {
+    return DHMenuCatalogForKey(@"DouyinHelperCommentMenuCatalog");
+}
+
+static void DHCommentMenuRecord(NSArray *entries) {
+    DHMenuRecordForKey(@"DouyinHelperCommentMenuCatalog", entries);
+}
+
+static NSArray *DHCommentFilterModels(NSArray *models) {
+    if (![models isKindOfClass:[NSArray class]] || !models.count) return models;
+    NSMutableArray *entries = [NSMutableArray array];
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:models.count];
+    for (id element in models) {
+        NSString *itemID = nil;
+        if ([element respondsToSelector:@selector(elementType)]) {
+            unsigned long long type = ((unsigned long long (*)(id, SEL))objc_msgSend)(element, @selector(elementType));
+            itemID = [NSString stringWithFormat:@"%llu", type];
+        }
+        if (!itemID) { [kept addObject:element]; continue; }
+        id content = [element respondsToSelector:@selector(elementContent)] ? ((id (*)(id, SEL))objc_msgSend)(element, @selector(elementContent)) : nil;
+        if ([content isKindOfClass:[NSAttributedString class]]) content = [(NSAttributedString *)content string];
+        NSString *title = ([content isKindOfClass:[NSString class]] && [(NSString *)content length]) ? content : itemID;
+        [entries addObject:@{@"id": itemID, @"title": title}];
+        if (!DHCommentMenuHidden(itemID)) [kept addObject:element];
+    }
+    if (entries.count) DHCommentMenuRecord(entries);
+    return kept.count == models.count ? models : [kept copy];
+}
+
+static NSArray *DHCommentFilterSections(NSArray *sections) {
+    if (![sections isKindOfClass:[NSArray class]]) return sections;
+    Class shareClass = NSClassFromString(@"AWEIMShareImpl.ShareCommentHorizontalSectionViewModel");
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:sections.count];
+    BOOL found = NO;
+    for (id section in sections) {
+        if (shareClass && [section isKindOfClass:shareClass]) {
+            found = YES;
+            if (DHCommentMenuHidden(@"share")) continue;
+        }
+        [kept addObject:section];
+    }
+    if (found) DHCommentMenuRecord(@[@{@"id": @"share", @"title": @"分享评论给"}]);
+    return kept.count == sections.count ? sections : [kept copy];
+}
+
+// ---------- v1.16 (item 3): fullscreen (DYKiller VideoFullscreen, simplified) ----------
+// Only the Merge video container is adjusted (DYKiller also adjusts
+// the PlayInteraction HUD and tab-bar immersion — not ported).
+static Class DHMergeClassCached(void) {
+    static Class cls = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEDPlayerViewController_Merge"); });
+    return cls;
+}
+
+static UIView *DHCellContentViewOf(UIView *view) {
+    static Class contentCls = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ contentCls = NSClassFromString(@"UITableViewCellContentView"); });
+    if (!contentCls) return nil;
+    for (NSUInteger i = 0; view && i < 12; i++) {
+        if ([view isKindOfClass:contentCls]) return view;
+        view = view.superview;
+    }
+    return nil;
+}
+
+static CGFloat DHFullCellHeight(UIView *view) {
+    UIView *contentView = DHCellContentViewOf(view.superview);
+    return contentView ? CGRectGetHeight(contentView.bounds) : 0.0;
+}
+
+static BOOL DHMergeCanCoverScreen(id merge) {
+    Class mergeCls = DHMergeClassCached();
+    if (!mergeCls || ![merge isKindOfClass:mergeCls]) return NO;
+    id model = DHValueForKeySafe(merge, @"model");
+    if ([DHValueForKeySafe(model, @"awemeType") integerValue] == 68) return NO;
+    if ([DHValueForKeySafe(merge, @"hasInlandscape") boolValue]) return NO;
+    if ([merge respondsToSelector:@selector(isInLandscapeFeedStatus)]) {
+        BOOL (*msgSendBOOL)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+        if (msgSendBOOL(merge, @selector(isInLandscapeFeedStatus))) return NO;
+    }
+    id video = DHValueForKeySafe(model, @"video");
+    double w = [DHValueForKeySafe(video, @"width") doubleValue];
+    double h = [DHValueForKeySafe(video, @"height") doubleValue];
+    return w <= 0.0 || h <= 0.0 || (h / w) >= 1.70;
+}
+
+static CGRect DHFullscreenTargetFrame(UIView *view) {
+    if (!dhFullscreenOnCached) return CGRectNull;
+    // ONLY the Merge video container is adjusted: a view whose
+    // nextResponder is the Merge VC is that VC's own view. Any
+    // other view (subviews, HUD, settings cells, our own panels)
+    // gets CGRectNull — returning the parent bounds for every view
+    // would stretch the whole app.
+    if (!DHMergeCanCoverScreen(view.nextResponder)) return CGRectNull;
+    UIWindow *window = view.window;
+    if (window && window.windowLevel != UIWindowLevelNormal) return CGRectNull;
+    UIView *parent = view.superview;
+    if (!parent) return CGRectNull;
+    CGFloat width = CGRectGetWidth(parent.bounds);
+    CGFloat height = CGRectGetHeight(parent.bounds);
+    if (width <= 0.0 || height <= 0.0) return CGRectNull;
+    CGFloat full = DHFullCellHeight(view);
+    if (full > height) height = full;
+    return CGRectMake(0.0, 0.0, width, height);
+}
+
+static CGFloat DHAbsCGFloat(CGFloat v) { return v < 0 ? -v : v; }
+
+static BOOL DHRectsClose(CGRect a, CGRect b) {
+    return DHAbsCGFloat(CGRectGetMinX(a) - CGRectGetMinX(b)) <= 0.5 &&
+        DHAbsCGFloat(CGRectGetMinY(a) - CGRectGetMinY(b)) <= 0.5 &&
+        DHAbsCGFloat(CGRectGetWidth(a) - CGRectGetWidth(b)) <= 0.5 &&
+        DHAbsCGFloat(CGRectGetHeight(a) - CGRectGetHeight(b)) <= 0.5;
+}
+
+// ---------- v1.16 (item 3): publish time & region (DYKiller PublishInfo, simplified) ----------
+// No GeoNames, no city-code tables: time from createTime, region from
+// ipAttribution (minus the "IP属地：" prefix), falling back to region.
+static const char kDHPublishBaseTextKey;
+
+static NSHashTable *DHPublishElements(void) {
+    static NSHashTable *t = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ t = [NSHashTable weakObjectsHashTable]; });
+    return t;
+}
+
+static NSString *DHPublishLineForModel(id model) {
+    NSMutableArray *parts = [NSMutableArray array];
+    if (DHShowPublishTimeEnabled()) {
+        long long ct = [DHValueForKeySafe(model, @"createTime") longLongValue];
+        if (ct > 0) {
+            if (ct > 100000000000LL) ct /= 1000;
+            NSDate *d = [NSDate dateWithTimeIntervalSince1970:ct];
+            static NSDateFormatter *fmt = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                fmt = [[NSDateFormatter alloc] init];
+                fmt.dateFormat = @"yyyy-MM-dd HH:mm";
+                fmt.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+            });
+            [parts addObject:[fmt stringFromDate:d]];
+        }
+    }
+    if (DHShowPublishRegionEnabled()) {
+        NSString *region = nil;
+        id ip = DHValueForKeySafe(model, @"ipAttribution");
+        if ([ip isKindOfClass:[NSString class]] && [(NSString *)ip length]) {
+            region = [(NSString *)ip stringByReplacingOccurrencesOfString:@"IP属地：" withString:@""];
+        }
+        if (!region.length) {
+            id r = DHValueForKeySafe(model, @"region");
+            if ([r isKindOfClass:[NSString class]]) region = r;
+        }
+        if (!region.length) {
+            id c = DHValueForKeySafe(model, @"cityCode");
+            if ([c isKindOfClass:[NSString class]]) region = c;
+        }
+        if (region.length) [parts addObject:region];
+    }
+    if (!parts.count) return nil;
+    return [parts componentsJoinedByString:@" · "];
+}
+
+static void DHPublishInfoApplyToElement(id element) {
+    if (!element) return;
+    UILabel *label = DHValueForKeySafe(element, @"timestampLabel");
+    if (![label isKindOfClass:[UILabel class]]) return;
+    id model = DHValueForKeySafe(element, @"model");
+    NSString *line = DHPublishLineForModel(model);
+    if (line.length) {
+        if (!objc_getAssociatedObject(element, &kDHPublishBaseTextKey)) {
+            objc_setAssociatedObject(element, &kDHPublishBaseTextKey, label.text ?: @"", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        }
+        if (![label.text isEqualToString:line]) {
+            label.text = line;
+            dhPublishInfoAppliedCount++;
+            dhPublishInfoProbe = [NSString stringWithFormat:@"发布时间与地区 已登记元素=%lu 已应用=%ld 最近=%@",
+                (unsigned long)[DHPublishElements() count], (long)dhPublishInfoAppliedCount, line];
+        }
+        @try { [element setValue:@(YES) forKey:@"appear"]; } @catch (NSException *e) {}
+        [DHPublishElements() addObject:element];
+    } else {
+        NSString *base = objc_getAssociatedObject(element, &kDHPublishBaseTextKey);
+        if (base) {
+            if (![label.text isEqualToString:base]) label.text = base;
+            objc_setAssociatedObject(element, &kDHPublishBaseTextKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        }
+    }
+}
+
+static void DHRefreshPublishInfo(void) {
+    for (id element in [DHPublishElements() allObjects]) {
+        if ([element respondsToSelector:@selector(layoutElementView)]) {
+            @try { [element layoutElementView]; } @catch (NSException *e) {}
+        }
+    }
+}
+
+// ---------- v1.16 (item 3): video duration (DYKiller Progress, "右端" style only) ----------
+static const char kDHDurationLabelKey;
+
+static NSString *DHFormatMMSS(double seconds) {
+    if (!(seconds >= 0)) seconds = 0;
+    NSInteger s = (NSInteger)seconds;
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(s / 60), (long)(s % 60)];
+}
+
+static void DHUpdateDurationLabel(id container, double time, double duration) {
+    if (![container isKindOfClass:[UIView class]]) return;
+    UIView *c = (UIView *)container;
+    UILabel *label = objc_getAssociatedObject(c, &kDHDurationLabelKey);
+    if (!DHShowDurationEnabled()) {
+        if (label) label.hidden = YES;
+        return;
+    }
+    if (!label) {
+        label = [[UILabel alloc] init];
+        label.font = [UIFont systemFontOfSize:11];
+        label.textColor = [UIColor whiteColor];
+        label.shadowColor = [UIColor colorWithWhite:0 alpha:0.6];
+        label.shadowOffset = CGSizeMake(0, 1);
+        label.textAlignment = NSTextAlignmentRight;
+        label.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+        objc_setAssociatedObject(c, &kDHDurationLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [c addSubview:label];
+    }
+    label.hidden = NO;
+    NSString *text = [NSString stringWithFormat:@"%@ / %@", DHFormatMMSS(time), DHFormatMMSS(duration)];
+    if (![label.text isEqualToString:text]) {
+        label.text = text;
+        dhDurationAppliedCount++;
+        dhDurationProbe = [NSString stringWithFormat:@"视频时长 已更新=%ld次 最近=%@", (long)dhDurationAppliedCount, text];
+    }
+    CGFloat w = 104;
+    label.frame = CGRectMake(CGRectGetWidth(c.bounds) - w - 8, (CGRectGetHeight(c.bounds) - 16) / 2, w, 16);
+}
+
+// ---------- v1.16 (item 6): gesture actions for the new features ----------
+// Each toggle flips its switch, refreshes anything that reads the
+// switch live, and toasts the result.
+static BOOL DHToggleFullscreen(void) {
+    BOOL on = !DHFullscreenEnabled();
+    [DHDefaults() setBool:on forKey:@"DouyinHelperVideoFullscreen"];
+    [DHDefaults() synchronize];
+    dhFullscreenOnCached = on;
+    DHShowToast(on ? @"全屏显示已开启" : @"全屏显示已关闭");
+    return YES;
+}
+static BOOL DHToggleDuration(void) {
+    BOOL on = !DHShowDurationEnabled();
+    [DHDefaults() setBool:on forKey:@"DouyinHelperShowVideoDuration"];
+    [DHDefaults() synchronize];
+    DHShowToast(on ? @"视频时长已开启" : @"视频时长已关闭");
+    return YES;
+}
+static BOOL DHTogglePublishInfo(void) {
+    BOOL on = !(DHShowPublishTimeEnabled() || DHShowPublishRegionEnabled());
+    [DHDefaults() setBool:on forKey:@"DouyinHelperShowPublishTime"];
+    [DHDefaults() setBool:on forKey:@"DouyinHelperShowPublishRegion"];
+    [DHDefaults() synchronize];
+    DHRefreshPublishInfo();
+    DHShowToast(on ? @"发布时间与地区已开启" : @"发布时间与地区已关闭");
+    return YES;
+}
+static BOOL DHToggleSort(void) {
+    BOOL on = !DHCommentSortEnabled();
+    [DHDefaults() setBool:on forKey:@"DouyinHelperCommentSortEnabled"];
+    [DHDefaults() synchronize];
+    if (on) DHApplyCurrentSort();
+    DHShowToast(on ? @"评论排序已开启" : @"评论排序已关闭");
+    return YES;
+}
+static BOOL DHToggleExpand(void) {
+    BOOL on = !DHCommentExpandEnabled();
+    [DHDefaults() setBool:on forKey:@"DouyinHelperCommentExpandEnabled"];
+    [DHDefaults() synchronize];
+    if (on) DHApplyCurrentSort();
+    DHShowToast(on ? @"正文展开已开启" : @"正文展开已关闭");
+    return YES;
+}
+static BOOL DHToggleClown(void) {
+    BOOL on = !DHClownEnabled();
+    [DHDefaults() setBool:on forKey:@"DouyinHelperClownEnabled"];
+    [DHDefaults() synchronize];
+    dhClownOn = on;
+    DHShowToast(on ? @"变身小丑已开启" : @"变身小丑已关闭");
+    return YES;
+}
+static BOOL DHToggleTopChannels(void) {
+    BOOL anyHidden = DHChannelHiddenCount() > 0;
+    DHSetAllTopChannelsHidden(!anyHidden);
+    DHShowToast(!anyHidden ? @"顶部频道已全部隐藏（切换页面后生效）" : @"顶部频道已全部恢复（切换页面后生效）");
+    return YES;
+}
+static BOOL DHToggleBottomBar(void) {
+    NSArray *ids = @[@"homepage_familiar", @"homepage_mall", @"homepage_notification", @"homepage_profile", @"homepage_publish"];
+    BOOL anyHidden = NO;
+    for (NSString *tid in ids) if (DHBottomBarHidden(tid)) { anyHidden = YES; break; }
+    for (NSString *tid in ids) {
+        [DHDefaults() setBool:!anyHidden forKey:[@"DouyinHelperHideBottomBar." stringByAppendingString:tid]];
+    }
+    [DHDefaults() synchronize];
+    DHTabBarRemovalRefresh();
+    DHShowToast(!anyHidden ? @"底栏项目已全部隐藏" : @"底栏项目已全部恢复");
+    return YES;
+}
+static BOOL DHCycleSortMode(void) {
+    NSArray *modes = DHAllSortModes();
+    NSString *cur = DHSortMode();
+    NSUInteger idx = [modes indexOfObject:cur];
+    NSString *next = modes[(idx == NSNotFound || idx + 1 >= modes.count) ? 0 : idx + 1];
+    if (!DHCommentSortEnabled()) {
+        [DHDefaults() setBool:YES forKey:@"DouyinHelperCommentSortEnabled"];
+        [DHDefaults() synchronize];
+    }
+    DHSetSortMode(next);
+    DHApplyCurrentSort();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHApplyCurrentSort();
+    });
+    DHShowToast([NSString stringWithFormat:@"评论排序：%@", DHSortModeDisplayName(next)]);
+    return YES;
+}
+
+// v1.16 (DY778 正文显示): a manual 收起 (setExpanded:NO on a model
+// we expanded) is remembered for this panel session so the next
+// apply does not re-expand it.
+static void DHCommentModelDidSetExpanded(id model, BOOL expanded) {
+    if (expanded || dhSettingExpandFromPlugin) return;
+    NSString *cid = DHCommentIDString(model);
+    if (!cid.length) return;
+    if ([dhExpandedCommentIDs containsObject:cid]) {
+        [dhExpandedCommentIDs removeObject:cid];
+        if (!dhManualCollapsedCommentIDs) dhManualCollapsedCommentIDs = [NSMutableSet set];
+        [dhManualCollapsedCommentIDs addObject:cid];
+    }
+}
+
+// ---------- v1.16 (item 5): DYKiller candidate selection (DKMediaSelect) ----------
+// One pipeline: every save entry builds candidate dicts
+// @{@"urls": [...], @"tag": @"..."} and the downloader tries each
+// URL in order. Tags are the "地址来源字段" recorded in diagnosis.
+static NSArray<NSString *> *DHSelectCleanURLs(NSArray *urls) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (id value in urls) {
+        if (![value isKindOfClass:[NSString class]]) continue;
+        NSString *url = (NSString *)value;
+        if (!url.length || [url containsString:@"watermark=1"] || [out containsObject:url]) continue;
+        [out addObject:url];
+    }
+    return [out copy];
+}
+
+static BOOL DHImageURLUsable(NSString *url) {
+    NSString *path = [[NSURL URLWithString:url].path ?: url lowercaseString];
+    if ([path hasSuffix:@".image"]) return NO;
+    return ![url containsString:@"dy-water"] && ![url containsString:@"-download-webp"];
+}
+
+static NSInteger DHImageURLRank(NSString *url) {
+    NSString *ext = [NSURL URLWithString:url].path.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"jpeg"] || [ext isEqualToString:@"jpg"]) return 0;
+    if ([ext isEqualToString:@"heic"] || [ext isEqualToString:@"heif"] || [ext isEqualToString:@"png"]) return 1;
+    if ([ext isEqualToString:@"webp"]) return 2;
+    return 3;
+}
+
+static NSArray<NSString *> *DHSortedImageURLs(NSArray *urls) {
+    NSMutableArray<NSString *> *usable = [NSMutableArray array];
+    for (NSString *url in DHSelectCleanURLs(urls)) if (DHImageURLUsable(url)) [usable addObject:url];
+    NSMutableArray<NSString *> *sorted = [NSMutableArray array];
+    for (NSInteger rank = 0; rank <= 3; rank++) {
+        for (NSString *url in usable) if (DHImageURLRank(url) == rank) [sorted addObject:url];
+    }
+    return [sorted copy];
+}
+
+static NSArray<NSDictionary *> *DHSelectImageCandidates(NSArray *urls, NSArray *free) {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    NSArray<NSString *> *freeURLs = DHSortedImageURLs(free ?: @[]);
+    if (freeURLs.count) [out addObject:@{@"urls": freeURLs, @"tag": @"watermark_free"}];
+    NSArray<NSString *> *listURLs = DHSortedImageURLs(urls ?: @[]);
+    if (listURLs.count) {
+        NSString *tag = [NSString stringWithFormat:@"url_list.%@", [NSURL URLWithString:listURLs[0]].path.pathExtension ?: @"?"];
+        [out addObject:@{@"urls": listURLs, @"tag": tag}];
+    }
+    return [out copy];
+}
+
+static NSString *DHCodecOfURLKey(NSString *key) {
+    if (![key isKindOfClass:[NSString class]] || !key.length) return nil;
+    for (NSString *codec in @[@"bytevc2", @"bytevc1", @"h264"]) {
+        if ([key containsString:[NSString stringWithFormat:@"_%@_", codec]]) return codec;
+    }
+    return nil;
+}
+
+static NSArray<NSDictionary *> *DHSelectVideoCandidates(id video) {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    if (!video) return out;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    void (^add)(NSDictionary *, NSString *) = ^(NSDictionary *addr, NSString *tag) {
+        NSArray<NSString *> *urls = DHSelectCleanURLs(DHValueForKeySafe(addr, @"originURLList"));
+        if (!urls.count || [seen containsObject:urls[0]]) return;
+        [seen addObject:urls[0]];
+        [out addObject:@{@"urls": urls, @"tag": tag}];
+    };
+    // bitrateModels gears: isH265 0 = H.264, 1 = bytevc1, 2 = bytevc2
+    // (Photos cannot decode); sort by area then bitrate desc.
+    NSArray *models = DHValueForKeySafe(video, @"bitrateModels");
+    NSMutableArray *gears = [NSMutableArray array];
+    if ([models isKindOfClass:[NSArray class]]) {
+        for (id m in (NSArray *)models) {
+            id addr = DHValueForKeySafe(m, @"playAddr");
+            if (!addr) addr = DHValueForKeySafe(m, @"addr");
+            if (!addr) continue;
+            id codecVal = DHValueForKeySafe(m, @"isH265");
+            if (!codecVal) codecVal = DHValueForKeySafe(m, @"codec");
+            long long codec = [codecVal respondsToSelector:@selector(longLongValue)] ? [codecVal longLongValue] : 0;
+            if (codec < 0 || codec > 1) continue;
+            if ([DHCodecOfURLKey(DHValueForKeySafe(addr, @"URLKey")) isEqualToString:@"bytevc2"]) continue;
+            long long w = [DHValueForKeySafe(addr, @"imageWidth") longLongValue];
+            if (w == 0) w = [DHValueForKeySafe(addr, @"width") longLongValue];
+            long long h = [DHValueForKeySafe(addr, @"imageHeight") longLongValue];
+            if (h == 0) h = [DHValueForKeySafe(addr, @"height") longLongValue];
+            long long br = [DHValueForKeySafe(m, @"bitrate") longLongValue];
+            [gears addObject:@{@"addr": addr, @"codec": @(codec), @"area": @(w * h), @"bitrate": @(br), @"w": @(w), @"h": @(h), @"gear": DHValueForKeySafe(m, @"gearName") ?: @""}];
+        }
+    }
+    [gears sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult r = [b[@"area"] compare:a[@"area"]];
+        if (r != NSOrderedSame) return r;
+        return [b[@"bitrate"] compare:a[@"bitrate"]];
+    }];
+    for (NSDictionary *gear in gears) {
+        NSDictionary *addr = gear[@"addr"];
+        NSString *tag = [NSString stringWithFormat:@"%@ %lldx%lld %@", [gear[@"codec"] longLongValue] == 1 ? @"bytevc1" : @"h264", [gear[@"w"] longLongValue], [gear[@"h"] longLongValue], gear[@"gear"]];
+        add(addr, tag);
+    }
+    id h264 = DHValueForKeySafe(video, @"h264URL");
+    if (h264) {
+        add(h264, [NSString stringWithFormat:@"h264URL %lldx%lld", [DHValueForKeySafe(h264, @"imageWidth") longLongValue], [DHValueForKeySafe(h264, @"imageHeight") longLongValue]]);
+    }
+    id play = DHValueForKeySafe(video, @"playURL");
+    if (play && ![DHCodecOfURLKey(DHValueForKeySafe(play, @"URLKey")) isEqualToString:@"bytevc2"]) {
+        add(play, [NSString stringWithFormat:@"playURL %@ %lldx%lld", DHCodecOfURLKey(DHValueForKeySafe(play, @"URLKey")) ?: @"unknown", [DHValueForKeySafe(play, @"imageWidth") longLongValue], [DHValueForKeySafe(play, @"imageHeight") longLongValue]]);
+    }
+    return [out copy];
+}
+
+// DYKiller DKSelectAlbumEntry: clipType==4 -> video; clipVideo+images
+// -> LivePhoto; else image. kind: @"video"/@"live"/@"image".
+static NSDictionary *DHSelectAlbumEntry(id img) {
+    if (!img) return nil;
+    NSArray *freeList = DHValueForKeySafe(img, @"watermarkFreeUrlList");
+    NSArray *urlList = DHValueForKeySafe(img, @"urlList");
+    NSArray *images = DHSelectImageCandidates([urlList isKindOfClass:[NSArray class]] ? urlList : @[], [freeList isKindOfClass:[NSArray class]] ? freeList : @[]);
+    // Extra fallbacks (DY778 key priority, v1.14): url_list / URLListArray /
+    // downloadURLList, then single-URL keys.
+    if (!images.count) {
+        for (NSString *key in @[@"url_list", @"URLListArray", @"downloadURLList"]) {
+            NSArray *alt = DHValueForKeySafe(img, key);
+            if ([alt isKindOfClass:[NSArray class]] && [(NSArray *)alt count]) {
+                images = DHSelectImageCandidates(alt, nil);
+                if (images.count) break;
+            }
+        }
+    }
+    if (!images.count) {
+        NSString *direct = DHURLStringFromURLValue(img);
+        if (!direct.length) {
+            for (NSString *key in @[@"downloadUrl", @"originUrl", @"mediumUrl", @"aiUrl"]) {
+                direct = DHOriginURLString(DHValueForKeySafe(img, key));
+                if (direct.length) break;
+            }
+        }
+        if (direct.length) images = @[@{@"urls": @[direct], @"tag": @"direct"}];
+    }
+    id clip = DHValueForKeySafe(img, @"clipVideo");
+    NSArray *clipVideo = clip ? DHSelectVideoCandidates(clip) : @[];
+    if (clipVideo.count && [DHValueForKeySafe(img, @"type") integerValue] == 4) {
+        return @{@"kind": @"video", @"videos": clipVideo, @"images": images};
+    }
+    if (clipVideo.count && images.count) {
+        return @{@"kind": @"live", @"images": images, @"videos": clipVideo};
+    }
+    if (images.count) return @{@"kind": @"image", @"images": images, @"videos": @[]};
+    if (clipVideo.count) return @{@"kind": @"video", @"videos": clipVideo, @"images": @[]};
+    return nil;
+}
+
+static NSArray<NSString *> *DHAlbumImageCandidateURLs(id img) {
+    NSDictionary *entry = DHSelectAlbumEntry(img);
+    if (!entry) return @[];
+    NSMutableArray *urls = [NSMutableArray array];
+    for (NSDictionary *cand in (NSArray *)entry[@"images"]) [urls addObjectsFromArray:cand[@"urls"]];
+    return [urls copy];
+}
+
+static NSArray<NSString *> *DHCommentImageCandidateURLs(id img) {
+    if (!img) return @[];
+    NSMutableArray *urls = [NSMutableArray array];
+    // DYKiller resolver: originUrl first, then mediumUrl. AI images
+    // try aiUrl first (existing behavior kept).
+    if ([DHValueForKeySafe(img, @"isAICreateImage") boolValue]) {
+        NSString *ai = DHOriginURLString(DHValueForKeySafe(img, @"aiUrl"));
+        if (ai.length) [urls addObject:ai];
+    }
+    for (NSString *key in @[@"originUrl", @"mediumUrl", @"downloadUrl", @"aiUrl"]) {
+        id model = DHValueForKeySafe(img, key);
+        NSArray *list = DHValueForKeySafe(model, @"originURLList");
+        if ([list isKindOfClass:[NSArray class]]) {
+            for (NSString *u in DHSelectCleanURLs(list)) if (![urls containsObject:u]) [urls addObject:u];
+        } else {
+            NSString *u = DHURLStringFromURLValue(model);
+            if (u.length && ![urls containsObject:u]) [urls addObject:u];
+        }
+    }
+    return [urls copy];
+}
+
+static void DHCollectStickerURLs(id model, NSMutableArray *animated, NSMutableArray *still, NSHashTable *visited) {
+    if (!model || [visited containsObject:model]) return;
+    [visited addObject:model];
+    for (NSString *key in @[@"animationURL", @"animateURL", @"animate_url"]) {
+        id v = DHValueForKeySafe(model, key);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] && ![animated containsObject:v]) [animated addObject:v];
+    }
+    for (NSString *key in @[@"giphyURL", @"animateURLModel"]) {
+        NSArray *list = DHValueForKeySafe(DHValueForKeySafe(model, key), @"originURLList");
+        if ([list isKindOfClass:[NSArray class]]) for (NSString *u in DHSelectCleanURLs(list)) if (![animated containsObject:u]) [animated addObject:u];
+    }
+    for (NSString *key in @[@"staticURL", @"static_url", @"displayIconURL"]) {
+        id v = DHValueForKeySafe(model, key);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] && ![still containsObject:v]) [still addObject:v];
+    }
+    for (NSString *key in @[@"staticURLModel", @"thumbnailURLModel"]) {
+        NSArray *list = DHValueForKeySafe(DHValueForKeySafe(model, key), @"originURLList");
+        if ([list isKindOfClass:[NSArray class]]) for (NSString *u in DHSelectCleanURLs(list)) if (![still containsObject:u]) [still addObject:u];
+    }
+    for (NSString *key in @[@"emoticonModel", @"giphyMessage"]) {
+        DHCollectStickerURLs(DHValueForKeySafe(model, key), animated, still, visited);
+    }
+}
+
+static NSArray<NSString *> *DHStickerCandidateURLs(id model) {
+    NSMutableArray *animated = [NSMutableArray array], *still = [NSMutableArray array];
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
+    DHCollectStickerURLs(model, animated, still, visited);
+    return animated.count ? [animated copy] : [still copy];
+}
+
+static void DHDownloadCandidatesToPhotos(NSArray<NSDictionary *> *candidates, BOOL isVideo, NSString *label, NSString *musicURL) {
+    if (!candidates.count) { DHShowToast(@"拿不到下载地址"); return; }
+    NSMutableArray *urls = [NSMutableArray array];
+    NSMutableArray *tags = [NSMutableArray array];
+    for (NSDictionary *cand in candidates) {
+        for (NSString *u in (NSArray *)cand[@"urls"]) { [urls addObject:u]; [tags addObject:cand[@"tag"] ?: @"?"]; }
+    }
+    if (!urls.count) { DHShowToast(@"拿不到下载地址"); return; }
+    NSString *shortLabel = label ?: (isVideo ? @"视频" : @"图片");
+    DHDownloadBatch *batch = DHDownloadBatchCreate(shortLabel, 1);
+    [DHDownloadHelperShared() dhEnqueueDownloadForBatch:batch urls:urls tags:tags isVideo:isVideo label:shortLabel tag:((NSDictionary *)candidates[0])[@"tag"] musicURL:musicURL];
+}
+
+static void DHDownloadLivePhotoCandidates(NSArray<NSDictionary *> *imageCandidates, NSArray<NSDictionary *> *videoCandidates, NSString *label) {
+    if (!imageCandidates.count || !videoCandidates.count) {
+        dhLivePhotoProbe = [NSString stringWithFormat:@"实况 图片候选=%lu 视频候选=%lu 结果=地址缺失",
+            (unsigned long)imageCandidates.count, (unsigned long)videoCandidates.count];
+        DHShowToast(@"拿不到实况地址");
+        return;
+    }
+    DHDownloadBatch *batch = DHDownloadBatchCreate(label ?: @"实况照片", 2);
+    batch.isLivePhotoPair = YES;
+    id helper = DHDownloadHelperShared();
+    NSMutableArray *iUrls = [NSMutableArray array], *iTags = [NSMutableArray array];
+    for (NSDictionary *cand in imageCandidates) for (NSString *u in (NSArray *)cand[@"urls"]) { [iUrls addObject:u]; [iTags addObject:cand[@"tag"] ?: @"?"]; }
+    NSMutableArray *vUrls = [NSMutableArray array], *vTags = [NSMutableArray array];
+    for (NSDictionary *cand in videoCandidates) for (NSString *u in (NSArray *)cand[@"urls"]) { [vUrls addObject:u]; [vTags addObject:cand[@"tag"] ?: @"?"]; }
+    [helper dhEnqueueDownloadForBatch:batch urls:iUrls tags:iTags isVideo:NO label:@"实况图片" tag:((NSDictionary *)imageCandidates[0])[@"tag"] musicURL:nil];
+    [helper dhEnqueueDownloadForBatch:batch urls:vUrls tags:vTags isVideo:YES label:@"实况视频" tag:((NSDictionary *)videoCandidates[0])[@"tag"] musicURL:nil];
+}
+
 // small custom liquid-glass view again (see DHShowSortPanelFromButton),
 // 210pt wide, anchored below the sort button.
 
@@ -5495,7 +6948,7 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     CGFloat titleH = 34;
     CGFloat rowH = 42;
     CGFloat rowGap = 8;
-    NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    NSArray *modes = DHAllSortModes();
     CGFloat panelH = titleH + 8 + rowH * modes.count + rowGap * (modes.count - 1) + 12;
     CGFloat rootW = rootView.bounds.size.width;
     CGFloat rootH = rootView.bounds.size.height;
@@ -6200,7 +7653,19 @@ static BOOL DHPanelShowing(void) {
             feedRootShowing = msgSendBOOL2(feedRoot, @selector(isCommentPanelShowing));
         } @catch (NSException *e) {}
     }
-    if (dhCommentPanelVisible) { dhPanelShowingSource = @"dhCommentPanelVisible"; return YES; }
+    if (dhCommentPanelVisible) {
+        // v1.16 (item 4): stale-flag safety — if the flag is YES but
+        // neither feed reports a panel showing and the top VC is a
+        // feed VC (not a panel class), the flag is stale (e.g.
+        // viewWillDisappear never fired) — clear it and don't block.
+        if (!feedTableShowing && !feedRootShowing && !byClass) {
+            dhCommentPanelVisible = NO;
+            dhPanelShowingSource = @"dhCommentPanelVisible 已过期，已清除";
+        } else {
+            dhPanelShowingSource = @"dhCommentPanelVisible";
+            return YES;
+        }
+    }
     if (feedTableShowing) { dhPanelShowingSource = @"FeedTable.isCommentPanelShowing"; return YES; }
     if (feedRootShowing) { dhPanelShowingSource = @"FeedRoot.isCommentPanelShowing"; return YES; }
     if (byClass) {
@@ -6614,6 +8079,22 @@ static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme) {
             }
         }
     }
+    // v1.16 (item 4): also match views whose VIEWMODEL class contains
+    // "Comment" — on 41.4.0 the right-rail button's own class may not
+    // carry the word, but its viewModel (AWEPlayInteractionCommentElementViewModel) does.
+    if (!cands.count) {
+        NSMutableArray *all = [NSMutableArray array];
+        DHFindViewsOfClass(root, [UIView class], all);
+        for (UIView *v in all) {
+            id vm = DHValueForKeySafe(v, @"viewModel");
+            if (!vm) vm = DHIvarValue(v, "viewModel");
+            if (vm && [NSStringFromClass([vm class]) containsString:@"Comment"]) {
+                CGPoint c = [v.superview convertPoint:v.center toView:root];
+                if (c.x < w * 0.6) continue;
+                [cands addObject:v];
+            }
+        }
+    }
     // Third try: position — the second action button down the right
     // rail, skipping the author avatar at the top.
     if (!cands.count) {
@@ -6657,7 +8138,7 @@ static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme) {
             } @catch (NSException *e) {}
         }
     }
-    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败：右栏未找到评论按钮", DHAwemeID(aweme)];
+    dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=模拟点击失败：右栏未找到评论按钮（Comment 视图 %lu 个）", DHAwemeID(aweme), (unsigned long)commentViews.count];
     return NO;
 }
 
@@ -6666,6 +8147,7 @@ static BOOL DHOpenCommentBySimulatedTap(UIView *interactionView, id aweme) {
 // occupy the long-press dedupe window and records the cause.
 static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView, id sourceObj) {
     if ([action isEqualToString:@"default"]) return NO;
+    dhLastActionFailure = nil; // v1.16: fresh reason per action.
     id aweme = DHCurrentAwemeFromSource(sourceObj, interactionView);
     id interactor = dhInteractor;
     if (interactor) {
@@ -6673,15 +8155,40 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         if (interactorModel && aweme && interactorModel != aweme) interactor = nil;
     }
     if ([action isEqualToString:@"comment"]) {
-        // v1.14 (3): simulate tapping the CURRENT playing page's
-        // right-rail comment button (DHOpenCommentBySimulatedTap) —
-        // the same idea as v1.8's share opener. The button belongs
-        // to the current video's page, so the panel can only show
-        // the current video's comments. performCommentAction on the
-        // interaction VC is ONLY the fallback when no button is
-        // found. showCommentPanelWithParams: (which takes no aweme)
-        // and the interactor path are gone — both could open a
-        // reused controller's stale comments.
+        // v1.16 (item 4): PRIMARY path — the validated interactor's
+        // commentViewModel onCommentButtonClicked:
+        // (AWEPlayInteractionCommentElementViewModel, header-verified
+        // in AWEPlayInteractionCommentElementViewModel.h). The v1.14
+        // simulated-tap path went silent in v1.15: it depends on the
+        // play page's view tree, and the probe only recorded "未找到
+        // 评论按钮" without saying which gate blocked it. The
+        // interactor is already validated against the current aweme
+        // above (interactorModel != aweme → interactor = nil), so
+        // calling its commentViewModel can only open the CURRENT
+        // video's comments. Simulated tap stays second, and
+        // performCommentAction on the responder-chain-resolved
+        // current VC stays last. Every path records itself in
+        // dhCommentOpenProbe; a total failure also sets
+        // dhLastActionFailure so the caller can toast the reason.
+        id commentVM = interactor ? DHValueForKeySafe(interactor, @"commentViewModel") : nil;
+        if (commentVM && [commentVM respondsToSelector:@selector(onCommentButtonClicked:)]) {
+            @try {
+                [commentVM onCommentButtonClicked:nil];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=interactor.commentViewModel onCommentButtonClicked:", DHAwemeID(aweme)];
+                return YES;
+            } @catch (NSException *e) {
+                dhLastActionFailure = [NSString stringWithFormat:@"评论 viewModel 调用异常：%@", e.reason ?: e.name];
+            }
+        }
+        if (interactor && [interactor respondsToSelector:@selector(onCommentButtonClicked:)]) {
+            @try {
+                [interactor onCommentButtonClicked:nil];
+                dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=interactor onCommentButtonClicked:", DHAwemeID(aweme)];
+                return YES;
+            } @catch (NSException *e) {
+                dhLastActionFailure = [NSString stringWithFormat:@"评论 interactor 调用异常：%@", e.reason ?: e.name];
+            }
+        }
         if (DHOpenCommentBySimulatedTap(interactionView, aweme)) return YES;
         id vc = DHInteractionVCFromObject(sourceObj);
         if (!vc) vc = DHCurrentPlayInteractionVC(interactionView);
@@ -6694,6 +8201,7 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
             } @catch (NSException *e) {}
         }
         dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败", aid];
+        dhLastActionFailure = @"打开评论失败：未找到评论按钮/入口";
         return NO;
     }
     if ([action isEqualToString:@"share"]) {
@@ -6826,6 +8334,17 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
         DHSaveCurrentAlbumImage(a);
         return YES;
     }
+    // v1.16 (item 6): new-feature actions from DY778/DYKiller. Each
+    // toggle helper flips its switch and toasts the result itself.
+    if ([action isEqualToString:@"fullscreen"]) { DHToggleFullscreen(); return YES; }
+    if ([action isEqualToString:@"duration"]) { DHToggleDuration(); return YES; }
+    if ([action isEqualToString:@"publishinfo"]) { DHTogglePublishInfo(); return YES; }
+    if ([action isEqualToString:@"topchannel"]) { DHToggleTopChannels(); return YES; }
+    if ([action isEqualToString:@"sortcycle"]) { DHCycleSortMode(); return YES; }
+    if ([action isEqualToString:@"sorttoggle"]) { DHToggleSort(); return YES; }
+    if ([action isEqualToString:@"expandtoggle"]) { DHToggleExpand(); return YES; }
+    if ([action isEqualToString:@"clowntoggle"]) { DHToggleClown(); return YES; }
+    if ([action isEqualToString:@"bottombar"]) { DHToggleBottomBar(); return YES; }
     return NO;
 }
 
@@ -6869,6 +8388,12 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
             DHActionDisplayName(action), reason, detail, point.x, point.y];
         DHRecordGestureEvent([NSString stringWithFormat:@"%@ %ld区 %@ 被拦：%@%@ 点(%.0f,%.0f)",
             isLongPress ? @"长按" : @"双击", (long)zone, DHActionDisplayName(action), reason, detail, point.x, point.y]);
+        // v1.16 (item 4): a blocked open-comment records the block
+        // reason in the open-comment probe instead of failing
+        // silently.
+        if ([action isEqualToString:@"comment"]) {
+            dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 被拦：%@%@（%ld区）", reason, detail, (long)zone];
+        }
         return NO;
     }
     if (isLongPress) {
@@ -6883,6 +8408,9 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
         if (!ok) {
             DHRecordGestureEvent([NSString stringWithFormat:@"长按 %ld区 %@ 执行失败（未占去重窗口，可立刻重试）",
                 (long)zone, DHActionDisplayName(action)]);
+            // v1.16 (item 4): never fail silently — toast the reason
+            // when the action recorded one.
+            if (dhLastActionFailure) DHShowToast(dhLastActionFailure);
             return YES;
         }
         dhGestureLastLongHandled = now;
@@ -6894,6 +8422,9 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
         if (!ok) {
             DHRecordGestureEvent([NSString stringWithFormat:@"双击 %ld区 %@ 执行失败",
                 (long)zone, DHActionDisplayName(action)]);
+            // v1.16 (item 4): never fail silently — toast the reason
+            // when the action recorded one.
+            if (dhLastActionFailure) DHShowToast(dhLastActionFailure);
             return YES;
         }
         dhGestureDoubleCount++;
@@ -7212,7 +8743,9 @@ static void DHArmShareTick(NSString *trigger) {
 @implementation DHSettingsViewController
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleGrouped];
+    // v1.16 (DY778 Fig 1): InsetGrouped cards, no header card — the
+    // title stays in the nav bar, like DY778's main page.
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) self.title = @"DouyinHelper";
     return self;
 }
@@ -7229,42 +8762,6 @@ static void DHArmShareTick(NSString *trigger) {
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
-    // v1.4 (B): header card — icon + plugin name + version + summary.
-    // Grouped table, system colours only, adapts to light/dark.
-    CGFloat w = [UIScreen mainScreen].bounds.size.width;
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 108)];
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 12, w - 32, 84)];
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 16;
-    card.layer.masksToBounds = YES;
-    UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectMake(14, 14, 56, 56)];
-    iconView.backgroundColor = [UIColor systemBlueColor];
-    iconView.layer.cornerRadius = 14;
-    iconView.clipsToBounds = YES;
-    iconView.contentMode = UIViewContentModeCenter;
-    UIImage *icon = [UIImage systemImageNamed:@"slider.horizontal.3"];
-    if (icon) {
-        iconView.image = icon;
-        iconView.tintColor = [UIColor whiteColor];
-    }
-    [card addSubview:iconView];
-    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(82, 14, w - 32 - 82 - 14, 26)];
-    name.text = @"DouyinHelper";
-    name.font = [UIFont boldSystemFontOfSize:21];
-    name.textColor = [UIColor labelColor];
-    [card addSubview:name];
-    UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.15";
-    ver.font = [UIFont systemFontOfSize:13];
-    ver.textColor = [UIColor secondaryLabelColor];
-    [card addSubview:ver];
-    UILabel *sum = [[UILabel alloc] initWithFrame:CGRectMake(82, 60, w - 32 - 82 - 14, 18)];
-    sum.text = @"评论排序 · 分享去建群 · 四区手势 · 无水印保存";
-    sum.font = [UIFont systemFontOfSize:13];
-    sum.textColor = [UIColor secondaryLabelColor];
-    [card addSubview:sum];
-    [header addSubview:card];
-    self.tableView.tableHeaderView = header;
 }
 
 - (void)dhDone {
@@ -7276,25 +8773,26 @@ static void DHArmShareTick(NSString *trigger) {
     }
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 11; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 12; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 2;
-    if (section == 1) return 3;
+    if (section == 0) return 1;
+    if (section == 1) return 2;
     if (section == 2) return 2;
     if (section == 3) return 3;
     if (section == 4) return 17;
     if (section == 5) return 5;
     if (section == 6) return 2;
-    if (section == 7) return 6;
+    if (section == 7) return 10;
     if (section == 8) return 7;
     if (section == 9) return 8;
-    return 2;
+    if (section == 10) return 3;
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"评论排序";
-    if (section == 1) return @"评论设置";
+    if (section == 0) return @"评论设置";
+    if (section == 1) return @"操作确认";
     if (section == 2) return @"分享";
     if (section == 3) return @"消息精简";
     if (section == 4) return @"个人主页精简";
@@ -7303,21 +8801,23 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"功能增强";
     if (section == 8) return @"保存（无水印）";
     if (section == 9) return @"四区手势（双击 / 长按）";
-    return @"其他";
+    if (section == 10) return @"工具与外观";
+    return @"界面精简";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"开启后，评论面板顶部会出现排序图标；选中的排序会一直保持，直到下次手动切换。";
-    if (section == 1) return @"点赞/点踩前先弹确认；变身小丑把评论区头像换成小丑，没有次数限制。";
+    if (section == 0) return @"排序、展开与蓝字都在子页里；状态会显示在行尾。";
+    if (section == 1) return @"点赞/点踩前先弹确认。";
     if (section == 2) return @"多选联系人时，底部只留“分别发送”，并拉宽到整行；分享面板功能行的精简在子页里逐项开关。";
     if (section == 3) return @"隐藏保留占位、只看不见；移除连占位一起去掉。";
     if (section == 4) return @"只对自己的个人主页生效；分页的移除在下次打开主页时生效。";
     if (section == 5) return @"隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。";
     if (section == 6) return @"主题跟随系统/浅色/深色；点缀色用于排序按钮等强调处。";
-    if (section == 7) return @"进度条与复制类增强。";
+    if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.16 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
 
 - (NSString *)zoneLabel:(NSInteger)row {
@@ -7335,27 +8835,16 @@ static void DHArmShareTick(NSString *trigger) {
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.detailTextLabel.text = nil;
     cell.imageView.image = nil;
-    cell.imageView.tintColor = [UIColor systemBlueColor];
-    if (indexPath.section == 0 && indexPath.row == 0) {
-        cell.textLabel.text = @"评论排序";
-        cell.detailTextLabel.text = @"开启后评论顶部出现排序图标";
-        cell.imageView.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
-        UISwitch *sw = [[UISwitch alloc] init];
-        sw.on = DHCommentSortEnabled();
-        [sw addTarget:DHSortHelperShared() action:@selector(commentSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = sw;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (indexPath.section == 0 && indexPath.row == 1) {
-        cell.textLabel.text = @"当前排序";
-        cell.detailTextLabel.text = DHSortModeDisplayName(DHSortMode());
-        cell.imageView.image = [UIImage systemImageNamed:@"line.3.horizontal.decrease.circle"];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.imageView.tintColor = DHIconTintColor();
+    if (indexPath.section == 0) {
+        // v1.16 (DY778 Fig 1): single nav row into the comment-settings
+        // sub-page, with a "已开启·…/未开启" status subtitle.
+        return DHSettingsNavCell(tableView, @"评论设置", DHCommentSettingsStatusText(), @"text.bubble");
     } else if (indexPath.section == 1) {
-        // v1.15: DY778 comment settings (like/dislike confirm) +
-        // clown mode (our own design - DY778 has none, no limit).
+        // v1.15: DY778 comment settings (like/dislike confirm).
+        // Clown moved to section 10 (工具与外观), like DY778 Fig 1.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"点赞前确认", @"评论点赞前先弹确认框", @"hand.thumbsup", DHCommentLikeConfirmEnabled(), 202);
-        if (indexPath.row == 1) return DHSettingsSwitchCell(tableView, @"点踩前确认", @"评论点踩前先弹确认框", @"hand.thumbsdown", DHCommentDislikeConfirmEnabled(), 203);
-        return DHSettingsSwitchCell(tableView, @"变身小丑", @"评论区头像换成小丑，没有次数限制", @"face.smiling", DHClownEnabled(), 201);
+        return DHSettingsSwitchCell(tableView, @"点踩前确认", @"评论点踩前先弹确认框", @"hand.thumbsdown", DHCommentDislikeConfirmEnabled(), 203);
     } else if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"隐藏“建群并发送”";
@@ -7404,11 +8893,12 @@ static void DHArmShareTick(NSString *trigger) {
         else if ([DHAccentColorName() isEqualToString:@"teal"]) accentName = @"青色";
         return DHSettingsNavCell(tableView, @"点缀色", accentName, @"paintpalette");
     } else if (indexPath.section == 7) {
-        // v1.15: DYKiller feature enhancements.
-        NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名"];
-        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:"];
-        NSArray *tags = @[@204, @205, @206, @207, @208, @209];
-        NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled())];
+        // v1.15: DYKiller feature enhancements. v1.16 adds the four
+        // item-3 switches (tags 226-229).
+        NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名", @"全屏显示", @"显示视频时长", @"显示发布时间", @"显示地区"];
+        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"竖屏视频铺满整屏（比例≥1.70，非图文、非横屏）", @"进度条右端显示 已播 / 总时长", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
+        NSArray *tags = @[@204, @205, @206, @207, @208, @209, @226, @227, @228, @229];
+        NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled()), @(DHFullscreenEnabled()), @(DHShowDurationEnabled()), @(DHShowPublishTimeEnabled()), @(DHShowPublishRegionEnabled())];
         return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], @"wand.and.stars", [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
     } else if (indexPath.section == 8) {
         // v1.15: watermark-free saves, all in this section.
@@ -7425,10 +8915,25 @@ static void DHArmShareTick(NSString *trigger) {
         NSArray *ons = @[@(DHSaveAlbumEnabled()), @(DHSaveCommentImageEnabled()), @(DHSaveCommentStickerEnabled()), @(DHSaveChatStickerEnabled()), @(DHCommentImageNoWatermarkEnabled()), @(DHCommentLiveNoWatermarkEnabled()), @(DHVideoAudioMixEnabled())];
         return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], icons[indexPath.row], [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
     } else if (indexPath.section == 10) {
+        // v1.16: DY778 Fig 1 "工具与外观" — clown lives here now.
         if (indexPath.row == 0) {
+            return DHSettingsSwitchCell(tableView, @"变身小丑", @"评论区头像换成小丑，没有次数限制", @"face.smiling", DHClownEnabled(), 201);
+        }
+        if (indexPath.row == 1) {
             return DHSettingsSwitchCell(tableView, @"手势震动", @"执行已配置的手势动作时震动一次", @"waveform", DHGestureHapticsEnabled(), 105);
         }
         return DHSettingsSwitchCell(tableView, @"屏蔽左滑展开左侧栏", @"禁止左滑手势展开左侧栏", @"sidebar.left", DHBlockSideBarSwipeEnabled(), 210);
+    } else if (indexPath.section == 11) {
+        // v1.16 (item 3): 界面精简 sub-pages.
+        if (indexPath.row == 0) {
+            NSInteger hidden = DHChannelHiddenCount();
+            NSString *sub = hidden > 0 ? [NSString stringWithFormat:@"已隐藏 %ld 个频道", (long)hidden] : @"逐项开关";
+            return DHSettingsNavCell(tableView, @"顶部频道", sub, @"rectangle.3.offgrid");
+        }
+        if (indexPath.row == 1) {
+            return DHSettingsNavCell(tableView, @"作品长按菜单", @"逐项开关", @"hand.tap");
+        }
+        return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
         BOOL isLong = (indexPath.row % 2) == 1;
@@ -7487,7 +8992,7 @@ static void DHArmShareTick(NSString *trigger) {
 - (void)dhPickSortMode {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序"
         message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    NSArray *modes = DHAllSortModes();
     for (NSString *mode in modes) {
         NSString *title = DHSortModeDisplayName(mode);
         if ([mode isEqualToString:DHSortMode()]) title = [@"✓ " stringByAppendingString:title];
@@ -7520,8 +9025,9 @@ static void DHArmShareTick(NSString *trigger) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 0 && indexPath.row == 1) {
-        [self dhPickSortMode];
+    if (indexPath.section == 0) {
+        DHCommentSettingsViewController *sub = [[DHCommentSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:sub animated:YES];
     } else if (indexPath.section == 2 && indexPath.row == 1) {
         DHShareMenuSettingsViewController *sub = [[DHShareMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:sub animated:YES];
@@ -7538,6 +9044,17 @@ static void DHArmShareTick(NSString *trigger) {
         else [self dhPickAccent];
     } else if (indexPath.section == 9) {
         [self dhPickGestureForZone:(indexPath.row / 2 + 1) isLongPress:(indexPath.row % 2) == 1];
+    } else if (indexPath.section == 11) {
+        if (indexPath.row == 0) {
+            DHChannelSettingsViewController *sub = [[DHChannelSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:sub animated:YES];
+        } else if (indexPath.row == 1) {
+            DHWorkMenuSettingsViewController *sub = [[DHWorkMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:sub animated:YES];
+        } else {
+            DHCommentMenuSettingsViewController *sub = [[DHCommentMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:sub animated:YES];
+        }
     }
 }
 
@@ -7818,10 +9335,29 @@ static void DHOpenSettingsFrom(id settingsVC) {
 }
 %end
 
+// v1.16 (item 3): comment long-press menu slimming — runs FIRST in
+// the replaceBySectionViewModels: hooks, only when self is the
+// long-press list VM (…CommentLongPressPanel…ListViewModel).
+// Returns YES when it handled the call (caller must skip the sort
+// apply — the sort engine itself also refuses LongPressPanel VMs).
+static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
+    NSString *clsName = NSStringFromClass([vm class]);
+    if (![clsName containsString:@"CommentLongPressPanel"] || ![clsName containsString:@"ListViewModel"]) return NO;
+    NSArray *filtered = DHCommentFilterSections(sections);
+    if (filtered.count != sections.count) {
+        dhApplyingSort = YES;
+        @try { [vm replaceBySectionViewModels:filtered]; } @catch (NSException *e) {}
+        dhApplyingSort = NO;
+    }
+    return YES;
+}
+
 %hook AWEBaseListViewModel
 - (void)replaceBySectionViewModels:(NSArray *)arg1 {
     %orig;
-    if (!dhApplyingSort) DHApplySortToViewModel(self);
+    if (dhApplyingSort) return;
+    if (DHFilterCommentMenuSections(self, arg1)) return;
+    DHApplySortToViewModel(self);
 }
 // v1.1: the real data flow may go through the sync variants or the
 // plain setter instead of replaceBySectionViewModels: (see
@@ -7829,7 +9365,9 @@ static void DHOpenSettingsFrom(id settingsVC) {
 // AWEBaseListViewModel.h. dhApplyingSort guards re-entry.
 - (void)replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
     %orig;
-    if (!dhApplyingSort) DHApplySortToViewModel(self);
+    if (dhApplyingSort) return;
+    if (DHFilterCommentMenuSections(self, arg1)) return;
+    DHApplySortToViewModel(self);
 }
 - (void)bdv_replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
     %orig;
@@ -7866,11 +9404,15 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %hook _TtC19AWECommentSwiftImpl27AWECommentBaseListViewModel
 - (void)replaceBySectionViewModels:(NSArray *)arg1 {
     %orig;
-    if (!dhApplyingSort) DHApplySortToViewModel(self);
+    if (dhApplyingSort) return;
+    if (DHFilterCommentMenuSections(self, arg1)) return;
+    DHApplySortToViewModel(self);
 }
 - (void)replaceBySectionViewModels:(NSArray *)arg1 sync:(BOOL)arg2 {
     %orig;
-    if (!dhApplyingSort) DHApplySortToViewModel(self);
+    if (dhApplyingSort) return;
+    if (DHFilterCommentMenuSections(self, arg1)) return;
+    DHApplySortToViewModel(self);
 }
 - (void)appendSectionViewModels:(NSArray *)arg1 {
     %orig;
@@ -9183,14 +10725,132 @@ static NSString *DHTabBarButtonTabID(id btn) {
 }
 %end
 
+// ================= v1.16 hooks (DY778 comment settings + DYKiller item 3) =================
+
+// ---------- DYKiller TopChannel: remove top channels ----------
+%hook AWEFeedChannelManager
+- (void)reloadChannelWithChannelModels:(NSArray *)arg1 currentChannelIDList:(NSArray *)arg2 reloadType:(NSInteger)arg3 selectedChannelID:(NSString *)arg4 {
+    DHChannelRecord(arg1, arg2);
+    dhTopChannelProbe = [NSString stringWithFormat:@"顶部频道 目录=%lu项 已隐藏=%ld",
+        (unsigned long)DHChannelCatalog().count, (long)DHChannelHiddenCount()];
+    NSArray *models = arg1;
+    NSArray *idList = arg2;
+    NSString *selected = arg4;
+    if (DHChannelHiddenCount() > 0) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (id m in arg1) {
+            id cid = DHValueForKeySafe(m, @"channelID");
+            if ([cid isKindOfClass:[NSString class]] && DHChannelHidden(cid)) continue;
+            [kept addObject:m];
+        }
+        if ([arg2 isKindOfClass:[NSArray class]]) {
+            NSMutableArray *keptIDs = [NSMutableArray array];
+            for (id cid in (NSArray *)arg2) {
+                if ([cid isKindOfClass:[NSString class]] && DHChannelHidden(cid)) continue;
+                [keptIDs addObject:cid];
+            }
+            idList = keptIDs;
+        }
+        if (selected && DHChannelHidden(selected)) {
+            selected = nil;
+            for (id m in kept) {
+                if ([DHValueForKeySafe(m, @"isMainTab") boolValue]) {
+                    id cid = DHValueForKeySafe(m, @"channelID");
+                    if ([cid isKindOfClass:[NSString class]]) selected = cid;
+                    break;
+                }
+            }
+            if (!selected && kept.count) {
+                id cid = DHValueForKeySafe(kept[0], @"channelID");
+                if ([cid isKindOfClass:[NSString class]]) selected = cid;
+            }
+            if (!selected) selected = arg4;
+        }
+        models = kept;
+    }
+    %orig(models, idList, arg3, selected);
+}
+%end
+
+// ---------- DYKiller LongPressMenu: work long-press menu ----------
+%hook AWELongPressPanelTableViewController
+- (void)setDataArray:(NSArray *)arg1 {
+    DHWorkMenuRecord(arg1);
+    %orig(DHWorkMenuFilter(arg1));
+}
+%end
+
+// ---------- DYKiller LongPressMenu: comment long-press menu ----------
+// The section filter lives in the AWEBaseListViewModel
+// replaceBySectionViewModels: hooks above (DHFilterCommentMenuSections);
+// this hook filters the normal section's item models.
+%hook AWEBaseListSectionViewModel
+- (void)replaceByModels:(NSArray *)arg1 animated:(BOOL)arg2 sync:(BOOL)arg3 {
+    NSString *clsName = NSStringFromClass([self class]);
+    if ([clsName containsString:@"CommentLongPressPanel"] && [clsName containsString:@"NormalSectionViewModel"]) {
+        %orig(DHCommentFilterModels(arg1), arg2, arg3);
+        return;
+    }
+    %orig;
+}
+%end
+
+// ---------- DYKiller VideoFullscreen: stretch the Merge container ----------
+// Hot path: every UIView setFrame: runs here, so the first check is a
+// single BOOL read; DHFullscreenTargetFrame returns CGRectNull for
+// every view except the Merge VC's own container (see its comment).
+%hook UIView
+- (void)setFrame:(CGRect)frame {
+    if (dhFullscreenOnCached) {
+        CGRect target = DHFullscreenTargetFrame(self);
+        if (!CGRectIsNull(target) && !DHRectsClose(target, frame)) {
+            dhFullscreenAdjustedCount++;
+            %orig(target);
+            return;
+        }
+    }
+    %orig(frame);
+}
+%end
+
+// ---------- DYKiller PublishInfo: publish time & region ----------
+%hook AWEPlayInteractionTimestampElement
++ (BOOL)shouldActiveWithData:(id)arg1 context:(id)arg2 {
+    if (DHShowPublishTimeEnabled() || DHShowPublishRegionEnabled()) return YES;
+    return %orig;
+}
+- (void)layoutElementView {
+    %orig;
+    DHPublishInfoApplyToElement(self);
+}
+%end
+
+// ---------- DYKiller Progress: video duration at the progress bar's right end ----------
+%hook AWEDProgressCoreContainer
+- (void)updateProgressSliderWithTime:(double)arg1 totalDuration:(double)arg2 {
+    %orig;
+    DHUpdateDurationLabel(self, arg1, arg2);
+}
+%end
+
+// ---------- v1.16 (item 1): manual collapse tracking for comment text expand ----------
+%hook AWECommentModel
+- (void)setExpanded:(BOOL)arg1 {
+    DHCommentModelDidSetExpanded(self, arg1);
+    %orig;
+}
+%end
+
 // ================= constructor (must be last: %init references the
 // hook symbols generated from the %hook blocks above) =================
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.15");
+    NSLog(@"[DouyinHelper] loaded v1.16");
     // v1.15: restore persisted clown/appearance state at load.
     dhClownOn = DHClownEnabled();
+    // v1.16: cache the fullscreen switch for the setFrame: hot path.
+    dhFullscreenOnCached = DHFullscreenEnabled();
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
     DHLogHookClasses(@"load");
