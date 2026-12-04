@@ -222,6 +222,8 @@ static void DHDownloadLivePhoto(NSString *imageURLString, NSString *videoURLStri
 static void DHDownloadLivePhotoFromClipVideo(id clipVideo, NSString *imageURLString, NSString *label);
 static NSString *DHCommentImageURLString(id img);
 static NSString *DHLivePhotoVideoURLString(id livePhotoModel);
+static NSString *DHOriginURLString(id urlModel);
+static NSString *DHURLHostHint(NSString *urlString);
 static id DHCurrentAweme(UIView *interactionView);
 static void DHSaveCurrentAlbumImage(id aweme);
 static void DHSaveCurrentPreviewImage(void);
@@ -447,6 +449,11 @@ static NSString *dhAlbumSaveProbe = nil;
 static NSString *dhPreviewSaveProbe = nil;
 static NSString *dhLivePhotoProbe = nil;
 static NSString *dhCommentShowProbe = nil;
+// v1.6 fix: these two probes were defined after DHDiagnosisReport
+// (which uses them), so the compiler saw them as undeclared.
+// They live here now, with their only definition.
+static NSString *dhSortPanelProbe = nil;
+static NSString *dhAwemeSourceProbe = nil;
 static NSMutableArray<NSString *> *dhDownloadProbeLines = nil;
 static __weak id dhMediaFeedVC = nil;
 static __weak id dhMediaFeedCellVC = nil;
@@ -1471,6 +1478,16 @@ static void DHEnsurePhotoPermission(void (^completion)(BOOL granted)) {
     }];
 }
 
+// v1.6 fix: DHDownloadHelper's @interface is declared below, but
+// DHDownloadLivePhoto (here) calls dhEnqueueDownloadForBatch: on
+// it. In ObjC++ the selector must be visible at the call site, so
+// declare it up front via a category; the primary @interface
+// below re-declares the same method.
+@class DHDownloadHelper;
+@interface DHDownloadHelper (DHForwardDecl)
+- (void)dhEnqueueDownloadForBatch:(DHDownloadBatch *)batch urlString:(NSString *)urlString isVideo:(BOOL)isVideo label:(NSString *)label;
+@end
+
 // Live Photo pair download: two tasks in one batch/card; synthesis
 // runs only when both files are downloaded (see
 // dhMaybeSynthesizeLivePhotoForBatch in DHDownloadHelper).
@@ -2433,7 +2450,13 @@ static void DHSaveCurrentPreviewImage(void) {
     NSArray *dataList = DHValueForKeySafe(feedVC, @"dataList");
     if (![dataList isKindOfClass:[NSArray class]]) dataList = DHIvarValue(feedVC, "dataList");
     BOOL dlEnabled = NO;
-    @try { dlEnabled = [(id)feedVC isDownloadEnabled]; } @catch (NSException *e) { dlEnabled = NO; }
+    // v1.6 fix: isDownloadEnabled is not declared anywhere visible
+    // to the compiler (ObjC++ errors on an undeclared selector even
+    // on an id receiver), and it is only used for the probe line.
+    // Read the flag via KVC/ivar instead.
+    id dlFlag = DHValueForKeySafe(feedVC, @"downloadEnabled");
+    if (!dlFlag) dlFlag = DHIvarValue(feedVC, "downloadEnabled");
+    dlEnabled = [dlFlag boolValue];
     id item = nil;
     if ([dataList isKindOfClass:[NSArray class]] && feedIdx >= 0 && feedIdx < (NSInteger)dataList.count) item = dataList[(NSUInteger)feedIdx];
     id comment = DHValueForKeySafe(item, @"commentModel");
@@ -2944,7 +2967,6 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
 // when there is not enough space below. Titles, order, the ✓
 // prefix and the tap handler are unchanged from the old sheet.
 static char kDHSortPanelModeKey;
-static NSString *dhSortPanelProbe = nil;
 
 @interface DHSortPanelHelper : NSObject
 - (void)sortPanelRowTapped:(UIButton *)sender;
@@ -3315,7 +3337,7 @@ for (UIView *sub in root.subviews) DHCountViewsWithNameSubstring(sub, substr, ou
 
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage) {
 NSMutableString *p = [NSMutableString string];
-[p appendFormat:@"触发VC=%@ bottomButtons=%lu selectList=%lu multiTitle=%@\n",
+[p appendFormat:@"触发=%@ VC=%@ bottomButtons=%lu selectList=%lu multiTitle=%@\n",
 stage?: @"扫描", NSStringFromClass([vc class]),
 (unsigned long)(bottomButtons? bottomButtons.count: 0),
 (unsigned long)[DHValueForKeySafe(vc, @"selectList") count],
@@ -3687,8 +3709,6 @@ static BOOL DHPanelShowing(void) {
     }
     return NO;
 }
-
-static NSString *dhAwemeSourceProbe = nil;
 
 // v1.6: resolve the current aweme. The old code read
 // interactionView.model only; the long-press entries pass the top
@@ -4825,8 +4845,12 @@ static void DHOpenSettingsFrom(id settingsVC) {
     }
     id param = DHValueForKeySafe(self, @"param");
     id comment = nil;
-    if ([param isKindOfClass:[NSObject class]] && [param respondsToSelector:@selector(selectdComment)]) {
-        @try { comment = [param selectdComment]; } @catch (NSException *e) { comment = nil; }
+    // v1.6 fix: [param selectdComment] does not compile — the
+    // selector is not declared anywhere visible (DOWNLOAD_CHECK_v15
+    // §2.3: only context.params.selectdComment exists). Read it the
+    // same way the rest of the file does, via KVC.
+    if ([param isKindOfClass:[NSObject class]]) {
+        comment = DHValueForKeySafe(param, @"selectdComment");
     }
     BOOL hasSticker = NO, hasImage = NO, hasLive = NO;
     if ([comment isKindOfClass:[NSObject class]]) {
@@ -4839,8 +4863,13 @@ static void DHOpenSettingsFrom(id settingsVC) {
                 if (DHValueForKeySafe(img, @"livePhotoModel")) { hasLive = YES; break; }
             }
         }
-        if (!hasLive && [comment respondsToSelector:@selector(isContainLivePhoto)]) {
-            @try { hasLive = [comment isContainLivePhoto]; } @catch (NSException *e) {}
+        // v1.6 fix: isContainLivePhoto is not declared anywhere
+        // visible to the compiler (same undeclared-selector error
+        // class as selectdComment above, hidden only because the
+        // compiler stopped at the 20-error limit). Read it via KVC.
+        if (!hasLive) {
+            id liveFlag = DHValueForKeySafe(comment, @"isContainLivePhoto");
+            if (liveFlag && [liveFlag boolValue]) hasLive = YES;
         }
     }
     BOOL show = hasSticker || hasImage || hasLive;
@@ -4903,9 +4932,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
     %orig;
     dhMediaFeedVC = self;
     NSInteger idx = -1;
-    if ([self respondsToSelector:@selector(currentIndex)]) {
-        @try { idx = (NSInteger)[self currentIndex]; } @catch (NSException *e) {}
-    }
+    // v1.6 fix: currentIndex is not declared anywhere visible to
+    // the compiler (same undeclared-selector error class, hidden
+    // only by the 20-error limit). Read it via KVC; nil keeps -1.
+    id curIdx = DHValueForKeySafe(self, @"currentIndex");
+    if (curIdx) idx = (NSInteger)[curIdx integerValue];
     dhPreviewSaveProbe = [NSString stringWithFormat:@"预览页出现 currentIndex=%ld", (long)idx];
     DHInstallPreviewSaveButton();
 }
