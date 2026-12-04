@@ -632,7 +632,6 @@ static NSString *DHHexHeadString(NSData *data);
 // v1.15 forward declarations.
 static void DHSortEnsureSessionForVM(id vm);
 static void DHAdjustFade(UIView *view, CGFloat factor, CGSize outset);
-static UIColor *DHAccentColor(void);
 static void DHApplyAppearanceTheme(void);
 static NSString *DHDisplayModeName(NSInteger mode);
 static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger current, void (^setter)(NSInteger mode), void (^onChange)(void));
@@ -5411,15 +5410,10 @@ static void DHAdjustFade(UIView *view, CGFloat factor, CGSize outset) {
 // ---------- DY778 appearance (D1 theme + D2 accent) ----------
 // Structure copied; values are DouyinHelper's own (default accent
 // stays blue — DY778's #55CDB9 is its brand colour, not ours).
-static UIColor *DHAccentColor(void) {
-    NSString *n = DHAccentColorName();
-    if ([n isEqualToString:@"green"]) return [UIColor colorWithRed:0x00/255.0 green:0xD0/255.0 blue:0x50/255.0 alpha:1];
-    if ([n isEqualToString:@"red"]) return [UIColor systemRedColor];
-    if ([n isEqualToString:@"purple"]) return [UIColor systemPurpleColor];
-    if ([n isEqualToString:@"orange"]) return [UIColor systemOrangeColor];
-    if ([n isEqualToString:@"teal"]) return [UIColor colorWithRed:0x55/255.0 green:0xCD/255.0 blue:0xB9/255.0 alpha:1];
-    return [UIColor colorWithRed:0x0A/255.0 green:0x84/255.0 blue:0xFF/255.0 alpha:1];
-}
+// v1.17 (item 5): DHAccentColor was removed — its only consumer was
+// the sort button, which now uses the system label colour; the
+// accent picker still stores the choice (DHAccentColorName) for
+// future use.
 // v1.16 (DY778 Fig 1): settings-row icons are DY778's teal (#55CDB9).
 static UIColor *DHIconTintColor(void) {
     return [UIColor colorWithRed:0x55/255.0 green:0xCD/255.0 blue:0xB9/255.0 alpha:1];
@@ -9405,7 +9399,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 3) return @"隐藏保留占位、只看不见；移除连占位一起去掉。";
     if (section == 4) return @"只对自己的个人主页生效；分页的移除在下次打开主页时生效。";
     if (section == 5) return @"隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。";
-    if (section == 6) return @"主题跟随系统/浅色/深色；点缀色用于强调处。";
+    if (section == 6) return @"主题跟随系统/浅色/深色；点缀色暂无使用处（排序按钮已改回系统色）。";
     if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
