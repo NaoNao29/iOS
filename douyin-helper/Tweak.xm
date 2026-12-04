@@ -1089,7 +1089,7 @@ static NSInteger DHIntegerIvarValue(id obj, const char *ivarName) {
         Ivar ivar = class_getInstanceVariable(cls, ivarName);
         if (ivar) {
             ptrdiff_t off = ivar_getOffset(ivar);
-            return *(NSInteger *)((char *)obj + off);
+            return *(NSInteger *)((char *)(__bridge void *)obj + off);
         }
         cls = class_getSuperclass(cls);
     }
@@ -2248,7 +2248,7 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
     // gestures never reach this line, so they never vibrate.
     if (DHGestureHapticsEnabled()) {
         static UIImpactFeedbackGenerator *dhHapticGen = nil;
-        if (!dhHapticGen) dhHapticGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackGeneratorStyleMedium];
+        if (!dhHapticGen) dhHapticGen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
         [dhHapticGen prepare];
         [dhHapticGen impactOccurred];
     }
