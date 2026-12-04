@@ -2341,7 +2341,7 @@ static void DHSaveCurrentAlbumImage(id aweme) {
     dhCurrentImageIndexSeen = raw;
     NSInteger idx = (raw >= 1 && raw <= (NSInteger)album.count) ? raw - 1 : 0;
     dhAlbumSaveProbe = [NSString stringWithFormat:@"图文当前张 awemeType=%@ currentImageIndex=%ld（按1-based取） 取第%ld/%lu张",
-        DHValueForKeySafe(aweme, @"awemeType") ?: @"?", (long)raw, (long)idx + 1, (unsigned long)album.count];
+        type ?: @"?", (long)raw, (long)idx + 1, (unsigned long)album.count];
     [DHDownloadHelperShared() downloadAlbumImageAtIndex:aweme index:idx];
 }
 
