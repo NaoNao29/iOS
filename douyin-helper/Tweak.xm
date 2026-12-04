@@ -14102,8 +14102,12 @@ static void DHFullscreenRefreshAll(void) {
 // ---------- v1.19 (item 7): DYKiller DKVideoDetailTable port ----------
 // The detail (related-video) table's rows are sized for the
 // tab-bar height; in fullscreen they must be full-page height.
-static AWEAwemeDetailTableViewController *DHDetailTableReference(id controller) {
-    if ([controller isKindOfClass:[AWEAwemeDetailTableViewController class]]) return (AWEAwemeDetailTableViewController *)controller;
+static id DHDetailTableReference(id controller) {
+    // NOTE: [AWEAwemeDetailTableViewController class] would emit
+    // _OBJC_CLASS_$_AWEAwemeDetailTableViewController, which does not
+    // exist at link time (the class only exists inside Douyin).
+    Class cls = NSClassFromString(@"AWEAwemeDetailTableViewController");
+    if (cls && [controller isKindOfClass:cls]) return controller;
     return nil;
 }
 static CGFloat DHDetailFullPageHeight(UITableView *table, CGFloat nativeHeight, BOOL alignTarget) {
@@ -14181,7 +14185,7 @@ static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
 %hook AWEDetailFeedListContainer
 - (CGFloat)heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat h = %orig;
-    AWEAwemeDetailTableViewController *detail = DHDetailTableReference(DHValueForKeySafe(self, @"tmp_containerVC"));
+    id detail = DHDetailTableReference(DHValueForKeySafe(self, @"tmp_containerVC"));
     if (!detail) return h;
     return DHDetailRowHeight(detail, h);
 }
