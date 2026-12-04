@@ -2264,27 +2264,6 @@ static void DHSaveLivePhotoPair(NSString *imagePath, NSString *videoPath, void (
     });
 }
 
-// DYYY's getDYYYSrcURLDownload (DYYY.xm, re-verified): prefer a URL
-// containing video_mp4 / .jpeg / .mp3, else the first origin URL.
-static NSString *DHBestSrcURLString(id urlModel) {
-    if (!urlModel) return nil;
-    NSArray *list = DHValueForKeySafe(urlModel, @"originURLList");
-    if (![list isKindOfClass:[NSArray class]] || !list.count) {
-        @try { list = [urlModel URLList]; } @catch (NSException *e) { list = nil; }
-    }
-    if (![list isKindOfClass:[NSArray class]]) return nil;
-    NSString *best = nil;
-    for (id u in list) {
-        if (![u isKindOfClass:[NSString class]]) continue;
-        if ([u containsString:@"video_mp4"] || [u containsString:@".jpeg"] || [u containsString:@".mp3"]) best = u;
-    }
-    if (best.length) return best;
-    for (id u in list) {
-        if ([u isKindOfClass:[NSString class]] && [(NSString *)u length]) return u;
-    }
-    return nil;
-}
-
 // AWECommentLivePhotoModel.videoUrl is an untyped NSArray; DYYY
 // treats firstObject as an NSString (saveCommentImages). Accept
 // NSString / NSURL / AWEURLModel, and let the caller record the
