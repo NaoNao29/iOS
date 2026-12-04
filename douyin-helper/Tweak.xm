@@ -133,7 +133,6 @@ static UIViewController *DHFindViewControllerNamed(NSString *className);
 static void DHApplySortToViewModel(id vm);
 static void DHInstallSortButton(id innerVC);
 static void DHRepositionSortButton(void);
-static void DHApplyShareButtons(id vc);
 static void DHApplyShareButtonsFrom(id vc, NSString *trigger);
 static void DHArmShareTick(NSString *trigger);
 static void DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView);
@@ -1836,10 +1835,6 @@ static void DHRecordShareScan(id vc, UIView *vcView, UIView *bottomButtonView,
             trigger ?: @"?", dhShareTitleText ?: @"(未知)", dhShareParentChain];
     }
     (void)vcView;
-}
-
-static void DHApplyShareButtons(id vc) {
-    DHApplyShareButtonsFrom(vc, @"通用");
 }
 
 static void DHApplyShareButtonsFrom(id vc, NSString *trigger) {
