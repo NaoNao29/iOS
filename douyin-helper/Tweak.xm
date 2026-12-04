@@ -7,7 +7,35 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.8 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.9 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.9 changes:
+// (A) Gesture action picker: centered liquid-glass dialog (not a
+// bottom sheet, not an actionSheet) — screen-centered, side margins,
+// systemMaterial blur, 24pt corners, scrollable rows, ✓ on current.
+// (B) Sticker save: the UIMenu "保存到相册" item no longer requires
+// a captured sticker view to be added, and a "保存表情包" capsule
+// button is placed next to the "添加到表情" bubble when it appears.
+// (C) Download progress capsule + all toasts move to the TOP
+// (below the status bar), still 30pt liquid-glass capsules.
+// (D) Download REBUILD (user screenshot: one normal video was told
+// "这条不是图文" AND "没有可下载的视频" — contradictory, so the
+// resolved aweme was not the current video). DHCurrentAweme now
+// resolves via the CURRENT AWEPlayInteractionViewController's
+// awemeModel first (DYYY: [vc awemeModel]), then interactionView,
+// then the interactor, and VALIDATES each candidate (has a video
+// URL or an album); a candidate that has neither is rejected and
+// the next source is tried. Decision order in downloadAweme: is now
+// video-URL first, album second — never "not an album" before
+// checking video. Every failure names its own cause
+// (没取到当前视频 / 取到的不是当前视频 / 视频地址为空).
+// Every trigger records a resolve probe (awemeId, author,
+// awemeType, video nil?, URL-list counts, album counts,
+// currentImageIndex) in dhDownloadResolveProbe.
+// (E) Sort panel: back to a custom panel, but anchored BELOW the
+// sort button (right-aligned to it), smaller (210pt wide, 40pt
+// rows, 15pt text), liquid glass, centered text, ✓ on current.
+// The sort button itself is one size smaller (anchor*0.85,
+// clamped 24-28pt).
 // v1.8 changes (see DYYY_CHECK_v18.md / TWEAK_CHECK_v18.md):
 // (A) Gesture action picker: dhPickGestureForZone no longer uses a
 // 15-row UIAlertController actionSheet (too tall, top cut off).
@@ -298,6 +326,7 @@ static void DHDownloadLivePhotoFromClipVideo(id clipVideo, NSString *imageURLStr
 static NSString *DHCommentImageURLString(id img);
 static NSString *DHLivePhotoVideoURLString(id livePhotoModel);
 static NSString *DHOriginURLString(id urlModel);
+static NSString *DHURLStringFromURLValue(id value);
 static NSString *DHURLHostHint(NSString *urlString);
 static id DHCurrentAweme(UIView *interactionView);
 static void DHSaveCurrentAlbumImage(id aweme);
@@ -310,6 +339,11 @@ static void DHShowSortPanelFromButton(UIButton *sender);
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
+// v1.9 forward declarations.
+static void DHInstallStickerSaveBubbleButton(void);
+static void DHDismissSortPanel(void);
+static NSString *DHDownloadResolveProbe(id aweme, NSString *source);
+static BOOL DHValidateAweme(id aweme);
 // v1.8 forward declarations.
 static id DHCurrentPlayInteractionVC(UIView *fromView);
 static NSString *DHAwemeID(id aweme);
@@ -571,6 +605,14 @@ static NSString *dhCommentShowProbe = nil;
 // They live here now, with their only definition.
 static NSString *dhSortPanelProbe = nil;
 static NSString *dhAwemeSourceProbe = nil;
+// v1.9: download resolve probe (awemeId/author/type/URL counts) and
+// the sticker-bubble companion-button probe.
+static NSString *dhDownloadResolveProbe = nil;
+static NSString *dhStickerBubbleProbe = nil;
+// v1.9: the anchored sort panel + its outside-tap mask (both live
+// inside the comment panel root view, so they vanish with it).
+static UIView *dhSortPanelView = nil;
+static UIButton *dhSortPanelMask = nil;
 static NSMutableArray<NSString *> *dhDownloadProbeLines = nil;
 static __weak id dhMediaFeedVC = nil;
 static __weak id dhMediaFeedCellVC = nil;
@@ -763,7 +805,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.8\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.9\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -833,6 +875,9 @@ static NSString *DHDiagnosisReport(void) {
         dhStickerProbe ?: @"（未保存过表情包）",
         dhAwemeSourceProbe ?: @"（未取过）",
         (long)dhCurrentImageIndexSeen];
+    [r appendFormat:@"下载解析: %@\n气泡按钮: %@\n",
+        dhDownloadResolveProbe ?: @"（未解析过）",
+        dhStickerBubbleProbe ?: @"（未探查）"];
     if (dhDownloadProbeLines.count) {
         [r appendString:@"最近下载记录:\n"];
         for (NSString *line in dhDownloadProbeLines) [r appendFormat:@"%@\n", line];
@@ -937,7 +982,10 @@ static void DHShowToast(NSString *text) {
         CGFloat w = MIN(MAX(textW + 32, 200), 280);
         if (w > win.bounds.size.width - 40) w = win.bounds.size.width - 40;
         CGFloat h = 30;
-        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - 160, w, h)];
+        // v1.9: capsule at the TOP (below the status bar).
+        CGFloat safeTop = 0;
+        if (@available(iOS 11.0, *)) safeTop = win.safeAreaInsets.top;
+        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, safeTop + 12, w, h)];
         capsule.layer.cornerRadius = h / 2;
         capsule.clipsToBounds = YES;
         capsule.layer.borderWidth = 0.5;
@@ -1143,9 +1191,10 @@ static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
         CGFloat textW = [initial sizeWithAttributes:@{NSFontAttributeName: capsuleFont}].width;
         CGFloat w = MIN(MAX(textW + 32, 200), 280);
         if (w > win.bounds.size.width - 40) w = win.bounds.size.width - 40;
-        CGFloat safeBottom = 0;
-        if (@available(iOS 11.0, *)) safeBottom = win.safeAreaInsets.bottom;
-        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, win.bounds.size.height - safeBottom - 16 - h, w, h)];
+        // v1.9: capsule at the TOP (below the status bar).
+        CGFloat safeTop = 0;
+        if (@available(iOS 11.0, *)) safeTop = win.safeAreaInsets.top;
+        UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake((win.bounds.size.width - w) / 2, safeTop + 12, w, h)];
         capsule.layer.cornerRadius = h / 2;
         capsule.clipsToBounds = YES;
         capsule.layer.borderWidth = 0.5;
@@ -1630,6 +1679,16 @@ static NSString *DHURLHostHint(NSString *urlString) {
     return hint;
 }
 
+// One URL value -> NSString: plain string, NSURL, or an AWEURLModel
+// (originURLList). v1.9: urlList / watermarkFreeUrlList elements are
+// not always NSStrings in 41.4.0 — the old code skipped non-string
+// elements, so a valid address could be missed entirely.
+static NSString *DHURLStringFromURLValue(id value) {
+    if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) return (NSString *)value;
+    if ([value isKindOfClass:[NSURL class]]) return [(NSURL *)value absoluteString];
+    return DHOriginURLString(value);
+}
+
 // Generic download-to-Photos, now via the v1.6 delegate pipeline:
 // one batch (totalCount=1) with its own progress card. The old
 // sharedSession + completionHandler implementation is deleted — it
@@ -1653,19 +1712,21 @@ static NSString *DHAlbumImageURLString(id img) {
     NSArray *freeList = DHValueForKeySafe(img, @"watermarkFreeUrlList");
     if ([freeList isKindOfClass:[NSArray class]]) {
         for (id u in freeList) {
-            if ([u isKindOfClass:[NSString class]] && [(NSString *)u length]) return u;
+            NSString *str = DHURLStringFromURLValue(u);
+            if (str.length) return str;
         }
     }
     NSArray *urlList = DHValueForKeySafe(img, @"urlList");
     if ([urlList isKindOfClass:[NSArray class]]) {
         for (id u in urlList) {
-            if (![u isKindOfClass:[NSString class]] || ![(NSString *)u length]) continue;
-            if ([[(NSString *)u pathExtension] isEqualToString:@"image"]) continue;
-            return u;
+            NSString *str = DHURLStringFromURLValue(u);
+            if (!str.length) continue;
+            if ([[str pathExtension] isEqualToString:@"image"]) continue;
+            return str;
         }
         if (urlList.count) {
-            id first = urlList[0];
-            if ([first isKindOfClass:[NSString class]]) return first;
+            NSString *str = DHURLStringFromURLValue(urlList[0]);
+            if (str.length) return str;
         }
     }
     return nil;
@@ -2018,81 +2079,76 @@ static NSInteger DHArrayCount(id v) {
 }
 
 - (void)downloadAweme:(id)aweme fromViewController:(UIViewController *)fromVC {
-    // v1.7 (E): album FIRST, with the widened test — type==68 +
-    // albumImages is the strict case, but a video==nil aweme with
-    // ANY non-empty image list (albumImages / images / album /
-    // imageList) is also an album. v1.6 only accepted the strict
-    // case, so other albums fell through to the video==nil branch
-    // and toasted "没有可下载的视频". A gesture download on an
-    // album saves the CURRENT image, not the whole album.
-    // v1.8: the album branch is NOT gated by the "图文保存全部图片"
-    // switch any more. That switch only controls the save-ALL path;
-    // a gesture download on an album must always save the current
-    // image — with the gate, a user who had the switch off got
-    // "没有可下载的视频" on every album (v1.7 bug, screenshot 3).
-    {
-        NSNumber *type = DHValueForKeySafe(aweme, @"awemeType");
-        NSArray *album = DHAlbumImagesOfAweme(aweme);
-        if (album && ([type longLongValue] == 68 || !DHValueForKeySafe(aweme, @"video"))) {
-            dhHomeSaveProbe = [NSString stringWithFormat:@"图文 awemeType=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=%@ 结果=保存当前图片",
-                DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
-                (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
-                (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
-                (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
-                (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
-                DHValueForKeySafe(aweme, @"video") ? @"有" : @"nil"];
-            DHSaveCurrentAlbumImage(aweme);
-            return;
+    // v1.9: VIDEO FIRST, album second — both read from THIS one
+    // aweme (the one DHCurrentAweme validated). The old album-first
+    // test (type==68 or video==nil + album) misjudged in both
+    // directions: a normal video resolved to a stale aweme fell
+    // through to "没有可下载的视频", and a video could be called
+    // "不是图文" by the other branch in the same gesture. Now:
+    // video has any URL -> download the video; else album
+    // non-empty -> save the current image; else ONE precise
+    // reason, never two contradictory toasts.
+    if (!aweme) {
+        dhHomeSaveProbe = @"视频 aweme=nil 结果=拿不到当前视频";
+        DHShowToast(@"拿不到当前视频，请重试一次");
+        return;
+    }
+    DHDownloadResolveProbe(aweme, dhAwemeSourceProbe ?: @"downloadAweme:");
+    // 判据 1 — 视频：video 有地址就下视频。
+    id video = DHValueForKeySafe(aweme, @"video");
+    NSString *urlString = nil;
+    NSString *source = nil;
+    if (video) {
+        urlString = DHOriginURLString(DHValueForKeySafe(video, @"h264URL"));
+        source = @"h264URL.originURLList";
+        if (!urlString.length) {
+            urlString = DHOriginURLString(DHValueForKeySafe(video, @"playURL"));
+            source = @"playURL.originURLList";
+        }
+        if (!urlString.length) {
+            urlString = DHOriginURLString(DHValueForKeySafe(video, @"downloadURL"));
+            source = @"downloadURL.originURLList";
         }
     }
-    id video = DHValueForKeySafe(aweme, @"video");
-    if (!video) {
-        BOOL isLive = [DHValueForKeySafe(aweme, @"isLive") boolValue] ||
-            [DHValueForKeySafe(aweme, @"isLiveReplay") boolValue] ||
-            [DHValueForKeySafe(aweme, @"isLivePlaybackPlaceholder") boolValue] ||
-            DHValueForKeySafe(aweme, @"liveRoomModel") != nil;
-        BOOL isAds = [DHValueForKeySafe(aweme, @"isAds") boolValue] ||
-            DHValueForKeySafe(aweme, @"adInfo") != nil;
-        BOOL isDuet = [DHValueForKeySafe(aweme, @"isDuetSing") boolValue];
-        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 awemeType=%@ isLive=%@ isAds=%@ isDuetSing=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=nil 结果=video=nil（图文判定已查过四类图片列表，均为空）",
+    if (urlString.length) {
+        BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
+        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
+            source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
+        DHDownloadURLStringToPhotos(urlString, YES, @"视频");
+        return;
+    }
+    // 判据 2 — 图文：图片列表非空才走存图片（同一 aweme 上读）。
+    NSArray *album = DHAlbumImagesOfAweme(aweme);
+    if (album.count) {
+        dhHomeSaveProbe = [NSString stringWithFormat:@"图文 awemeType=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=%@ 结果=保存当前图片（视频无地址）",
             DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
-            isLive ? @"YES" : @"NO", isAds ? @"YES" : @"NO", isDuet ? @"YES" : @"NO",
             (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
             (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
             (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
-            (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList"))];
-        DHShowToast((isLive || isAds) ? @"这条没有可下载的视频（可能是直播或广告）" : @"拿不到视频地址");
+            (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
+            video ? @"有" : @"nil"];
+        DHSaveCurrentAlbumImage(aweme);
         return;
     }
-    // Video: h264URL.originURLList first (DYYY, watermark-free),
-    // then playURL.originURLList, then downloadURL.originURLList.
-    NSString *urlString = DHOriginURLString(DHValueForKeySafe(video, @"h264URL"));
-    NSString *source = @"h264URL.originURLList";
-    if (!urlString.length) {
-        urlString = DHOriginURLString(DHValueForKeySafe(video, @"playURL"));
-        source = @"playURL.originURLList";
-    }
-    if (!urlString.length) {
-        urlString = DHOriginURLString(DHValueForKeySafe(video, @"downloadURL"));
-        source = @"downloadURL.originURLList";
-    }
-    BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
-    if (![urlString isKindOfClass:[NSString class]] || !urlString.length) {
-        NSArray *h264List = DHValueForKeySafe(DHValueForKeySafe(video, @"h264URL"), @"originURLList");
-        NSArray *playList = DHValueForKeySafe(DHValueForKeySafe(video, @"playURL"), @"originURLList");
-        NSArray *dlList = DHValueForKeySafe(DHValueForKeySafe(video, @"downloadURL"), @"originURLList");
-        BOOL expired = [DHValueForKeySafe(video, @"isCDNURLExpired") boolValue];
-        dhHomeSaveProbe = [NSString stringWithFormat:@"视频 h264=%ld play=%ld download=%ld expired=%@ preventDownload=%@ 结果=拿不到视频地址",
-            (long)([h264List isKindOfClass:[NSArray class]] ? h264List.count : -1),
-            (long)([playList isKindOfClass:[NSArray class]] ? playList.count : -1),
-            (long)([dlList isKindOfClass:[NSArray class]] ? dlList.count : -1),
-            expired ? @"YES" : @"NO", prevent ? @"YES" : @"NO"];
-        DHShowToast(expired ? @"视频地址已过期，请重新刷到这条再试" : @"拿不到视频地址");
-        return;
-    }
-    dhHomeSaveProbe = [NSString stringWithFormat:@"视频 来源=%@ preventDownload=%@ url=%@ 结果=开始下载",
-        source, prevent ? @"YES" : @"NO", DHURLHostHint(urlString)];
-    DHDownloadURLStringToPhotos(urlString, YES, @"视频");
+    // 两条判据都不满足：一个准确的原因，不再报两条矛盾提示。
+    BOOL isLive = [DHValueForKeySafe(aweme, @"isLive") boolValue] ||
+        [DHValueForKeySafe(aweme, @"isLiveReplay") boolValue] ||
+        [DHValueForKeySafe(aweme, @"isLivePlaybackPlaceholder") boolValue] ||
+        DHValueForKeySafe(aweme, @"liveRoomModel") != nil;
+    BOOL isAds = [DHValueForKeySafe(aweme, @"isAds") boolValue] ||
+        DHValueForKeySafe(aweme, @"adInfo") != nil;
+    BOOL isDuet = [DHValueForKeySafe(aweme, @"isDuetSing") boolValue];
+    dhHomeSaveProbe = [NSString stringWithFormat:@"视频 awemeType=%@ isLive=%@ isAds=%@ isDuetSing=%@ albumImages=%ld images=%ld album=%ld imageList=%ld video=%@ 结果=视频无地址且无图片",
+        DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
+        isLive ? @"YES" : @"NO", isAds ? @"YES" : @"NO", isDuet ? @"YES" : @"NO",
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
+        video ? @"有（地址全空）" : @"nil"];
+    if (!video) DHShowToast(@"没取到这条视频的数据，请重试一次");
+    else if (isLive || isAds) DHShowToast(@"这条没有可下载的视频（可能是直播或广告）");
+    else DHShowToast(@"视频地址为空");
 }
 
 - (void)downloadAlbumImages:(id)aweme {
@@ -2199,6 +2255,9 @@ static BOOL DHDownloadAweme(id aweme, UIViewController *fromVC) {
         [shareURL isKindOfClass:[NSString class]] && shareURL.length > 80 ? [shareURL substringFromIndex:shareURL.length - 80] : (shareURL ?: @"?"),
         musicURL.length ? @"有" : @"无",
         DHValueForKeySafe(aweme, @"awemeType") ?: @"?"];
+    // v1.9: resolve probe also for paths that did not go through
+    // DHCurrentAweme (e.g. home-page save buttons).
+    DHDownloadResolveProbe(aweme, dhAwemeSourceProbe ?: @"DHDownloadAweme:");
     BOOL prevent = [DHValueForKeySafe(aweme, @"preventDownload") boolValue];
     if (!prevent) {
         [DHDownloadHelperShared() downloadAweme:aweme fromViewController:fromVC];
@@ -2657,6 +2716,88 @@ static void DHSaveStickerView(UIView *view) {
     });
 }
 
+// v1.9: companion "保存表情包" capsule next to the "添加到表情"
+// bubble. The bubble is the system's single-action edit menu: a
+// small pill with a "添加到表情" label. 0.35s after the sticker
+// long-press begins, scan the key window for that label, find its
+// enclosing pill, and put a same-height liquid-glass capsule
+// immediately to its right (or left if there is no room on the
+// right). Tap saves the captured sticker view (GIF keeps its
+// original file — see DHSaveStickerView). The button removes
+// itself after 6s or on tap. Best effort: if the bubble is not
+// found, the UIMenu "保存到相册" item (gate removed in v1.9) is
+// still there.
+@interface DHStickerBubbleHelper : NSObject
+- (void)stickerBubbleSaveTapped:(UIButton *)sender;
+@end
+@implementation DHStickerBubbleHelper
+- (void)stickerBubbleSaveTapped:(UIButton *)sender {
+    [sender removeFromSuperview];
+    DHSaveStickerView(dhTargetStickerView);
+}
+@end
+static DHStickerBubbleHelper *DHStickerBubbleHelperShared(void) {
+    static DHStickerBubbleHelper *helper = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ helper = [[DHStickerBubbleHelper alloc] init]; });
+    return helper;
+}
+
+static void DHInstallStickerSaveBubbleButton(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *win = DHKeyWindow();
+        if (!win) { dhStickerBubbleProbe = @"气泡按钮：无 keyWindow"; return; }
+        UIView *old = [win viewWithTag:987004];
+        [old removeFromSuperview];
+        UILabel *found = nil;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+        while (stack.count && !found) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if ([v isKindOfClass:[UILabel class]] && [[(UILabel *)v text] containsString:@"添加到表情"]) { found = (UILabel *)v; break; }
+            for (UIView *sub in v.subviews) [stack addObject:sub];
+        }
+        if (!found) { dhStickerBubbleProbe = @"气泡按钮：未找到“添加到表情”气泡"; return; }
+        UIView *pill = found.superview;
+        while (pill && pill != win && (pill.bounds.size.height > 60 || pill.bounds.size.width > 320)) pill = pill.superview;
+        if (!pill || pill == win) pill = found.superview;
+        CGRect pillFrame = [pill.superview convertRect:pill.frame toView:win];
+        CGFloat h = pillFrame.size.height;
+        if (h < 28) h = 36;
+        if (h > 56) h = 44;
+        CGFloat bw = 118;
+        CGFloat bx = CGRectGetMaxX(pillFrame) + 8;
+        if (bx + bw > win.bounds.size.width - 8) bx = CGRectGetMinX(pillFrame) - 8 - bw;
+        if (bx < 8) { dhStickerBubbleProbe = @"气泡按钮：气泡旁无空位"; return; }
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = 987004;
+        btn.frame = CGRectMake(bx, pillFrame.origin.y + (pillFrame.size.height - h) / 2, bw, h);
+        btn.layer.cornerRadius = h / 2;
+        btn.clipsToBounds = YES;
+        btn.layer.borderWidth = 0.5;
+        btn.layer.borderColor = [UIColor separatorColor].CGColor;
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        blur.frame = btn.bounds;
+        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        blur.layer.cornerRadius = h / 2;
+        blur.clipsToBounds = YES;
+        [btn addSubview:blur];
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, bw, h)];
+        label.text = @"保存表情包";
+        label.font = [UIFont systemFontOfSize:14];
+        label.textColor = [UIColor labelColor];
+        label.textAlignment = NSTextAlignmentCenter;
+        [blur.contentView addSubview:label];
+        [btn addTarget:DHStickerBubbleHelperShared() action:@selector(stickerBubbleSaveTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [win addSubview:btn];
+        dhStickerBubbleProbe = @"气泡按钮：已放在“添加到表情”气泡旁边";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *b = [DHKeyWindow() viewWithTag:987004];
+            [b removeFromSuperview];
+        });
+    });
+}
+
 // Chat emoticon preview download button target. The model is kept
 // as an associated object on the button (the preview object itself
 // is an NSObject, not a view — the button lives on its container).
@@ -3058,6 +3199,8 @@ static void DHApplyCurrentSort(void) {
 // ---------- sort button on the comment panel top row ----------
 @interface DHSortHelper : NSObject
 - (void)sortButtonTapped:(UIButton *)sender;
+- (void)sortPanelRowTapped:(UIButton *)sender;
+- (void)sortPanelDismissTapped:(id)sender;
 - (void)commentSwitchChanged:(UISwitch *)sender;
 - (void)shareSwitchChanged:(UISwitch *)sender;
 @end
@@ -3065,11 +3208,27 @@ static void DHApplyCurrentSort(void) {
 @implementation DHSortHelper
 
 - (void)sortButtonTapped:(UIButton *)sender {
-    // v1.7: UIAlertController actionSheet with iOS 27 liquid glass
-    // (see DHShowSortPanelFromButton). The v1.6 custom small panel
-    // is deleted; the actionSheet's popover anchor only matters on
-    // iPad, where it points at the sort button.
+    // v1.9: custom anchored panel below the sort button
+    // (see DHShowSortPanelFromButton). The v1.7 actionSheet is gone.
     DHShowSortPanelFromButton(sender);
+}
+
+// v1.9: anchored sort-panel row tap — mode by tag, then dismiss.
+- (void)sortPanelRowTapped:(UIButton *)sender {
+    NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    NSInteger idx = sender.tag - 100;
+    if (idx < 0 || idx >= (NSInteger)modes.count) return;
+    NSString *mode = modes[(NSUInteger)idx];
+    DHSetSortMode(mode);
+    DHApplyCurrentSort();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHApplyCurrentSort();
+    });
+    DHDismissSortPanel();
+}
+
+- (void)sortPanelDismissTapped:(id)sender {
+    DHDismissSortPanel();
 }
 
 - (void)commentSwitchChanged:(UISwitch *)sender {
@@ -3143,62 +3302,100 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
     }];
 }
 
-// ---------- v1.7 sort panel: UIAlertController actionSheet ----------
-// The v1.6 custom small UIView panel (DHSortPanelHelper /
-// DHDismissSortPanel, mask + rows + cancel) is deleted; the panel is
-// a UIAlertController actionSheet again (see DHShowSortPanelFromButton),
-// with iOS 27 liquid glass applied after presentation.
+// ---------- v1.9 sort panel: custom panel anchored below the button ----------
+// The v1.7 UIAlertController actionSheet is deleted; the panel is a
+// small custom liquid-glass view again (see DHShowSortPanelFromButton),
+// 210pt wide, anchored below the sort button.
 
+static void DHDismissSortPanel(void) {
+    if (dhSortPanelMask) { [dhSortPanelMask removeFromSuperview]; dhSortPanelMask = nil; }
+    if (dhSortPanelView) { [dhSortPanelView removeFromSuperview]; dhSortPanelView = nil; }
+}
+
+// v1.9: custom sort panel anchored BELOW the sort button (right edge
+// aligned to the button's right edge), smaller than v1.6/v1.7:
+// 210pt wide, 40pt rows, 15pt centered text, iOS 27 liquid glass
+// (systemMaterial blur, 16pt corners). Lives inside the comment
+// panel root view, so it vanishes with the comment panel. The v1.7
+// UIAlertController actionSheet is deleted — on this device it
+// rendered as a big floating block, not a bottom sheet.
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender) return;
-    // v1.7: back to a UIAlertController actionSheet (5 modes + cancel),
-    // with iOS 27 liquid glass: systemMaterial blur behind the sheet,
-    // 24pt corners, labelColor action titles, centered text (native).
-    // iPad anchors the popover to the sort button; on iPhone the
-    // sheet slides up from the bottom and the cancel row stays
-    // visible as its own section.
-    UIViewController *topVC = DHTopViewController();
-    if (!topVC) return;
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    DHDismissSortPanel();
+    UIView *container = dhSortButtonContainer;
+    UIView *rootView = nil;
+    if (dhInnerVC && [dhInnerVC respondsToSelector:@selector(view)]) {
+        @try { rootView = [dhInnerVC view]; } @catch (NSException *e) { rootView = nil; }
+    }
+    if (![rootView isKindOfClass:[UIView class]]) rootView = sender.superview;
+    if (![rootView isKindOfClass:[UIView class]]) return;
+    if (!container || ![container isDescendantOfView:rootView]) container = (UIView *)sender;
+    CGRect anchor = container.frame;
+    if (container != (UIView *)sender && container.superview != rootView) {
+        anchor = [container.superview convertRect:container.frame toView:rootView];
+    }
+    CGFloat panelW = 210;
+    CGFloat titleH = 34;
+    CGFloat rowH = 40;
     NSArray *modes = @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    CGFloat panelH = titleH + rowH * modes.count + 6;
+    CGFloat rootW = rootView.bounds.size.width;
+    CGFloat rootH = rootView.bounds.size.height;
+    CGFloat x = CGRectGetMaxX(anchor) - panelW;
+    if (x < 8) x = 8;
+    if (x + panelW > rootW - 8) x = rootW - panelW - 8;
+    CGFloat y = CGRectGetMaxY(anchor) + 6;
+    if (y + panelH > rootH - 8) y = CGRectGetMinY(anchor) - 6 - panelH;
+    if (y < 8) y = 8;
+    UIButton *mask = [UIButton buttonWithType:UIButtonTypeCustom];
+    mask.frame = rootView.bounds;
+    mask.backgroundColor = [UIColor clearColor];
+    [mask addTarget:DHSortHelperShared() action:@selector(sortPanelDismissTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [rootView addSubview:mask];
+    dhSortPanelMask = mask;
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(x, y, panelW, panelH)];
+    panel.layer.cornerRadius = 16;
+    panel.clipsToBounds = YES;
+    panel.layer.borderWidth = 0.5;
+    panel.layer.borderColor = [UIColor separatorColor].CGColor;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    blur.frame = panel.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.layer.cornerRadius = 16;
+    blur.clipsToBounds = YES;
+    [panel addSubview:blur];
+    UIView *content = blur.contentView;
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, panelW, titleH)];
+    title.text = @"评论排序";
+    title.font = [UIFont boldSystemFontOfSize:15];
+    title.textColor = [UIColor labelColor];
+    title.textAlignment = NSTextAlignmentCenter;
+    [content addSubview:title];
     NSString *current = DHSortMode();
-    for (NSString *mode in modes) {
-        NSString *title = DHSortModeDisplayName(mode);
-        if ([mode isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            DHSetSortMode(mode);
-            DHApplyCurrentSort();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                DHApplyCurrentSort();
-            });
-        }];
-        @try { [action setValue:[UIColor labelColor] forKey:@"titleTextColor"]; } @catch (NSException *e) {}
-        [sheet addAction:action];
+    for (NSUInteger idx = 0; idx < modes.count; idx++) {
+        NSString *mode = modes[idx];
+        CGFloat ry = titleH + idx * rowH;
+        if (idx > 0) {
+            UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(14, ry, panelW - 28, 0.5)];
+            sep.backgroundColor = [UIColor separatorColor];
+            [content addSubview:sep];
+        }
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.frame = CGRectMake(0, ry, panelW, rowH);
+        row.tag = 100 + (NSInteger)idx;
+        NSString *t = DHSortModeDisplayName(mode);
+        BOOL isCur = [mode isEqualToString:current];
+        if (isCur) t = [@"✓ " stringByAppendingString:t];
+        [row setTitle:t forState:UIControlStateNormal];
+        [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        row.titleLabel.font = isCur ? [UIFont boldSystemFontOfSize:15] : [UIFont systemFontOfSize:15];
+        row.titleLabel.textAlignment = NSTextAlignmentCenter;
+        [row addTarget:DHSortHelperShared() action:@selector(sortPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [content addSubview:row];
     }
-    UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil];
-    @try { [cancel setValue:[UIColor secondaryLabelColor] forKey:@"titleTextColor"]; } @catch (NSException *e) {}
-    [sheet addAction:cancel];
-    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
-    if (pop) {
-        pop.sourceView = sender;
-        pop.sourceRect = sender.bounds;
-        pop.permittedArrowDirections = UIPopoverArrowDirectionAny;
-    }
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 actionSheet（液态玻璃） 当前档=%@", DHSortModeDisplayName(current)];
-    [topVC presentViewController:sheet animated:YES completion:^{
-        // Liquid glass over the sheet: systemMaterial blur, 24pt
-        // corners, adaptive light/dark.
-        UIView *sheetView = sheet.view;
-        if (!sheetView) return;
-        sheetView.layer.cornerRadius = 24;
-        sheetView.clipsToBounds = YES;
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        blur.frame = sheetView.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.layer.cornerRadius = 24;
-        blur.clipsToBounds = YES;
-        [sheetView insertSubview:blur atIndex:0];
-    }];
+    [rootView addSubview:panel];
+    dhSortPanelView = panel;
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 按钮下方锚定（液态玻璃，210pt） 当前档=%@", DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
@@ -3248,7 +3445,7 @@ static void DHInstallSortButton(id innerVC) {
     UIImage *icon = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
     if (icon) {
         // v1.7: same small icon as the reposition path (0.45x).
-        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:28 * 0.45 weight:UIImageSymbolWeightRegular];
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:26 * 0.45 weight:UIImageSymbolWeightRegular];
         [sortBtn setImage:[icon imageWithConfiguration:cfg] forState:UIControlStateNormal];
     }
     else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
@@ -3258,8 +3455,8 @@ static void DHInstallSortButton(id innerVC) {
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
     [blur.contentView addSubview:sortBtn];
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    container.frame = CGRectMake(w - 72, 8, 28, 28);
-    container.layer.cornerRadius = 14;
+    container.frame = CGRectMake(w - 72, 8, 26, 26);
+    container.layer.cornerRadius = 13;
     sortBtn.frame = container.bounds;
     [rootView addSubview:container];
     dhSortButtonContainer = container;
@@ -3301,9 +3498,10 @@ static void DHRepositionSortButton(void) {
         if (f.size.width > 0) {
             if (dhSortButtonPositioned && CGRectEqualToRect(f, dhSortAnchorFrame)) return;
             dhSortAnchorFrame = f;
-            CGFloat size = f.size.height;
-            if (size < 28) size = 28;
-            if (size > 32) size = 32;
+            // v1.9: one size smaller than the anchor buttons.
+            CGFloat size = f.size.height * 0.85;
+            if (size < 24) size = 24;
+            if (size > 28) size = 28;
             CGFloat y = f.origin.y + (f.size.height - size) / 2;
             container.frame = CGRectMake(CGRectGetMinX(f) - 12 - size, y, size, size);
             container.layer.cornerRadius = size / 2;
@@ -3861,41 +4059,131 @@ static NSString *DHAwemeID(id aweme) {
     return @"?";
 }
 
-static id DHCurrentAweme(UIView *interactionView) {
-    id m = DHValueForKeySafe(interactionView, @"model");
-    if (m) {
-        dhAwemeSourceProbe = @"① interactionView.model";
-        return m;
+// v1.9: read an aweme model off any object — awemeModel first
+// (DYYY reads [playInteractionVC awemeModel]), then model,
+// currentAweme, then the _awemeModel ivar. Only an AWEAwemeModel
+// counts (a view model or feed model named "model" must never
+// pass as the current video — that is how the old code could
+// return a wrong object whose video AND album were both nil).
+static id DHValueForAwemeModel(id obj) {
+    if (!obj) return nil;
+    Class awemeCls = NSClassFromString(@"AWEAwemeModel");
+    for (NSString *key in @[@"awemeModel", @"model", @"currentAweme"]) {
+        id v = DHValueForKeySafe(obj, key);
+        if (v && (!awemeCls || [v isKindOfClass:awemeCls])) return v;
     }
-    id interactorModel = dhInteractor ? DHValueForKeySafe(dhInteractor, @"model") : nil;
-    id vc = DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
-    id vcModel = nil;
-    BOOL vcIsVC = NO;
-    if (vc) {
-        vcIsVC = [vc isKindOfClass:[UIViewController class]];
-        vcModel = DHValueForKeySafe(vc, @"model");
-    }
-    if (interactorModel && vcModel && interactorModel != vcModel) {
-        NSString *s1 = DHValueForKeySafe(interactorModel, @"shareURL");
-        NSString *s2 = DHValueForKeySafe(vcModel, @"shareURL");
-        if ([s1 isKindOfClass:[NSString class]] && [s2 isKindOfClass:[NSString class]] && ![s1 isEqualToString:s2]) {
-            dhAwemeSourceProbe = @"②③不一致（interactor stale），用VC model";
-            return vcModel;
-        }
-        dhAwemeSourceProbe = @"② interactor.model（与VC model同一对象）";
-        return interactorModel;
-    }
-    if (interactorModel) {
-        dhAwemeSourceProbe = vc ? @"② interactor.model（VC model为空）" : @"② interactor.model（未找到VC）";
-        return interactorModel;
-    }
-    if (vcModel) {
-        dhAwemeSourceProbe = @"③ PlayInteractionVC.model";
-        return vcModel;
-    }
-    dhAwemeSourceProbe = [NSString stringWithFormat:@"全空（interactor=%@ VC找到=%@ 是VC=%@）",
-        dhInteractor ? @"有" : @"nil", vc ? @"是" : @"否", vcIsVC ? @"是" : @"否"];
+    id v = DHIvarValue(obj, "_awemeModel");
+    if (v && (!awemeCls || [v isKindOfClass:awemeCls])) return v;
     return nil;
+}
+
+// v1.9: an aweme is usable for download only if it has a video
+// address (any of h264/play/download) or a non-empty image list.
+// A candidate with neither is NOT the current video — reject it.
+static BOOL DHValidateAweme(id aweme) {
+    if (!aweme) return NO;
+    id video = DHValueForKeySafe(aweme, @"video");
+    if (video) {
+        if (DHOriginURLString(DHValueForKeySafe(video, @"h264URL")).length) return YES;
+        if (DHOriginURLString(DHValueForKeySafe(video, @"playURL")).length) return YES;
+        if (DHOriginURLString(DHValueForKeySafe(video, @"downloadURL")).length) return YES;
+    }
+    NSArray *album = DHAlbumImagesOfAweme(aweme);
+    if (album.count) return YES;
+    return NO;
+}
+
+// v1.9: resolve probe — the RAW values of the accepted (or
+// rejected) aweme, so the diagnosis can be checked against the
+// video actually on screen (author / type / video / URL lists /
+// image lists / currentImageIndex).
+static NSString *DHDownloadResolveProbe(id aweme, NSString *source) {
+    if (!aweme) {
+        dhDownloadResolveProbe = [NSString stringWithFormat:@"来源=%@ aweme=nil（各来源都空或都未通过校验）", source ?: @"?"];
+        return dhDownloadResolveProbe;
+    }
+    id video = DHValueForKeySafe(aweme, @"video");
+    id author = DHValueForKeySafe(aweme, @"author");
+    NSString *nick = DHValueForKeySafe(author, @"nickname");
+    if (![nick isKindOfClass:[NSString class]]) nick = @"?";
+    id h264 = DHValueForKeySafe(video, @"h264URL");
+    id play = DHValueForKeySafe(video, @"playURL");
+    id dl = DHValueForKeySafe(video, @"downloadURL");
+    dhDownloadResolveProbe = [NSString stringWithFormat:@"来源=%@ awemeId=%@ 作者=%@ awemeType=%@ video=%@ h264=%ld play=%ld download=%ld albumImages=%ld images=%ld album=%ld imageList=%ld currentImageIndex=%@ 已校验=%@",
+        source ?: @"?",
+        DHAwemeID(aweme), nick,
+        DHValueForKeySafe(aweme, @"awemeType") ?: @"?",
+        video ? @"有" : @"nil",
+        (long)DHArrayCount(DHValueForKeySafe(h264, @"originURLList")),
+        (long)DHArrayCount(DHValueForKeySafe(play, @"originURLList")),
+        (long)DHArrayCount(DHValueForKeySafe(dl, @"originURLList")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"albumImages")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"images")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"album")),
+        (long)DHArrayCount(DHValueForKeySafe(aweme, @"imageList")),
+        DHValueForKeySafe(aweme, @"currentImageIndex") ?: @"?",
+        DHValidateAweme(aweme) ? @"是" : @"否"];
+    return dhDownloadResolveProbe;
+}
+
+static id DHCurrentAweme(UIView *interactionView) {
+    // v1.9 REBUILD. DYYY reads the aweme off the CURRENT
+    // AWEPlayInteractionViewController ([self awemeModel] in
+    // onPlayer:didDoubleClick:) — that is source ①. The old code
+    // never asked the VC for "awemeModel" (only "model") and
+    // trusted interactionView.model / interactor.model first, so a
+    // stale or wrong object could pass: video==nil AND album==nil
+    // on a normal video, and the two branches then blamed each
+    // other ("这条不是图文" + "没有可下载的视频"). Every candidate
+    // is now validated (has a video URL or an album); a candidate
+    // with neither is rejected and the next source is tried. The
+    // video and album branches both read from the ONE accepted
+    // aweme afterwards — never two different objects.
+    NSMutableArray *tried = [NSMutableArray array];
+    id vc = DHCurrentPlayInteractionVC(interactionView);
+    id cand = DHValueForAwemeModel(vc);
+    if (cand) {
+        if (DHValidateAweme(cand)) {
+            dhAwemeSourceProbe = @"① 播放页VC.awemeModel（DYYY，已校验）";
+            DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
+            return cand;
+        }
+        [tried addObject:@"①VC.awemeModel（无视频地址、无图片，已拒）"];
+    } else {
+        [tried addObject:@"①VC.awemeModel（空）"];
+    }
+    cand = DHValueForAwemeModel(interactionView);
+    if (cand) {
+        if (DHValidateAweme(cand)) {
+            dhAwemeSourceProbe = @"② interactionView（已校验）";
+            DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
+            return cand;
+        }
+        [tried addObject:@"②interactionView（无视频地址、无图片，已拒）"];
+    } else {
+        [tried addObject:@"②interactionView（空）"];
+    }
+    cand = DHValueForAwemeModel(dhInteractor);
+    if (cand) {
+        if (DHValidateAweme(cand)) {
+            dhAwemeSourceProbe = @"③ interactor（已校验）";
+            DHDownloadResolveProbe(cand, dhAwemeSourceProbe);
+            return cand;
+        }
+        [tried addObject:@"③interactor（无视频地址、无图片，已拒）"];
+    } else {
+        [tried addObject:@"③interactor（空）"];
+    }
+    // Nothing validated: return the first non-nil candidate anyway
+    // so the caller can report ONE precise reason, but mark it
+    // rejected — the download branches must not guess from it.
+    id first = DHValueForAwemeModel(vc);
+    if (!first) first = DHValueForAwemeModel(interactionView);
+    if (!first) first = DHValueForAwemeModel(dhInteractor);
+    dhAwemeSourceProbe = [NSString stringWithFormat:@"全未通过校验：%@（interactor=%@ VC=%@）",
+        [tried componentsJoinedByString:@"；"], dhInteractor ? @"有" : @"nil", vc ? @"有" : @"否"];
+    DHDownloadResolveProbe(first, dhAwemeSourceProbe);
+    return first;
 }
 
 // v1.7 (G): 0.8s after a gesture opens the share panel, record
@@ -4470,63 +4758,76 @@ static void DHArmShareTick(NSString *trigger) {
     [dim addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:dim];
 
+    // v1.9: screen-CENTERED liquid-glass dialog (not a bottom sheet,
+    // not an actionSheet): side margins, 24pt corners, systemMaterial
+    // blur, max 70% of screen height, rows scroll inside.
     CGSize screen = [UIScreen mainScreen].bounds.size;
     NSArray *actions = DHAllActions();
     CGFloat rowH = 48;
     CGFloat titleH = 52;
     CGFloat cancelH = 52;
     CGFloat contentH = titleH + actions.count * rowH + cancelH;
-    CGFloat sheetH = MIN(contentH, screen.height * 0.6);
-    CGFloat y = screen.height - sheetH;
-    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(0, y, screen.width, sheetH)];
-    sheet.backgroundColor = [UIColor systemBackgroundColor];
-    sheet.layer.cornerRadius = 20;
-    sheet.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    CGFloat sheetW = MIN(screen.width - 48, 380);
+    CGFloat sheetH = MIN(contentH, screen.height * 0.7);
+    CGFloat sheetX = (screen.width - sheetW) / 2;
+    CGFloat sheetY = (screen.height - sheetH) / 2;
+    UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(sheetX, sheetY, sheetW, sheetH)];
+    sheet.backgroundColor = [UIColor clearColor];
+    sheet.layer.cornerRadius = 24;
+    sheet.layer.borderWidth = 0.5;
+    sheet.layer.borderColor = [UIColor separatorColor].CGColor;
     sheet.clipsToBounds = YES;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    blur.frame = sheet.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.layer.cornerRadius = 24;
+    blur.clipsToBounds = YES;
+    [sheet addSubview:blur];
     [self.view addSubview:sheet];
     self.sheetView = sheet;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, screen.width, titleH)];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, sheetW, titleH)];
     title.text = [NSString stringWithFormat:@"%ld区 %@", (long)self.zone, self.isLongPress ? @"长按" : @"双击"];
     title.font = [UIFont boldSystemFontOfSize:17];
     title.textAlignment = NSTextAlignmentCenter;
     title.textColor = [UIColor labelColor];
     [sheet addSubview:title];
 
-    UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, titleH, screen.width, sheetH - titleH - cancelH) style:UITableViewStylePlain];
+    UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, titleH, sheetW, sheetH - titleH - cancelH) style:UITableViewStylePlain];
     tv.dataSource = self;
     tv.delegate = self;
     tv.rowHeight = rowH;
     tv.showsVerticalScrollIndicator = YES;
-    tv.backgroundColor = [UIColor systemBackgroundColor];
+    tv.backgroundColor = [UIColor clearColor];
     [sheet addSubview:tv];
     self.tableView = tv;
 
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-    cancel.frame = CGRectMake(0, sheetH - cancelH, screen.width, cancelH);
+    cancel.frame = CGRectMake(0, sheetH - cancelH, sheetW, cancelH);
     [cancel setTitle:@"取消" forState:UIControlStateNormal];
     cancel.titleLabel.font = [UIFont systemFontOfSize:17];
     [cancel setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     [cancel addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
     [sheet addSubview:cancel];
-    UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, sheetH - cancelH, screen.width, 0.5)];
+    UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, sheetH - cancelH, sheetW, 0.5)];
     sep.backgroundColor = [UIColor separatorColor];
     [sheet addSubview:sep];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    CGRect f = self.sheetView.frame;
-    self.sheetView.frame = CGRectOffset(f, 0, f.size.height);
+    self.sheetView.transform = CGAffineTransformMakeScale(0.95, 0.95);
+    self.sheetView.alpha = 0;
     [UIView animateWithDuration:0.25 animations:^{
-        self.sheetView.frame = f;
+        self.sheetView.transform = CGAffineTransformIdentity;
+        self.sheetView.alpha = 1;
     }];
 }
 
 - (void)dhDismiss {
-    CGRect f = self.sheetView.frame;
     [UIView animateWithDuration:0.2 animations:^{
-        self.sheetView.frame = CGRectOffset(f, 0, f.size.height);
+        self.sheetView.transform = CGAffineTransformMakeScale(0.95, 0.95);
+        self.sheetView.alpha = 0;
     } completion:^(BOOL finished) {
         [self dismissViewControllerAnimated:NO completion:nil];
     }];
@@ -4540,6 +4841,7 @@ static void DHArmShareTick(NSString *trigger) {
     static NSString *cid = @"DHGestureActionCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+    cell.backgroundColor = [UIColor clearColor];
     NSString *action = DHAllActions()[(NSUInteger)indexPath.row];
     cell.textLabel.text = DHActionDisplayName(action);
     cell.textLabel.textAlignment = NSTextAlignmentCenter;
@@ -4599,7 +4901,7 @@ static void DHArmShareTick(NSString *trigger) {
     name.textColor = [UIColor labelColor];
     [card addSubview:name];
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(82, 42, w - 32 - 82 - 14, 18)];
-    ver.text = @"抖音助手 · v1.7";
+    ver.text = @"抖音助手 · v1.9";
     ver.font = [UIFont systemFontOfSize:13];
     ver.textColor = [UIColor secondaryLabelColor];
     [card addSubview:ver];
@@ -5329,8 +5631,13 @@ static void DHOpenSettingsFrom(id settingsVC) {
 - (void)handleLongPressWithGes:(UIGestureRecognizer *)arg1 {
     if (arg1.state == UIGestureRecognizerStateBegan) {
         UIView *v = arg1.view;
-        if (v && [NSStringFromClass([v class]) isEqualToString:@"YYAnimatedImageView"]) {
+        // v1.9: any image view counts (YYAnimatedImageView is a
+        // UIImageView; the old exact class-name match missed
+        // subclasses). The companion "保存表情包" capsule is placed
+        // next to the "添加到表情" bubble once it appears.
+        if (v && [v isKindOfClass:[UIImageView class]]) {
             dhTargetStickerView = v;
+            DHInstallStickerSaveBubbleButton();
         }
     }
     %orig;
@@ -5339,14 +5646,14 @@ static void DHOpenSettingsFrom(id settingsVC) {
 
 // v1.6: UIMenu fallback — if a menu has "添加到表情" but no
 // "保存到相册", append one that saves the captured sticker view.
+// v1.9: no captured-view gate any more — the v1.8 gate required
+// dhTargetStickerView to be set at menu-build time, and when the
+// long-press capture missed the view the menu got no save item
+// at all. The handler resolves the sticker at tap time instead.
 %hook UIMenu
 + (UIMenu *)menuWithTitle:(NSString *)title image:(UIImage *)image identifier:(UIMenuIdentifier)identifier options:(UIMenuOptions)options children:(NSArray<UIMenuElement *> *)children {
     UIMenu *menu = %orig;
-    // v1.7 (D): the DHPanelShowing() gate was too strict — the
-    // comment panel is not always the top VC when the sticker menu
-    // is built. A captured sticker view + a menu containing
-    // "添加到表情" is enough.
-    if (dhTargetStickerView && children.count) {
+    if (children.count) {
         BOOL hasAddSticker = NO, hasSave = NO;
         for (id el in children) {
             if (![el isKindOfClass:[UIAction class]]) continue;
@@ -5714,7 +6021,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.8");
+    NSLog(@"[DouyinHelper] loaded v1.9");
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
