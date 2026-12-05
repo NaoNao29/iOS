@@ -9,7 +9,33 @@
 #import <stdlib.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.33 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.34 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.34 changes (baseline v1.33):
+// (B) Read-receipt PROBE — v1.33 blocked the two pigeon send
+//     methods and they never fired (0 interceptions in the
+//     v1.33 diagnostic; the other side still shows 已读), so
+//     the receipt goes another way. This version adds
+//     RECORD-ONLY hooks on every candidate send path (each
+//     call notes name + count + last time, %orig always runs)
+//     and a diagnostic section listing them, so the next
+//     on-device report names the method that actually runs
+//     when entering an unread chat; the block lands in v1.35
+//     on the method the probe names. Candidates (all
+//     binary-verified in 41.4.0 AwemeCore):
+//     TIMXMarkReadSendToServerManager runTaskWithTaskId: /
+//       addTask:withId: (the "send to server" task queue),
+//     AWEIMNewMessageDataController markConversationRead /
+//       msg_markMessageRead: / p_recordReadIndex:ofConvID: /
+//       p_publishLoadedMessageReadIndex / sendUserAction:
+//       extra:completion:, IESIMMessageDataManager
+//       markMessageRead / markAllMessagesReadBeforeMessage:,
+//     BDECPigeonConversationManager
+//       markAllMessagesAsReadInConversation:mode:completion:,
+//     BDECPigeonClient sendReadMesssageInConversation:
+//       markedMessage: / markAllMessagesAsReadInConversation:
+//       mode:completion:, plus any AWENetworkService URL whose
+//     path contains "read". Nothing new is blocked; the two
+//     pigeon send blocks from v1.33 stay as they are.
 // v1.33 changes (baseline v1.32):
 // (B) Badge direction change — ONLY the receipt SEND is
 //     blocked now. Blocking markConversationRead /
@@ -927,6 +953,8 @@ static BOOL DHPrivacyShouldBlockProfileRecordURLString(NSString *urlString);
 static void DHPrivacyNoteVisitBlocked(NSString *source);
 static void DHPrivacyNoteReadBlocked(NSString *source);
 static BOOL DHPrivacyIsBlockObject(id object);
+// v1.34 (badge): read-receipt probe report (defined in the privacy section).
+static NSString *DHReadReceiptProbeReport(void);
 // v1.18 (item 13): global scale.
 static void DHGlobalScaleRefreshAll(void);
 static void DHGlobalScaleApplyStack(UIView *stack);
@@ -1189,7 +1217,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.33"
+#define DH_PLUGIN_VERSION @"1.34"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2302,6 +2330,7 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
+    [r appendFormat:@"已读回执探查: %@\n  %@\n", dhReadProbeInstall ?: @"（未安装）", DHReadReceiptProbeReport()];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -15410,6 +15439,74 @@ static void DHPrivacyNoteReadBlocked(NSString *source) {
     dhPrivacyReadBlockedCount++;
     dhPrivacyReadBlockedProbe = [NSString stringWithFormat:@"已拦截 %ld 次，最近：%@", (long)dhPrivacyReadBlockedCount, source];
 }
+// v1.34 (badge): read-receipt probe — RECORD ONLY, never blocks.
+// v1.33 blocked the two pigeon send methods and they never fired
+// (0 interceptions; the other side still shows 已读), so the
+// receipt goes another way. Each candidate call notes name +
+// count + last time; %orig always runs. The next diagnostic
+// names the real send path; the block lands in v1.35.
+static NSMutableDictionary *dhReadProbeCounts = nil;
+static NSMutableDictionary *dhReadProbeTimes = nil;
+static NSMutableArray *dhReadProbeNetURLs = nil;
+static NSObject *dhReadProbeLock = nil;
+static NSString *dhReadProbeInstall = nil;
+static void DHReadProbeInitIfNeeded(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dhReadProbeCounts = [NSMutableDictionary dictionary];
+        dhReadProbeTimes = [NSMutableDictionary dictionary];
+        dhReadProbeNetURLs = [NSMutableArray array];
+        dhReadProbeLock = [NSObject new];
+    });
+}
+static void DHNoteReadReceiptProbe(NSString *name) {
+    DHReadProbeInitIfNeeded();
+    @synchronized (dhReadProbeLock) {
+        NSInteger c = [dhReadProbeCounts[name] integerValue] + 1;
+        dhReadProbeCounts[name] = @(c);
+        dhReadProbeTimes[name] = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
+    }
+}
+static void DHNoteReadReceiptNetURL(NSString *urlString) {
+    if (![urlString isKindOfClass:[NSString class]] || urlString.length == 0) return;
+    if ([[urlString lowercaseString] rangeOfString:@"read"].location == NSNotFound) return;
+    NSString *path = urlString;
+    NSRange q = [path rangeOfString:@"?"];
+    if (q.location != NSNotFound) path = [path substringToIndex:q.location];
+    if (path.length > 160) path = [path substringFromIndex:path.length - 160];
+    DHReadProbeInitIfNeeded();
+    @synchronized (dhReadProbeLock) {
+        [dhReadProbeNetURLs addObject:[NSString stringWithFormat:@"%.1fs %@", [[NSDate date] timeIntervalSince1970] - dhStartupTime, path]];
+        while (dhReadProbeNetURLs.count > 3) [dhReadProbeNetURLs removeObjectAtIndex:0];
+    }
+}
+static NSString *DHReadReceiptProbeReport(void) {
+    DHReadProbeInitIfNeeded();
+    NSArray *names = @[
+        @"TIMX.runTaskWithTaskId:",
+        @"TIMX.addTask:withId:",
+        @"NewMsg.markConversationRead",
+        @"NewMsg.msg_markMessageRead:",
+        @"NewMsg.p_recordReadIndex:ofConvID:",
+        @"NewMsg.p_publishLoadedMessageReadIndex",
+        @"NewMsg.sendUserAction:extra:completion:",
+        @"IESIM.markMessageRead",
+        @"IESIM.markAllMessagesReadBeforeMessage:",
+        @"PigeonMgr.markAllMessagesAsRead",
+        @"PigeonClient.sendReadMesssage",
+        @"PigeonClient.markAllMessagesAsRead"
+    ];
+    NSMutableArray *lines = [NSMutableArray array];
+    @synchronized (dhReadProbeLock) {
+        for (NSString *n in names) {
+            NSInteger c = [dhReadProbeCounts[n] integerValue];
+            NSString *t = dhReadProbeTimes[n];
+            [lines addObject:[NSString stringWithFormat:@"%@ %ld次%@", n, (long)c, t ? [@" 最近" stringByAppendingString:t] : @""]];
+        }
+        for (NSString *u in dhReadProbeNetURLs) [lines addObject:[@"网络read: " stringByAppendingString:u]];
+    }
+    return [lines componentsJoinedByString:@"\n  "];
+}
 // v1.33 (badge): direction change — NO data-layer patch set any
 // more. Blocking markConversationRead / markMessageRead /
 // markAllMessagesAsRead also blocked local unread clearing, so
@@ -15487,6 +15584,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 
 %hook AWENetworkService
 + (id)postWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
+    DHNoteReadReceiptNetURL(URLString);
     if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
         DHPrivacyNoteVisitBlocked(@"AWENetworkService.post");
         if (DHPrivacyIsBlockObject(completion)) {
@@ -15497,6 +15595,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     return %orig;
 }
 + (id)getWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
+    DHNoteReadReceiptNetURL(URLString);
     if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
         DHPrivacyNoteVisitBlocked(@"AWENetworkService.get");
         if (DHPrivacyIsBlockObject(completion)) {
@@ -15532,6 +15631,72 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
     %orig;
 }
+%end
+// v1.34 (badge): read-receipt probe group DHG32 — RECORD ONLY.
+// Every hook calls %orig and just notes the call; nothing is
+// blocked here. The two pigeon send blocks above stay as they
+// are (they never fired, but blocking them is harmless). Once
+// the next diagnostic shows which candidate actually runs when
+// entering an unread chat, v1.35 blocks that one.
+%group DHG32
+%hook TIMXMarkReadSendToServerManager
+- (void)runTaskWithTaskId:(id)taskId {
+    DHNoteReadReceiptProbe(@"TIMX.runTaskWithTaskId:");
+    %orig;
+}
+- (void)addTask:(id)task withId:(id)taskId {
+    DHNoteReadReceiptProbe(@"TIMX.addTask:withId:");
+    %orig;
+}
+%end
+%hook AWEIMNewMessageDataController
+- (void)markConversationRead {
+    DHNoteReadReceiptProbe(@"NewMsg.markConversationRead");
+    %orig;
+}
+- (void)msg_markMessageRead:(id)message {
+    DHNoteReadReceiptProbe(@"NewMsg.msg_markMessageRead:");
+    %orig;
+}
+- (void)p_recordReadIndex:(NSInteger)readIndex ofConvID:(id)convID {
+    DHNoteReadReceiptProbe(@"NewMsg.p_recordReadIndex:ofConvID:");
+    %orig;
+}
+- (void)p_publishLoadedMessageReadIndex {
+    DHNoteReadReceiptProbe(@"NewMsg.p_publishLoadedMessageReadIndex");
+    %orig;
+}
+- (void)sendUserAction:(id)action extra:(id)extra completion:(id)completion {
+    DHNoteReadReceiptProbe(@"NewMsg.sendUserAction:extra:completion:");
+    %orig;
+}
+%end
+%hook IESIMMessageDataManager
+- (void)markMessageRead {
+    DHNoteReadReceiptProbe(@"IESIM.markMessageRead");
+    %orig;
+}
+- (void)markAllMessagesReadBeforeMessage:(id)message {
+    DHNoteReadReceiptProbe(@"IESIM.markAllMessagesReadBeforeMessage:");
+    %orig;
+}
+%end
+%hook BDECPigeonConversationManager
+- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
+    DHNoteReadReceiptProbe(@"PigeonMgr.markAllMessagesAsRead");
+    %orig;
+}
+%end
+%hook BDECPigeonClient
+- (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
+    DHNoteReadReceiptProbe(@"PigeonClient.sendReadMesssage");
+    %orig;
+}
+- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
+    DHNoteReadReceiptProbe(@"PigeonClient.markAllMessagesAsRead");
+    %orig;
+}
+%end
 %end
 // v1.33 (badge): DHG26 deleted — enter/leave read-point
 // recording is gone with the read-point dictionary. Local
@@ -15574,6 +15739,18 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %init(DHG22);
     // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
     // read-point / getter / presenter / tab-probe init any more.
+    // v1.34 (badge): read-receipt probe DHG32 — record-only hooks
+    // on every candidate send path (methods binary-verified in
+    // 41.4.0; theos skips any hook whose class/method is missing).
+    @try {
+        NSArray *probeClasses = @[@"TIMXMarkReadSendToServerManager", @"AWEIMNewMessageDataController", @"IESIMMessageDataManager", @"BDECPigeonConversationManager", @"BDECPigeonClient"];
+        NSMutableArray *probeMissing = [NSMutableArray array];
+        for (NSString *cn in probeClasses) {
+            if (!NSClassFromString(cn)) [probeMissing addObject:cn];
+        }
+        dhReadProbeInstall = [NSString stringWithFormat:@"探查hook=%@%@", probeMissing.count ? @"部分安装" : @"已安装", probeMissing.count ? [@" 未找到:" stringByAppendingString:[probeMissing componentsJoinedByString:@","]] : @""];
+        %init(DHG32);
+    } @catch (NSException *e) { dhReadProbeInstall = @"安装异常"; }
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
