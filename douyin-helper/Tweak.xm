@@ -9,7 +9,18 @@
 #import <stdlib.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.27 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.31 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.31 changes (baseline v1.30):
+// (B) Comment-panel HUD top black cover, continuous: v1.30 hid it
+//     once 0.5s after open — on some videos it appears later, or
+//     is re-created after hiding, so it stayed visible; on others
+//     it was caught in time and only flashed. Now the 0.5s probe
+//     still runs, plus a 0.5s re-check loop while the panel is
+//     open (stops on close). The hider picks the topmost
+//     actually-visible cover (hit-test at the top-center point)
+//     instead of the first match, and counts re-appearances
+//     (a new cover instance after one was hidden). Restore on
+//     close is unchanged, separate key from fullscreen's.
 // v1.27 changes (baseline v1.26):
 // (V) Diagnosis header no longer hardcodes v1.24 — one version
 //     constant (DH_PLUGIN_VERSION) drives the diagnosis, the loaded
@@ -808,6 +819,9 @@ static NSString *DHMessageTabBadgeText(void);
 static NSMutableDictionary<NSString *, NSNumber *> *DHPrivacyReadPoints(void);
 static void DHProbeCommentTopBlackBlock(void);
 static void DHCommentBlackCoverRestore(void);
+static void DHBlackCoverSweepLoop(void);
+static UIView *DHFindTopmostHUDStatusBarCover(UIWindow *win, UIView *hudView);
+static BOOL DHBlackCoverHideFound(UIView *cover);
 static void DHProfileCapsuleApplyAll(void);
 static void DHProfileHeaderApplyCell(UIView *cell);
 static void DHProfilePlusApply(id controller, UIView *anchor);
@@ -1154,7 +1168,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.30"
+#define DH_PLUGIN_VERSION @"1.31"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1455,6 +1469,14 @@ static NSString *dhBadgeTabProbe = nil;
 static NSString *dhCommentBlackBlockProbe = nil;
 static NSInteger dhBlackBlockHiddenCount = 0;
 static NSInteger dhBlackBlockRestoredCount = 0;
+// v1.31 (black cover, continuous): re-appearance count, description
+// of the last hidden cover, per-open candidate count, and a weak
+// ref to the last hidden cover (to tell a new cover instance from
+// the same one being un-hidden).
+static NSInteger dhBlackBlockReappearedCount = 0;
+static NSString *dhBlackBlockHiddenCoverDesc = nil;
+static NSInteger dhBlackBlockLastOpenCandidates = 0;
+static __weak UIView *dhBlackBlockLastHiddenCover = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2191,7 +2213,7 @@ static NSString *DHDiagnosisReport(void) {
         dhShareAddTextLastPair ?: @"（未找到过按钮对）",
         dhShareArmEvents.count ? [dhShareArmEvents componentsJoinedByString:@"；"] : @"（无）"];
     [r appendString:@"\n【下载 / 保存】\n"];
-    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n评论顶部黑块: %@（已隐藏黑盖 %ld 次，恢复 %ld 次）\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
+    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n评论顶部黑块: %@（已隐藏黑盖 %ld 次，恢复 %ld 次，藏完又出现 %ld 次，本次候选 %ld 个，藏的是 %@）\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
         dhDownloadProbe ?: @"（未下载过）",
         dhHomeSaveProbe ?: @"（未保存过）",
         dhAlbumSaveProbe ?: @"（未保存过）",
@@ -2203,6 +2225,8 @@ static NSString *DHDiagnosisReport(void) {
         dhCommentOpenProbe ?: @"（未用手势打开过评论）",
         dhCommentBlackBlockProbe ?: @"（未探查）",
         (long)dhBlackBlockHiddenCount, (long)dhBlackBlockRestoredCount,
+        (long)dhBlackBlockReappearedCount, (long)dhBlackBlockLastOpenCandidates,
+        dhBlackBlockHiddenCoverDesc ?: @"（未藏过）",
         dhStickerProbe ?: @"（未保存过表情包）",
         dhImageSaveProbe ?: @"（未保存过图片）",
         dhAwemeSourceProbe ?: @"（未取过）",
@@ -10745,14 +10769,83 @@ static UIView *DHFindHUDStatusBarCover(UIView *hudView) {
 static void DHCommentBlackCoverRestore(void) {
     id ivc = DHCurrentPlayInteractionVC(DHKeyWindow());
     UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
-    if (!hudView) return;
+    if (!hudView) { dhBlackBlockLastHiddenCover = nil; return; }
     for (UIView *view in hudView.subviews) {
         if (!objc_getAssociatedObject(view, &kDHCommentBlackCoverHiddenKey)) continue;
         view.hidden = NO;
         objc_setAssociatedObject(view, &kDHCommentBlackCoverHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhBlackBlockRestoredCount++;
     }
+    dhBlackBlockLastHiddenCover = nil;
 }
+// v1.31 (black cover, continuous): hide one found cover, counting
+// re-appearances. A cover that is a different instance than the
+// last one hidden (or the same instance visible again after being
+// hidden) means the black band came back while the panel was open.
+static BOOL DHBlackCoverHideFound(UIView *cover) {
+    if (!cover || cover.hidden) return NO;
+    if (dhBlackBlockLastHiddenCover) dhBlackBlockReappearedCount++;
+    cover.hidden = YES;
+    objc_setAssociatedObject(cover, &kDHCommentBlackCoverHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dhBlackBlockHiddenCount++;
+    dhBlackBlockLastHiddenCover = cover;
+    dhBlackBlockHiddenCoverDesc = [NSString stringWithFormat:@"%@ (%.0f,%.0f %.0fx%.0f) %p",
+        NSStringFromClass([cover class]), CGRectGetMinX(cover.frame), CGRectGetMinY(cover.frame),
+        CGRectGetWidth(cover.frame), CGRectGetHeight(cover.frame), cover];
+    return YES;
+}
+
+// v1.31: find the topmost actually-visible HUD status-bar cover in
+// the whole window, not just the first match under the HUD view.
+// A hit-test at the top-center point tells which black view is
+// really on top; the old hudView-subview scan is the fallback.
+static UIView *DHFindTopmostHUDStatusBarCover(UIWindow *win, UIView *hudView) {
+    if (!win) return nil;
+    CGFloat safeTop = win.safeAreaInsets.top;
+    CGFloat width = CGRectGetWidth(win.bounds);
+    if (safeTop <= 1.0 || width <= 0) return nil;
+    NSMutableArray *allViews = [NSMutableArray array];
+    DHFindViewsOfClass(win, [UIView class], allViews);
+    NSMutableArray *cands = [NSMutableArray array];
+    for (UIView *v in allViews) {
+        if (object_getClass(v) != [UIView class]) continue;
+        if (v.hidden || v.alpha < 0.9 || !v.window) continue;
+        if (!DHColorIsOpaqueBlack(v.backgroundColor)) continue;
+        CGRect wf = [v convertRect:v.bounds toView:win];
+        if (fabs(CGRectGetMinX(wf)) > 1.0 || fabs(CGRectGetMinY(wf)) > 1.0 ||
+            fabs(CGRectGetWidth(wf) - width) > 1.0 || fabs(CGRectGetHeight(wf) - safeTop) > 2.0) continue;
+        [cands addObject:v];
+    }
+    if (cands.count) {
+        UIView *hit = [win hitTest:CGPointMake(width / 2, safeTop / 2) withEvent:nil];
+        for (UIView *up = hit; up; up = up.superview) {
+            if ([cands containsObject:up]) return up;
+        }
+        return cands.lastObject;
+    }
+    return DHFindHUDStatusBarCover(hudView);
+}
+
+// v1.31: one light re-check — hide the cover again if it (re-)appeared.
+static void DHBlackCoverSweep(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    id ivc = DHCurrentPlayInteractionVC(win);
+    UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
+    UIView *cover = DHFindTopmostHUDStatusBarCover(win, hudView);
+    if (cover) DHBlackCoverHideFound(cover);
+}
+
+// v1.31: re-check every 0.5s while the comment panel is open; the
+// loop stops itself as soon as the panel closes.
+static void DHBlackCoverSweepLoop(void) {
+    if (!dhCommentPanelVisible) return;
+    DHBlackCoverSweep();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHBlackCoverSweepLoop();
+    });
+}
+
 static void DHProbeCommentTopBlackBlock(void) {
     UIWindow *win = DHKeyWindow();
     if (!win) { dhCommentBlackBlockProbe = @"黑块探查：无 keyWindow"; return; }
@@ -10775,12 +10868,8 @@ static void DHProbeCommentTopBlackBlock(void) {
     CGFloat safeTop = win.safeAreaInsets.top;
     id ivc = DHCurrentPlayInteractionVC(win);
     UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
-    UIView *cover = DHFindHUDStatusBarCover(hudView);
-    if (cover && !cover.hidden) {
-        cover.hidden = YES;
-        objc_setAssociatedObject(cover, &kDHCommentBlackCoverHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        dhBlackBlockHiddenCount++;
-    }
+    UIView *cover = DHFindTopmostHUDStatusBarCover(win, hudView);
+    if (cover) DHBlackCoverHideFound(cover);
     NSString *coverInfo = cover ? [NSString stringWithFormat:@"HUD顶栏黑盖存在%@（高%.0f）", cover.hidden ? @"（已隐藏）" : @"（可见！）", CGRectGetHeight(cover.frame)] : @"HUD顶栏黑盖无";
     CGRect band = CGRectMake(0, panelTop - 140, CGRectGetWidth(win.bounds), 148);
     NSMutableArray *cands = [NSMutableArray array];
@@ -10803,9 +10892,12 @@ static void DHProbeCommentTopBlackBlock(void) {
         [cands addObject:[NSString stringWithFormat:@"%@ %@ (%.0f,%.0f %.0fx%.0f)", kind, NSStringFromClass([v class]), CGRectGetMinX(wf), CGRectGetMinY(wf), CGRectGetWidth(wf), CGRectGetHeight(wf)]];
         if (cands.count >= 6) break;
     }
-    dhCommentBlackBlockProbe = [NSString stringWithFormat:@"面板顶y=%.0f %@；黑块候选%ld个：%@",
+    dhBlackBlockLastOpenCandidates = cands.count;
+    UIView *hitView = [win hitTest:CGPointMake(CGRectGetWidth(win.bounds) / 2, safeTop / 2) withEvent:nil];
+    dhCommentBlackBlockProbe = [NSString stringWithFormat:@"面板顶y=%.0f %@；黑块候选%ld个：%@；最上层=%@",
         panelTop, coverInfo, (long)cands.count,
-        cands.count ? [cands componentsJoinedByString:@"；"] : @"无"];
+        cands.count ? [cands componentsJoinedByString:@"；"] : @"无",
+        hitView ? NSStringFromClass([hitView class]) : @"（无）"];
 }
 
 // v1.28 (item 1): element-first comment opener (user-supplied fix
@@ -12972,6 +13064,13 @@ static void DHOpenSettingsFrom(id settingsVC) {
     // HUD top black cover if it is there (re-added from v1.25).
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (dhCommentPanelVisible) DHProbeCommentTopBlackBlock();
+    });
+    // v1.31 (black cover, continuous): the cover can appear later
+    // than the 0.5s probe, or be re-created after being hidden, so
+    // keep re-checking every 0.5s while the panel is open. The loop
+    // stops itself when the panel closes (dhCommentPanelVisible).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHBlackCoverSweepLoop();
     });
     // v1.17: capture the panel's aweme id at open time from the
     // validated interactor — the list VC/VM carry no aweme property
