@@ -1344,6 +1344,11 @@ static NSString *dhTopChannelProbe = nil;
 static NSString *dhPublishInfoProbe = nil;
 static NSString *dhDurationProbe = nil;
 static NSInteger dhPublishInfoAppliedCount = 0;
+// v1.29 (item 3): last applied timestamp row height (for the
+// diagnostic — proves the line height follows the font size).
+// Declared here (before the diagnostic builder) rather than with
+// DHPublishFontSize, which sits below the builder in this file.
+static CGFloat dhPublishRowHeight = 0;
 static NSInteger dhDurationAppliedCount = 0;
 // v1.17 (item 1): per-hook call counters, so the diagnosis can tell
 // "hook never fired" apart from "hook fired but the gate blocked it".
@@ -8350,9 +8355,6 @@ static NSString *DHPublishLineForModel(id model) {
 // on first apply; the slider value is read live, so a change
 // applies immediately without restarting Douyin.
 static CGFloat dhPublishNativeFontSize = 0;
-// v1.29 (item 3): last applied timestamp row height (for the
-// diagnostic — proves the line height follows the font size).
-static CGFloat dhPublishRowHeight = 0;
 static CGFloat DHPublishFontSize(void) {
     id saved = [DHDefaults() objectForKey:@"DouyinHelperPublishTimeFontSize"];
     if ([saved respondsToSelector:@selector(doubleValue)]) {
