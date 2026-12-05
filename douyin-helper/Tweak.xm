@@ -15907,7 +15907,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     // getters — the probe result decides the next step.
     @try {
         dhBadgeTabManagerUpdateCalls++;
-        id v = [self valueForKey:@"messageBadgeNumberValue"];
+        id v = [(id)self valueForKey:@"messageBadgeNumberValue"];
         dhBadgeTabManagerLastValue = [NSString stringWithFormat:@"%@", v ?: @"(nil)"];
     } @catch (NSException *e) { }
 }
