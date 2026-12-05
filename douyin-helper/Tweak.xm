@@ -6575,7 +6575,6 @@ static DHSortHelper *DHSortHelperShared(void) {
 // bottom-bar / enhancement / media-save items below.
 // ============================================================
 static char kDHFadeOrigKey;
-static char kDHCopyTextKey;
 static char kDHCopyInstalledKey;
 
 // ---------- DYKiller DKViewAdjust port ----------
