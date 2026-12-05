@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.40"
+#define DH_PLUGIN_VERSION @"1.41"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1350,6 +1350,12 @@ static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
 static BOOL dhSortButtonPositioned = NO;
+// v1.41 (item 2): sort-button appearance probe — which path applied
+// the disc colour last (creation / panel open / window / layout /
+// trait), and the trait + colour it applied.
+static NSInteger dhSortButtonAppearanceCount = 0;
+static NSString *dhSortButtonAppearanceProbe = nil;
+static UIUserInterfaceStyle dhSortButtonLastStyle = UIUserInterfaceStyleUnspecified;
 static BOOL dhCommentPanelVisible = NO;
 // v1.5: share probe (every scan attempt) + factory/container counters.
 static NSInteger dhShareScanAttempts = 0;
@@ -1591,6 +1597,11 @@ static BOOL dhBlackBlockFirstHideRecordedThisOpen = NO;
 static NSInteger dhBlackBlockFlashCount = 0;
 // v1.39 (item 4): feed bottom "相关搜索" bar made transparent.
 static NSInteger dhRelatedSearchTransparentCount = 0;
+// v1.41 (item 1): grey-layer probe — the v1.39 clear missed because
+// the grey is not the tip view's own background (41.4.0 dump: the
+// class has no background subview ivar).
+static NSString *dhRelatedSearchGreyProbe = nil;
+static NSInteger dhRelatedSearchGreyClearedCount = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2354,8 +2365,10 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 已应用 %ld 次\n",
-        (long)dhRelatedSearchTransparentCount];
+    [r appendFormat:@"相关搜索背景透明: 已应用 %ld 次（清灰层 %ld 次）；灰层：%@\n排序按钮外观: %@\n",
+        (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount,
+        dhRelatedSearchGreyProbe ?: @"（未找到）",
+        dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
         dhDownloadBranchProbe ?: @"（未下载过）",
@@ -9715,6 +9728,24 @@ static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
 // on the button any more — it inherits the panel's trait like
 // its neighbours, so light mode is a light frosted base with a
 // dark arrow and dark mode a dark base with a light arrow.
+// v1.41: shared colour helpers — describe a colour as RGBA and
+// decide whether it is the grey band (greyish or dark, not clear).
+static NSString *DHGreyColorDesc(UIColor *c) {
+    if (!c) return @"nil";
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return @"?";
+    return [NSString stringWithFormat:@"%.2f,%.2f,%.2f,%.2f", r, g, b, a];
+}
+static BOOL DHColorIsGreyish(UIColor *c) {
+    if (!c) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    if (a < 0.05) return NO;
+    BOOL grey = fabs(r - g) < 0.12 && fabs(g - b) < 0.12;
+    BOOL dark = (r < 0.4 && g < 0.4 && b < 0.4);
+    return grey || dark;
+}
+
 // v1.40: dark mode only — the v1.38 disc was a SystemMaterialDark
 // blur over a clear background, which read lighter than the two
 // native buttons' solid dark discs. Lay the codebase's dark
@@ -9724,16 +9755,33 @@ static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
 // The v1.39 runtime colour copy is deleted: hiding the blur hid
 // the button itself (it lives in blur.contentView), which made
 // the button untappable and invisible.
-static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
+// v1.41 (item 2): the disc colour only landed after the user
+// entered the plugin settings page once — before that it was the
+// wrong light colour, then recovered on its own. Root cause: this
+// function read container.traitCollection directly, with no
+// fallback for Unspecified. At creation the trait has not resolved
+// yet, so the first application wrote the light (clear) base; it
+// only got re-applied later (trait change / reposition with a
+// moved anchor). Fix: resolve Unspecified with the same
+// DHWindowIsDark() fallback DHEffectForTrait uses, and re-apply
+// on every appearance — creation, panel open, window entry,
+// layout and trait change — so the first frame is right without
+// entering settings. The probe records the trait + colour of
+// every real application and which path applied it.
+static void DHApplySortButtonAppearance(UIView *container, UIButton *btn, NSString *source) {
     if (!container) return;
-    // No extra base colour under the blur — the disc look came from
-    // the white/black translucent fill.
+    UIUserInterfaceStyle style = UIUserInterfaceStyleLight;
+    UIColor *base = nil;
     if (@available(iOS 13.0, *)) {
-        container.backgroundColor = container.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? [UIColor colorWithWhite:0 alpha:0.35] : [UIColor clearColor];
+        style = container.traitCollection.userInterfaceStyle;
+        if (style == UIUserInterfaceStyleUnspecified) style = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        base = style == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0 alpha:0.35] : [UIColor clearColor];
     } else {
-        container.backgroundColor = [UIColor clearColor];
+        base = [UIColor clearColor];
     }
+    CGColorRef cur = container.backgroundColor.CGColor;
+    BOOL changed = !cur || !CGColorEqualToColor(cur, base.CGColor) || style != dhSortButtonLastStyle;
+    container.backgroundColor = base;
     container.layer.borderColor = [UIColor separatorColor].CGColor;
     UIVisualEffectView *blur = nil;
     for (UIView *sub in container.subviews) {
@@ -9743,6 +9791,15 @@ static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
     if (btn) {
         btn.tintColor = [UIColor labelColor];
         [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    }
+    if (changed) {
+        dhSortButtonLastStyle = style;
+        dhSortButtonAppearanceCount++;
+        dhSortButtonAppearanceProbe = [NSString stringWithFormat:@"%@ bg=%@ blur=%@（落色 %ld 次，最近 %@）",
+            style == UIUserInterfaceStyleDark ? @"深色" : @"浅色",
+            DHGreyColorDesc(base),
+            style == UIUserInterfaceStyleDark ? @"深色" : @"浅色",
+            (long)dhSortButtonAppearanceCount, source ?: @"?"];
     }
 }
 
@@ -9754,10 +9811,18 @@ static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
 @interface DHSortButtonContainerView : UIView
 @end
 @implementation DHSortButtonContainerView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    DHApplySortButtonAppearance(self, DHSortInnerButton(self), @"布局");
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) DHApplySortButtonAppearance(self, DHSortInnerButton(self), @"入窗");
+}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     if (![self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) return;
-    DHApplySortButtonAppearance(self, DHSortInnerButton(self));
+    DHApplySortButtonAppearance(self, DHSortInnerButton(self), @"trait");
     // v1.22 (item 3): no custom panel/triangle any more — the v1.5
     // actionSheet handles trait changes itself.
 }
@@ -9809,7 +9874,7 @@ static void DHInstallSortButton(id innerVC) {
     [rootView addSubview:container];
     dhSortButtonContainer = container;
     dhSortButton = sortBtn;
-    DHApplySortButtonAppearance(container, sortBtn);
+    DHApplySortButtonAppearance(container, sortBtn, @"创建");
     dhSortButtonPositioned = NO;
     dhSortAnchorFrame = CGRectZero;
     container.hidden = !DHCommentSortEnabled();
@@ -9846,7 +9911,7 @@ static void DHRepositionSortButton(void) {
             f = [anchor.superview convertRect:f toView:container.superview];
         }
         if (f.size.width > 0) {
-            if (dhSortButtonPositioned && CGRectEqualToRect(f, dhSortAnchorFrame)) return;
+            if (dhSortButtonPositioned && CGRectEqualToRect(f, dhSortAnchorFrame)) { DHApplySortButtonAppearance(container, sortBtn, @"布局"); return; }
             dhSortAnchorFrame = f;
             // v1.17: same size as the anchor (expand) button, not
             // one size smaller — the user asked for the same style.
@@ -9872,7 +9937,7 @@ static void DHRepositionSortButton(void) {
         container.layer.cornerRadius = 14;
         sortBtn.frame = container.bounds;
     }
-    DHApplySortButtonAppearance(container, sortBtn);
+    DHApplySortButtonAppearance(container, sortBtn, @"布局");
     dhSortButtonPositioned = YES;
     container.hidden = !DHCommentSortEnabled() || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
 }
@@ -13412,6 +13477,10 @@ static void DHOpenSettingsFrom(id settingsVC) {
     dhBlackBlockFirstHideDesc = nil;
     dhBlackBlockFirstHideRecordedThisOpen = NO;
     DHBlackCoverSweep(NO);
+    // v1.41 (item 2): land the sort-button disc colour on every
+    // panel open, not only after a settings visit — the button
+    // must be right from the first frame.
+    if (dhSortButtonContainer) DHApplySortButtonAppearance(dhSortButtonContainer, dhSortButton, @"面板打开");
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
@@ -13424,6 +13493,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
     DHResetCommentSortCache();
     dhCommentPanelVisible = YES;
     DHBlackCoverSweep(NO); // v1.39 (item 1): hide at once, do not wait for the +0.5s probe.
+    if (dhSortButtonContainer) DHApplySortButtonAppearance(dhSortButtonContainer, dhSortButton, @"面板打开");
     dhCommentPanelAppearedAt = [[NSDate date] timeIntervalSince1970];
     // v1.30 (black cover): 0.5s after the panel opens, hide the
     // HUD top black cover if it is there (re-added from v1.25).
@@ -15209,13 +15279,74 @@ static void DHProfileTabsRefresh(void) {
 }
 %end
 
-// v1.39 (item 4): the feed bottom "相关搜索 · xxx" bar carries a
+// v1.41 (item 1): the feed bottom "相关搜索 · xxx" bar carries a
 // grey background — make it transparent, keep the text + arrow.
-// AWEFeedBottomBarRelatedSearchTipView (41.4.0 dump) owns the
-// label, search icon and arrow and answers bgColor; the class is
-// a UIView subclass at runtime (static dump shows NSObject for
-// external superclasses), so configureUI clears the view
-// background too. Always on, no switch.
+// v1.39 cleared bgColor + the tip view's own backgroundColor and
+// the diagnostic still showed the grey. Binary evidence (41.4.0
+// AwemeCore ivars): AWEFeedBottomBarRelatedSearchTipView has NO
+// background subview ivar (only the label, two image views and the
+// recognizer), so the grey is painted by an inline subview (a blur
+// or pill added in configureUI) or by a bar-shaped ancestor
+// container. Walk both at runtime, clear the grey layer, and
+// record which class painted it. Always on, no switch.
+static void DHRelatedSearchClearGreyInView(UIView *v, NSInteger depth, NSString *where, NSMutableString *found) {
+    if (!v || depth > 2) return;
+    for (UIView *sub in v.subviews) {
+        if ([sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIImageView class]] ||
+            [sub isKindOfClass:[UIButton class]] || [sub isKindOfClass:[UIControl class]]) continue;
+        if ([sub isKindOfClass:[UIVisualEffectView class]]) {
+            UIVisualEffectView *fx = (UIVisualEffectView *)sub;
+            if (fx.effect) {
+                [found appendFormat:@"%@:UIVisualEffectView ", where];
+                fx.effect = nil;
+                dhRelatedSearchGreyClearedCount++;
+            }
+            continue;
+        }
+        UIColor *bg = sub.backgroundColor;
+        if (bg && DHColorIsGreyish(bg)) {
+            [found appendFormat:@"%@:%@ bg=%@ ", where, NSStringFromClass([sub class]), DHGreyColorDesc(bg)];
+            sub.backgroundColor = [UIColor clearColor];
+            dhRelatedSearchGreyClearedCount++;
+        }
+        DHRelatedSearchClearGreyInView(sub, depth + 1, where, found);
+    }
+}
+
+static void DHRelatedSearchClearGrey(UIView *tipView) {
+    if (!tipView) return;
+    tipView.backgroundColor = [UIColor clearColor];
+    NSMutableString *found = [NSMutableString string];
+    DHRelatedSearchClearGreyInView(tipView, 0, @"子视图", found);
+    // Ancestors: only bar-shaped ones (height close to the tip
+    // bar's, full width) — never the cell / page container above.
+    CGFloat tipH = CGRectGetHeight(tipView.bounds);
+    CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
+    UIView *anc = tipView.superview;
+    for (NSInteger level = 1; anc && level <= 4; level++, anc = anc.superview) {
+        CGFloat ah = CGRectGetHeight(anc.bounds);
+        CGFloat aw = CGRectGetWidth(anc.bounds);
+        if (ah > 90) break;
+        if ([anc isKindOfClass:[UIVisualEffectView class]]) {
+            UIVisualEffectView *fx = (UIVisualEffectView *)anc;
+            if (fx.effect) {
+                [found appendFormat:@"父容器%ld:UIVisualEffectView ", (long)level];
+                fx.effect = nil;
+                dhRelatedSearchGreyClearedCount++;
+            }
+            continue;
+        }
+        UIColor *bg = anc.backgroundColor;
+        if (bg && DHColorIsGreyish(bg) && fabs(ah - tipH) <= 12 && fabs(aw - screenW) <= 2) {
+            [found appendFormat:@"父容器%ld:%@ bg=%@ ", (long)level, NSStringFromClass([anc class]), DHGreyColorDesc(bg)];
+            anc.backgroundColor = [UIColor clearColor];
+            dhRelatedSearchGreyClearedCount++;
+        }
+    }
+    if (found.length) dhRelatedSearchGreyProbe = [found copy];
+    dhRelatedSearchTransparentCount++;
+}
+
 %hook AWEFeedBottomBarRelatedSearchTipView
 - (UIColor *)bgColor {
     return [UIColor clearColor];
@@ -15226,8 +15357,19 @@ static void DHProfileTabsRefresh(void) {
     // to id before any message send, or the build fails with
     // "receiver type ... is a forward declaration".
     if ([(id)self isKindOfClass:[UIView class]]) {
-        ((UIView *)(id)self).backgroundColor = [UIColor clearColor];
-        dhRelatedSearchTransparentCount++;
+        DHRelatedSearchClearGrey((UIView *)(id)self);
+    }
+}
+- (void)didMoveToWindow {
+    %orig;
+    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) {
+        DHRelatedSearchClearGrey((UIView *)(id)self);
+    }
+}
+- (void)applyFeedBottomBarHeight:(CGFloat)height {
+    %orig;
+    if ([(id)self isKindOfClass:[UIView class]]) {
+        DHRelatedSearchClearGrey((UIView *)(id)self);
     }
 }
 %end
