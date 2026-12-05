@@ -1147,7 +1147,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.28"
+#define DH_PLUGIN_VERSION @"1.29"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1407,6 +1407,11 @@ static NSInteger dhInfoCopyInstalledNickname = 0;
 static NSInteger dhInfoCopyInstalledDescription = 0;
 static NSInteger dhInfoCopyNicknameCount = 0;
 static NSInteger dhInfoCopyDescriptionCount = 0;
+// v1.29 (item 2): caption fold-state probe — the description
+// label's numberOfLines is the fold signal (limited = folded,
+// 0/unlimited = expanded). Recorded before the copy and 0.6s
+// after, so the diagnostic shows whether our long-press expanded it.
+static NSString *dhInfoCopyExpandProbe = nil;
 static NSInteger dhCommentCopyTappedCount = 0;
 static NSInteger dhCommentCopyStrippedCount = 0;
 static NSString *dhPrivacyLocalBadgeProbe = nil;
@@ -2169,12 +2174,12 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【闪退前最后操作】\n"];
     [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: ([DHDefaults() objectForKey:@"DouyinHelperLastActionBeforeCrash"] ?: @"（本次启动未记录）")];
     [r appendString:@"\n【v1.16 新功能】\n"];
-    [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n显示视频时长: %@（样式=%@，hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次，同行回退下方 %ld 次，文案上移 %ld 次）\n发布时间与地区: %@（格式=%@，字号=%.0f pt）\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
+    [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n显示视频时长: %@（样式=%@，hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次，同行回退下方 %ld 次，文案上移 %ld 次）\n发布时间与地区: %@（格式=%@，字号=%.0f pt 行高=%.0f pt）\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
         (unsigned long)DHChannelCatalog().count, (long)DHChannelHiddenCount(),
         dhTopChannelProbe ?: @"未打开过首页频道",
         DHShowDurationEnabled() ? @"开" : @"关", DHDurationStyleName(DHDurationStyle()), (long)dhDurationHookCalls,
         (long)dhDurationContainerSeen, (long)dhDurationAppliedCount, (long)dhDurationInlineFallbackCount, (long)dhDurationLiftCount,
-        dhPublishInfoProbe ?: @"（未应用过）", DHPublishFormatName(DHPublishFormat()), (double)DHPublishFontSize(),
+        dhPublishInfoProbe ?: @"（未应用过）", DHPublishFormatName(DHPublishFormat()), (double)DHPublishFontSize(), (double)dhPublishRowHeight,
         (unsigned long)DHWorkMenuCatalog().count,
         (long)dhWorkMenuSetDataCalls, (long)dhWorkMenuDataArrayCalls,
         (long)dhWorkMenuGroupsSeen, (long)dhWorkMenuItemsSeen,
@@ -2194,6 +2199,7 @@ DHLongPressCopyDescriptionEnabled()? @"开": @"关", (long)dhInfoCopyInstalledDe
 DHCommentCopyWithoutNameEnabled()? @"开": @"关", (long)dhCommentCopyTappedCount, (long)dhCommentCopyStrippedCount,
 DHShowDurationEnabled()? @"开": @"关", (long)dhDurationAppliedCount,
 DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开": @"关", (long)dhPublishInfoAppliedCount, (double)DHPublishFontSize()];
+    if (dhInfoCopyExpandProbe) [r appendFormat:@"文案展开探查: %@\n", dhInfoCopyExpandProbe];
     [r appendString:@"\n【隐私】\n"];
     [r appendFormat:@"屏蔽主页访客: %@（已拦截上传 %ld 次）\n探查: %@\n屏蔽聊天已读: %@（已拦截已读上报 %ld 次）\n探查: %@\n",
         DHBlockProfileVisitEnabled() ? @"开" : @"关", (long)dhPrivacyVisitBlockedCount,
@@ -7236,6 +7242,20 @@ NSString *text = DHValueForKeySafe(model, @"descriptionString");
 return text.length? text: nil;
 }
 
+// v1.29 (item 2): fold-state snapshot of a description row —
+// first UILabel with text in the row's subtree. numberOfLines
+// is the fold signal: limited = folded, 0 = expanded.
+static NSString *DHInfoCopyExpandStateOfRow(UIView *row) {
+    if (!row) return @"无行";
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(row, [UILabel class], labels);
+    for (UILabel *lb in labels) {
+        if (![lb isKindOfClass:[UILabel class]] || !lb.text.length) continue;
+        return [NSString stringWithFormat:@"行数=%ld 高=%.0f", (long)lb.numberOfLines, CGRectGetHeight(lb.frame)];
+    }
+    return @"无文案label";
+}
+
 @interface DHInfoLongPressCopyHandler: NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)handleLongPress:(UILongPressGestureRecognizer *)g;
@@ -7267,6 +7287,14 @@ DHShowToast(@"已复制用户名");
 } else {
 dhInfoCopyDescriptionCount++;
 DHShowToast(@"已复制文案");
+// v1.29 (item 2): snapshot the fold state now (finger still
+// down, the tap hasn't fired yet) and re-check 0.6s later, so
+// the diagnostic proves whether the caption expanded.
+NSString *dhExpandBefore = DHInfoCopyExpandStateOfRow(row);
+__weak UIView *dhExpandRow = row;
+dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+dhInfoCopyExpandProbe = [NSString stringWithFormat:@"复制前 %@ 复制后0.6秒 %@", dhExpandBefore, DHInfoCopyExpandStateOfRow(dhExpandRow)];
+});
 }
 @try {
 UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -7287,7 +7315,14 @@ NSInteger kind = DHInfoCopyKindOfRow(row);
 if (kind == 0) continue;
 UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:handler action:@selector(handleLongPress:)];
 g.minimumPressDuration = 0.4;
-g.cancelsTouchesInView = NO;
+// v1.29 (item 2): v1.28 set cancelsTouchesInView = NO (DYKiller
+// leaves the default YES). With NO, the touch-up after our
+// long-press still reaches the description row's tap recognizer,
+// which toggles expand — the caption auto-expanded after every
+// copy. YES cancels the touch when our recognizer fires, so the
+// tap never runs; it also stops Douyin's ancestor long-press
+// panel from appearing, as DYKiller's copy intends.
+g.cancelsTouchesInView = YES;
 g.delegate = handler;
 [row addGestureRecognizer:g];
 objc_setAssociatedObject(row, &kDHCopyInstalledKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -8251,6 +8286,10 @@ static const char kDHPublishBaseTextKey = 0;
 static const char kDHPublishBaseWidthKey = 0;
 static const char kDHPublishBaseFontKey = 0;
 static const char kDHPublishFontLabelKey = 0;
+// v1.29 (item 3): saved native height constants for the
+// line-height tightening restore (label height + row height).
+static const char kDHPublishBaseLabelHeightKey = 0;
+static const char kDHPublishBaseRowHeightKey = 0;
 
 static NSHashTable *DHPublishElements(void) {
     static NSHashTable *t = nil;
@@ -8311,6 +8350,9 @@ static NSString *DHPublishLineForModel(id model) {
 // on first apply; the slider value is read live, so a change
 // applies immediately without restarting Douyin.
 static CGFloat dhPublishNativeFontSize = 0;
+// v1.29 (item 3): last applied timestamp row height (for the
+// diagnostic — proves the line height follows the font size).
+static CGFloat dhPublishRowHeight = 0;
 static CGFloat DHPublishFontSize(void) {
     id saved = [DHDefaults() objectForKey:@"DouyinHelperPublishTimeFontSize"];
     if ([saved respondsToSelector:@selector(doubleValue)]) {
@@ -8346,6 +8388,56 @@ static void DHPublishInfoApplyToElement(id element) {
         CGFloat dhWantSize = DHPublishFontSize();
         if (dhBaseFont && fabs(label.font.pointSize - dhWantSize) > 0.01) {
             label.font = [dhBaseFont fontWithSize:dhWantSize];
+        }
+        // v1.29 (item 3): tighten the line height to the font.
+        // v1.28 changed the font size but left the native row
+        // height, so the timestamp row kept its original vertical
+        // padding and the spacing looked too big. Height = the
+        // font's line height, no extra whitespace: a label height
+        // constraint is adjusted if one drives it; the row height
+        // (constraint + frame) is shrunk when the label is the
+        // row's only subview; the label frame height is always set.
+        CGFloat dhTightH = ceil(label.font.lineHeight);
+        UIView *dhRow = label.superview;
+        for (NSLayoutConstraint *c in label.constraints) {
+            if (c.firstItem == label && c.firstAttribute == NSLayoutAttributeHeight && c.relation == NSLayoutRelationEqual) {
+                if (!objc_getAssociatedObject(element, &kDHPublishBaseLabelHeightKey)) {
+                    objc_setAssociatedObject(element, &kDHPublishBaseLabelHeightKey, @(c.constant), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if (fabs(c.constant - dhTightH) > 0.01) c.constant = dhTightH;
+                break;
+            }
+        }
+        BOOL dhRowShrunk = NO;
+        if (dhRow) {
+            BOOL dhRowOnlyLabel = YES;
+            for (UIView *sv in dhRow.subviews) {
+                if (sv != label && !sv.hidden && CGRectGetHeight(sv.frame) > 0.5) { dhRowOnlyLabel = NO; break; }
+            }
+            if (dhRowOnlyLabel) {
+                for (NSLayoutConstraint *c in dhRow.constraints) {
+                    if (c.firstItem == dhRow && c.firstAttribute == NSLayoutAttributeHeight && c.relation == NSLayoutRelationEqual) {
+                        if (!objc_getAssociatedObject(element, &kDHPublishBaseRowHeightKey)) {
+                            objc_setAssociatedObject(element, &kDHPublishBaseRowHeightKey, @(c.constant), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        }
+                        if (fabs(c.constant - dhTightH) > 0.01) c.constant = dhTightH;
+                        break;
+                    }
+                }
+                CGRect dhRowFrame = dhRow.frame;
+                if (CGRectGetHeight(dhRowFrame) > dhTightH + 0.01) {
+                    dhRowFrame.size.height = dhTightH;
+                    dhRow.frame = dhRowFrame;
+                    dhRowShrunk = YES;
+                }
+            }
+            dhPublishRowHeight = CGRectGetHeight(dhRow.frame);
+        }
+        CGRect dhLabelFrame = label.frame;
+        if (fabs(CGRectGetHeight(dhLabelFrame) - dhTightH) > 0.01 || (dhRowShrunk && fabs(CGRectGetMinY(dhLabelFrame)) > 0.01)) {
+            dhLabelFrame.size.height = dhTightH;
+            if (dhRowShrunk) dhLabelFrame.origin.y = 0;
+            label.frame = dhLabelFrame;
         }
         if (![label.text isEqualToString:line]) {
             label.text = line;
@@ -8398,6 +8490,25 @@ static void DHPublishInfoApplyToElement(id element) {
             }
             objc_setAssociatedObject(element, &kDHPublishBaseWidthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        // v1.29 (item 3): restore the native height constants.
+        NSNumber *baseLH = objc_getAssociatedObject(element, &kDHPublishBaseLabelHeightKey);
+        if (baseLH) {
+            for (NSLayoutConstraint *c in label.constraints) {
+                if (c.firstItem == label && c.firstAttribute == NSLayoutAttributeHeight) { c.constant = [baseLH doubleValue]; break; }
+            }
+            objc_setAssociatedObject(element, &kDHPublishBaseLabelHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSNumber *baseRH = objc_getAssociatedObject(element, &kDHPublishBaseRowHeightKey);
+        if (baseRH) {
+            UIView *row = label.superview;
+            if (row) {
+                for (NSLayoutConstraint *c in row.constraints) {
+                    if (c.firstItem == row && c.firstAttribute == NSLayoutAttributeHeight) { c.constant = [baseRH doubleValue]; break; }
+                }
+            }
+            objc_setAssociatedObject(element, &kDHPublishBaseRowHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        dhPublishRowHeight = 0;
     }
 }
 
