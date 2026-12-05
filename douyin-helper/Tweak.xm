@@ -10502,6 +10502,18 @@ static BOOL DHCommentPanelVisibleNow(void) {
 // The diagnostic states the button class, whether the block
 // exists, and which method opened the panel.
 
+// Compile-time only: the no-arg element methods must be declared
+// somewhere for the compiler (ObjC++ errors on an undeclared
+// selector even for an id receiver). Restored verbatim from v1.27 —
+// the class is really AWEPlayInteractionRightElement, not a UIView;
+// the UIView superclass here is only for compilation.
+@interface AWEPlayInteractionCommentElement : UIView
+- (id)commentButton;
+- (id)viewModel;
+- (void)onCommentButtonClicked;
+- (void)commentButtonClicked;
+@end
+
 // Attempt-chain state (one chain at a time; a new gesture bumps
 // the id and orphaned polls/steps stop).
 static NSInteger dhCommentAttemptID = 0;
@@ -14947,7 +14959,7 @@ static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
 // (its conversation / chat model), or -1 when unreadable. Tries
 // the VC's conversation-ish keys, then unreadCount on the object
 // or on its inner chat/conversation.
-static NSInteger DHPrivacyUnreadBaselineForVC(UIViewController *vc) {
+static NSInteger DHPrivacyUnreadBaselineForVC(id vc) {
     if (!vc) return -1;
     for (NSString *key in @[@"conversation", @"chatModel", @"chat", @"conversationModel"]) {
         id inner = DHValueForKeySafe(vc, key);
@@ -14955,7 +14967,7 @@ static NSInteger DHPrivacyUnreadBaselineForVC(UIViewController *vc) {
         id n = DHValueForKeySafe(inner, @"unreadCount");
         if ([n isKindOfClass:[NSNumber class]]) return [n integerValue];
         if ([inner respondsToSelector:@selector(unreadCount)]) {
-            @try { return (NSInteger)[inner unreadCount]; } @catch (NSException *e) {}
+            @try { return (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(inner, @selector(unreadCount)); } @catch (NSException *e) {}
         }
     }
     id n = DHValueForKeySafe(vc, @"unreadCount");
@@ -15060,13 +15072,13 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 %hook AWEIMConversationViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
-    if (!DHPrivacyBadgeHideEnabled()) return;
+    if (!DHBlockChatReadReceiptEnabled()) return;
     NSArray *ids = DHPrivacyConversationIDsFromObject(self);
     if (ids.count) DHPrivacyMarkConversationReadPoint(ids, -1, @"进聊天页");
 }
 - (void)viewWillDisappear:(BOOL)arg1 {
     %orig;
-    if (!DHPrivacyBadgeHideEnabled()) return;
+    if (!DHBlockChatReadReceiptEnabled()) return;
     NSArray *ids = DHPrivacyConversationIDsFromObject(self);
     if (!ids.count) return;
     NSInteger baseline = DHPrivacyUnreadBaselineForVC(self);
