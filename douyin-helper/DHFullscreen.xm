@@ -1,0 +1,857 @@
+// DHFullscreen.xm — DouyinHelper v1.28 (item 8): 视频全屏。
+//
+// DYKiller 0.7.4 (MIT) 的 VideoFullscreen + TabBarBackdrop 移植：
+//   ① 视频表撑高 (DKVideoFeedTable.xm)
+//   ② 详情页行高 (DKVideoDetailTable.xm)
+//   ③ 视频容器拉满 + Merge 补钉 + videoDidShrink 拦截 (DKVideoGeometry.xm、DKVideoPageChrome.xm)
+//   ④ HUD 钉回表原高 (DKVideoFeedTable.xm DKFeedHUDAdjustFrame)
+//   ⑤ 底栏透明 (DKTabBarBackdrop.xm)
+// 开关：一个总开关 DouyinHelperFullscreenEnabled，默认关。
+// 未移植的部分（不在方案第 3 节的 5 环节内）：图文背景延伸/居中/贴底压暗、
+// 直播预览 HUD 抬升、评论态顶部黑遮罩同步、iPad 推荐页行高 (DKVideoPadFeedTable.xm)、
+// FeedCard 相关。见文件末尾注释。
+//
+// MIT License
+//
+// Copyright (c) 2026 Hierarch
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <math.h>
+
+// ---------- 最小 Douyin 接口（方法名来自 DYKiller DouyinHeaders.h，41.4.0 已验证） ----------
+@interface AWEVideoModel : NSObject
+@property (nonatomic, strong) NSNumber *width;
+@property (nonatomic, strong) NSNumber *height;
+@end
+
+@interface AWEAwemeModel : NSObject
+@property (nonatomic, strong) AWEVideoModel *video;
+@property (nonatomic, assign) long long awemeType;
+@end
+
+@interface AWEDPlayerViewController_Merge : UIViewController
+@property (nonatomic, strong) AWEAwemeModel *model;
+@property (nonatomic, assign) BOOL hasInlandscape;
+@property (nonatomic, strong) UIView *gradientBackgroundView;
+- (BOOL)isInLandscapeFeedStatus;
+- (void)willDisplay;
+- (void)videoDidShrink;
+@end
+
+@interface AWEFeedDataSafeTableView : UITableView
+@end
+
+@interface AWEFeedTableView : AWEFeedDataSafeTableView
+@end
+
+@interface AWEAwemeDetailTableView : AWEFeedDataSafeTableView
+@end
+
+@interface AWEFeedTableViewController : UIViewController
+@property (nonatomic, strong) AWEFeedTableView *tableView;
+@end
+
+@interface AWEAwemeDetailTableViewController : UIViewController
+@property (nonatomic, strong) AWEAwemeDetailTableView *tableView;
+- (void)setupDetailTableView;
+- (id)liveCardLayoutController;
+- (double)fixedCellHeight;
+- (double)cellHeightAtIndex:(long long)index;
+- (double)contentOffsetYForCellAtIndex:(long long)index;
+- (void)adjustTableViewHeightForTargetIndex:(long long)index;
+@end
+
+@interface AWELivePostWorkLiveCardLayoutController : NSObject
+- (id)dataLayer;
+@end
+
+@interface AWELivePostWorkLiveCardLayoutDataLayer : NSObject
+- (double)normalHeight;
+@end
+
+@interface AWEDetailFeedPageInfoData : NSObject
+@property (nonatomic, weak) AWEAwemeDetailTableViewController *tmp_containerVC;
+@end
+
+@interface AWEDetailFeedListContainer : NSObject
+@property (nonatomic, strong) AWEAwemeDetailTableView *tableView;
+@property (nonatomic, strong) AWEDetailFeedPageInfoData *pageInfo;
+- (double)heightForRowAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
+@interface AWEPlayInteractionViewController : UIViewController
+@end
+
+@interface AWENormalModeTabBar : UITabBar
+@end
+
+// ---------- 开关（Tweak.xm 共用同一个 key；默认关） ----------
+static NSString *const kDHFullscreenKey = @"DouyinHelperFullscreenEnabled";
+
+BOOL DHFullscreenOn(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kDHFullscreenKey];
+    if (!v) return NO;
+    return [v boolValue];
+}
+
+// ---------- 还原注册（关开关时立即跑；DYKiller DKVideoFullscreenRegisterRestore 原样） ----------
+static void (*gDHRestoreHooks[4])(void);
+static NSUInteger gDHRestoreCount = 0;
+
+static void DHFullscreenRegisterRestore(void (*restore)(void)) {
+    if (!restore || gDHRestoreCount >= sizeof(gDHRestoreHooks) / sizeof(gDHRestoreHooks[0])) return;
+    gDHRestoreHooks[gDHRestoreCount++] = restore;
+}
+
+// ---------- 诊断计数 ----------
+static NSUInteger gDHTableSetFrame = 0;
+static NSUInteger gDHTableLayout = 0;
+static NSUInteger gDHFeedPreRuns = 0, gDHFeedPreAdjustments = 0;
+static NSUInteger gDHFeedPostRuns = 0, gDHFeedPostAdjustments = 0;
+static NSUInteger gDHDetailPreRuns = 0, gDHDetailPreAdjustments = 0;
+static NSUInteger gDHDetailPostRuns = 0, gDHDetailPostAdjustments = 0;
+static NSUInteger gDHFeedHUDSetFrame = 0;
+static NSUInteger gDHFeedHUDFallback = 0;
+static NSUInteger gDHPinWillDisplay = 0;
+static NSUInteger gDHPinLayout = 0;
+static NSUInteger gDHMoveWrites = 0;
+static NSUInteger gDHDetailPrepareRuns = 0, gDHDetailPrepareChanges = 0;
+static NSUInteger gDHDetailFixedRuns = 0, gDHDetailFixedChanges = 0;
+static NSUInteger gDHDetailIndexRuns = 0, gDHDetailIndexChanges = 0;
+static NSUInteger gDHDetailRowRuns = 0, gDHDetailRowChanges = 0;
+static NSUInteger gDHDetailListRuns = 0, gDHDetailListChanges = 0;
+static NSUInteger gDHBackdropApplies = 0;
+static BOOL gDHFeedHooksInstalled = NO;
+static BOOL gDHDetailHooksInstalled = NO;
+static BOOL gDHDetailListHookInstalled = NO;
+static BOOL gDHLiveCardHookInstalled = NO;
+static BOOL gDHMergeHooksInstalled = NO;
+static BOOL gDHTabBarHookInstalled = NO;
+
+// ---------- 类缓存（dispatch_once；全局 setFrame: 热路径只做一次 nextResponder + 两次 isKindOfClass） ----------
+static Class DHMergeClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEDPlayerViewController_Merge"); });
+    return cls;
+}
+
+static Class DHPlayInteractionClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEPlayInteractionViewController"); });
+    return cls;
+}
+
+static Class DHFeedTableClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEFeedDataSafeTableView"); });
+    return cls;
+}
+
+// ---------- Cell 几何（DYKiller DKUtils DKCellContentView / DKFullCellHeight 原样） ----------
+static UIView *DHCellContentView(UIView *view) {
+    static Class contentCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ contentCls = NSClassFromString(@"UITableViewCellContentView"); });
+    if (!contentCls) return nil;
+    for (NSUInteger i = 0; view && i < 12; i++) {
+        if ([view isKindOfClass:contentCls]) return view;
+        view = view.superview;
+    }
+    return nil;
+}
+
+static CGFloat DHFullCellHeight(UIView *view) {
+    UIView *contentView = DHCellContentView(view.superview);
+    return contentView ? CGRectGetHeight(contentView.bounds) : 0.0;
+}
+
+static BOOL DHRectsClose(CGRect lhs, CGRect rhs) {
+    static const CGFloat tol = 0.5;
+    return fabs(CGRectGetMinX(lhs) - CGRectGetMinX(rhs)) <= tol
+        && fabs(CGRectGetMinY(lhs) - CGRectGetMinY(rhs)) <= tol
+        && fabs(CGRectGetWidth(lhs) - CGRectGetWidth(rhs)) <= tol
+        && fabs(CGRectGetHeight(lhs) - CGRectGetHeight(rhs)) <= tol;
+}
+
+// ---------- ① 视频表撑高（DKVideoFeedTable.xm 原样；iPad 预留逻辑一并保留） ----------
+static const CGFloat kDHFeedTolerance = 0.5;
+static const CGFloat kDHFeedMinHeightRatio = 0.5;
+static const NSUInteger kDHFeedAncestorLimit = 8;
+static char kDHFeedOriginalHeightKey;
+static char kDHPadFeedBottomReserveKey;
+static NSHashTable<UITableView *> *gDHStretchedTables = nil;
+
+static UIView *DHFeedTableForView(UIView *view) {
+    Class tableCls = DHFeedTableClass();
+    if (!tableCls) return nil;
+    UIView *ancestor = view.superview;
+    for (NSUInteger i = 0; ancestor && i < kDHFeedAncestorLimit; i++, ancestor = ancestor.superview) {
+        if ([ancestor isKindOfClass:tableCls]) return ancestor;
+    }
+    return nil;
+}
+
+static NSNumber *DHVideoFeedTableOriginalHeight(UIView *table) {
+    NSNumber *original = objc_getAssociatedObject(table, &kDHFeedOriginalHeightKey);
+    if (original && UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        NSNumber *reserve = objc_getAssociatedObject(table, &kDHPadFeedBottomReserveKey);
+        CGFloat full = CGRectGetHeight(table.superview ? table.superview.bounds : table.bounds);
+        CGFloat native = full - reserve.doubleValue;
+        if (reserve && isfinite(native) && native > 0.0) return @(native);
+    }
+    return original;
+}
+
+static CGFloat DHFeedOriginalHeight(UIView *view) {
+    if (!DHFullscreenOn()) return 0.0;
+    return DHVideoFeedTableOriginalHeight(DHFeedTableForView(view)).doubleValue;
+}
+
+static CGRect DHFeedTableAdjustFrameToHeight(UITableView *table, CGRect frame, CGFloat target) {
+    if (!DHFullscreenOn()) {
+        objc_setAssociatedObject(table, &kDHFeedOriginalHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(table, &kDHPadFeedBottomReserveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return CGRectNull;
+    }
+    CGFloat current = CGRectGetHeight(frame);
+    if (!isfinite(target) || !isfinite(current)
+        || target <= 0.0
+        || current >= target - kDHFeedTolerance
+        || current < target * kDHFeedMinHeightRatio) {
+        return CGRectNull;
+    }
+    if (!objc_getAssociatedObject(table, &kDHFeedOriginalHeightKey)) {
+        objc_setAssociatedObject(table, &kDHFeedOriginalHeightKey, @(current), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [gDHStretchedTables addObject:table];
+        if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+            objc_setAssociatedObject(table, &kDHPadFeedBottomReserveKey, @(target - current), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    frame.size.height = target;
+    return frame;
+}
+
+static CGRect DHVideoFeedTableAdjustFrame(UITableView *table, CGRect frame) {
+    return DHFeedTableAdjustFrameToHeight(table, frame, CGRectGetHeight(table.superview.bounds));
+}
+
+static BOOL DHVideoFeedTablePrepareForController(UIViewController *controller, UITableView *table) {
+    if (!DHFullscreenOn() || !NSThread.isMainThread || !table) return NO;
+    Class tableClass = DHFeedTableClass();
+    UIView *root = controller.viewIfLoaded;
+    if (!tableClass || ![table isKindOfClass:tableClass] || !root) return NO;
+    UIWindow *window = table.window ?: root.window;
+    if (window && window.windowLevel != UIWindowLevelNormal) return NO;
+    if (table.superview && ![table isDescendantOfView:root]) return NO;
+    if (!CGAffineTransformIsIdentity(table.transform)) return NO;
+    CGFloat target = table.superview ? CGRectGetHeight(table.superview.bounds) : CGRectGetHeight(root.bounds);
+    CGRect adjusted = DHFeedTableAdjustFrameToHeight(table, table.frame, target);
+    if (CGRectIsNull(adjusted)) return NO;
+    table.frame = adjusted;
+    return YES;
+}
+
+static void DHSyncFeedTableLayout(UITableView *table, NSUInteger *runs, NSUInteger *adjustments) {
+    (*runs)++;
+    if (!table) return;
+    CGRect adjusted = DHVideoFeedTableAdjustFrame(table, table.frame);
+    if (CGRectIsNull(adjusted)) return;
+    table.frame = adjusted;
+    gDHTableLayout++;
+    (*adjustments)++;
+}
+
+// ---------- ④ HUD 钉位（DKVideoFeedTable.xm DKFeedHUDAdjustFrame 原样；
+// DYKiller 的 iPad 双向分支依赖评论冻结开关，DH 没有该开关，故只保留单向钉位） ----------
+static CGRect DHFeedHUDAdjustFrame(UIView *view, CGRect frame) {
+    if (!DHFullscreenOn()) return CGRectNull;
+    UIView *table = DHFeedTableForView(view);
+    if (!table) return CGRectNull;
+    NSNumber *original = DHVideoFeedTableOriginalHeight(table);
+    if (!original) return CGRectNull;
+    CGFloat pinned = original.doubleValue;
+    if (CGRectGetHeight(frame) <= pinned + kDHFeedTolerance) return CGRectNull;
+    gDHFeedHUDSetFrame++;
+    frame.size.height = pinned;
+    return frame;
+}
+
+// ---------- ③ 视频容器目标（DKVideoGeometry.xm 原样，仅去掉评论冻结分支） ----------
+static const CGFloat kDHFullscreenMinAspect = 1.70;
+static const long long kDHAwemeTypeImage = 68;
+static const CGFloat kDHGeometryTolerance = 0.5;
+
+static BOOL DHMergeCanCoverScreen(AWEDPlayerViewController_Merge *merge) {
+    if (![merge isKindOfClass:DHMergeClass()]) return NO;
+    AWEAwemeModel *model = merge.model;
+    if (model.awemeType == kDHAwemeTypeImage) return NO;
+    if (merge.hasInlandscape) return NO;
+    if ([merge respondsToSelector:@selector(isInLandscapeFeedStatus)] && [merge isInLandscapeFeedStatus]) return NO;
+    AWEVideoModel *video = model.video;
+    double width = video.width.doubleValue;
+    double height = video.height.doubleValue;
+    return width <= 0.0 || height <= 0.0 || (height / width) >= kDHFullscreenMinAspect;
+}
+
+static CGRect DHVideoContainerTargetFrame(UIView *view) {
+    if (!DHFullscreenOn()) return CGRectNull;
+    UIWindow *window = view.window;
+    if (window && window.windowLevel != UIWindowLevelNormal) return CGRectNull;
+    UIView *parent = view.superview;
+    CGFloat width = CGRectGetWidth(parent.bounds);
+    CGFloat height = CGRectGetHeight(parent.bounds);
+    if (width <= 0.0 || height <= 0.0) return CGRectNull;
+    if (DHMergeCanCoverScreen((AWEDPlayerViewController_Merge *)view.nextResponder)) {
+        CGFloat full = DHFullCellHeight(view);
+        if (full > height) height = full;
+    }
+    return CGRectMake(0.0, 0.0, width, height);
+}
+
+// 全局 setFrame: 总入口（DKVideoGeometry.xm DKAdjustFrame 原样）：
+// 只做一次 nextResponder 判断和最多两次 isKindOfClass；写入阶段直接修正，不做布局后补正。
+static CGRect DHAdjustFrame(UIView *view, CGRect frame) {
+    UIResponder *owner = view.nextResponder;
+    if (!owner) return CGRectNull;
+    if ([owner isKindOfClass:DHMergeClass()]) {
+        CGRect target = DHVideoContainerTargetFrame(view);
+        if (CGRectIsNull(target) || DHRectsClose(frame, target)) return CGRectNull;
+        if (fabs(CGRectGetMinX(frame)) > kDHGeometryTolerance || fabs(CGRectGetMinY(frame)) > kDHGeometryTolerance) {
+            gDHMoveWrites++;
+        }
+        return target;
+    }
+    if ([owner isKindOfClass:DHPlayInteractionClass()]) {
+        return DHFeedHUDAdjustFrame(view, frame);
+    }
+    return CGRectNull;
+}
+
+static BOOL DHPinMergeToTarget(UIViewController *merge) {
+    UIView *view = merge.viewIfLoaded;
+    if (!view) return NO;
+    CGRect target = DHVideoContainerTargetFrame(view);
+    if (CGRectIsNull(target) || DHRectsClose(view.frame, target)) return NO;
+    view.frame = target;
+    return YES;
+}
+
+// ---------- ② 详情页行高（DKVideoDetailTable.xm 原样） ----------
+static const CGFloat kDHDetailHeightTolerance = 0.5;
+static Class gDHLiveCardDataLayerClass = nil;
+static char kDHLiveCardTableKey;
+
+@interface DHDetailTableReference : NSObject
+@property (nonatomic, weak) UITableView *table;
+@end
+
+@implementation DHDetailTableReference
+@end
+
+static void DHBindLiveCardTable(AWEAwemeDetailTableViewController *controller, UITableView *table) {
+    if (!gDHLiveCardDataLayerClass || !table || !NSThread.isMainThread
+        || ![controller respondsToSelector:@selector(liveCardLayoutController)]) return;
+    AWELivePostWorkLiveCardLayoutController *layout = [controller liveCardLayoutController];
+    if (![layout respondsToSelector:@selector(dataLayer)]) return;
+    id dataLayer = [layout dataLayer];
+    if (![dataLayer isKindOfClass:gDHLiveCardDataLayerClass]) return;
+    DHDetailTableReference *reference = objc_getAssociatedObject(dataLayer, &kDHLiveCardTableKey);
+    if (!reference) {
+        reference = [DHDetailTableReference new];
+        objc_setAssociatedObject(dataLayer, &kDHLiveCardTableKey, reference, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    reference.table = table;
+}
+
+static void DHPrepareDetailTable(AWEAwemeDetailTableViewController *controller, UITableView *table) {
+    if (!DHFullscreenOn()) return;
+    DHBindLiveCardTable(controller, table);
+    gDHDetailPrepareRuns++;
+    if (DHVideoFeedTablePrepareForController(controller, table)) {
+        gDHDetailPrepareChanges++;
+    }
+}
+
+static double DHDetailFullPageHeight(UITableView *table, double nativeHeight, BOOL alignTarget) {
+    NSNumber *original = DHVideoFeedTableOriginalHeight(table);
+    CGFloat target = CGRectGetHeight(table.bounds);
+    if (!original || !isfinite(nativeHeight) || !isfinite(target)
+        || nativeHeight <= 0.0 || target <= original.doubleValue + kDHDetailHeightTolerance) {
+        return nativeHeight;
+    }
+    if (fabs(nativeHeight - original.doubleValue) > kDHDetailHeightTolerance
+        && (!alignTarget || fabs(nativeHeight - target) > kDHDetailHeightTolerance)) {
+        return nativeHeight;
+    }
+    return target;
+}
+
+static double DHDetailRowHeight(UITableView *table, double nativeHeight, NSUInteger *runs, NSUInteger *changes) {
+    if (!DHFullscreenOn() || !NSThread.isMainThread) return nativeHeight;
+    (*runs)++;
+    double height = DHDetailFullPageHeight(table, nativeHeight, YES);
+    if (fabs(nativeHeight - height) > kDHDetailHeightTolerance) (*changes)++;
+    return height;
+}
+
+// ---------- ⑤ 底栏透明（DKTabBarBackdrop.xm 原样；
+// 注意：方案说“alpha 渐隐到 0”，但 DYKiller 源码实际用的是 DKAdjustFade 的
+// layer.mask 渐隐（view.alpha 保持 1），这里按源码移植，不改 view.alpha） ----------
+static const char *const kDHBackdropIvars[] = {
+    "_backgroundView", "_awe_blurView", "_skinContainerView", "_separatorLine",
+};
+static const NSUInteger kDHBackdropIvarCount = sizeof(kDHBackdropIvars) / sizeof(kDHBackdropIvars[0]);
+static char kDHAdjustFadeMaskKey;
+static __weak AWENormalModeTabBar *gDHBackdropBar;
+static BOOL gDHBackdropScheduled = NO;
+
+static void DHAdjustFade(UIView *view, CGFloat factor, CGSize outset) {
+    if (!view) return;
+    factor = MIN(1.0, MAX(0.0, factor));
+    CALayer *mask = objc_getAssociatedObject(view, &kDHAdjustFadeMaskKey);
+    BOOL owned = mask && view.layer.mask == mask;
+    if (factor >= 0.9999) {
+        if (owned) view.layer.mask = nil;
+        objc_setAssociatedObject(view, &kDHAdjustFadeMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (view.layer.mask && !owned) return;
+    if (!mask) {
+        mask = [CALayer layer];
+        objc_setAssociatedObject(view, &kDHAdjustFadeMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    mask.frame = CGRectInset(view.bounds, -outset.width, -outset.height);
+    mask.backgroundColor = [UIColor colorWithWhite:1.0 alpha:factor].CGColor;
+    if (!owned) view.layer.mask = mask;
+    [CATransaction commit];
+}
+
+static CGFloat DHAdjustFadeFactor(UIView *view) {
+    CALayer *mask = objc_getAssociatedObject(view, &kDHAdjustFadeMaskKey);
+    if (!mask || view.layer.mask != mask) return 1.0;
+    return CGColorGetAlpha(mask.backgroundColor);
+}
+
+static UIView *DHBackdropView(id object, const char *name) {
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!type || type[0] != '@') return nil;
+    id value = object_getIvar(object, ivar);
+    return [value isKindOfClass:UIView.class] ? value : nil;
+}
+
+static void DHBackdropApply(AWENormalModeTabBar *bar) {
+    if (!bar) return;
+    gDHBackdropBar = bar;
+    gDHBackdropApplies++;
+    CGFloat factor = DHFullscreenOn() ? 0.0 : 1.0;
+    for (NSUInteger i = 0; i < kDHBackdropIvarCount; i++) {
+        UIView *view = DHBackdropView(bar, kDHBackdropIvars[i]);
+        DHAdjustFade(view, factor, view.bounds.size);
+    }
+}
+
+static void DHFullscreenTabBarRefresh(void) {
+    if (gDHBackdropScheduled) return;
+    gDHBackdropScheduled = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gDHBackdropScheduled = NO;
+        DHBackdropApply(gDHBackdropBar);
+    });
+}
+
+// ---------- 对外接口（Tweak.xm 的开关处理与诊断调用） ----------
+void DHFullscreenApplyToggle(void) {
+    // 关开关时立即把表高还原（DYKiller 关开关跑 restore 回调）；开开关时表在下一次
+    // setFrame/layout 时撑高，不在这里强制改 frame。
+    void (^run)(void) = ^{
+        if (!DHFullscreenOn()) {
+            for (NSUInteger i = 0; i < gDHRestoreCount; i++) gDHRestoreHooks[i]();
+        }
+        DHFullscreenTabBarRefresh();
+    };
+    if ([NSThread isMainThread]) run();
+    else dispatch_async(dispatch_get_main_queue(), run);
+}
+
+NSString *DHFullscreenStats(void) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"开关: %@（默认关）\n", DHFullscreenOn() ? @"开" : @"关"];
+    [out appendFormat:@"安装: 表=%@ 详情=%@ 列表容器=%@ 直播卡片=%@ Merge=%@ 底栏=%@\n",
+        gDHFeedHooksInstalled ? @"是" : @"否",
+        gDHDetailHooksInstalled ? @"是" : @"否",
+        gDHDetailListHookInstalled ? @"是" : @"否",
+        gDHLiveCardHookInstalled ? @"是" : @"否",
+        gDHMergeHooksInstalled ? @"是" : @"否",
+        gDHTabBarHookInstalled ? @"是" : @"否"];
+    [out appendFormat:@"表 setFrame补正=%lu 控制器布局补正=%lu（首页原生布局前 跑=%lu 补正=%lu，布局后 跑=%lu 补正=%lu；详情原生布局前 跑=%lu 补正=%lu，布局后 跑=%lu 补正=%lu）\n",
+        (unsigned long)gDHTableSetFrame, (unsigned long)gDHTableLayout,
+        (unsigned long)gDHFeedPreRuns, (unsigned long)gDHFeedPreAdjustments,
+        (unsigned long)gDHFeedPostRuns, (unsigned long)gDHFeedPostAdjustments,
+        (unsigned long)gDHDetailPreRuns, (unsigned long)gDHDetailPreAdjustments,
+        (unsigned long)gDHDetailPostRuns, (unsigned long)gDHDetailPostAdjustments];
+    [out appendFormat:@"HUD setFrame=%lu 布局兜底=%lu\n",
+        (unsigned long)gDHFeedHUDSetFrame, (unsigned long)gDHFeedHUDFallback];
+    [out appendFormat:@"Merge willDisplay重钉=%lu 布局兜底=%lu 挪动写入被拦=%lu\n",
+        (unsigned long)gDHPinWillDisplay, (unsigned long)gDHPinLayout, (unsigned long)gDHMoveWrites];
+    [out appendFormat:@"详情行高 建行前准备 跑=%lu 补正=%lu 固定行高 跑=%lu 修正=%lu 索引行高 跑=%lu 修正=%lu 表代理行高 跑=%lu 修正=%lu 列表容器行高 跑=%lu 修正=%lu\n",
+        (unsigned long)gDHDetailPrepareRuns, (unsigned long)gDHDetailPrepareChanges,
+        (unsigned long)gDHDetailFixedRuns, (unsigned long)gDHDetailFixedChanges,
+        (unsigned long)gDHDetailIndexRuns, (unsigned long)gDHDetailIndexChanges,
+        (unsigned long)gDHDetailRowRuns, (unsigned long)gDHDetailRowChanges,
+        (unsigned long)gDHDetailListRuns, (unsigned long)gDHDetailListChanges];
+    if (!gDHBackdropBar) {
+        [out appendString:@"底栏: 还没有见到抖音底栏\n"];
+    } else {
+        [out appendFormat:@"底栏: 应用=%lu 次 ", (unsigned long)gDHBackdropApplies];
+        for (NSUInteger i = 0; i < kDHBackdropIvarCount; i++) {
+            UIView *view = DHBackdropView(gDHBackdropBar, kDHBackdropIvars[i]);
+            if (!view) {
+                [out appendFormat:@"%s=nil ", kDHBackdropIvars[i]];
+            } else {
+                [out appendFormat:@"%s fade=%.2f ", kDHBackdropIvars[i], DHAdjustFadeFactor(view)];
+            }
+        }
+        [out appendString:@"\n"];
+    }
+    return out;
+}
+
+// ---------- ①+④ 表与 HUD ----------
+%group DHFSFeedTable
+
+%hook AWEFeedDataSafeTableView
+- (void)setFrame:(CGRect)frame {
+    CGRect adjusted = DHVideoFeedTableAdjustFrame(self, frame);
+    if (CGRectIsNull(adjusted)) {
+        %orig;
+        return;
+    }
+    gDHTableSetFrame++;
+    %orig(adjusted);
+}
+%end
+
+%hook AWEFeedTableView
+- (void)setFrame:(CGRect)frame {
+    CGRect adjusted = DHVideoFeedTableAdjustFrame(self, frame);
+    if (CGRectIsNull(adjusted)) {
+        %orig;
+        return;
+    }
+    gDHTableSetFrame++;
+    %orig(adjusted);
+}
+%end
+
+%hook AWEFeedTableViewController
+- (void)viewDidLayoutSubviews {
+    if (DHFullscreenOn()) DHSyncFeedTableLayout(self.tableView, &gDHFeedPreRuns, &gDHFeedPreAdjustments);
+    %orig;
+    if (!DHFullscreenOn()) return;
+    DHSyncFeedTableLayout(self.tableView, &gDHFeedPostRuns, &gDHFeedPostAdjustments);
+}
+%end
+
+%hook AWEAwemeDetailTableViewController
+- (void)viewDidLayoutSubviews {
+    if (DHFullscreenOn()) DHSyncFeedTableLayout(self.tableView, &gDHDetailPreRuns, &gDHDetailPreAdjustments);
+    %orig;
+    if (!DHFullscreenOn()) return;
+    DHSyncFeedTableLayout(self.tableView, &gDHDetailPostRuns, &gDHDetailPostAdjustments);
+}
+%end
+
+%hook AWEPlayInteractionViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIView *view = self.viewIfLoaded;
+    if (!view) return;
+    CGFloat original = DHFeedOriginalHeight(view);
+    if (original <= 0.0) return;
+    CGRect frame = view.frame;
+    BOOL heightFits = CGRectGetHeight(frame) <= original + kDHFeedTolerance;
+    if (fabs(CGRectGetMinY(frame)) <= kDHFeedTolerance && heightFits) return;
+    view.frame = CGRectMake(CGRectGetMinX(frame), 0.0, CGRectGetWidth(frame), original);
+    gDHFeedHUDFallback++;
+}
+%end
+
+%end
+
+// ---------- ② 详情页行高 ----------
+%group DHFSDetailTable
+
+%hook AWEAwemeDetailTableViewController
+- (void)setupDetailTableView {
+    %orig;
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+}
+
+- (void)viewWillLayoutSubviews {
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    %orig;
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+}
+
+- (double)fixedCellHeight {
+    if (!DHFullscreenOn()) return %orig;
+    UITableView *table = self.tableView;
+    DHPrepareDetailTable(self, table);
+    double nativeHeight = %orig;
+    return DHDetailRowHeight(table, nativeHeight, &gDHDetailFixedRuns, &gDHDetailFixedChanges);
+}
+
+- (double)cellHeightAtIndex:(long long)index {
+    if (!DHFullscreenOn()) return %orig;
+    UITableView *table = self.tableView;
+    DHPrepareDetailTable(self, table);
+    double nativeHeight = %orig;
+    return DHDetailRowHeight(table, nativeHeight, &gDHDetailIndexRuns, &gDHDetailIndexChanges);
+}
+
+- (double)tableView:(UITableView *)table heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (!DHFullscreenOn()) return %orig;
+    DHPrepareDetailTable(self, table);
+    double nativeHeight = %orig;
+    return DHDetailRowHeight(table, nativeHeight, &gDHDetailRowRuns, &gDHDetailRowChanges);
+}
+
+- (double)contentOffsetYForCellAtIndex:(long long)index {
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    return %orig;
+}
+
+- (void)adjustTableViewHeightForTargetIndex:(long long)index {
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    %orig;
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+}
+%end
+
+%end
+
+%group DHFSDetailList
+
+%hook AWEDetailFeedListContainer
+- (double)heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (!DHFullscreenOn()) return %orig;
+    UITableView *table = self.tableView;
+    DHPrepareDetailTable(self.pageInfo.tmp_containerVC, table);
+    double nativeHeight = %orig;
+    return DHDetailRowHeight(table, nativeHeight, &gDHDetailListRuns, &gDHDetailListChanges);
+}
+%end
+
+%end
+
+%group DHFSLiveCard
+
+%hook AWELivePostWorkLiveCardLayoutDataLayer
+- (double)normalHeight {
+    double height = %orig;
+    if (!DHFullscreenOn() || !NSThread.isMainThread) return height;
+    DHDetailTableReference *reference = objc_getAssociatedObject(self, &kDHLiveCardTableKey);
+    return DHDetailFullPageHeight(reference.table, height, NO);
+}
+%end
+
+%end
+
+// ---------- ③ Merge 补钉 + videoDidShrink 拦截 ----------
+%group DHFSMerge
+
+%hook AWEDPlayerViewController_Merge
+- (void)willDisplay {
+    %orig;
+    if (DHPinMergeToTarget(self)) gDHPinWillDisplay++;
+}
+
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (DHPinMergeToTarget(self)) gDHPinLayout++;
+}
+
+- (void)videoDidShrink {
+    if (!DHFullscreenOn()) {
+        %orig;
+        return;
+    }
+    UIView *gradient = self.gradientBackgroundView;
+    if (gradient && gradient.alpha < 1.0) {
+        gradient.alpha = 1.0;
+    }
+}
+%end
+
+%end
+
+// ---------- ⑤ 底栏透明 ----------
+%group DHFSTabBar
+
+%hook AWENormalModeTabBar
+- (void)layoutSubviews {
+    %orig;
+    DHBackdropApply(self);
+}
+%end
+
+%end
+
+// ---------- 全局 UIView setFrame:（默认组，始终安装；分派逻辑见 DHAdjustFrame） ----------
+%hook UIView
+- (void)setFrame:(CGRect)frame {
+    CGRect adjusted = DHAdjustFrame(self, frame);
+    if (CGRectIsNull(adjusted)) {
+        %orig;
+        return;
+    }
+    %orig(adjusted);
+}
+%end
+
+// ---------- 还原 ----------
+static void DHVideoFeedTableRestore(void) {
+    for (UITableView *table in gDHStretchedTables.allObjects) {
+        NSNumber *original = DHVideoFeedTableOriginalHeight(table);
+        if (!original) continue;
+        objc_setAssociatedObject(table, &kDHFeedOriginalHeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(table, &kDHPadFeedBottomReserveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CGRect frame = table.frame;
+        frame.size.height = original.doubleValue;
+        table.frame = frame;
+    }
+    [gDHStretchedTables removeAllObjects];
+}
+
+%ctor {
+    gDHStretchedTables = [NSHashTable weakObjectsHashTable];
+    DHFullscreenRegisterRestore(DHVideoFeedTableRestore);
+    %init; // 默认组：全局 UIView setFrame:
+
+    // ①+④：表 setFrame:、控制器布局、HUD 兜底。DYKiller 本是无条件 %hook，
+    // 这里按任务要求先验类与方法存在再装，缺失则整组跳过（并记入诊断）。
+    @try {
+        Class feedSafeCls = NSClassFromString(@"AWEFeedDataSafeTableView");
+        Class feedTableCls = NSClassFromString(@"AWEFeedTableView");
+        Class feedTVCCls = NSClassFromString(@"AWEFeedTableViewController");
+        Class detailTVCCls = NSClassFromString(@"AWEAwemeDetailTableViewController");
+        Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
+        if (feedSafeCls && feedTableCls && feedTVCCls && detailTVCCls && picCls
+            && class_getInstanceMethod(feedSafeCls, @selector(setFrame:))
+            && class_getInstanceMethod(feedTableCls, @selector(setFrame:))
+            && class_getInstanceMethod(feedTVCCls, @selector(viewDidLayoutSubviews))
+            && class_getInstanceMethod(detailTVCCls, @selector(viewDidLayoutSubviews))
+            && class_getInstanceMethod(picCls, @selector(viewDidLayoutSubviews))) {
+            %init(DHFSFeedTable,
+                AWEFeedDataSafeTableView = feedSafeCls,
+                AWEFeedTableView = feedTableCls,
+                AWEFeedTableViewController = feedTVCCls,
+                AWEAwemeDetailTableViewController = detailTVCCls,
+                AWEPlayInteractionViewController = picCls);
+            gDHFeedHooksInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ②：详情页行高。DYKiller 做法是 7 个方法缺一则整段 return（连 %ctor 后面的
+    // 都不跑）；这里只跳过本组，不影响其他组安装。
+    @try {
+        Class detailTVCCls = NSClassFromString(@"AWEAwemeDetailTableViewController");
+        SEL detailSelectors[] = {
+            @selector(setupDetailTableView), @selector(viewWillLayoutSubviews),
+            @selector(fixedCellHeight), @selector(cellHeightAtIndex:),
+            @selector(tableView:heightForRowAtIndexPath:),
+            @selector(contentOffsetYForCellAtIndex:),
+            @selector(adjustTableViewHeightForTargetIndex:)
+        };
+        BOOL detailOK = (detailTVCCls != nil);
+        for (NSUInteger i = 0; detailOK && i < sizeof(detailSelectors) / sizeof(detailSelectors[0]); i++) {
+            if (!class_getInstanceMethod(detailTVCCls, detailSelectors[i])) detailOK = NO;
+        }
+        if (detailOK) {
+            %init(DHFSDetailTable, AWEAwemeDetailTableViewController = detailTVCCls);
+            gDHDetailHooksInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ②附：列表容器行高。
+    @try {
+        Class listCls = NSClassFromString(@"AWEDetailFeedListContainer");
+        Class pageInfoCls = NSClassFromString(@"AWEDetailFeedPageInfoData");
+        if (listCls
+            && class_getInstanceMethod(listCls, @selector(heightForRowAtIndexPath:))
+            && class_getInstanceMethod(listCls, @selector(tableView))
+            && class_getInstanceMethod(listCls, @selector(pageInfo))
+            && class_getInstanceMethod(pageInfoCls, @selector(tmp_containerVC))) {
+            %init(DHFSDetailList, AWEDetailFeedListContainer = listCls);
+            gDHDetailListHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ②附：直播卡片 normalHeight。
+    @try {
+        Class dataLayerCls = NSClassFromString(@"AWELivePostWorkLiveCardLayoutDataLayer");
+        if (dataLayerCls && class_getInstanceMethod(dataLayerCls, @selector(normalHeight))) {
+            gDHLiveCardDataLayerClass = dataLayerCls;
+            %init(DHFSLiveCard, AWELivePostWorkLiveCardLayoutDataLayer = dataLayerCls);
+            gDHLiveCardHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ③：Merge 补钉 + videoDidShrink。
+    @try {
+        Class mergeCls = NSClassFromString(@"AWEDPlayerViewController_Merge");
+        if (mergeCls
+            && class_getInstanceMethod(mergeCls, @selector(willDisplay))
+            && class_getInstanceMethod(mergeCls, @selector(viewDidLayoutSubviews))
+            && class_getInstanceMethod(mergeCls, @selector(videoDidShrink))) {
+            %init(DHFSMerge, AWEDPlayerViewController_Merge = mergeCls);
+            gDHMergeHooksInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ⑤：底栏透明。
+    @try {
+        Class tabBarCls = NSClassFromString(@"AWENormalModeTabBar");
+        if (tabBarCls && class_getInstanceMethod(tabBarCls, @selector(layoutSubviews))) {
+            %init(DHFSTabBar, AWENormalModeTabBar = tabBarCls);
+            gDHTabBarHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+}
+
+// 未移植（不在方案 5 环节内，需另立项再搬）：
+// - DKVideoPageChrome.xm 的背景延伸（AWEPlayVideoViewController setPlayerBackgroundView /
+//   updatePlayerBackgroundViewIfNeededWhenLandscape / viewDidLayoutSubviews）、图文
+//   （RichContentContainerViewController、AWEKnowledgeGradientView、AWEStoryContainerCollectionView）、
+//   直播预览 HUD 抬升（AWELivePreStream4LayerContainerView）、评论态顶部黑遮罩同步
+//   （AWEPlayInteractionViewController viewDidLayoutSubviews 里的 DKHUDStatusBarCoverSync）、
+//   底部压暗渐变（AWEDPlayerComponentInteraction、AWEGradientView）。
+// - DKVideoPadFeedTable.xm（iPad 推荐页行高）与 DKFeedCardHooks/DKNativeFeedCardHooks。
+// - DKVideoGeometry.xm 里与评论冻结（DKCommentFreezeOn）相关的分支：DH 没有评论冻结开关，
+//   已按“仅全屏”裁剪；DKTabBarBackdrop.xm 的玻璃底栏接管分支（DKGlassTabBarActive）同理略去。
