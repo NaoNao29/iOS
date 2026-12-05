@@ -1,4 +1,4 @@
-// DHFullscreen.xm — DouyinHelper v1.28 (item 8): 视频全屏。
+// DHFullscreen.xm — DouyinHelper v1.29 (item 1: DKProgressUnderline ported): 视频全屏。
 //
 // DYKiller 0.7.4 (MIT) 的 VideoFullscreen + TabBarBackdrop 移植：
 //   ① 视频表撑高 (DKVideoFeedTable.xm)
@@ -103,6 +103,19 @@
 @end
 
 @interface AWENormalModeTabBar : UITabBar
+@end
+
+// v1.29 (item 1): DKProgressUnderline.xm — the native progress
+// slider's under-view (progressSliderUnderView) is the black band
+// under the progress bar in fullscreen. Methods verified in
+// 41.4.0 AwemeCore (binary method-list dump).
+@interface AWEDProgressFeedContainer : NSObject
+- (UIView *)progressSliderUnderView;
+@end
+
+@interface AWEDProgressStateChangeContainer : NSObject
+- (void)updateProgressSliderUnderView;
+- (UIView *)progressSliderUnderView;
 @end
 
 // ---------- 开关（Tweak.xm 共用同一个 key；默认关） ----------
@@ -485,6 +498,10 @@ static void DHFullscreenTabBarRefresh(void) {
     });
 }
 
+// v1.29 (item 1): progress underline refresh — defined in the
+// ⑥ section below, called by DHFullscreenApplyToggle.
+static void DHProgressUnderlineRefresh(void);
+
 // ---------- 对外接口（Tweak.xm 的开关处理与诊断调用） ----------
 void DHFullscreenApplyToggle(void) {
     // 关开关时立即把表高还原（DYKiller 关开关跑 restore 回调）；开开关时表在下一次
@@ -494,6 +511,9 @@ void DHFullscreenApplyToggle(void) {
             for (NSUInteger i = 0; i < gDHRestoreCount; i++) gDHRestoreHooks[i]();
         }
         DHFullscreenTabBarRefresh();
+        // v1.29 (item 1): toggling fullscreen immediately fades /
+        // restores the progress-bar under-view (the black band).
+        DHProgressUnderlineRefresh();
     };
     if ([NSThread isMainThread]) run();
     else dispatch_async(dispatch_get_main_queue(), run);
@@ -539,6 +559,12 @@ NSString *DHFullscreenStats(void) {
         }
         [out appendString:@"\n"];
     }
+    // v1.29 (item 1): progress-bar under-view (the black band).
+    [out appendFormat:@"进度条底边: 安装 Feed=%@ State=%@ 底边背景类=%@ 淡出=%lu 次 隐藏=%lu 次\n",
+        gDHUnderlineFeedInstalled ? @"是" : @"否",
+        gDHUnderlineStateInstalled ? @"是" : @"否",
+        gDHUnderlineViewClassName ?: @"未见过",
+        (unsigned long)gDHUnderlineFades, (unsigned long)gDHUnderlineHidden];
     return out;
 }
 
@@ -723,6 +749,74 @@ NSString *DHFullscreenStats(void) {
 
 %end
 
+// ---------- ⑥ 进度条底边背景（DKProgressUnderline.xm 原样） ----------
+// 全屏开时遮掉原生进度条底边的背景（progressSliderUnderView，
+// 就是全屏下进度条那条横贯全宽的黑带），关时恢复原生绘制与显隐。
+// 注意：只遮底边背景，不碰进度条本身。
+static NSHashTable *gDHUnderlineStates = nil;
+static NSHashTable *gDHUnderlineFeeds = nil;
+static NSHashTable<UIView *> *gDHUnderlineViews = nil;
+static NSUInteger gDHUnderlineFades = 0;
+static NSUInteger gDHUnderlineHidden = 0;
+static BOOL gDHUnderlineFeedInstalled = NO;
+static BOOL gDHUnderlineStateInstalled = NO;
+static NSString *gDHUnderlineViewClassName = nil;
+
+static void DHProgressUnderlineRefresh(void) {
+    for (id feed in gDHUnderlineFeeds.allObjects) {
+        [feed progressSliderUnderView];
+    }
+    for (UIView *view in gDHUnderlineViews.allObjects) {
+        CGFloat want = DHFullscreenOn() ? 0.0 : 1.0;
+        if (fabs(DHAdjustFadeFactor(view) - want) > 0.01) DHAdjustFade(view, want, CGSizeZero);
+    }
+    for (id state in gDHUnderlineStates.allObjects) {
+        [state updateProgressSliderUnderView];
+    }
+}
+
+%group DHFSProgressState
+
+%hook AWEDProgressStateChangeContainer
+- (void)updateProgressSliderUnderView {
+    [gDHUnderlineStates addObject:self];
+    %orig;
+    if (DHFullscreenOn()) {
+        UIView *under = [self progressSliderUnderView];
+        if (under && !under.hidden) {
+            under.hidden = YES;
+            gDHUnderlineHidden++;
+        }
+    }
+}
+%end
+
+%end
+
+%group DHFSProgressFeed
+
+%hook AWEDProgressFeedContainer
+- (UIView *)progressSliderUnderView {
+    UIView *view = %orig;
+    [gDHUnderlineFeeds addObject:self];
+    if (view) {
+        [gDHUnderlineViews addObject:view];
+        if (!gDHUnderlineViewClassName) gDHUnderlineViewClassName = NSStringFromClass([view class]);
+        // Only fade when the factor actually differs — the getter
+        // runs on the progress hot path; re-fading every call
+        // would churn the layer mask for nothing.
+        CGFloat want = DHFullscreenOn() ? 0.0 : 1.0;
+        if (fabs(DHAdjustFadeFactor(view) - want) > 0.01) {
+            DHAdjustFade(view, want, CGSizeZero);
+            gDHUnderlineFades++;
+        }
+    }
+    return view;
+}
+%end
+
+%end
+
 // ---------- 全局 UIView setFrame:（默认组，始终安装；分派逻辑见 DHAdjustFrame） ----------
 %hook UIView
 - (void)setFrame:(CGRect)frame {
@@ -841,6 +935,25 @@ static void DHVideoFeedTableRestore(void) {
         if (tabBarCls && class_getInstanceMethod(tabBarCls, @selector(layoutSubviews))) {
             %init(DHFSTabBar, AWENormalModeTabBar = tabBarCls);
             gDHTabBarHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ⑥：进度条底边背景（DKProgressUnderline.xm 原样）。DYKiller
+    // 的 %ctor 只在方法存在时装组；缺方法就整组跳过（并记入诊断）。
+    @try {
+        Class feedCls = NSClassFromString(@"AWEDProgressFeedContainer");
+        if (feedCls && [feedCls instancesRespondToSelector:@selector(progressSliderUnderView)]) {
+            gDHUnderlineFeeds = [NSHashTable weakObjectsHashTable];
+            gDHUnderlineViews = [NSHashTable weakObjectsHashTable];
+            %init(DHFSProgressFeed, AWEDProgressFeedContainer = feedCls);
+            gDHUnderlineFeedInstalled = YES;
+        }
+        Class stateCls = NSClassFromString(@"AWEDProgressStateChangeContainer");
+        if (stateCls && [stateCls instancesRespondToSelector:@selector(updateProgressSliderUnderView)]
+            && [stateCls instancesRespondToSelector:@selector(progressSliderUnderView)]) {
+            gDHUnderlineStates = [NSHashTable weakObjectsHashTable];
+            %init(DHFSProgressState, AWEDProgressStateChangeContainer = stateCls);
+            gDHUnderlineStateInstalled = YES;
         }
     } @catch (NSException *e) {}
 }
