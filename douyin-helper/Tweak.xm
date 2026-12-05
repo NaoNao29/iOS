@@ -12750,6 +12750,14 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 // long-press and the long-press menu live, so middle long-press
 // must NOT speed. (Douyin's own hot area is a big U-shape around
 // the edges — AWEFeedLongPressSpeedUHotAreaGeometryProvider.)
+// v1.24: restored verbatim from v1.18 — the v1.10 central 30%x20%
+// rect (middle 30% wide, middle 20% high). v1.19 deleted it when
+// the edge strips replaced it; the Speed group OFF fallback needs it.
+static BOOL DHPointInSpeedRect(CGPoint point, CGSize size) {
+    if (size.width <= 0 || size.height <= 0) return NO;
+    return point.x >= size.width * 0.35 && point.x <= size.width * 0.65 &&
+           point.y >= size.height * 0.40 && point.y <= size.height * 0.60;
+}
 static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     // v1.24: speed group off = v1.18 central rect (DHPointInSpeedRect).
     if (!DHV124SpeedEnabled()) return DHPointInSpeedRect(point, size);
