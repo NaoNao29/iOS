@@ -160,6 +160,17 @@ static BOOL gDHDetailListHookInstalled = NO;
 static BOOL gDHLiveCardHookInstalled = NO;
 static BOOL gDHMergeHooksInstalled = NO;
 static BOOL gDHTabBarHookInstalled = NO;
+// v1.29 (item 1): progress underline (⑥) counters — declared
+// here (before DHFullscreenStats) rather than with the groups,
+// which sit below the stats function in this file.
+static NSHashTable *gDHUnderlineStates = nil;
+static NSHashTable *gDHUnderlineFeeds = nil;
+static NSHashTable<UIView *> *gDHUnderlineViews = nil;
+static NSUInteger gDHUnderlineFades = 0;
+static NSUInteger gDHUnderlineHidden = 0;
+static BOOL gDHUnderlineFeedInstalled = NO;
+static BOOL gDHUnderlineStateInstalled = NO;
+static NSString *gDHUnderlineViewClassName = nil;
 
 // ---------- 类缓存（dispatch_once；全局 setFrame: 热路径只做一次 nextResponder + 两次 isKindOfClass） ----------
 static Class DHMergeClass(void) {
@@ -753,15 +764,6 @@ NSString *DHFullscreenStats(void) {
 // 全屏开时遮掉原生进度条底边的背景（progressSliderUnderView，
 // 就是全屏下进度条那条横贯全宽的黑带），关时恢复原生绘制与显隐。
 // 注意：只遮底边背景，不碰进度条本身。
-static NSHashTable *gDHUnderlineStates = nil;
-static NSHashTable *gDHUnderlineFeeds = nil;
-static NSHashTable<UIView *> *gDHUnderlineViews = nil;
-static NSUInteger gDHUnderlineFades = 0;
-static NSUInteger gDHUnderlineHidden = 0;
-static BOOL gDHUnderlineFeedInstalled = NO;
-static BOOL gDHUnderlineStateInstalled = NO;
-static NSString *gDHUnderlineViewClassName = nil;
-
 static void DHProgressUnderlineRefresh(void) {
     for (id feed in gDHUnderlineFeeds.allObjects) {
         [feed progressSliderUnderView];
