@@ -571,26 +571,26 @@ NSString *DHFullscreenStats(void) {
 
 %hook AWEFeedTableViewController
 - (void)viewDidLayoutSubviews {
-    if (DHFullscreenOn()) DHSyncFeedTableLayout(self.tableView, &gDHFeedPreRuns, &gDHFeedPreAdjustments);
+    if (DHFullscreenOn()) DHSyncFeedTableLayout(((AWEFeedTableViewController *)self).tableView, &gDHFeedPreRuns, &gDHFeedPreAdjustments);
     %orig;
     if (!DHFullscreenOn()) return;
-    DHSyncFeedTableLayout(self.tableView, &gDHFeedPostRuns, &gDHFeedPostAdjustments);
+    DHSyncFeedTableLayout(((AWEFeedTableViewController *)self).tableView, &gDHFeedPostRuns, &gDHFeedPostAdjustments);
 }
 %end
 
 %hook AWEAwemeDetailTableViewController
 - (void)viewDidLayoutSubviews {
-    if (DHFullscreenOn()) DHSyncFeedTableLayout(self.tableView, &gDHDetailPreRuns, &gDHDetailPreAdjustments);
+    if (DHFullscreenOn()) DHSyncFeedTableLayout(((AWEAwemeDetailTableViewController *)self).tableView, &gDHDetailPreRuns, &gDHDetailPreAdjustments);
     %orig;
     if (!DHFullscreenOn()) return;
-    DHSyncFeedTableLayout(self.tableView, &gDHDetailPostRuns, &gDHDetailPostAdjustments);
+    DHSyncFeedTableLayout(((AWEAwemeDetailTableViewController *)self).tableView, &gDHDetailPostRuns, &gDHDetailPostAdjustments);
 }
 %end
 
 %hook AWEPlayInteractionViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    UIView *view = self.viewIfLoaded;
+    UIView *view = ((AWEPlayInteractionViewController *)self).viewIfLoaded;
     if (!view) return;
     CGFloat original = DHFeedOriginalHeight(view);
     if (original <= 0.0) return;
@@ -610,18 +610,18 @@ NSString *DHFullscreenStats(void) {
 %hook AWEAwemeDetailTableViewController
 - (void)setupDetailTableView {
     %orig;
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
 }
 
 - (void)viewWillLayoutSubviews {
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
     %orig;
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
 }
 
 - (double)fixedCellHeight {
     if (!DHFullscreenOn()) return %orig;
-    UITableView *table = self.tableView;
+    UITableView *table = ((AWEAwemeDetailTableViewController *)self).tableView;
     DHPrepareDetailTable(self, table);
     double nativeHeight = %orig;
     return DHDetailRowHeight(table, nativeHeight, &gDHDetailFixedRuns, &gDHDetailFixedChanges);
@@ -629,7 +629,7 @@ NSString *DHFullscreenStats(void) {
 
 - (double)cellHeightAtIndex:(long long)index {
     if (!DHFullscreenOn()) return %orig;
-    UITableView *table = self.tableView;
+    UITableView *table = ((AWEAwemeDetailTableViewController *)self).tableView;
     DHPrepareDetailTable(self, table);
     double nativeHeight = %orig;
     return DHDetailRowHeight(table, nativeHeight, &gDHDetailIndexRuns, &gDHDetailIndexChanges);
@@ -643,14 +643,14 @@ NSString *DHFullscreenStats(void) {
 }
 
 - (double)contentOffsetYForCellAtIndex:(long long)index {
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
     return %orig;
 }
 
 - (void)adjustTableViewHeightForTargetIndex:(long long)index {
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
     %orig;
-    if (DHFullscreenOn()) DHPrepareDetailTable(self, self.tableView);
+    if (DHFullscreenOn()) DHPrepareDetailTable(self, ((AWEAwemeDetailTableViewController *)self).tableView);
 }
 %end
 
@@ -661,8 +661,8 @@ NSString *DHFullscreenStats(void) {
 %hook AWEDetailFeedListContainer
 - (double)heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (!DHFullscreenOn()) return %orig;
-    UITableView *table = self.tableView;
-    DHPrepareDetailTable(self.pageInfo.tmp_containerVC, table);
+    UITableView *table = ((AWEDetailFeedListContainer *)self).tableView;
+    DHPrepareDetailTable(((AWEDetailFeedListContainer *)self).pageInfo.tmp_containerVC, table);
     double nativeHeight = %orig;
     return DHDetailRowHeight(table, nativeHeight, &gDHDetailListRuns, &gDHDetailListChanges);
 }
@@ -702,7 +702,7 @@ NSString *DHFullscreenStats(void) {
         %orig;
         return;
     }
-    UIView *gradient = self.gradientBackgroundView;
+    UIView *gradient = ((AWEDPlayerViewController_Merge *)self).gradientBackgroundView;
     if (gradient && gradient.alpha < 1.0) {
         gradient.alpha = 1.0;
     }
