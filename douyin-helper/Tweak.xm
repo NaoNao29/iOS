@@ -9,7 +9,32 @@
 #import <stdlib.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.34 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.35 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.35 changes (baseline v1.34): FIX THE v1.34 CRASH. Tapping a
+//     conversation row crashed immediately. Cause (binary
+//     type-encoding audit of all 12 DHG32 hooks against
+//     41.4.0 AwemeCore): AWEIMNewMessageDataController
+//     sendUserAction:extra:completion: is really
+//     v40@0:8q16@24@?32 — its first argument is an NSInteger
+//     (an action code), but the v1.34 hook declared it as
+//     (id). The build uses -fobjc-arc, so the hook prologue
+//     retains the "object" parameter — objc_retain on a small
+//     integer (0x1/0x2) = EXC_BAD_ACCESS the moment the chat
+//     page calls it. Fixed to (NSInteger)action. Second
+//     defect found by the same audit: the real method is
+//     p_publishLoadedMessageReadIndex: (one NSInteger arg,
+//     v24@0:8q16), but v1.34 hooked the no-arg selector
+//     p_publishLoadedMessageReadIndex, which does not exist —
+//     dead probe, never fires. Fixed to
+//     p_publishLoadedMessageReadIndex:(NSInteger)readIndex.
+//     Also fixed for exactness: markAllMessagesAsRead...
+//     mode is Q (NSUInteger, not NSInteger) on both pigeon
+//     hooks, and sendConversationAllReadMesssage... pigeonBiz-
+//     Type is really an object (@32), not NSInteger. The
+//     other 9 probe hooks matched the binary exactly.
+//     Probe group DHG32 stays (record-only) — its goal is
+//     unchanged: name the method that actually sends the
+//     read receipt when entering an unread chat.
 // v1.34 changes (baseline v1.33):
 // (B) Read-receipt PROBE — v1.33 blocked the two pigeon send
 //     methods and they never fired (0 interceptions in the
@@ -26,7 +51,7 @@
 //       addTask:withId: (the "send to server" task queue),
 //     AWEIMNewMessageDataController markConversationRead /
 //       msg_markMessageRead: / p_recordReadIndex:ofConvID: /
-//       p_publishLoadedMessageReadIndex / sendUserAction:
+//       p_publishLoadedMessageReadIndex: / sendUserAction:
 //       extra:completion:, IESIMMessageDataManager
 //       markMessageRead / markAllMessagesReadBeforeMessage:,
 //     BDECPigeonConversationManager
@@ -1217,7 +1242,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.34"
+#define DH_PLUGIN_VERSION @"1.35"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -15629,17 +15654,22 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
     %orig;
 }
-- (void)sendConversationAllReadMesssageWithBizConversationID:(id)bizConversationID conGroupId:(id)conGroupId pigeonBizType:(NSInteger)pigeonBizType {
+- (void)sendConversationAllReadMesssageWithBizConversationID:(id)bizConversationID conGroupId:(id)conGroupId pigeonBizType:(id)pigeonBizType {
     if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
     %orig;
 }
 %end
-// v1.34 (badge): read-receipt probe group DHG32 — RECORD ONLY.
+// v1.35 (badge): crash fix — sendUserAction: first arg is
+// really NSInteger (v1.34 declared it id; ARC retained the
+// small integer and crashed on chat entry); p_publishLoaded-
+// MessageReadIndex: takes an NSInteger arg (v1.34 hooked a
+// no-arg selector that does not exist). Read-receipt probe
+// group DHG32 — RECORD ONLY.
 // Every hook calls %orig and just notes the call; nothing is
 // blocked here. The two pigeon send blocks above stay as they
 // are (they never fired, but blocking them is harmless). Once
-// the next diagnostic shows which candidate actually runs when
-// entering an unread chat, v1.35 blocks that one.
+// a diagnostic shows which candidate actually runs when
+// entering an unread chat, a later version blocks that one.
 %group DHG32
 %hook TIMXMarkReadSendToServerManager
 - (void)runTaskWithTaskId:(id)taskId {
@@ -15664,11 +15694,11 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     DHNoteReadReceiptProbe(@"NewMsg.p_recordReadIndex:ofConvID:");
     %orig;
 }
-- (void)p_publishLoadedMessageReadIndex {
+- (void)p_publishLoadedMessageReadIndex:(NSInteger)readIndex {
     DHNoteReadReceiptProbe(@"NewMsg.p_publishLoadedMessageReadIndex");
     %orig;
 }
-- (void)sendUserAction:(id)action extra:(id)extra completion:(id)completion {
+- (void)sendUserAction:(NSInteger)action extra:(id)extra completion:(id)completion {
     DHNoteReadReceiptProbe(@"NewMsg.sendUserAction:extra:completion:");
     %orig;
 }
@@ -15684,7 +15714,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 }
 %end
 %hook BDECPigeonConversationManager
-- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
+- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSUInteger)mode completion:(id)completion {
     DHNoteReadReceiptProbe(@"PigeonMgr.markAllMessagesAsRead");
     %orig;
 }
@@ -15694,7 +15724,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     DHNoteReadReceiptProbe(@"PigeonClient.sendReadMesssage");
     %orig;
 }
-- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
+- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSUInteger)mode completion:(id)completion {
     DHNoteReadReceiptProbe(@"PigeonClient.markAllMessagesAsRead");
     %orig;
 }
