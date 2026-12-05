@@ -9,7 +9,35 @@
 #import <stdlib.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.35 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.36 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.36 changes (baseline v1.35): BLOCK THE READ RECEIPT.
+//     v1.35 probe named the sender: entering an unread chat
+//     fires TIMX.runTaskWithTaskId: + TIMX.addTask:withId:
+//     exactly once (v1.35 diagnostic, ~40s), while
+//     p_publishLoadedMessageReadIndex stays 0 and both pigeon
+//     send methods stay 0. The send chain ends at
+//     TIMXMarkReadSendToServerManager — addTask:withId:
+//     enqueues, runTaskWithTaskId: executes the send. Binary
+//     method list (41.4.0 AwemeCore, tools/dh_method_enc.py):
+//     runTaskWithTaskId: is v24@0:8@16 (one object arg),
+//     addTask:withId: is v32@0:8@16@24 (two object args) —
+//     both match the v1.35 hooks. The class has 14 instance
+//     methods and exactly ONE execution entry
+//     (runTaskWithTaskId:); the rest are enqueue
+//     (addTask:withId:), cache bookkeeping (addResult:/
+//     addResultMap:/removeTaskWithId:/removeResultWithId:/
+//     taskCache/resultCache) and the queue property
+//     (reportMarkReadQueue). No flush/timer/retry executor
+//     exists, so blocking runTaskWithTaskId: alone stops the
+//     send — tasks enqueue but never execute. Only runTask is
+//     blocked; addTask is left alone (blocking the enqueue
+//     could break the manager's result bookkeeping, and the
+//     probe shows tasks arriving is harmless). Upstream
+//     mark* / p_recordReadIndex / sendUserAction /
+//     IESIM.markMessageRead keep running normally (local
+//     clearing must not be touched — v1.32 lesson), and
+//     p_publishLoadedMessageReadIndex is still NOT blocked
+//     (probe proved the chain does not go through it).
 // v1.35 changes (baseline v1.34): FIX THE v1.34 CRASH. Tapping a
 //     conversation row crashed immediately. Cause (binary
 //     type-encoding audit of all 12 DHG32 hooks against
@@ -44,8 +72,8 @@
 //     call notes name + count + last time, %orig always runs)
 //     and a diagnostic section listing them, so the next
 //     on-device report names the method that actually runs
-//     when entering an unread chat; the block lands in v1.35
-//     on the method the probe names. Candidates (all
+//     when entering an unread chat; the block lands in v1.36
+//     on the method the probe names (TIMX runTaskWithTaskId:). Candidates (all
 //     binary-verified in 41.4.0 AwemeCore):
 //     TIMXMarkReadSendToServerManager runTaskWithTaskId: /
 //       addTask:withId: (the "send to server" task queue),
@@ -1242,7 +1270,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.35"
+#define DH_PLUGIN_VERSION @"1.36"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -15476,7 +15504,8 @@ static void DHPrivacyNoteReadBlocked(NSString *source) {
 // (0 interceptions; the other side still shows 已读), so the
 // receipt goes another way. Each candidate call notes name +
 // count + last time; %orig always runs. The next diagnostic
-// names the real send path; the block lands in v1.35.
+// names the real send path; the block lands in v1.36
+// (TIMX runTaskWithTaskId:).
 static void DHReadProbeInitIfNeeded(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -15659,6 +15688,14 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
 }
 %end
+// v1.36 (badge): BLOCK runTaskWithTaskId: when the switch
+// is on — the probe count below only counts runs that
+// actually executed, so a blocked run shows 0 here while
+// the 屏蔽聊天已读 line counts the block. addTask:withId:
+// stays record-only (enqueue only; the class has no other
+// executor, so a queued task never sends while runTask is
+// blocked). Upstream mark* / sendUserAction / IESIM hooks
+// stay record-only — local clearing must keep running.
 // v1.35 (badge): crash fix — sendUserAction: first arg is
 // really NSInteger (v1.34 declared it id; ARC retained the
 // small integer and crashed on chat entry); p_publishLoaded-
@@ -15673,6 +15710,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 %group DHG32
 %hook TIMXMarkReadSendToServerManager
 - (void)runTaskWithTaskId:(id)taskId {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
     DHNoteReadReceiptProbe(@"TIMX.runTaskWithTaskId:");
     %orig;
 }
