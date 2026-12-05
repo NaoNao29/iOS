@@ -9927,9 +9927,15 @@ static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme) {
 // The element — not the button — owns the viewModel and the tap
 // handlers; v1.26 looked for the viewModel on the button itself,
 // which is why attempts 2/3 never dispatched.
-// (Forward declaration: the full @interface sits with the
-// AWEFeedVideoButton interface below, after DHFindCommentButton.)
-@class AWEPlayInteractionCommentElement;
+// (Forward declaration was here; the full @interface now sits above
+// the helper so [element class] and the tap handlers compile at
+// every use site.)
+@interface AWEPlayInteractionCommentElement : UIView
+- (id)commentButton;
+- (id)viewModel;
+- (void)onCommentButtonClicked;
+- (void)commentButtonClicked;
+@end
 static AWEPlayInteractionCommentElement *DHCommentElementAncestor(UIView *v) {
     for (UIView *a = v; a; a = a.superview) {
         NSString *cn = NSStringFromClass([a class]);
@@ -10112,18 +10118,6 @@ static BOOL DHCommentPanelVisibleNow(void) {
 // lives in the diagnosis report.
 @interface AWEFeedVideoButton : UIButton
 - (id)touchUpInsideBlock;
-@end
-
-// v1.27: the right-rail comment element (dump-verified in 41.4.0,
-// superclass AWEPlayInteractionRightElement). It owns the button
-// (_commentButton), the viewModel and the tap handlers — the
-// viewModel does NOT live on the button, which is why v1.26
-// attempts 2/3 never dispatched.
-@interface AWEPlayInteractionCommentElement : UIView
-- (id)commentButton;
-- (id)viewModel;
-- (void)onCommentButtonClicked;
-- (void)commentButtonClicked;
 @end
 
 static NSInteger dhCommentButtonTapID = 0;
