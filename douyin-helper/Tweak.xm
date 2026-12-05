@@ -15267,8 +15267,11 @@ static void DHProfileTabsRefresh(void) {
 }
 - (void)configureUI {
     %orig;
-    if ([self isKindOfClass:[UIView class]]) {
-        ((UIView *)self).backgroundColor = [UIColor clearColor];
+    // v1.32 lesson: self is a forward-declared class here — cast
+    // to id before any message send, or the build fails with
+    // "receiver type ... is a forward declaration".
+    if ([(id)self isKindOfClass:[UIView class]]) {
+        ((UIView *)(id)self).backgroundColor = [UIColor clearColor];
         dhRelatedSearchTransparentCount++;
     }
 }
