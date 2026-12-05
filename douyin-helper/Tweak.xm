@@ -15595,20 +15595,6 @@ static NSMutableSet<NSString *> *DHPrivacyLocallyReadSet(void) {
     });
     return set;
 }
-static void DHPrivacyMarkConversationLocallyRead(NSString *cid, NSString *source) {
-    @try {
-    if (!cid.length) return;
-    NSMutableSet<NSString *> *set = DHPrivacyLocallyReadSet();
-    BOOL isNew = ![set containsObject:cid];
-    [set addObject:cid];
-    while (set.count > 200) [set removeObject:set.anyObject];
-    [DHDefaults() setObject:set.allObjects forKey:@"DouyinHelperLocallyReadConversations"];
-    [DHDefaults() synchronize];
-    if (isNew) dhPrivacyLocalBadgeClearedCount++;
-    dhPrivacyLocalBadgeProbe = [NSString stringWithFormat:@"%@ 会话=%@（本机已清 %ld 个会话）", source ?: @"?", cid, (long)dhPrivacyLocalBadgeClearedCount];
-
-    } @catch (NSException *e) { return; }
-}
 // v1.22 (item 7): all candidate ids for an object — conversation id
 // keys plus the peer user id (the conversation id and the peer id live
 // in different namespaces: the chat VC records one, the list cell the
@@ -15693,9 +15679,6 @@ static NSArray<NSString *> *DHPrivacyConversationIDsForBadge(UIView *badge) {
     return out;
     } @catch (NSException *e) { return @[]; }
 }
-static NSString *DHPrivacyConversationIDForBadge(UIView *badge) {
-    return DHPrivacyConversationIDsForBadge(badge).firstObject;
-}
 static BOOL DHPrivacyBadgeShouldHide(UIView *badge) {
     @try {
     if (!DHBlockChatReadReceiptEnabled()) return NO;
@@ -15744,18 +15727,6 @@ static void DHPrivacyApplyBadge(UIView *badge) {
     if (badge.hidden) return;
     badge.hidden = YES;
     dhPrivacyLocalBadgeHiddenCount++;
-
-    } @catch (NSException *e) { return; }
-}
-static void DHPrivacyApplyBadgesInView(UIView *root) {
-    @try {
-    if (![root isKindOfClass:[UIView class]]) return;
-    if (!DHBlockChatReadReceiptEnabled()) return;
-    NSMutableArray *all = [NSMutableArray array];
-    DHFindViewsOfClass(root, [UIView class], all);
-    for (UIView *v in all) {
-        if ([NSStringFromClass([v class]) containsString:@"Badge"] || DHPrivacyBadgeLooksLikeRedDot(v)) DHPrivacyApplyBadge(v);
-    }
 
     } @catch (NSException *e) { return; }
 }
