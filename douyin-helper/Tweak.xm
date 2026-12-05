@@ -1283,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.44"
+#define DH_PLUGIN_VERSION @"1.45"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1652,6 +1652,17 @@ static NSTimeInterval dhBarScanLastAt = 0;
 static NSInteger dhBarScanNodes = 0;
 static __weak UIView *dhHostLastTip = nil;
 static NSTimeInterval dhHostLastClearAt = 0;
+// v1.45: v1.44 diagnostic — host element mounted the ad class 77/77,
+// live-window scan found 0 bars of any class, the ad bar itself is
+// transparent (bg 0.00, cleared 8, reset intercepted 23) yet the user
+// still sees grey. The chain probe only lists siblings at the bar's
+// own parent level (none) — never the siblings of the containers
+// above it (AWEElementStackView's siblings inside the 440x873
+// container, etc.). Probe the siblings BEHIND the bar at every
+// ancestor level, overlapping the bar's window rect, and clear the
+// grey band-shaped ones.
+static NSString *dhBarBehindSiblingsProbe = nil;
+static NSInteger dhBarBehindSiblingsClearedCount = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2415,7 +2426,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n条全窗扫描: 扫过 %ld 次（广告条见过 %ld 个，普通条见过 %ld 个，合集条见过 %ld 个）；宿主元素见过 %ld 次，tip 类：%@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n条全窗扫描: 扫过 %ld 次（广告条见过 %ld 个，普通条见过 %ld 个，合集条见过 %ld 个）；宿主元素见过 %ld 次，tip 类：%@\n条后同级: %@（清灰层 %ld 次）\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2428,6 +2439,7 @@ static NSString *DHDiagnosisReport(void) {
         dhBarInstallProbe ?: @"（未探查）",
         (long)dhBarScanCount, (long)dhBarScanAdCount, (long)dhBarScanNormalCount, (long)dhBarScanTipCount, (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
+        dhBarBehindSiblingsProbe ?: @"（未探查）", (long)dhBarBehindSiblingsClearedCount,
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -15524,6 +15536,94 @@ static void DHBarClearSubtree(UIView *v, UIView *bar, NSInteger depth, NSMutable
     }
 }
 
+// v1.45: siblings BEHIND the bar at every ancestor level. The v1.44
+// chain probe only listed siblings of the bar inside its own parent
+// (AWEBaseElementView — none), never the siblings of the containers
+// above it. Walk the chain from level 2 up (level 1 is already
+// covered by DHBarClearGrey's own sibling pass): for each ancestor,
+// list its other children that overlap the bar's window rect,
+// record class / window frame / bg / layer bg / gradient / blur /
+// image, and clear the grey ones that sit BEHIND the bar — but only
+// band-shaped ones (height <= bar height + 80), never the video
+// itself (Player/Progress classes), never text/controls, and never
+// a full-cell cover/poster image. A large overlapping grey layer is
+// recorded as a suspect ("未清·太大") for the next round instead of
+// being cleared blindly — it may be the video's bottom fade.
+static NSInteger DHBarBehindSiblingsProbeAndClear(UIView *bar, NSString *tag, NSMutableString *found) {
+    if (!bar || !bar.window || !found) return 0;
+    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
+    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return 0;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
+    NSInteger cleared = 0;
+    NSInteger seen = 0;
+    NSInteger recorded = 0;
+    UIView *child = bar.superview;
+    UIView *parent = child ? child.superview : nil;
+    Class gradCls = DHGradientLayerClass();
+    for (NSInteger level = 2; parent && level <= 12; level++, child = parent, parent = parent.superview) {
+        NSInteger childIdx = [parent.subviews indexOfObject:child];
+        if (childIdx == NSNotFound) continue;
+        for (UIView *sib in parent.subviews) {
+            if (sib == child) continue;
+            CGRect sibWinF = [sib convertRect:sib.bounds toView:nil];
+            if (!CGRectIntersectsRect(sibWinF, barWinF)) continue;
+            seen++;
+            BOOL behind = [parent.subviews indexOfObject:sib] < childIdx;
+            NSString *cn = NSStringFromClass([sib class]);
+            if (recorded < 12) {
+                [out appendFormat:@"%@上%ld:%@ %@ bg=%@ ", behind ? @"后" : @"前", (long)level, cn, NSStringFromCGRect(sibWinF), DHGreyColorDesc(sib.backgroundColor)];
+                CGColorRef lbg = sib.layer.backgroundColor;
+                if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
+                for (CALayer *sub in sib.layer.sublayers) {
+                    if (gradCls && [sub isKindOfClass:gradCls]) { [out appendString:@"渐变 "]; break; }
+                }
+                if ([sib isKindOfClass:[UIVisualEffectView class]]) [out appendString:@"毛玻璃 "];
+                if ([sib isKindOfClass:[UIImageView class]]) [out appendFormat:@"图=%@ ", ((UIImageView *)sib).image ? @"有" : @"无"];
+                recorded++;
+            }
+            if (!behind) continue;
+            if ([cn rangeOfString:@"Player"].location != NSNotFound ||
+                [cn rangeOfString:@"Progress"].location != NSNotFound ||
+                [cn rangeOfString:@"TTPlayer"].location != NSNotFound ||
+                [sib isKindOfClass:[UILabel class]] || [sib isKindOfClass:[UIButton class]] ||
+                [sib isKindOfClass:[UIControl class]]) {
+                [out appendString:@"跳过·视频/进度/文案 "];
+                continue;
+            }
+            CGFloat sibH = CGRectGetHeight(sibWinF);
+            CGFloat barH = CGRectGetHeight(barWinF);
+            BOOL bandShaped = sibH <= barH + 80;
+            if ([sib isKindOfClass:[UIImageView class]]) {
+                // Only nil a bar-shaped background picture, never a
+                // full-cell cover/poster image.
+                if (bandShaped && ((UIImageView *)sib).image) {
+                    ((UIImageView *)sib).image = nil;
+                    cleared++;
+                    [found appendFormat:@"后同级:%@ 背景图已清 ", cn];
+                    [out appendString:@"图已清 "];
+                }
+                continue;
+            }
+            if (!bandShaped) {
+                [out appendString:@"未清·太大 "];
+                continue;
+            }
+            NSInteger before = cleared;
+            cleared += DHBarClearOneView(sib, found, @"后同级");
+            if (cleared > before) [out appendString:@"已清 "];
+        }
+        if ([parent isKindOfClass:[UIWindow class]]) break;
+    }
+    [out appendFormat:@"（重叠同级 %ld 个）", (long)seen];
+    if (out.length > 4000) {
+        out = [[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"];
+    }
+    dhBarBehindSiblingsProbe = [out copy];
+    dhBarBehindSiblingsClearedCount += cleared;
+    return cleared;
+}
+
 // Full clear for one bar: itself, subtree, grey siblings, and
 // bar-shaped ancestors along the WHOLE chain (the old walk broke
 // out at height>90 and never looked above). Returns layers cleared;
@@ -15546,6 +15646,12 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
             cleared += DHBarClearOneView(sib, found, @"同级");
         }
     }
+    // v1.45: siblings BEHIND the bar at every ancestor level (level
+    // 2+; level 1 is covered by the sibling pass above). The v1.44
+    // chain only listed siblings inside the bar's own parent (none)
+    // — the grey sits on a layer behind the bar in one of the
+    // containers above it.
+    cleared += DHBarBehindSiblingsProbeAndClear(bar, tag, found);
     // Ancestors: whole chain, only bar-shaped ones cleared.
     CGFloat barH = CGRectGetHeight(bar.bounds);
     CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
