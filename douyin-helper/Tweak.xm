@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.37"
+#define DH_PLUGIN_VERSION @"1.38"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -3846,6 +3846,19 @@ static NSURLRequest *DHDownloadRequestForURL(NSURL *url, BOOL preferGIF) {
     if (!state.isVideo && !state.stickerWebpPreTried) {
         NSData *preData = [NSData dataWithContentsOfFile:state.tmpPath];
         NSString *preFmt = preData ? DHNormalizeImageFormat(DHFileFormatAtPath(state.tmpPath)) : nil;
+        // v1.38: the sniff can still return nil (an ftyp brand
+        // outside the table, or a truncated head). Fill preFmt
+        // from the HTTP Content-Type first (image/heif -> heic),
+        // then from the download's own extension fallback, so
+        // the whole GIF pipeline below is not skipped on a nil
+        // sniff — that skip is what stored animated HEIF as a
+        // static image with "已保存到相册".
+        NSString *preFmtSource = nil;
+        if (!preFmt.length && preData.length) {
+            NSString *ctExt = DHExtensionForMIMEType(state.contentType);
+            if (ctExt.length) { preFmt = DHNormalizeImageFormat(ctExt); preFmtSource = @"ct"; }
+            else if (state.fileFormat.length) { preFmt = DHNormalizeImageFormat(state.fileFormat); preFmtSource = @"ext"; }
+        }
         if (preData.length && preFmt.length) {
             NSUInteger ioFrames = 0, yyFrames = 0, heicFrames = 0;
             DHAnimatedFrameCountsForData(preData, &ioFrames, &yyFrames, &heicFrames);
@@ -3853,7 +3866,7 @@ static NSURLRequest *DHDownloadRequestForURL(NSURL *url, BOOL preferGIF) {
             // Frame-count misjudgment: ImageIO says 1 while
             // another decoder sees the animation.
             if (ioFrames <= 1 && (yyFrames > 1 || heicFrames > 1)) dhGIFMisjudgedFrames++;
-            NSString *frameProbe = [NSString stringWithFormat:@"%@ %@ %lld字节 帧数 ImageIO=%lu YY=%lu HEIF=%lu", state.label ?: @"图片", preFmt, (long long)preData.length, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames];
+            NSString *frameProbe = [NSString stringWithFormat:@"%@ %@ %lld字节 帧数 ImageIO=%lu YY=%lu HEIF=%lu hex32=%@%@", state.label ?: @"图片", preFmt, (long long)preData.length, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames, DHHexHeadStringN(preData, 32), preFmtSource ? [NSString stringWithFormat:@"（preFmt由%@补）", preFmtSource] : @""];
             if ([state.label isEqualToString:@"表情包"]) dhStickerProbe = frameProbe;
             else dhImageSaveProbe = frameProbe;
             // (1) preferGIF validation.
@@ -3884,19 +3897,28 @@ static NSURLRequest *DHDownloadRequestForURL(NSURL *url, BOOL preferGIF) {
                     return;
                 }
                 // v1.30 (item c): preferGIF got non-GIF bytes —
-                // retry WITHOUT the GIF preference, unconditionally.
-                // The v1.28 report proved the old bestFrames>1
-                // gate wrong: the CDN returned an animated HEIF
-                // that every decoder counted as 1 frame, so the
-                // retry never ran and the HEIF was stored directly
-                // as a static image. A non-GIF preferGIF answer
-                // must never be stored as-is; the retry re-enters
-                // with preferGIF=NO and the pre-transcode gate
-                // below decides static vs animated.
-                dhGIFRetryCount++;
-                state.saving = NO;
-                [self dhRetrySameURLWithoutGIFForState:state reason:[NSString stringWithFormat:@"preferGIF返回的不是完整GIF（格式=%@ 帧数 ImageIO=%lu YY=%lu HEIF=%lu），改不带GIF请求重下", preFmt, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames]];
-                return;
+                // retry WITHOUT the GIF preference. A non-GIF
+                // preferGIF answer must never be stored as-is; the
+                // retry re-enters with preferGIF=NO and the
+                // pre-transcode gate below decides static vs
+                // animated.
+                // v1.38 (item ④): this CDN ignores
+                // Accept: image/gif, so the retry would return the
+                // same HEIF. When the answer is already HEIF (ct
+                // or sniff), skip the wasted re-download and fall
+                // through to the pre-transcode gate in this pass.
+                BOOL heifAlready = [preFmt isEqualToString:@"heic"] ||
+                    [[state.contentType lowercaseString] isEqualToString:@"image/heif"] ||
+                    [[state.contentType lowercaseString] isEqualToString:@"image/heic"];
+                if (heifAlready) {
+                    state.gifRetryAttempted = YES;
+                    DHAppendDownloadProbeLine([NSString stringWithFormat:@"%@ preferGIF已是HEIF（格式=%@ ct=%@），跳过重下直接走预转码", state.label ?: @"", preFmt, state.contentType ?: @"?"]);
+                } else {
+                    dhGIFRetryCount++;
+                    state.saving = NO;
+                    [self dhRetrySameURLWithoutGIFForState:state reason:[NSString stringWithFormat:@"preferGIF返回的不是完整GIF（格式=%@ 帧数 ImageIO=%lu YY=%lu HEIF=%lu），改不带GIF请求重下", preFmt, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames]];
+                    return;
+                }
             }
             // Sticker chain only: a 1-frame first candidate must
             // not be stored while an animated one may still be in
@@ -4775,12 +4797,30 @@ static BOOL DHHandleCommentLongPressSave(id element) {
             // fall back to the in-memory frame rebuild instead of
             // reporting the animation lost.
             BOOL animated = DHStickerModelHasAnimatedURL(sticker);
-            id targetImg = DHValueForKeySafe(dhTargetStickerView, @"image");
-            UIImage *targetImage = [targetImg isKindOfClass:[UIImage class]] ? (UIImage *)targetImg : nil;
-            __weak UIImage *weakImage = targetImage;
+            // v1.38: the fallback image comes from the global
+            // dhTargetStickerView, which is only (re)set when a
+            // long-press begins on a sticker — it may belong to
+            // another comment by the time this runs. Verify it
+            // against the selected comment first; a mismatch (or
+            // an unresolvable view) means "do not use".
+            UIImage *targetImage = nil;
+            if (dhTargetStickerView) {
+                id targetComment = DHCommentForStickerView(dhTargetStickerView);
+                if (targetComment == selected) {
+                    id targetImg = DHValueForKeySafe(dhTargetStickerView, @"image");
+                    if ([targetImg isKindOfClass:[UIImage class]]) targetImage = (UIImage *)targetImg;
+                } else {
+                    dhStickerProbe = [dhStickerProbe stringByAppendingString:@" 兜底图非本条评论未用"];
+                }
+            }
+            // v1.38: strong reference — the panel may close
+            // before the download finishes, and a __weak image
+            // would be released by then, turning the fallback
+            // into "没拿到动图". The block runs once; no cycle.
+            UIImage *fallbackImage = targetImage;
             DHDownloadCandidatesToPhotosWithCompletion(@[@{@"urls": urls, @"tag": @"sticker", @"animated": @(animated)}], NO, @"表情包", nil, ^(BOOL ok, NSString *reason) {
                 if (ok) return;
-                UIImage *strongImage = weakImage;
+                UIImage *strongImage = fallbackImage;
                 if (!strongImage) { if (animated) DHShowToast(@"没拿到动图"); return; }
                 DHSaveStickerFramesExpectAnimated(strongImage, animated, animated);
             });
@@ -5035,25 +5075,54 @@ static void DHSaveCurrentPreviewImage(void) {
     dhPreviewSaveCount++;
 }
 
-// v1.10: sniff format from raw bytes (same magic table as
+// v1.38: animated HEIF (image sequences) use major brands msf1 /
+// hevc / hevx / ... which the old table (heic/heix/heif/mif1
+// only) missed — the sniff returned nil, preFmt stayed nil, and
+// the whole GIF pipeline in dhSaveFileForState was skipped, so an
+// animated HEIF was stored as a static image. One shared table
+// for both sniffers.
+static BOOL DHIsHEIFBrand(const unsigned char *p) {
+    static const char *brands[] = {"heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs", "heif", "mif1", "msf1"};
+    for (int i = 0; i < 11; i++) if (memcmp(p, brands[i], 4) == 0) return YES;
+    return NO;
+}
+
+// v1.38: ftyp sniff over the first 64 bytes — major brand at b+8,
+// then compatible brands from b+16 every 4 bytes, never past the
+// ftyp box length. AVIF brands are checked FIRST so an avif file
+// whose compatible-brand list contains mif1 is not misread as
+// HEIF. Returns gif / webp / png / jpg / heic / avif, or nil.
+static NSString *DHFileFormatForBytes(const unsigned char *b, NSUInteger len) {
+    if (!b || len < 4) return nil;
+    if (len >= 6 && memcmp(b, "GIF8", 4) == 0) return @"gif";
+    if (len >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    if (len >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
+        // AVIF first (v1.12/v1.13: avif, avis, vvic).
+        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0 ||
+            memcmp(b + 8, "vvic", 4) == 0) return @"avif";
+        if (DHIsHEIFBrand(b + 8)) return @"heic";
+        // Compatible brands: ftyp box length is a big-endian
+        // uint32 at b+0 (0 = to end of file, 1 = 64-bit largesize
+        // — both treated as "unknown", scan the 64-byte head).
+        // Scan b+16 step 4, capped at 64 bytes and at the box
+        // length so a short/truncated head cannot over-read.
+        NSUInteger boxLen = ((NSUInteger)b[0] << 24) | ((NSUInteger)b[1] << 16) | ((NSUInteger)b[2] << 8) | (NSUInteger)b[3];
+        NSUInteger limit = MIN((NSUInteger)64, len);
+        if (boxLen > 1) limit = MIN(limit, boxLen);
+        for (NSUInteger off = 16; off + 4 <= limit; off += 4) {
+            if (DHIsHEIFBrand(b + off)) return @"heic";
+        }
+    }
+    return nil;
+}
+
+// v1.10: sniff format from raw bytes (shared magic table with
 // DHFileFormatAtPath, without touching the filesystem).
 static NSString *DHFileFormatForData(NSData *data) {
     if (!data || data.length < 4) return nil;
-    const unsigned char *b = (const unsigned char *)data.bytes;
-    if (data.length >= 6 && memcmp(b, "GIF8", 4) == 0) return @"gif";
-    if (data.length >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
-    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
-    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
-    if (data.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
-        if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
-            memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
-        // v1.12: AVIF (Douyin's CDN serves it for some images) —
-        // the old table returned nil for ftypavif, so the probe
-        // said "格式=?" and the save died as "not an image".
-        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0 ||
-            memcmp(b + 8, "vvic", 4) == 0) return @"avif";
-    }
-    return nil;
+    return DHFileFormatForBytes((const unsigned char *)data.bytes, data.length);
 }
 
 // v1.18 (item 2): normalize sniffed format labels - "heif" is
@@ -5944,6 +6013,19 @@ static void DHSaveStickerFromModel(UIImage *image, id modelComment, NSString *mo
 }
 
 
+// v1.38: compare only the uri — the last path component up to
+// '~'. Douyin serves the same image under different tplv suffixes
+// and domains, so a full-path compare drops correct models.
+static NSString *DHStickerURIKey(NSString *urlString) {
+    NSString *path = urlString;
+    NSURL *u = [NSURL URLWithString:urlString];
+    if (u.path.length) path = u.path;
+    NSString *last = [path lastPathComponent];
+    NSRange t = [last rangeOfString:@"~"];
+    if (t.location != NSNotFound) last = [last substringToIndex:t.location];
+    return [last stringByDeletingPathExtension];
+}
+
 static void DHSaveStickerView(UIView *view) {
     if (!view) {
         DHShowToast(@"拿不到表情视图");
@@ -5977,12 +6059,14 @@ static void DHSaveStickerView(UIView *view) {
     NSString *modelURL = DHStickerModelURLString(modelComment, &modelSource);
     // v1.37 (item ①): cross-check the model against the view —
     // the model's sticker URL must match the image on screen
-    // (bd_webURL, query stripped, extension ignored); otherwise
-    // the model is a different sticker — drop it.
+    // (bd_webURL); otherwise the model is a different sticker —
+    // drop it. v1.38: compare only the uri (last component up to
+    // '~') — the same image comes under different tplv suffixes
+    // and domains, and a full-path compare dropped correct models.
     if (modelURL.length && webURL) {
-        NSString *mPath = [[NSURL URLWithString:modelURL].path stringByDeletingPathExtension];
-        NSString *wPath = [webURL.path stringByDeletingPathExtension];
-        if (mPath.length && wPath.length && ![mPath isEqualToString:wPath]) { modelComment = nil; modelURL = nil; modelSource = nil; }
+        NSString *mKey = DHStickerURIKey(modelURL);
+        NSString *wKey = DHStickerURIKey(webURL.absoluteString);
+        if (mKey.length && wKey.length && ![mKey isEqualToString:wKey]) { modelComment = nil; modelURL = nil; modelSource = nil; }
     }
     dhStickerProbe = [NSString stringWithFormat:@"表情长按 视图=%@ 图片=%@ animatedImageData=%@ bd_webURL=%@ 帧数=%ld model=%@ model地址=%@（%@）",
         NSStringFromClass([view class]), NSStringFromClass([image class]),
@@ -10620,23 +10704,12 @@ static NSString *DHFileFormatAtPath(NSString *path) {
     if (!path.length) return nil;
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
     if (!fh) return nil;
-    NSData *head = [fh readDataOfLength:16];
+    // v1.38: 64 bytes, not 16 — the compatible-brand list of an
+    // animated HEIF (msf1/hevc/...) lives past byte 16.
+    NSData *head = [fh readDataOfLength:64];
     [fh closeFile];
     if (head.length < 4) return nil;
-    const unsigned char *b = (const unsigned char *)head.bytes;
-    if (head.length >= 6 && memcmp(b, "GIF8", 4) == 0) return @"gif";
-    if (head.length >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return @"webp";
-    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
-    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
-    if (head.length >= 12 && memcmp(b + 4, "ftyp", 4) == 0) {
-        if (memcmp(b + 8, "heic", 4) == 0 || memcmp(b + 8, "heix", 4) == 0 ||
-            memcmp(b + 8, "heif", 4) == 0 || memcmp(b + 8, "mif1", 4) == 0) return @"heic";
-        // v1.12: AVIF — see DHFileFormatForData.
-        // v1.13: "vvic" brand (09:58:16 UTC report) is AVIF too.
-        if (memcmp(b + 8, "avif", 4) == 0 || memcmp(b + 8, "avis", 4) == 0 ||
-            memcmp(b + 8, "vvic", 4) == 0) return @"avif";
-    }
-    return nil;
+    return DHFileFormatForBytes((const unsigned char *)head.bytes, head.length);
 }
 
 // v1.8: the AWEPlayInteractionViewController that owns the view a
