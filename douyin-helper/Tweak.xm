@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.39"
+#define DH_PLUGIN_VERSION @"1.40"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1350,7 +1350,6 @@ static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
 static BOOL dhSortButtonPositioned = NO;
-static NSString *dhSortButtonColorProbe = nil;
 static BOOL dhCommentPanelVisible = NO;
 // v1.5: share probe (every scan attempt) + factory/container counters.
 static NSInteger dhShareScanAttempts = 0;
@@ -2355,8 +2354,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"排序按钮颜色: %@\n相关搜索背景透明: 已应用 %ld 次\n",
-        dhSortButtonColorProbe ?: @"（未安装过）",
+    [r appendFormat:@"相关搜索背景透明: 已应用 %ld 次\n",
         (long)dhRelatedSearchTransparentCount];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -9705,20 +9703,6 @@ static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
 
-// v1.39 (item 2): colour probe helpers.
-static NSString *DHColorDesc(UIColor *c) {
-    if (!c) return @"nil";
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![c getRed:&r green:&g blue:&b alpha:&a]) return @"?";
-    return [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.2f", r * 255, g * 255, b * 255, a];
-}
-static BOOL DHColorIsGrayscale(UIColor *c) {
-    if (!c) return NO;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
-    return fabs(r - g) < 0.08 && fabs(g - b) < 0.08;
-}
-
 // v1.17 (item 5): the sort button matches the expand/close button
 // next to it — same size, same frosted material, icon in the system
 // default colour (labelColor, never the green/teal accent), smaller
@@ -9731,64 +9715,35 @@ static BOOL DHColorIsGrayscale(UIColor *c) {
 // on the button any more — it inherits the panel's trait like
 // its neighbours, so light mode is a light frosted base with a
 // dark arrow and dark mode a dark base with a light arrow.
-// v1.39 (item 2): copy the colours of the two native buttons to
-// the right (close X / fullscreen expand) instead of assuming
-// labelColor + blur — they are the reference in both light and
-// dark mode. Copied system colours stay dynamic, and trait
-// changes re-run this function anyway. A tint that is not
-// grayscale (e.g. the inherited default blue tint) is ignored in
-// favour of labelColor.
+// v1.40: dark mode only — the v1.38 disc was a SystemMaterialDark
+// blur over a clear background, which read lighter than the two
+// native buttons' solid dark discs. Lay the codebase's dark
+// translucent base (black 0.35, same value as the settings dim
+// views) under the blur in dark mode so the disc matches. Light
+// mode is untouched (v1.38: clear + SystemMaterialLight blur).
+// The v1.39 runtime colour copy is deleted: hiding the blur hid
+// the button itself (it lives in blur.contentView), which made
+// the button untappable and invisible.
 static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
     if (!container) return;
-    UIColor *refTint = nil;
-    UIColor *refBg = nil;
-    UIView *rootView = container.superview;
-    if (rootView) {
-        NSArray<UIButton *> *topRow = DHFindTopRowButtons(rootView);
-        UIButton *ref = topRow.count >= 2 ? topRow[1] : topRow.firstObject;
-        if (ref) {
-            UIColor *t = ref.tintColor;
-            if (t && DHColorIsGrayscale(t)) refTint = t;
-            refBg = ref.backgroundColor;
-            if (!refBg || CGColorGetAlpha(refBg.CGColor) < 0.05) {
-                // No background on the button itself — a disc may
-                // live in a subview (background image view).
-                for (UIView *sub in ref.subviews) {
-                    UIColor *c = sub.backgroundColor;
-                    if (c && CGColorGetAlpha(c.CGColor) > 0.05 &&
-                        CGRectGetWidth(sub.frame) >= CGRectGetWidth(ref.bounds) * 0.6) { refBg = c; break; }
-                }
-            }
-        }
+    // No extra base colour under the blur — the disc look came from
+    // the white/black translucent fill.
+    if (@available(iOS 13.0, *)) {
+        container.backgroundColor = container.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:0 alpha:0.35] : [UIColor clearColor];
+    } else {
+        container.backgroundColor = [UIColor clearColor];
     }
+    container.layer.borderColor = [UIColor separatorColor].CGColor;
     UIVisualEffectView *blur = nil;
     for (UIView *sub in container.subviews) {
         if ([sub isKindOfClass:[UIVisualEffectView class]]) { blur = (UIVisualEffectView *)sub; break; }
     }
-    BOOL followedBg = (refBg && CGColorGetAlpha(refBg.CGColor) > 0.05);
-    if (followedBg) {
-        // The natives carry their own disc background — match it
-        // exactly and drop our blur + border.
-        container.backgroundColor = refBg;
-        container.layer.borderWidth = 0;
-        if (blur) blur.hidden = YES;
-    } else {
-        // No extra base colour under the blur — the disc look came from
-        // the white/black translucent fill.
-        container.backgroundColor = [UIColor clearColor];
-        container.layer.borderWidth = 0.5;
-        container.layer.borderColor = [UIColor separatorColor].CGColor;
-        if (blur) { blur.hidden = NO; blur.effect = DHEffectForTrait(container.traitCollection); }
-    }
+    if (blur) blur.effect = DHEffectForTrait(container.traitCollection);
     if (btn) {
-        UIColor *tint = refTint ?: [UIColor labelColor];
-        btn.tintColor = tint;
-        [btn setTitleColor:tint forState:UIControlStateNormal];
+        btn.tintColor = [UIColor labelColor];
+        [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     }
-    dhSortButtonColorProbe = [NSString stringWithFormat:@"tint=%@ bg=%@（%@）",
-        DHColorDesc(refTint ?: [UIColor labelColor]),
-        refBg ? DHColorDesc(refBg) : @"无",
-        followedBg ? @"跟随右边按钮" : @"磨砂"];
 }
 
 // v1.18 (item 9): the sort button container re-tints itself
