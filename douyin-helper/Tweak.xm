@@ -7,7 +7,14 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.23 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.24 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.24 changes (v1.23 still crashes ON LAUNCH): bisection safe mode.
+// v1.18 is the last version that launched cleanly. Every hook/helper
+// added in v1.19+ is now gated by a master switch (default OFF) plus
+// one switch per group (fullscreen / profile / speed / comment-open /
+// sort-panel / sticker-save / badge / tab-bar, all default OFF).
+// Master OFF = only v1.18-verified code paths run. Switches take
+// effect only after fully quitting and reopening Douyin.
 // v1.23 changes (v1.22 crashes ON LAUNCH, not on settings-return):
 // - Prime suspect: the v1.22 tab-bar extras clear (UITabBarAppearance
 //   + glassEffect KVC + filler + parent background) runs inside the
@@ -911,6 +918,17 @@ static void DHRefreshPublishInfo(void);
 static void DHUpdateDurationLabel(id container, double time, double duration);
 static BOOL DHFullscreenEnabled(void);
 static BOOL DHV120TableStretchEnabled(void);
+// v1.24 bisection switches (defined near DHV123TabBarExtrasClearEnabled).
+static BOOL DHV124MasterEnabled(void);
+static BOOL DHV124FullscreenEnabled(void);
+static BOOL DHV124ProfileEnabled(void);
+static BOOL DHV124SpeedEnabled(void);
+static BOOL DHV124CommentOpenEnabled(void);
+static BOOL DHV124SortPanelEnabled(void);
+static BOOL DHV124StickerSaveEnabled(void);
+static BOOL DHV124BadgeEnabled(void);
+static BOOL DHV124TabBarEnabled(void);
+static void DHV124NoteInitStep(NSString *step);
 static BOOL DHShowDurationEnabled(void);
 static BOOL DHShowPublishTimeEnabled(void);
 static BOOL DHShowPublishRegionEnabled(void);
@@ -1636,6 +1654,43 @@ static BOOL DHV120TableStretchEnabled(void) {
 static BOOL DHV123TabBarExtrasClearEnabled(void) {
     return [DHDefaults() boolForKey:@"DouyinHelperV123TabBarExtrasClear"];
 }
+// v1.24: bisection safe mode. v1.18 is the last version that launched
+// cleanly; every hook/helper added in v1.19+ is gated by these switches
+// so the launch crash can be bisected one group at a time. Master OFF
+// (default) = only v1.18-verified code paths run. Group switches take
+// effect only after fully quitting and reopening Douyin (%init at load).
+static NSMutableString *dhV124InitSteps;
+static void DHV124NoteInitStep(NSString *step) {
+    if (!dhV124InitSteps) dhV124InitSteps = [NSMutableString string];
+    [dhV124InitSteps appendFormat:@"%@; ", step];
+}
+static BOOL DHV124MasterEnabled(void) {
+    return [DHDefaults() boolForKey:@"DouyinHelperV124NewFeaturesEnabled"];
+}
+static BOOL DHV124FullscreenEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupFullscreen"];
+}
+static BOOL DHV124ProfileEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupProfile"];
+}
+static BOOL DHV124SpeedEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupSpeed"];
+}
+static BOOL DHV124CommentOpenEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupCommentOpen"];
+}
+static BOOL DHV124SortPanelEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupSortPanel"];
+}
+static BOOL DHV124StickerSaveEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupStickerSave"];
+}
+static BOOL DHV124BadgeEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupBadge"];
+}
+static BOOL DHV124TabBarEnabled(void) {
+    return DHV124MasterEnabled() && [DHDefaults() boolForKey:@"DouyinHelperV124GroupTabBar"];
+}
 static BOOL DHFullscreenBackdropEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreenBackdrop"] == nil) return YES;
     return [DHDefaults() boolForKey:@"DouyinHelperVideoFullscreenBackdrop"];
@@ -1838,8 +1893,14 @@ static NSInteger DHDisplayModeForKey(NSString *key) {
 static NSInteger DHMessageDailyMode(void) { return DHDisplayModeForKey(@"DouyinHelperMessageDailyMode"); }
 static NSInteger DHMessageFriendAvatarMode(void) { return DHDisplayModeForKey(@"DouyinHelperMessageFriendAvatarMode"); }
 static NSInteger DHMessageInteractionMode(void) { return DHDisplayModeForKey(@"DouyinHelperMessageInteractionMode"); }
-static NSInteger DHProfileModeForKey(NSString *key) { return DHDisplayModeForKey(key); }
+static NSInteger DHProfileModeForKey(NSString *key) {
+    // v1.24: profile group off = show everything (mode 0).
+    if (!DHV124ProfileEnabled()) return 0;
+    return DHDisplayModeForKey(key);
+}
 static BOOL DHBottomBarHidden(NSString *tabID) {
+    // v1.24: tab-bar group off = show all tabs.
+    if (!DHV124TabBarEnabled()) return NO;
     return [DHDefaults() boolForKey:[@"DouyinHelperHideBottomBar." stringByAppendingString:tabID]];
 }
 
@@ -2045,7 +2106,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.23\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.24\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -2148,6 +2209,7 @@ static NSString *DHDiagnosisReport(void) {
         dhSortSessionProbe ?: @"（未取到过 aweme id）", (long)dhSortWriteSkippedNoOp];
     [r appendFormat:@"打开评论校验: %@（校验 %ld 次，不一致 %ld 次）\n", dhCommentVerifyProbe ?: @"（未校验）", (long)dhCommentVerifyCount, (long)dhCommentVerifyMismatchCount];
     [r appendFormat:@"安全模式(v1.20): 表格拉伸=%@（默认关；闪退排查用，设置 → 工具与外观里开关）\n", DHV120TableStretchEnabled() ? @"开" : @"关"];
+    [r appendFormat:@"安全模式(v1.24): 总开关=%@ 全屏=%@ 主页精简=%@ 长按倍速=%@ 评论打开=%@ 排序面板=%@ 表情包保存=%@ 未读角标=%@ 底栏=%@（默认全关；逐组打开、每组完全退出重进抖音验证）\n启动初始化步骤: %@\n", DHV124MasterEnabled() ? @"开" : @"关", DHV124FullscreenEnabled() ? @"开" : @"关", DHV124ProfileEnabled() ? @"开" : @"关", DHV124SpeedEnabled() ? @"开" : @"关", DHV124CommentOpenEnabled() ? @"开" : @"关", DHV124SortPanelEnabled() ? @"开" : @"关", DHV124StickerSaveEnabled() ? @"开" : @"关", DHV124BadgeEnabled() ? @"开" : @"关", DHV124TabBarEnabled() ? @"开" : @"关", dhV124InitSteps ?: @"（未记录）"];
     [r appendString:@"\n【闪退前最后操作】\n"];
     [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: ([DHDefaults() objectForKey:@"DouyinHelperLastActionBeforeCrash"] ?: @"（本次启动未记录）")];
     [r appendFormat:@"底栏背景清除（实验）: %@（默认关）\n", DHV123TabBarExtrasClearEnabled() ? @"开" : @"关"];
@@ -4822,6 +4884,7 @@ static void DHSaveRawDataToPhotosQuiet(NSData *data, NSString *uti, void (^compl
 // localIdentifier查PHAsset的uniformTypeIdentifier，确实是
 // com.compuserve.gif才算成功；否则如实报告，不写“已保存 GIF”。
 static void DHSaveGIFDataToPhotosVerified(NSData *gifData, NSString *detailPrefix, void (^completion)(BOOL success, BOOL verifiedGIF, NSString *detail)) {
+    if (!DHV124StickerSaveEnabled()) { if (completion) completion(NO, NO, @"安全模式：表情包保存未启用"); return; }
     if (!gifData.length || !DHGIFDataIsValid(gifData)) {
         if (completion) completion(NO, NO, @"GIF数据无效（头/尾/帧数校验失败）");
         return;
@@ -5419,6 +5482,7 @@ static BOOL DHStickerImageIsHeif(UIImage *image) {
 }
 static void DHSaveHeifSticker(UIView *view) {
     @try {
+    if (!DHV124StickerSaveEnabled()) return;
     id img = DHValueForKeySafe(view, @"image");
     UIImage *image = [img isKindOfClass:[UIImage class]] ? img : nil;
     NSURL *webURL = nil;
@@ -5440,6 +5504,7 @@ static void DHSaveHeifSticker(UIView *view) {
 }
 static void DHSaveAnimatedSticker(UIView *view) {
     @try {
+    if (!DHV124StickerSaveEnabled()) return;
     if (!view) { DHShowToast(@"拿不到表情视图"); return; }
     id img = DHValueForKeySafe(view, @"image");
     if (![img isKindOfClass:[UIImage class]]) { DHShowToast(@"拿不到表情图片"); return; }
@@ -5479,6 +5544,7 @@ static void DHSaveAnimatedSticker(UIView *view) {
 }
 
 static void DHSaveStickerView(UIView *view) {
+    if (!DHV124StickerSaveEnabled()) { DHShowToast(@"安全模式：表情包保存未启用"); return; }
     if (!view) {
         DHShowToast(@"拿不到表情视图");
         return;
@@ -6353,6 +6419,16 @@ static void DHApplyCurrentSort(void) {
         case 277: key = @"DouyinHelperProfileTabsForceRefresh"; break;
         // v1.23: tab-bar extras clear kill-switch.
         case 278: key = @"DouyinHelperV123TabBarExtrasClear"; break;
+        // v1.24: bisection safe mode — master + per-group switches.
+        case 279: key = @"DouyinHelperV124NewFeaturesEnabled"; break;
+        case 280: key = @"DouyinHelperV124GroupFullscreen"; break;
+        case 281: key = @"DouyinHelperV124GroupProfile"; break;
+        case 282: key = @"DouyinHelperV124GroupSpeed"; break;
+        case 283: key = @"DouyinHelperV124GroupCommentOpen"; break;
+        case 284: key = @"DouyinHelperV124GroupSortPanel"; break;
+        case 285: key = @"DouyinHelperV124GroupStickerSave"; break;
+        case 286: key = @"DouyinHelperV124GroupBadge"; break;
+        case 287: key = @"DouyinHelperV124GroupTabBar"; break;
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
@@ -8038,6 +8114,7 @@ static BOOL DHMergeCanCoverScreen(id merge) {
 
 static CGRect DHFullscreenTargetFrame(UIView *view) {
     @try {
+    if (!DHV124FullscreenEnabled()) return CGRectNull;
     if (!dhFullscreenOnCached || !DHFullscreenFillEnabled()) return CGRectNull;
     // v1.19 (item 7, DYKiller DKVideoGeometry): ALL Merge containers
     // take the parent bounds — this is what suppresses the comment
@@ -9003,6 +9080,7 @@ static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
 @end
 
 static void DHInstallSortButton(id innerVC) {
+    if (!DHV124SortPanelEnabled()) return;
     if (!innerVC) return;
     dhInnerVC = innerVC;
     UIView *rootView = nil;
@@ -9062,6 +9140,7 @@ static void DHInstallSortButton(id innerVC) {
 }
 
 static void DHRepositionSortButton(void) {
+    if (!DHV124SortPanelEnabled()) return;
     // v1.6: re-layout only when the anchor moved (the old code
     // positioned once and never followed the anchor again).
     UIView *container = dhSortButtonContainer;
@@ -10092,6 +10171,7 @@ static void DHHUDStatusBarCoverSync(id interactionVC) {
     // Hide Douyin's HUD-top black cover while fullscreen is on
     // (the video does not shrink, so the cover reads as a black
     // band); restore it when fullscreen is off.
+    if (!DHV124FullscreenEnabled()) { DHHUDStatusBarCoverRestore(interactionVC); return; }
     UIView *hudView = [interactionVC isKindOfClass:[UIViewController class]] ? [(UIViewController *)interactionVC view] : nil;
     if (!hudView) return;
     if (DHFullscreenEnabled()) {
@@ -10225,6 +10305,7 @@ static UIViewController *DHFindCommentContainerVC(void) {
     return nil;
 }
 static void DHForceReloadCommentPanel(void) {
+    if (!DHV124CommentOpenEnabled()) return;
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHForceReloadCommentPanel(); }); return; }
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - dhCommentOpenLastReloadAt < 5.0) {
@@ -10289,6 +10370,7 @@ static void DHOpenCommentChainSucceeded(NSString *method, NSString *aid) {
 // post-open probe records both ids in the diagnosis.
 static void DHVerifyCommentPanelAweme(NSString *source) {
     @try {
+    if (!DHV124CommentOpenEnabled()) return;
     dhCommentVerifyCount++;
     NSString *panelAid = DHCommentPanelAwemeID();
     id curAweme = dhInteractor ? DHValueForAwemeModel(dhInteractor) : nil;
@@ -11097,7 +11179,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return 14;
     if (section == 8) return 7;
     if (section == 9) return 8;
-    if (section == 10) return 9;
+    if (section == 10) return 18;
     if (section == 12) return 2;
     return 3;
 }
@@ -11129,7 +11211,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.23 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.24 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
     if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到你已读了它的消息。进聊天页后本机会清掉该会话的未读角标（只清显示，不发已读回执）。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
@@ -11275,7 +11357,37 @@ static void DHArmShareTick(NSString *trigger) {
             return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
         }
         // v1.23: tab-bar extras clear kill-switch, default OFF.
-        return DHSettingsSwitchCell(tableView, @"底栏背景清除（实验）", @"默认关闭；打开恢复 v1.22 的底栏外观/毛玻璃/填充清除。闪退时请保持关闭", @"rectangle.expand.vertical", DHV123TabBarExtrasClearEnabled(), 278);
+        if (indexPath.row == 8) {
+            return DHSettingsSwitchCell(tableView, @"底栏背景清除（实验）", @"默认关闭；打开恢复 v1.22 的底栏外观/毛玻璃/填充清除。闪退时请保持关闭", @"rectangle.expand.vertical", DHV123TabBarExtrasClearEnabled(), 278);
+        }
+        // v1.24: bisection safe mode — master + per-group switches.
+        // All default OFF. A change takes effect only after fully
+        // quitting and reopening Douyin (%init happens at load).
+        if (indexPath.row == 9) {
+            return DHSettingsSwitchCell(tableView, @"安全模式总开关（v1.24）", @"默认关闭：只保留 v1.18 已验证的功能。打开后按下面分组逐个启用，改动后需完全退出重进抖音", @"shield", DHV124MasterEnabled(), 279);
+        }
+        if (indexPath.row == 10) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：全屏组", @"v1.19+ 全屏/DYKiller 移植 hook（视频表、详情表、卡片、沉浸、底栏透明）。需总开关开才生效", @"rectangle.expand.vertical", DHV124FullscreenEnabled(), 280);
+        }
+        if (indexPath.row == 11) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：主页精简组", @"v1.19+ 个人主页精简 hook（顶栏、头像、数据行、分页）。需总开关开才生效", @"person.crop.circle", DHV124ProfileEnabled(), 281);
+        }
+        if (indexPath.row == 12) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：长按倍速组", @"v1.19+ 长按倍速边缘条。需总开关开才生效", @"gauge", DHV124SpeedEnabled(), 282);
+        }
+        if (indexPath.row == 13) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：评论打开组", @"v1.19+ 双击/手势打开评论与跟随视频校验。需总开关开才生效", @"text.bubble", DHV124CommentOpenEnabled(), 283);
+        }
+        if (indexPath.row == 14) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：排序面板组", @"v1.19+ 评论排序按钮与面板。需总开关开才生效", @"arrow.up.arrow.down", DHV124SortPanelEnabled(), 284);
+        }
+        if (indexPath.row == 15) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：表情包保存组", @"v1.19+ 评论区表情包/图片/语音保存。需总开关开才生效", @"face.smiling", DHV124StickerSaveEnabled(), 285);
+        }
+        if (indexPath.row == 16) {
+            return DHSettingsSwitchCell(tableView, @"安全模式：未读角标组", @"v1.19+ 未读角标隐藏 hook 与隐私扫描。需总开关开才生效", @"envelope.badge", DHV124BadgeEnabled(), 286);
+        }
+        return DHSettingsSwitchCell(tableView, @"安全模式：底栏组", @"v1.19+ 底栏隐藏逻辑。需总开关开才生效", @"rectangle.3.offgrid", DHV124TabBarEnabled(), 287);
     } else if (indexPath.section == 11) {
         // v1.16 (item 3): 界面精简 sub-pages.
         if (indexPath.row == 0) {
@@ -12006,9 +12118,12 @@ static void DHOpenSettingsFrom(id settingsVC) {
     // the current video's comments (panel aweme id vs current video
     // id). The list VM is reused across videos — on mismatch (v1.22)
     // the panel is force-reloaded with the current video.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        DHVerifyCommentPanelAweme(@"打开后0.5秒");
-    });
+    // v1.24: gated by the CommentOpen bisection group.
+    if (DHV124CommentOpenEnabled()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DHVerifyCommentPanelAweme(@"打开后0.5秒");
+        });
+    }
     DHRecordCommentPanelOpenedProbe();
 }
 - (void)viewWillDisappear:(BOOL)arg1 {
@@ -12051,6 +12166,8 @@ static void DHOpenSettingsFrom(id settingsVC) {
 %hook AWECommentContainerViewController
 - (void)viewDidLayoutSubviews {
     %orig;
+    // v1.24: sort button install gated by the SortPanel bisection group.
+    if (!DHV124SortPanelEnabled()) return;
     // v1.22 (item 2): layout fires constantly, including while the panel
     // is being torn down — only touch the sort button when this
     // container is actually on screen and its inner VC is alive in
@@ -12360,8 +12477,11 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
         if ([DHValueForKeySafe(comment, @"decoratedEmojiInfo") count] > 0) hasEmoji = YES;
         // v1.19 (item 6): voice comments — DYYY saves comment audio
         // from audioModel.content.
-        id audioM = DHValueForKeySafe(comment, @"audioModel");
-        if (audioM && [(NSString *)DHValueForKeySafe(audioM, @"content") length] > 0) hasAudio = YES;
+        // v1.24: gated by the StickerSave bisection group.
+        if (DHV124StickerSaveEnabled()) {
+            id audioM = DHValueForKeySafe(comment, @"audioModel");
+            if (audioM && [(NSString *)DHValueForKeySafe(audioM, @"content") length] > 0) hasAudio = YES;
+        }
         // v1.6 fix: isContainLivePhoto is not declared anywhere
         // visible to the compiler (same undeclared-selector error
         // class as selectdComment above, hidden only because the
@@ -12631,6 +12751,8 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 // must NOT speed. (Douyin's own hot area is a big U-shape around
 // the edges — AWEFeedLongPressSpeedUHotAreaGeometryProvider.)
 static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
+    // v1.24: speed group off = v1.18 central rect (DHPointInSpeedRect).
+    if (!DHV124SpeedEnabled()) return DHPointInSpeedRect(point, size);
     CGFloat w = DHSpeedEdgeWidth();
     if (w <= 0 || size.width <= 0 || size.height <= 0) return NO;
     return point.x < w || point.x > size.width - w;
@@ -12676,6 +12798,8 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     // method as handleLongPressFastSpeed:(UILongPressGestureRecognizer *).
     // The v1.4-v1.19 CGPoint declaration read garbage coordinates
     // and forwarded a mismatched argument to %orig.
+    // v1.24: speed group off = native behaviour (no edge check).
+    if (!DHV124SpeedEnabled()) { %orig; return; }
     @try {
         UIView *rootView = DHTopViewController().view;
         if (!rootView) rootView = DHKeyWindow();
@@ -13116,6 +13240,7 @@ static NSArray<NSString *> *DHProfileNavKeys(void) {
 }
 static void DHProfileNaviTrackView(id controller, NSInteger item, UIView *view) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     if (![view isKindOfClass:[UIView class]]) return;
     BOOL mine = DHProfileControllerIsMine(controller);
     objc_setAssociatedObject(view, &kDHProfileNaviItemKey, mine ? @(item + 1) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -13128,6 +13253,7 @@ static void DHProfileNaviTrackView(id controller, NSInteger item, UIView *view) 
 }
 static void DHProfileNaviApplyView(UIView *view) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     NSNumber *n = objc_getAssociatedObject(view, &kDHProfileNaviItemKey);
     if (!n) return;
     NSInteger item = [n integerValue] - 1;
@@ -13163,6 +13289,7 @@ static NSHashTable *DHProfileAvatarSections(void) {
 }
 static void DHProfilePlusApply(id controller, UIView *anchor) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     NSInteger m = DHProfileModeForKey(@"DouyinHelperProfileAvatarPlus");
     BOOL mine = DHProfileControllerIsMine(controller);
     UIView *btn = DHValueForKeySafe(controller, @"story25PublishButton");
@@ -13197,6 +13324,7 @@ static UIView *DHProfileCapsuleView(id component) {
 }
 static void DHProfileCapsuleApplyAll(void) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     NSInteger m = DHProfileModeForKey(@"DouyinHelperProfileGenericCapsule");
     for (id component in [DHProfileCapsuleComponents() allObjects]) {
         UIView *view = DHProfileCapsuleView(component);
@@ -13243,6 +13371,7 @@ static char kDHProfileHeaderCellKey;
 // faded cell must not receive touches either (hide and remove).
 static void DHProfileHeaderApplyCell(UIView *cell) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     if (!cell) return;
     NSString *key = objc_getAssociatedObject(cell, &kDHProfileHeaderCellKey);
     if (!key.length) return;
@@ -13370,11 +13499,14 @@ static NSString *DHProfileCleanStatusReport(void) {
 }
 %end
 
+// v1.24 bisection: 主页精简组 — %hook AWEProfileAvatarSectionControllerV2 (v1.19+ new, gated by DHV124 switches)
+%group DHV124G20
 %hook AWEProfileAvatarSectionControllerV2
 - (void)configCell:(id)cell index:(NSInteger)index model:(id)model {
     %orig;
     if (DHProfileControllerIsMine(self)) [DHProfileAvatarSections() addObject:self];
 }
+%end
 %end
 
 %hook AWEProfileHeaderNameLabelContainerView
@@ -13430,13 +13562,16 @@ static NSString *DHProfileCleanStatusReport(void) {
     // v1.19 (item 9): the tracked component's renderedView is the
     // primary path; the substring fallback only runs when no
     // component was ever tracked (capsule never built via our hook).
-    if ([DHProfileCapsuleComponents() count]) { DHProfileCapsuleApplyAll(); return; }
+    // v1.24: gated by the Profile bisection group.
+    if (DHV124ProfileEnabled() && [DHProfileCapsuleComponents() count]) { DHProfileCapsuleApplyAll(); return; }
     NSInteger m = DHProfileModeForKey(@"DouyinHelperProfileGenericCapsule");
     if (m == 1) DHApplyFadeToSubviewsMatching(self, @"GenericOperation", 0);
     else if (m == 0) DHApplyFadeToSubviewsMatching(self, @"GenericOperation", 1);
 }
 %end
 
+// v1.24 bisection: 主页精简组 — %hook AWEProfileHeaderViewModel (v1.19+ new, gated by DHV124 switches)
+%group DHV124G21
 %hook AWEProfileHeaderViewModel
 - (void)reloadSections {
     %orig;
@@ -13444,6 +13579,7 @@ static NSString *DHProfileCleanStatusReport(void) {
     if (!NSThread.isMainThread || ![me respondsToSelector:@selector(isCurrentUser)] || !((BOOL (*)(id, SEL))objc_msgSend)(me, @selector(isCurrentUser))) return;
     [DHProfileHeaderViewModels() addObject:self];
 }
+%end
 %end
 
 %hook AWEProfileHeaderSectionProviderManager
@@ -13543,7 +13679,7 @@ static NSString *DHProfileCleanStatusReport(void) {
 
 %hook AWEUserProfileUGCContributionGuideEmptyCollectionViewCell
 + (double)viewHeight {
-    if ([DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) {
+    if (DHV124ProfileEnabled() && [DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) {
         dhProfileEmptyGuideHiddenCount++;
         return 0;
     }
@@ -13553,7 +13689,7 @@ static NSString *DHProfileCleanStatusReport(void) {
     %orig;
     UIView *body = DHValueForKeySafe(self, @"bodyView");
     if (![body isKindOfClass:[UIView class]]) return;
-    if ([DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) body.hidden = YES;
+    if (DHV124ProfileEnabled() && [DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) body.hidden = YES;
     else body.hidden = NO;
 }
 %end
@@ -13616,6 +13752,7 @@ static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
 }
 static void DHProfileTabsHideRefresh(void) {
     @try {
+    if (!DHV124ProfileEnabled()) return;
     // Hide mode (1) has no DYKiller equivalent for tabs — fade the
     // segment button whose title matches the tab name (v1.18
     // behaviour, kept so the 隐藏 option still does something).
@@ -13649,6 +13786,7 @@ static BOOL DHProfileTabsForceRefreshEnabled(void) {
     return [DHDefaults() boolForKey:@"DouyinHelperProfileTabsForceRefresh"];
 }
 static void DHProfileTabsRefresh(void) {
+    if (!DHV124ProfileEnabled()) return;
     if (DHProfileTabsForceRefreshEnabled()) {
         for (id component in [DHProfileTabComponents() allObjects]) {
             @try {
@@ -13671,12 +13809,15 @@ static void DHProfileTabsRefresh(void) {
     }
     DHProfileTabsHideRefresh();
 }
+// v1.24 bisection: 主页精简组 — %hook AWEUserProfileTabHelper (v1.19+ new, gated by DHV124 switches)
+%group DHV124G22
 %hook AWEUserProfileTabHelper
 - (NSArray *)tabArray {
     NSArray *tabs = %orig;
     if (![tabs isKindOfClass:[NSArray class]] || !tabs.count || !DHProfileTabHelperMine(self)) return tabs;
     return DHProfileTabFilter(self, tabs);
 }
+%end
 %end
 
 %hook AWEUIOrchestrationHomeComponent
@@ -14160,6 +14301,7 @@ static UIView *DHFeedTableForView(UIView *view) {
 }
 static BOOL DHFeedTableAdjustFrame(UITableView *table) {
     @try {
+    if (!DHV124FullscreenEnabled()) return NO;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return NO;
     if (!DHV120TableStretchEnabled()) return NO; // v1.20: gated off by default (crash fix).
     if (!DHFeedTableIsTable(table)) return NO;
@@ -14223,6 +14365,7 @@ static void DHFullscreenTableRestore(void) {
 }
 static BOOL DHFeedHUDAdjustFrame(UIView *view) {
     @try {
+    if (!DHV124FullscreenEnabled()) return NO;
     if (!DHFullscreenEnabled() || !DHFullscreenFillEnabled()) return NO;
     UITableView *table = nil;
     if (!DHTableViewOf(view, &table)) return NO;
@@ -14241,6 +14384,7 @@ static BOOL DHFeedHUDAdjustFrame(UIView *view) {
 }
 static BOOL DHPrepareDetailTable(id controller) {
     @try {
+    if (!DHV124FullscreenEnabled()) return NO;
     if (!controller) return NO;
     UIViewController *vc = (UIViewController *)controller;
     if (!vc.viewIfLoaded) return NO;
@@ -14288,29 +14432,41 @@ static BOOL DHPrepareDetailTable(id controller) {
 %end
 
 // v1.19 (item 7): feed-table stretch + VC layout sync (DKVideoFeedTable).
+// v1.24 bisection: 全屏组 — %hook AWEFeedDataSafeTableView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G09
 %hook AWEFeedDataSafeTableView
 - (void)setFrame:(CGRect)frame {
     %orig;
     DHFeedTableLayoutSync((UITableView *)self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEFeedTableView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G10
 %hook AWEFeedTableView
 - (void)setFrame:(CGRect)frame {
     %orig;
     DHFeedTableLayoutSync((UITableView *)self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEFeedTableViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G11
 %hook AWEFeedTableViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     DHPrepareDetailTable(self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEAwemeDetailTableViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G02
 %hook AWEAwemeDetailTableViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     DHPrepareDetailTable(self);
 }
+%end
 %end
 
 // v1.17 (item 1): layout-time補正 — when Douyin lays the Merge VC out
@@ -14684,6 +14840,7 @@ static void DHFullscreenTabBarClearExtras(UITabBar *tabBar, BOOL clear) {
 }
 static void DHFullscreenTabBarBackdropSync(id bar) {
     @try {
+    if (!DHV124FullscreenEnabled()) return;
     if (![bar isKindOfClass:[UIView class]]) return;
     CGFloat factor = (DHFullscreenEnabled() && DHFullscreenTransparentEnabled()) ? 0.0 : 1.0;
     if (factor != dhFullscreenLastTabBarFactor) {
@@ -14850,6 +15007,8 @@ static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
 
     } @catch (NSException *e) { return nativeHeight; }
 }
+// v1.24 bisection: 全屏组 — %hook AWEAwemeDetailTableViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G03
 %hook AWEAwemeDetailTableViewController
 - (void)setupDetailTableView {
     %orig;
@@ -14888,6 +15047,9 @@ static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
     DHPrepareDetailTable(self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEDetailFeedListContainer (v1.19+ new, gated by DHV124 switches)
+%group DHV124G06
 %hook AWEDetailFeedListContainer
 - (CGFloat)heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat h = %orig;
@@ -14895,6 +15057,7 @@ static CGFloat DHDetailRowHeight(id controller, CGFloat nativeHeight) {
     if (!detail) return h;
     return DHDetailRowHeight(detail, h);
 }
+%end
 %end
 // (The live card's height is set via DHBindLiveCardTable ->
 // setNormalHeight:; a normalHeight getter hook would have no table
@@ -14966,6 +15129,7 @@ static void DHAdjustTransform(UIView *view, CGAffineTransform delta) {
     objc_setAssociatedObject(view, &kDKTransformAppliedKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void DHPureProgressLayout(UIView *progress) {
+    if (!DHV124FullscreenEnabled()) return;
     if (!progress) return;
     UIViewController *page = DHPurePageForContainer(progress);
     if (!page || !DHPurePageFullscreen(page)) {
@@ -14996,15 +15160,20 @@ static void DHFullscreenRefreshPurePages(void) {
 
     } @catch (NSException *e) { return; }
 }
+// v1.24 bisection: 全屏组 — %hook AFDPureModePageContainerViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G01
 %hook AFDPureModePageContainerViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     DHPurePageSync(self);
 }
 %end
+%end
 
 // ---------- v1.19 (item 7): DYKiller DKVideoPageChrome port ----------
 // Rich-content shrink suppression + gradient stretch + live lift.
+// v1.24 bisection: 全屏组 — %hook RichContentContainerViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G19
 %hook RichContentContainerViewController
 - (void)updateShrinkState:(id)state insets:(UIEdgeInsets)insets animated:(BOOL)animated {
     if (DHFullscreenEnabled() && DHFullscreenFillEnabled()) return;
@@ -15015,6 +15184,9 @@ static void DHFullscreenRefreshPurePages(void) {
     %orig;
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEKnowledgeGradientView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G13
 %hook AWEKnowledgeGradientView
 - (void)layoutSubviews {
     %orig;
@@ -15033,6 +15205,9 @@ static void DHFullscreenRefreshPurePages(void) {
     if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; me.frame = f; }
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEGradientView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G12
 %hook AWEGradientView
 - (void)layoutSubviews {
     %orig;
@@ -15051,6 +15226,9 @@ static void DHFullscreenRefreshPurePages(void) {
     if (fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; me.frame = f; }
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEDPlayerComponentInteraction (v1.19+ new, gated by DHV124 switches)
+%group DHV124G05
 %hook AWEDPlayerComponentInteraction
 - (void)addGradientViews {
     %orig;
@@ -15059,6 +15237,9 @@ static void DHFullscreenRefreshPurePages(void) {
     if ([me respondsToSelector:@selector(hideGradientViewIfNeeded:)]) ((void (*)(id, SEL, BOOL))objc_msgSend)(me, @selector(hideGradientViewIfNeeded:), YES);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWELivePreStream4LayerContainerView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G14
 %hook AWELivePreStream4LayerContainerView
 - (void)layoutSubviews {
     %orig;
@@ -15078,6 +15259,9 @@ static void DHFullscreenRefreshPurePages(void) {
     }
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEStoryContainerCollectionView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G16
 %hook AWEStoryContainerCollectionView
 - (void)layoutSubviews {
     %orig;
@@ -15091,6 +15275,7 @@ static void DHFullscreenRefreshPurePages(void) {
         if (targetH > 1 && fabs(f.size.height - targetH) > 0.5) { f.size.height = targetH; sub.frame = f; }
     }
 }
+%end
 %end
 static void DHPageChromeVisualRestore(void) {
     @try {
@@ -15266,12 +15451,15 @@ static NSString *DHFeedCardStats(void) {
     DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, YES);
 }
 %end
+// v1.24 bisection: 全屏组 — %hook AWESpecialCardTemplatePureCell (v1.19+ new, gated by DHV124 switches)
+%group DHV124G17
 %hook AWESpecialCardTemplatePureCell
 - (void)configureWithModel:(id)model {
     %orig;
     UIViewController *vc = DHValueForKeySafe(self, @"viewController");
     if ([vc isKindOfClass:[UIViewController class]]) DHFeedCardFit((UIView *)vc.view, DHFeedCardTypeSpecial, YES);
 }
+%end
 %end
 %end
 @interface DHMusicCardController : UIViewController @end
@@ -15332,6 +15520,7 @@ static NSHashTable *DHImmersionControllers(void) {
 }
 static void DHImmersionRefreshMall(id vc) {
     @try {
+    if (!DHV124FullscreenEnabled()) return;
     if (!vc) return;
     NSLayoutConstraint *c = objc_getAssociatedObject(vc, &kDHImmersionMallConstraintKey);
     if (!c) return;
@@ -15343,6 +15532,7 @@ static void DHImmersionRefreshMall(id vc) {
 }
 static void DHImmersionRefreshProfile(id vc) {
     @try {
+    if (!DHV124FullscreenEnabled()) return;
     if (!vc) return;
     NSNumber *inset = objc_getAssociatedObject(vc, &kDHImmersionProfileInsetKey);
     if (!inset) return;
@@ -15360,6 +15550,7 @@ static void DHImmersionRefreshProfile(id vc) {
 }
 static void DHImmersionSetNeedsUpdate(void) {
     @try {
+    if (!DHV124FullscreenEnabled()) return;
     for (UIViewController *vc in [DHImmersionControllers() allObjects]) {
         if ([NSStringFromClass([vc class]) containsString:@"Mall"]) DHImmersionRefreshMall(vc);
         else DHImmersionRefreshProfile(vc);
@@ -15367,6 +15558,8 @@ static void DHImmersionSetNeedsUpdate(void) {
 
     } @catch (NSException *e) { return; }
 }
+// v1.24 bisection: 全屏组 — %hook AWEECNewBottomMallViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G07
 %hook AWEECNewBottomMallViewController
 - (void)buildUI {
     %orig;
@@ -15386,6 +15579,9 @@ static void DHImmersionSetNeedsUpdate(void) {
     DHImmersionRefreshMall(self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEECNewMallViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G08
 %hook AWEECNewMallViewController
 - (void)buildUI {
     %orig;
@@ -15405,6 +15601,9 @@ static void DHImmersionSetNeedsUpdate(void) {
     DHImmersionRefreshMall(self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEProfileBaseContainerViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G15
 %hook AWEProfileBaseContainerViewController
 - (void)setupCollectionView {
     %orig;
@@ -15434,6 +15633,7 @@ static void DHImmersionSetNeedsUpdate(void) {
     %orig;
     DHImmersionRefreshProfile(self);
 }
+%end
 %end
 
 // ---------- v1.19 (item 7): DYKiller DKChatVideoBottomBar port ----------
@@ -15465,17 +15665,23 @@ static void DHApplyDetailBarBackground(UIView *bar) {
 
     } @catch (NSException *e) { return; }
 }
+// v1.24 bisection: 全屏组 — %hook AWECommentInputBackgroundView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G04
 %hook AWECommentInputBackgroundView
 - (void)layoutSubviews {
     %orig;
     DHApplyDetailBarBackground((UIView *)self);
 }
 %end
+%end
+// v1.24 bisection: 全屏组 — %hook AWEIMFeedVideoQuickReplayInputViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G18
 %hook AWEIMFeedVideoQuickReplayInputViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     DHApplyDetailBarBackground((UIView *)((UIViewController *)self).view);
 }
+%end
 %end
 %group DHDetailBarFill
 %hook AWEAwemeDetailBottomBarCoordinator
@@ -15538,12 +15744,15 @@ static void DHApplyDetailBarBackground(UIView *bar) {
     // v1.19 (item 7): record the table's original height once and
     // pin the HUD to it, so the HUD keeps its place while the table
     // stretches behind the tab bar.
-    UITableView *table = nil;
-    if (DHTableViewOf((UIView *)self.view, &table) && table) {
-        NSNumber *original = objc_getAssociatedObject(table, &kDHFeedTableOrigHeightKey);
-        if (original) objc_setAssociatedObject(table, &kDHFeedTablePinnedHeightKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // v1.24: gated by the Fullscreen bisection group.
+    if (DHV124FullscreenEnabled()) {
+        UITableView *table = nil;
+        if (DHTableViewOf((UIView *)self.view, &table) && table) {
+            NSNumber *original = objc_getAssociatedObject(table, &kDHFeedTableOrigHeightKey);
+            if (original) objc_setAssociatedObject(table, &kDHFeedTablePinnedHeightKey, original, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        DHHUDStatusBarCoverSync((UIViewController *)self);
     }
-    DHHUDStatusBarCoverSync((UIViewController *)self);
 }
 %end
 
@@ -15584,8 +15793,7 @@ static void DHApplyDetailBarBackground(UIView *bar) {
     %orig;
     dhDurationContainerSeen++;
     DHDurationLayoutContainer((UIView *)self);
-    [DHPureProgressViews() addObject:(UIView *)self];
-    DHPureProgressLayout((UIView *)self);
+    if (DHV124FullscreenEnabled()) { [DHPureProgressViews() addObject:(UIView *)self]; DHPureProgressLayout((UIView *)self); }
 }
 %end
 
@@ -15692,6 +15900,7 @@ static NSArray<NSString *> *DHPrivacyConversationIDsFromObject(id obj) {
 }
 static void DHPrivacyMarkConversationIDsLocallyRead(NSArray<NSString *> *ids, NSString *source) {
     @try {
+    if (!DHV124BadgeEnabled()) return;
     if (!ids.count) return;
     NSMutableSet<NSString *> *set = DHPrivacyLocallyReadSet();
     BOOL isNew = NO;
@@ -15747,6 +15956,7 @@ static NSArray<NSString *> *DHPrivacyConversationIDsForBadge(UIView *badge) {
 }
 static BOOL DHPrivacyBadgeShouldHide(UIView *badge) {
     @try {
+    if (!DHV124BadgeEnabled()) return NO;
     if (!DHBlockChatReadReceiptEnabled()) return NO;
     NSSet *read = DHPrivacyLocallyReadSet();
     for (NSString *cid in DHPrivacyConversationIDsForBadge(badge)) {
@@ -15788,6 +15998,7 @@ static BOOL DHPrivacyBadgeLooksLikeRedDot(UIView *v) {
 }
 static void DHPrivacyApplyBadge(UIView *badge) {
     @try {
+    if (!DHV124BadgeEnabled()) return;
     if (![badge isKindOfClass:[UIView class]]) return;
     if (!DHPrivacyBadgeShouldHide(badge)) return;
     if (badge.hidden) return;
@@ -15804,6 +16015,7 @@ static void DHPrivacyApplyBadge(UIView *badge) {
 // reload resurrected the badge.
 static void DHPrivacySweepMessageList(UIView *root, BOOL recordProbe) {
     @try {
+    if (!DHV124BadgeEnabled()) return;
     if (![root isKindOfClass:[UIView class]]) return;
     if (!DHBlockChatReadReceiptEnabled()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -15947,6 +16159,8 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // v1.19 (item 1): entering a chat page locally clears that
 // conversation's unread badge; the list sweep + DUXBadge hooks
 // hide it when the list is shown again.
+// v1.24 bisection: 角标组 — %hook AWEIMConversationViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G26
 %hook AWEIMConversationViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
@@ -15963,7 +16177,10 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     else dhPrivacyLocalBadgeProbe = @"进聊天页 未取到会话ID（未清角标）";
 }
 %end
+%end
 
+// v1.24 bisection: 角标组 — %hook AWEIMChatListViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G24
 %hook AWEIMChatListViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
@@ -15977,9 +16194,12 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // preloaded at launch. viewDidAppear + the 0.8s delayed sweep
 // above keep the badge hide working.
 %end
+%end
 
 // v1.22 (item 7): the list may also be hosted by the component VC
 // (both classes exist in 41.4.0) — same sweep there.
+// v1.24 bisection: 角标组 — %hook AWEIMChatListComponentViewController (v1.19+ new, gated by DHV124 switches)
+%group DHV124G23
 %hook AWEIMChatListComponentViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
@@ -15987,7 +16207,10 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 }
 // v1.23: same as above — no viewDidLayoutSubviews sweep.
 %end
+%end
 
+// v1.24 bisection: 角标组 — %hook DUXBadge (v1.19+ new, gated by DHV124 switches)
+%group DHV124G27
 %hook DUXBadge
 - (void)setHidden:(BOOL)hidden {
     if (DHPrivacyBadgeShouldHide((UIView *)self)) { %orig(YES); return; }
@@ -16002,11 +16225,14 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     if (((UIView *)self).window) DHPrivacyApplyBadge((UIView *)self);
 }
 %end
+%end
 
 // v1.22 (item 7): the message-list badge itself — AWEIMChatPanelCellBadgeView
 // (in the 41.4.0 binary class list; the runtime scan above confirms it on
 // device). Same interception as DUXBadge: Douyin re-showing the badge is
 // forced back to hidden for locally-read conversations.
+// v1.24 bisection: 角标组 — %hook AWEIMChatPanelCellBadgeView (v1.19+ new, gated by DHV124 switches)
+%group DHV124G25
 %hook AWEIMChatPanelCellBadgeView
 - (void)setHidden:(BOOL)hidden {
     if (DHPrivacyBadgeShouldHide((UIView *)self)) { %orig(YES); return; }
@@ -16021,17 +16247,19 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     if (((UIView *)self).window) DHPrivacyApplyBadge((UIView *)self);
 }
 %end
+%end
 
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.23");
+    NSLog(@"[DouyinHelper] loaded v1.24");
     DHNoteLastAction(@"启动 App");
     // v1.15: restore persisted clown/appearance state at load.
     dhClownOn = DHClownEnabled();
     // v1.16: cache the fullscreen switch for the setFrame: hot path.
     dhFullscreenOnCached = DHFullscreenEnabled();
-    @try { DHFullscreenLinkSyncAtStartup(); } @catch (NSException *e) {}
+    // v1.24: the v1.19+ startup sync runs only with the master switch on.
+    if (DHV124MasterEnabled()) { @try { DHFullscreenLinkSyncAtStartup(); } @catch (NSException *e) {} }
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
     DHLogHookClasses(@"load");
@@ -16046,21 +16274,36 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     // the %ctor must never throw.
     @try {
     Class detailBarCoord = NSClassFromString(@"AWEAwemeDetailBottomBarCoordinator");
-    if (detailBarCoord && [detailBarCoord instancesRespondToSelector:@selector(updateBottomBarBackgroundViewWithBottomBarView:)]) %init(DHDetailBarFill);
+    if (detailBarCoord && [detailBarCoord instancesRespondToSelector:@selector(updateBottomBarBackgroundViewWithBottomBarView:)] && DHV124FullscreenEnabled()) %init(DHDetailBarFill);
     Class richImage = NSClassFromString(@"BDMultiContentContainer.ImageContentView");
-    if (richImage) %init(DHRichImageCenter, DHRichImageView = richImage);
+    if (richImage && DHV124FullscreenEnabled()) %init(DHRichImageCenter, DHRichImageView = richImage);
     Class richLive = NSClassFromString(@"BDMultiContentContainer.LivePhotoContentView");
-    if (richLive) %init(DHRichLivePhotoCenter, DHRichLivePhotoView = richLive);
+    if (richLive && DHV124FullscreenEnabled()) %init(DHRichLivePhotoCenter, DHRichLivePhotoView = richLive);
     Class richVideo = NSClassFromString(@"BDMultiContentContainer.VideoContentView");
-    if (richVideo) %init(DHRichVideoCenter, DHRichVideoView = richVideo);
+    if (richVideo && DHV124FullscreenEnabled()) %init(DHRichVideoCenter, DHRichVideoView = richVideo);
     Class specialCard = NSClassFromString(@"AWESpecialCardTemplateLynxViewController");
-    if (specialCard && [specialCard instancesRespondToSelector:@selector(hunterContainerDidFinishLoadWithURL:)] && [specialCard instancesRespondToSelector:@selector(willDisplay)]) %init(DHFeedCardSpecial);
+    if (specialCard && [specialCard instancesRespondToSelector:@selector(hunterContainerDidFinishLoadWithURL:)] && [specialCard instancesRespondToSelector:@selector(willDisplay)] && DHV124FullscreenEnabled()) %init(DHFeedCardSpecial);
     Class musicCard = NSClassFromString(@"AWEMusicStreamingSwiftImpl.MusicCardViewController");
-    if (musicCard) %init(DHMusicCardFit, DHMusicCardController = musicCard);
+    if (musicCard && DHV124FullscreenEnabled()) %init(DHMusicCardFit, DHMusicCardController = musicCard);
     Class poiCard = NSClassFromString(@"AWEFeedPOIDynamicCardCellViewController");
-    if (poiCard && [poiCard instancesRespondToSelector:@selector(willDisplay)]) %init(DHFeedCardPOI);
+    if (poiCard && [poiCard instancesRespondToSelector:@selector(willDisplay)] && DHV124FullscreenEnabled()) %init(DHFeedCardPOI);
     Class nativeCard = NSClassFromString(@"AWESpecialCardTemplateNativeViewController");
-    if (nativeCard && [nativeCard instancesRespondToSelector:@selector(panelViewController)] && [nativeCard instancesRespondToSelector:@selector(attachPanelViewControllerIfNeeded)] && [nativeCard instancesRespondToSelector:@selector(willDisplay)] && [nativeCard instancesRespondToSelector:@selector(didEndDisplaying)]) %init(DHFeedCardNative);
+    if (nativeCard && [nativeCard instancesRespondToSelector:@selector(panelViewController)] && [nativeCard instancesRespondToSelector:@selector(attachPanelViewControllerIfNeeded)] && [nativeCard instancesRespondToSelector:@selector(willDisplay)] && [nativeCard instancesRespondToSelector:@selector(didEndDisplaying)] && DHV124FullscreenEnabled()) %init(DHFeedCardNative);
+    } @catch (NSException *e) { }
+    // v1.24: bisection — the v1.19+ hook groups below are %init'd only
+    // when the master switch AND the group's own switch are both on
+    // (defaults OFF). Every decision is recorded for the diagnostic
+    // report; a group switch needs a full Douyin restart to take
+    // effect (%init happens at load).
+    @try {
+    DHV124NoteInitStep(DHV124MasterEnabled() ? @"总开关: 开" : @"总开关: 关（仅 v1.18 功能）");
+    if (DHV124FullscreenEnabled()) %init(DHV124G01, DHV124G02, DHV124G03, DHV124G04, DHV124G05, DHV124G06, DHV124G07, DHV124G08, DHV124G09);
+    if (DHV124FullscreenEnabled()) %init(DHV124G10, DHV124G11, DHV124G12, DHV124G13, DHV124G14, DHV124G15, DHV124G16, DHV124G17, DHV124G18, DHV124G19);
+    if (DHV124FullscreenEnabled()) DHV124NoteInitStep(@"全屏组 G01-G19: 已初始化"); else DHV124NoteInitStep(@"全屏组 G01-G19: 未初始化（开关关）");
+    if (DHV124ProfileEnabled()) %init(DHV124G20, DHV124G21, DHV124G22);
+    if (DHV124ProfileEnabled()) DHV124NoteInitStep(@"主页精简组 G20-G22: 已初始化"); else DHV124NoteInitStep(@"主页精简组 G20-G22: 未初始化（开关关）");
+    if (DHV124BadgeEnabled()) %init(DHV124G23, DHV124G24, DHV124G25, DHV124G26, DHV124G27);
+    if (DHV124BadgeEnabled()) DHV124NoteInitStep(@"角标组 G23-G27: 已初始化"); else DHV124NoteInitStep(@"角标组 G23-G27: 未初始化（开关关）");
     } @catch (NSException *e) { }
     // NOTE: Logos forbids a second %init of the same group (compile
     // error "re-%init"), so there is no late re-%init here. Classes
