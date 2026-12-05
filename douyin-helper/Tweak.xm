@@ -7,7 +7,25 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.22 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// DouyinHelper v1.23 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.23 changes (v1.22 crashes ON LAUNCH, not on settings-return):
+// - Prime suspect: the v1.22 tab-bar extras clear (UITabBarAppearance
+//   + glassEffect KVC + filler + parent background) runs inside the
+//   tab bar's FIRST layoutSubviews at launch, with fullscreen+
+//   transparent ON. It is now gated behind "底栏背景清除（实验）"
+//   (default OFF); OFF restores the v1.19-level clear, which shipped
+//   in v1.19-v1.21 without a launch crash.
+// - The v1.22 message-list viewDidLayoutSubviews badge sweep is
+//   removed (the list may be preloaded at launch); viewDidAppear +
+//   0.8s delayed sweep keep the badge hide working.
+// - %ctor startup sync is @try-wrapped; sort actionSheet is never
+//   presented from a VC whose view is not in a window; the comment
+//   force-reload asserts the main thread.
+// - Diagnosis gains 【闪跳前最后操作】: last settings change, last
+//   opened page and startup markers, persisted to NSUserDefaults so
+//   they survive a crash and show in the NEXT launch's report.
+// - No single root cause is proven without a crash log; the gates
+//   above are the bisection — turn them on one at a time.
 // v1.22 changes (user feedback on v1.21, 7 items):
 // (1) Fullscreen master/slave linkage: master ON turns all three subs ON,
 //     master OFF turns them OFF; a sub turned OFF turns the master OFF;
@@ -822,6 +840,9 @@ static void DHDurationRefreshAll(void);
 static void DHFullscreenTabBarBackdropSync(id bar);
 static void DHFullscreenProbeTabBar(id bar, BOOL applied);
 static void DHFullscreenTabBarClearExtras(UITabBar *tabBar, BOOL clear);
+static NSUserDefaults *DHDefaults(void);
+static BOOL DHV123TabBarExtrasClearEnabled(void);
+static void DHNoteLastAction(NSString *desc);
 static void DHFullscreenSpeedSync(UIView *view);
 static void DHFullscreenPureSync(UIView *box);
 static void DHFullscreenRefreshOverlays(void);
@@ -1186,6 +1207,20 @@ static void DHNoteRefreshRun(NSString *name) {
     NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
     [dhRefreshRunLog addObject:[NSString stringWithFormat:@"%@ @%@", name, ts]];
     while (dhRefreshRunLog.count > 10) [dhRefreshRunLog removeObjectAtIndex:0];
+}
+// v1.23: last action before a crash, persisted to NSUserDefaults so
+// it survives the crash and shows in the NEXT launch's diagnosis
+// (【闪跳前最后操作】). Written at human pace only (settings change,
+// page open, startup markers) — never on a hot path.
+static NSString *dhLastActionProbe = nil;
+static void DHNoteLastAction(NSString *desc) {
+    if (!desc.length) return;
+    NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
+    dhLastActionProbe = [NSString stringWithFormat:@"%@ @%@", desc, ts];
+    @try {
+        [DHDefaults() setObject:dhLastActionProbe forKey:@"DouyinHelperLastActionBeforeCrash"];
+        [DHDefaults() synchronize];
+    } @catch (NSException *e) {}
 }
 // v1.5: download / save probes.
 static NSString *dhDownloadProbe = nil;
@@ -1592,6 +1627,14 @@ static BOOL DHFullscreenFillEnabled(void) {
 // Re-enable from 设置 → 工具与外观 → 全屏表格拉伸（实验）.
 static BOOL DHV120TableStretchEnabled(void) {
     return [DHDefaults() boolForKey:@"DouyinHelperV120TableStretch"];
+}
+// v1.23 (launch-crash fix): kill-switch for the v1.22 tab-bar
+// extras clear (appearance + glassEffect + filler + parent).
+// Default OFF — OFF restores the v1.19-level clear, which shipped
+// in v1.19-v1.21 without a launch crash. Turn it on only to
+// re-test whether the extras clear is the launch-crash cause.
+static BOOL DHV123TabBarExtrasClearEnabled(void) {
+    return [DHDefaults() boolForKey:@"DouyinHelperV123TabBarExtrasClear"];
 }
 static BOOL DHFullscreenBackdropEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperVideoFullscreenBackdrop"] == nil) return YES;
@@ -2002,7 +2045,7 @@ static void DHLogHookClasses(NSString *when) {
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.22\n启动时间: %@\n\n", dv ?: @"?",
+    [r appendFormat:@"DouyinHelper 诊断报告\n抖音版本: %@\n插件版本: v1.23\n启动时间: %@\n\n", dv ?: @"?",
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
@@ -2105,6 +2148,9 @@ static NSString *DHDiagnosisReport(void) {
         dhSortSessionProbe ?: @"（未取到过 aweme id）", (long)dhSortWriteSkippedNoOp];
     [r appendFormat:@"打开评论校验: %@（校验 %ld 次，不一致 %ld 次）\n", dhCommentVerifyProbe ?: @"（未校验）", (long)dhCommentVerifyCount, (long)dhCommentVerifyMismatchCount];
     [r appendFormat:@"安全模式(v1.20): 表格拉伸=%@（默认关；闪退排查用，设置 → 工具与外观里开关）\n", DHV120TableStretchEnabled() ? @"开" : @"关"];
+    [r appendString:@"\n【闪退前最后操作】\n"];
+    [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: ([DHDefaults() objectForKey:@"DouyinHelperLastActionBeforeCrash"] ?: @"（本次启动未记录）")];
+    [r appendFormat:@"底栏背景清除（实验）: %@（默认关）\n", DHV123TabBarExtrasClearEnabled() ? @"开" : @"关"];
     [r appendString:@"\n【v1.16 新功能】\n"];
     [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n全屏显示: %@（已调整 %ld 次，见过 Merge 容器 %ld 次，算出目标 %ld 次，布局重钉 %ld 次，willDisplay 重钉 %ld 次，视频表撑高 %ld 次，HUD 钉位 %ld 次，详情表准备 %ld 次（行高修正 %ld 次），背景延伸 %ld 次，透明 %ld 次，底栏底色清 %ld 次，卡片收短 %ld 次，清屏页同步 %ld 次，沉浸 %ld 次，子选项 铺满=%@ 背景=%@ 透明=%@ 联动=%@）\n显示视频时长: %@（样式=%@，hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次，同行回退下方 %ld 次，文案上移 %ld 次）\n发布时间与地区: %@（格式=%@）\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
         (unsigned long)DHChannelCatalog().count, (long)DHChannelHiddenCount(),
@@ -6305,12 +6351,15 @@ static void DHApplyCurrentSort(void) {
         case 276: key = @"DouyinHelperV120TableStretch"; break;
         // v1.21: profile-tab forced refresh kill-switch, default OFF.
         case 277: key = @"DouyinHelperProfileTabsForceRefresh"; break;
+        // v1.23: tab-bar extras clear kill-switch.
+        case 278: key = @"DouyinHelperV123TabBarExtrasClear"; break;
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
     [DHDefaults() synchronize];
     // v1.21: record the last changed setting for crash tracing.
     dhLastChangedSetting = [key copy];
+    DHNoteLastAction([NSString stringWithFormat:@"改设置 %@=%@", key, sender.isOn ? @"开" : @"关"]);
     if (sender.tag == 201) dhClownOn = sender.isOn;
     else if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
@@ -6326,6 +6375,7 @@ static void DHApplyCurrentSort(void) {
     else if (sender.tag == 275) DHDiagButtonRefresh();
     else if (sender.tag == 276) DHFullscreenRefreshAll();
     else if (sender.tag == 277) DHProfileCleanRefreshAll();
+    else if (sender.tag == 278) DHFullscreenRefreshAll();
 }
 
 @end
@@ -8869,7 +8919,9 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
         sheet.popoverPresentationController.sourceRect = sender.bounds;
     }
     UIViewController *vc = DHTopViewController();
-    if (!vc) return;
+    // v1.23: never present from a VC whose view is not in a window
+    // (the comment panel can be mid-teardown when the button is hit).
+    if (!vc || !vc.view.window) return;
     dhSortSheetVC = sheet;
     @try { [vc presentViewController:sheet animated:YES completion:nil]; } @catch (NSException *e) { dhSortSheetVC = nil; }
     dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.5 UIAlertController actionSheet（系统液态玻璃）当前档=%@", DHSortModeDisplayName(current)];
@@ -10173,6 +10225,7 @@ static UIViewController *DHFindCommentContainerVC(void) {
     return nil;
 }
 static void DHForceReloadCommentPanel(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHForceReloadCommentPanel(); }); return; }
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - dhCommentOpenLastReloadAt < 5.0) {
         dhCommentVerifyProbe = [dhCommentVerifyProbe ?: @"" stringByAppendingString:@"（5秒内已重载过，不再重载）"];
@@ -10725,6 +10778,7 @@ static void DHRecordRecentPage(NSString *clsName) {
     if ([dhRecentPages.lastObject isEqualToString:clsName]) return;
     [dhRecentPages addObject:clsName];
     while (dhRecentPages.count > 30) [dhRecentPages removeObjectAtIndex:0];
+    DHNoteLastAction([NSString stringWithFormat:@"打开页面 %@", clsName]);
 }
 
 static void DHScanShareThrottled(id vc) {
@@ -11043,7 +11097,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return 14;
     if (section == 8) return 7;
     if (section == 9) return 8;
-    if (section == 10) return 8;
+    if (section == 10) return 9;
     if (section == 12) return 2;
     return 3;
 }
@@ -11075,7 +11129,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；全屏、时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.22 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.23 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
     if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到你已读了它的消息。进聊天页后本机会清掉该会话的未读角标（只清显示，不发已读回执）。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
@@ -11217,7 +11271,11 @@ static void DHArmShareTick(NSString *trigger) {
             return DHSettingsSwitchCell(tableView, @"全屏表格拉伸（实验）", @"默认关闭；打开恢复 v1.19 表格拉伸与详情行高。闪退时请保持关闭", @"rectangle.expand.vertical", DHV120TableStretchEnabled(), 276);
         }
         // v1.21: profile-tab forced refresh kill-switch, default OFF.
-        return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
+        if (indexPath.row == 7) {
+            return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
+        }
+        // v1.23: tab-bar extras clear kill-switch, default OFF.
+        return DHSettingsSwitchCell(tableView, @"底栏背景清除（实验）", @"默认关闭；打开恢复 v1.22 的底栏外观/毛玻璃/填充清除。闪退时请保持关闭", @"rectangle.expand.vertical", DHV123TabBarExtrasClearEnabled(), 278);
     } else if (indexPath.section == 11) {
         // v1.16 (item 3): 界面精简 sub-pages.
         if (indexPath.row == 0) {
@@ -14519,6 +14577,14 @@ static NSHashTable *DHFullscreenTabBarTouchedViews(void) {
 static void DHFullscreenTabBarClearExtras(UITabBar *tabBar, BOOL clear) {
     @try {
     if (![tabBar isKindOfClass:[UITabBar class]]) return;
+    // v1.23 (launch-crash fix): the v1.22 extras clear is the prime
+    // suspect for the v1.22 launch crash — it runs inside the tab
+    // bar's FIRST layoutSubviews at launch (fullscreen+transparent
+    // on) and touches appearance/glassEffect/filler/parent. Gated
+    // behind a default-OFF experiment switch; OFF = v1.19-level
+    // clear only. The restore path is NOT gated (nothing to
+    // restore when nothing was applied).
+    if (clear && !DHV123TabBarExtrasClearEnabled()) return;
     BOOL applied = objc_getAssociatedObject(tabBar, &kDHTabBarExtrasAppliedKey) != nil;
     if (clear && applied) return;
     if (!clear && !applied) return;
@@ -15906,10 +15972,10 @@ static BOOL DHPrivacyIsBlockObject(id object) {
         DHPrivacySweepMessageList([(UIViewController *)self view], YES);
     });
 }
-- (void)viewDidLayoutSubviews {
-    %orig;
-    DHPrivacySweepMessageList([(UIViewController *)self view], NO);
-}
+// v1.23 (launch-crash fix): the viewDidLayoutSubviews sweep is
+// removed — it ran on every list layout and the list may be
+// preloaded at launch. viewDidAppear + the 0.8s delayed sweep
+// above keep the badge hide working.
 %end
 
 // v1.22 (item 7): the list may also be hosted by the component VC
@@ -15919,10 +15985,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
     DHPrivacySweepMessageList([(UIViewController *)self view], YES);
 }
-- (void)viewDidLayoutSubviews {
-    %orig;
-    DHPrivacySweepMessageList([(UIViewController *)self view], NO);
-}
+// v1.23: same as above — no viewDidLayoutSubviews sweep.
 %end
 
 %hook DUXBadge
@@ -15962,17 +16025,19 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 %ctor {
     %init;
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
-    NSLog(@"[DouyinHelper] loaded v1.22");
+    NSLog(@"[DouyinHelper] loaded v1.23");
+    DHNoteLastAction(@"启动 App");
     // v1.15: restore persisted clown/appearance state at load.
     dhClownOn = DHClownEnabled();
     // v1.16: cache the fullscreen switch for the setFrame: hot path.
     dhFullscreenOnCached = DHFullscreenEnabled();
-    DHFullscreenLinkSyncAtStartup();
+    @try { DHFullscreenLinkSyncAtStartup(); } @catch (NSException *e) {}
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
     DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
+        DHNoteLastAction(@"启动完成 2秒");
     });
     // v1.19 (item 7): conditional %init for the ported DYKiller
     // groups. Each guard checks the 41.4.0 class and the selectors
