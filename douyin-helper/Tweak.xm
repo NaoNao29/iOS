@@ -9,27 +9,30 @@
 #import <stdlib.h>
 #import <objc/message.h>
 
-// DouyinHelper v1.32 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
-// v1.32 changes (baseline v1.31):
-// (B) Badge: the 4 display getters are NO LONGER adjusted —
-//     user evidence proves neither the list red dots nor the
-//     tab total renders from them (getters return 0, badges
-//     stay). Hooked instead: AWEIMChatModel realUnreadCount /
-//     threadUnreadCount (binary-verified underlying counts),
-//     plus a render-time backstop on
-//     AWEIMChatCellUnReadPresenter.updateView:withContext:
-//     (%orig first, then hide the badge view for read
-//     conversations, un-hide on reuse). Tab number is probed
-//     only (AWEBizTabBarMessageUnreadCountManager
-//     .updateUnreadCount records messageBadgeNumberValue) —
-//     subtracting baselines there would double-subtract if
-//     the tab already sums the adjusted getters; the probe
-//     result decides the next step. Baseline hypothesis
-//     checked: baselines are recorded ONLY on leave-chat
-//     (or -1 lazy on enter), never at install/first run, so
-//     a wrong baseline cannot explain visible badges.
-//     Enter/leave attempts now live in their own trace ring
-//     (the shared ring is flooded by getter adjustments).
+// DouyinHelper v1.33 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
+// v1.33 changes (baseline v1.32):
+// (B) Badge direction change — ONLY the receipt SEND is
+//     blocked now. Blocking markConversationRead /
+//     markMessageRead / markAllMessagesAsRead also blocked
+//     local unread clearing, which is why every badge
+//     problem needed getter adjustments, render backstops
+//     and a read-point dictionary (and still never worked:
+//     v1.32 real/thread getters 0 calls, enter/leave 10
+//     attempts with 0 ids, DHG30 hid by "in read set" so
+//     new messages never showed a dot, tab probe read 0
+//     while the tab showed 11). The mark* methods now run
+//     normally (%orig); blocked instead are the two pigeon
+//     send methods that actually put the receipt on the
+//     wire (binary-verified in 41.4.0):
+//     BDECPigeonConversationManager
+//       sendReadMesssageInConversation:markedMessage:
+//       sendConversationAllReadMesssageWithBizConversationID:
+//         conGroupId:pigeonBizType:. Deleted: read-point
+//     dictionary + baseline, id walk, trace rings, DHG26,
+//     DHG29, DHG30, DHG31. Kept as diagnostic read only:
+//     DHMessageTabBadgeText + dhBadgeTabProbe (tab number
+//     when the message list appears). Switch stays: ON =
+//     block receipt send only, everything else normal.
 // v1.31 changes (baseline v1.30):
 // (B) Comment-panel HUD top black cover, continuous: v1.30 hid it
 //     once 0.5s after open — on some videos it appears later, or
@@ -832,13 +835,9 @@ static void DHProfileNameAreaRefresh(void);
 static void DHProfileTabsRefresh(void);
 static BOOL DHProfileTabsForceRefreshEnabled(void);
 static NSString *DHProfileCleanStatusReport(void);
-// v1.30: forward declarations (defined after the viewDidAppear
-// fallback hook that calls them).
-static void DHRecordBadgeTrace(NSString *line);
-static void DHRecordBadgeEnterLeave(NSString *line);
-static NSArray<NSString *> *DHPrivacyIDsFromCellContext(id context);
+// v1.33: forward declaration (defined after the viewDidAppear
+// fallback hook that calls it; diagnostic read only).
 static NSString *DHMessageTabBadgeText(void);
-static NSMutableDictionary<NSString *, NSNumber *> *DHPrivacyReadPoints(void);
 static void DHProbeCommentTopBlackBlock(void);
 static void DHCommentBlackCoverRestore(void);
 static void DHBlackCoverSweepLoop(void);
@@ -1190,7 +1189,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.32"
+#define DH_PLUGIN_VERSION @"1.33"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1461,38 +1460,9 @@ static NSString *dhPrivacyReadBlockedProbe = nil;
 // v1.18 (item 13): global scale.
 static NSInteger dhGlobalScaleAppliedCount = 0;
 static NSString *dhGlobalScaleProbe = nil;
-// v1.19 (item 1): local badge clear — sessions whose badge was
-// cleared locally after entering the chat (display only, no read
-// receipt sent). Persisted in NSUserDefaults, capped at 200.
-static NSInteger dhPrivacyLocalBadgeClearedCount = 0;
-// v1.28 (item 2): badge flicker — data-layer fix counters.
-static NSInteger dhUnreadGetterCalls = 0;
-static NSInteger dhUnreadGetterAdjusted = 0;
-static NSString *dhUnreadGetterLastProbe = nil;
-static NSString *dhReadPointProbe = nil;
-// v1.30 (item i): badge read-point trace — the user entered a
-// chat but the badge stayed. Three possibilities to tell apart:
-// (1) no read point recorded (leave hook never fired / no ids),
-// (2) recorded but the getter adjustment misses this
-// conversation (id mismatch / wrong baseline), (3) the list red
-// dot and the tab-bar total are not the same getter's number.
-// The trace ring records enter/leave (ids + baseline + time),
-// getter results for recorded conversations, and the tab-bar
-// badge value when the message list appears. Behaviour is
-// unchanged — diagnostics only.
-static NSMutableArray<NSString *> *dhBadgeTrace = nil;
-static NSInteger dhUnreadGetterNoIDs = 0;
+// v1.33: tab badge probe only — the DUXBadge text read when the
+// message list appears (evidence that local clearing works).
 static NSString *dhBadgeTabProbe = nil;
-// v1.32 (badge): separate enter/leave ring — the shared trace
-// ring is flooded by getter adjustments (last 12 are all
-// getter lines), so enter/leave records never survive.
-static NSMutableArray<NSString *> *dhBadgeEnterLeaveTrace = nil;
-// v1.32 (badge): presenter render backstop counters + tab probe.
-static NSInteger dhBadgePresenterChecked = 0;
-static NSInteger dhBadgePresenterSuppressed = 0;
-static NSInteger dhBadgeTabManagerUpdateCalls = 0;
-static NSString *dhBadgeTabManagerLastValue = nil;
-static NSString *dhBadgePresenterProbe = nil;
 // v1.30 (black cover): comment-panel HUD top black cover, re-added
 // from v1.25 — lost in the v1.26 revert to the v1.24 baseline
 // (which never had it). Hide when the panel opens, restore when
@@ -1527,7 +1497,6 @@ static NSInteger dhInfoCopyDescriptionCount = 0;
 static NSString *dhInfoCopyExpandProbe = nil;
 static NSInteger dhCommentCopyTappedCount = 0;
 static NSInteger dhCommentCopyStrippedCount = 0;
-static NSString *dhPrivacyLocalBadgeProbe = nil;
 // v1.19 (item 3): comment-panel aweme verification.
 // v1.19 (item 6): DYYY-style sticker save + comment audio save.
 static NSString *dhStickerSaveEntryProbe = nil;
@@ -1801,11 +1770,18 @@ static BOOL DHShowDurationEnabled(void) {
 // Verified on 41.4.0: /aweme/v1/profile/record exists in AwemeCore,
 // as do AWEProfileUserDetailComponent reportUserDetailVisitIfNeeded:
 // and AWEProfileRecordHelper postProfileRecordWithParams:/WithKey:.
-// Read receipts: AWEIMNewMessageDataController markConversationRead
-// and IESIMMessageDataManager markMessageRead are the app/SDK
-// entries (TIMXPBNMarkMessageReadRequestBody confirms the server
-// report); BDECPigeonConversationManager covers shop/CS chats.
-// /aweme/v1/im/read_once/* is view-once, NOT normal chat - excluded.
+// Read receipts (v1.33): only the actual SEND is blocked. The
+// app/SDK entries (AWEIMNewMessageDataController
+// markConversationRead, IESIMMessageDataManager markMessageRead,
+// BDECPigeonConversationManager
+// markAllMessagesAsReadInConversation:mode:completion:) run
+// normally so local read-index recording and unread clearing
+// work the way Douyin does them. Blocked instead are the two
+// pigeon send methods (binary-verified in 41.4.0):
+// sendReadMesssageInConversation:markedMessage: and
+// sendConversationAllReadMesssageWithBizConversationID:
+// conGroupId:pigeonBizType:. /aweme/v1/im/read_once/* is
+// view-once, NOT normal chat - excluded.
 static BOOL DHBlockProfileVisitEnabled(void) {
     return [DHDefaults() boolForKey:@"DouyinHelperBlockProfileVisit"];
 }
@@ -2325,7 +2301,7 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         dhPrivacyVisitBlockedProbe ?: @"（未拦截过访客上传）",
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
-    [r appendFormat:@"本机清角标（数据层 real/thread）: 已读点 %ld 个会话（未读 getter 调用 %ld 次，调整 %ld 次，模型无id %ld 次）\n探查: %@\n  未读调整最近: %@\n  已读点最近: %@\n  消息tab角标: %@\n  已读点追踪:\n%@\n  进/离聊天尝试:\n%@\n  红点渲染: 检查 %ld 次，隐藏 %ld 次（最近: %@）\n  tab总数探查: updateUnreadCount 调用 %ld 次，最近 badge 数=%@\n", (long)dhPrivacyLocalBadgeClearedCount, (long)dhUnreadGetterCalls, (long)dhUnreadGetterAdjusted, (long)dhUnreadGetterNoIDs, dhPrivacyLocalBadgeProbe ?: @"（未进过聊天）", dhUnreadGetterLastProbe ?: @"（getter 未触发过）", dhReadPointProbe ?: @"（未记录过）", dhBadgeTabProbe ?: @"（未回过消息列表）", dhBadgeTrace.count ? [dhBadgeTrace componentsJoinedByString:@"\n"] : @"（无）", dhBadgeEnterLeaveTrace.count ? [dhBadgeEnterLeaveTrace componentsJoinedByString:@"\n"] : @"（无）", (long)dhBadgePresenterChecked, (long)dhBadgePresenterSuppressed, dhBadgePresenterProbe ?: @"（未检查过）", (long)dhBadgeTabManagerUpdateCalls, dhBadgeTabManagerLastValue ?: @"（未调用过）"];
+    [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -12189,7 +12165,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
     if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.28 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
-    if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到你已读了它的消息。进聊天页后本机会清掉该会话的未读角标（只清显示，不发已读回执）。";
+    if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
 
@@ -12351,7 +12327,7 @@ static void DHArmShareTick(NSString *trigger) {
     } else if (indexPath.section == 12) {
         // v1.18 (item 12): privacy. Copy per the user's screenshots.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
-        return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后 聊天时对方将收不到你已读了它的消息", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
+        return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后对方收不到已读回执；本地红点、tab 总数照常清除", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
         BOOL isLong = (indexPath.row % 2) == 1;
@@ -13923,13 +13899,12 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
-    // v1.30 (item i/e): when the message list appears, record the
-    // tab-bar badge value separately from the list cells' adjusted
-    // getters — the tab total may read a different counter.
+    // v1.33: when the message list appears, record the tab-bar
+    // badge value — evidence that local clearing works (tab -> 0
+    // after reading). Read-only diagnostic, no badge logic.
     if ([clsName containsString:@"ChatList"]) {
         NSString *tab = DHMessageTabBadgeText() ?: @"?";
         dhBadgeTabProbe = [NSString stringWithFormat:@"%@ tab角标=%@", clsName, tab];
-        DHRecordBadgeTrace([NSString stringWithFormat:@"回消息列表 %@ tab角标=%@ 已读点=%ld个", clsName, tab, (long)[[DHPrivacyReadPoints() allKeys] count]]);
     }
     // Settings page: only the exact root class counts.
     if ([clsName isEqualToString:@"AWESettingsTableViewController"]) dhSeenSettingsVC = [clsName copy];
@@ -15435,135 +15410,25 @@ static void DHPrivacyNoteReadBlocked(NSString *source) {
     dhPrivacyReadBlockedCount++;
     dhPrivacyReadBlockedProbe = [NSString stringWithFormat:@"已拦截 %ld 次，最近：%@", (long)dhPrivacyReadBlockedCount, source];
 }
-// v1.19 (item 1): locally-clear the unread badge. Blocking
-// markConversationRead stops the read receipt, but the local badge
-// then never clears. When the user ENTERS a chat page, remember
-// that conversation's id (persisted, so it survives restarts) and
-// hide its badge in the message list — display only, no receipt
-// is sent. The message-list badge is a DUXBadge (DYKiller's
-// UnreadBadge module hooks the same class); the sweep below also
-// covers any other "Badge" view in the list.
-// v1.22 (item 7): DUXBadge was the WRONG class for the message list —
-// DYKiller's UnreadBadge + DYYY only prove DUXBadge for the tab bar /
-// top bar / side bar. The 41.4.0 binary's class list has
-// AWEIMChatPanelCellBadgeView (AWEIM chat-panel cell badge view) and
-// the runtime scan below records which badge class actually appears
-// in the list, so no unverified class is acted on. v1.19 also failed
-// because (a) the sweep ran once in viewDidAppear and cell reuse /
-// reload resurrected the badge, and (b) the conversation-id walk
-// missed the cell's real model keys, so ShouldHide was almost always
-// NO. Both are fixed here: sweep on every list layout (1s throttle)
-// + id matching on conversation id OR peer user id + a red-dot shape
-// fallback for badge views without "Badge" in the class name.
-// v1.28 (item 2): read-points dictionary (plan fix 2). The old
-// set only stored ids and never removed them — after entering a
-// chat once, later new messages from that person were hidden too
-// (user misses messages), and past 200 it deleted via anyObject
-// randomly. A read-point is the unreadCount baseline recorded
-// when leaving the chat page; -1 means "entered, baseline not
-// captured yet" (captured lazily on the first getter call).
-// Key: DouyinHelperLocallyReadPoints (id -> NSNumber baseline);
-// order array key: DouyinHelperLocallyReadPointOrder (FIFO
-// eviction at cap 500). One-way migration: ids in the old set
-// key DouyinHelperLocallyReadConversations get baseline = current
-// raw count on first getter call (see DHAdjustedUnread).
-static NSMutableDictionary<NSString *, NSNumber *> *DHPrivacyReadPoints(void) {
-    NSDictionary *saved = [DHDefaults() objectForKey:@"DouyinHelperLocallyReadPoints"];
-    if ([saved isKindOfClass:[NSDictionary class]]) return [saved mutableCopy];
-    return [NSMutableDictionary dictionary];
-}
-
-static NSMutableArray<NSString *> *DHPrivacyReadPointOrder(void) {
-    NSArray *saved = [DHDefaults() objectForKey:@"DouyinHelperLocallyReadPointOrder"];
-    if ([saved isKindOfClass:[NSArray class]]) return [saved mutableCopy];
-    return [NSMutableArray array];
-}
-
-static void DHPrivacySaveReadPoints(NSMutableDictionary<NSString *, NSNumber *> *points, NSMutableArray<NSString *> *order) {
-    [DHDefaults() setObject:points forKey:@"DouyinHelperLocallyReadPoints"];
-    [DHDefaults() setObject:order forKey:@"DouyinHelperLocallyReadPointOrder"];
-    [DHDefaults() synchronize];
-}
-
-
-// v1.22 (item 7): all candidate ids for an object — conversation id
-// keys plus the peer user id (the conversation id and the peer id live
-// in different namespaces: the chat VC records one, the list cell the
-// other; matching on either is what makes the hide stick).
-static NSArray<NSString *> *DHPrivacyConversationIDsFromObject(id obj) {
-    @try {
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    if (!obj) return out;
-    for (NSString *key in @[@"conversationID", @"conversationId", @"convID", @"conversationIdentifier", @"chatID", @"sessionID", @"sessionId", @"groupID", @"peerID", @"secPeerID", @"secUserID"]) {
-        id v = DHValueForKeySafe(obj, key);
-        NSString *s = nil;
-        if ([v isKindOfClass:[NSString class]]) s = v;
-        else if ([v isKindOfClass:[NSNumber class]]) s = [v stringValue];
-        if (s.length && ![out containsObject:s]) [out addObject:s];
-    }
-    id peer = DHValueForKeySafe(obj, @"peerUser");
-    if (!peer) peer = DHValueForKeySafe(obj, @"targetUser");
-    if (!peer) peer = DHValueForKeySafe(obj, @"user");
-    if (!peer) peer = obj;
-    for (NSString *key in @[@"peerUserID", @"userID", @"targetUserID", @"userId", @"uid", @"secUserID", @"peerID", @"secPeerID"]) {
-        id v = DHValueForKeySafe(peer, key);
-        NSString *s = nil;
-        if ([v isKindOfClass:[NSString class]]) s = v;
-        else if ([v isKindOfClass:[NSNumber class]]) s = [v stringValue];
-        if (s.length && ![out containsObject:s]) [out addObject:s];
-    }
-    return out;
-    } @catch (NSException *e) { return @[]; }
-}
-// v1.30 (item i): badge read-point trace ring (last 12 events,
-// relative timestamps). Records enter/leave, getter results for
-// recorded conversations, and the tab-bar badge when the message
-// list appears — so the next report can tell the three failure
-// modes apart (no read point / id mismatch / tab total is a
-// different counter).
-static void DHRecordBadgeTrace(NSString *line) {
-    if (!line.length) return;
-    if (!dhBadgeTrace) dhBadgeTrace = [NSMutableArray array];
-    NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
-    [dhBadgeTrace addObject:[NSString stringWithFormat:@"%@ %@", ts, line]];
-    while (dhBadgeTrace.count > 12) [dhBadgeTrace removeObjectAtIndex:0];
-}
-
-// v1.32 (badge): enter/leave attempts live in their own ring —
-// the shared trace ring is flooded by getter adjustments, so
-// enter/leave records never survived to the report. Every attempt
-// is recorded here, even when no conversation id could be read.
-static void DHRecordBadgeEnterLeave(NSString *line) {
-    if (!line.length) return;
-    if (!dhBadgeEnterLeaveTrace) dhBadgeEnterLeaveTrace = [NSMutableArray array];
-    NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
-    [dhBadgeEnterLeaveTrace addObject:[NSString stringWithFormat:@"%@ %@", ts, line]];
-    while (dhBadgeEnterLeaveTrace.count > 12) [dhBadgeEnterLeaveTrace removeObjectAtIndex:0];
-}
-
-// v1.32 (badge): conversation ids from a cell context — the
-// presenter context may carry the chat under chat/chatModel/
-// viewModel/model/conversation, or be the chat itself.
-static NSArray<NSString *> *DHPrivacyIDsFromCellContext(id context) {
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    if (!context) return out;
-    for (NSString *key in @[@"chat", @"chatModel", @"viewModel", @"model", @"conversation", @"conversationModel"]) {
-        id inner = DHValueForKeySafe(context, key);
-        if (!inner) continue;
-        for (NSString *cid in DHPrivacyConversationIDsFromObject(inner)) {
-            if (![out containsObject:cid]) [out addObject:cid];
-        }
-    }
-    for (NSString *cid in DHPrivacyConversationIDsFromObject(context)) {
-        if (![out containsObject:cid]) [out addObject:cid];
-    }
-    return out;
-}
+// v1.33 (badge): direction change — NO data-layer patch set any
+// more. Blocking markConversationRead / markMessageRead /
+// markAllMessagesAsRead also blocked local unread clearing, so
+// every badge problem needed getter adjustments, render
+// backstops and a read-point dictionary. Deleted here: the
+// read-point dictionary + baseline (DHPrivacyReadPoints /
+// DHPrivacyMarkConversationReadPoint / DHAdjustedUnread /
+// DHPrivacyUnreadBaselineForVC), the id walk
+// (DHPrivacyConversationIDsFromObject /
+// DHPrivacyIDsFromCellContext), the trace rings, DHG26
+// (enter/leave read points), DHG29 (real/thread getter
+// adjustment), DHG30 (presenter backstop) and DHG31 (tab
+// probe). Local state now clears the way Douyin does it;
+// only the actual receipt SEND is blocked (see the pigeon
+// hooks below). DHMessageTabBadgeText is kept — it only
+// reads the tab number for the diagnostic.
 
 // v1.30 (item i/e): read the message tab's badge text (DUXBadge
-// labels in the key window). The tab-bar total may not be the
-// same number as the list cells' adjusted getters — record it
-// separately, never assume.
+// labels in the key window). Read-only diagnostic.
 static NSString *DHMessageTabBadgeText(void) {
     UIWindow *win = DHKeyWindow();
     if (!win) return nil;
@@ -15587,128 +15452,6 @@ static NSString *DHMessageTabBadgeText(void) {
     if (!texts.count) return @"未找到DUXBadge";
     return [texts componentsJoinedByString:@","];
 }
-
-// v1.28 (item 2): record a read-point for each id (baseline =
-// the unreadCount at the time, or -1 = capture lazily). Source
-// is recorded in the probe for the diagnostic.
-static void DHPrivacyMarkConversationReadPoint(NSArray<NSString *> *ids, NSInteger baseline, NSString *source) {
-    if (!ids.count) return;
-    NSMutableDictionary *points = DHPrivacyReadPoints();
-    NSMutableArray *order = DHPrivacyReadPointOrder();
-    for (NSString *cid in ids) {
-        if (![cid isKindOfClass:[NSString class]] || !cid.length) continue;
-        if (!points[cid]) {
-            dhPrivacyLocalBadgeClearedCount++;
-            [order addObject:cid];
-        }
-        points[cid] = @(baseline);
-    }
-    while (order.count > 500) {
-        NSString *oldest = order.firstObject;
-        [order removeObjectAtIndex:0];
-        if (oldest) [points removeObjectForKey:oldest];
-    }
-    DHPrivacySaveReadPoints(points, order);
-    dhPrivacyLocalBadgeProbe = [NSString stringWithFormat:@"%@：%@（基线 %ld）", source ?: @"?", [ids componentsJoinedByString:@", "], (long)baseline];
-    dhReadPointProbe = [NSString stringWithFormat:@"%@：%@（基线 %ld）", source ?: @"?", [ids componentsJoinedByString:@", "], (long)baseline];
-    DHRecordBadgeTrace([NSString stringWithFormat:@"已读点 %@：%@ 基线=%ld", source ?: @"?", [ids componentsJoinedByString:@","], (long)baseline]);
-    DHRecordBadgeEnterLeave([NSString stringWithFormat:@"已读点 %@：%@ 基线=%ld", source ?: @"?", [ids componentsJoinedByString:@","], (long)baseline]);
-}
-
-// v1.28 (item 2): the data-layer adjustment (plan fix 3). The
-// hooked getters call this with their %orig value. Not in
-// the dict -> check the old id-only key for one-way migration
-// (baseline = raw, return 0). Baseline -1 -> lazy capture
-// (baseline = raw, return 0). Raw < baseline -> re-baseline to
-// raw and return raw (trust Douyin's current count; returning 0
-// would under-notify, which the plan calls a bug). Otherwise
-// return raw - baseline (only messages after the read-point).
-static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
-    if (raw <= 0) return raw;
-    if (!chatModel) return raw;
-    NSArray *ids = DHPrivacyConversationIDsFromObject(chatModel);
-    if (!ids.count) {
-        // v1.30 (item i): the chat model carries no usable id —
-        // the getter can never match a read point recorded from
-        // the chat VC. Count it so the next report can tell
-        // "id mismatch" from "no ids at all".
-        dhUnreadGetterNoIDs++;
-        return raw;
-    }
-    NSMutableDictionary *points = DHPrivacyReadPoints();
-    NSMutableArray *order = DHPrivacyReadPointOrder();
-    for (NSString *cid in ids) {
-        if (![cid isKindOfClass:[NSString class]] || !cid.length) continue;
-        NSNumber *baseline = points[cid];
-        if (!baseline) {
-            // One-way migration from the old id-only set (stored
-            // as an NSArray under the old key).
-            NSArray *oldIDs = [DHDefaults() objectForKey:@"DouyinHelperLocallyReadConversations"];
-            if ([oldIDs isKindOfClass:[NSArray class]] && [oldIDs containsObject:cid]) {
-                points[cid] = @(raw);
-                if (![order containsObject:cid]) [order addObject:cid];
-                DHPrivacySaveReadPoints(points, order);
-                dhUnreadGetterAdjusted++;
-                dhUnreadGetterLastProbe = [NSString stringWithFormat:@"迁移旧集合 %@：raw=%ld -> 0", cid, (long)raw];
-                DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld -> 0（迁移旧集合）", cid, (long)raw]);
-                return 0;
-            }
-            continue;
-        }
-        NSInteger base = baseline.integerValue;
-        if (base < 0) {
-            points[cid] = @(raw);
-            DHPrivacySaveReadPoints(points, order);
-            dhUnreadGetterAdjusted++;
-            dhUnreadGetterLastProbe = [NSString stringWithFormat:@"懒捕获基线 %@：raw=%ld -> 0", cid, (long)raw];
-            DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld -> 0（懒捕获基线）", cid, (long)raw]);
-            return 0;
-        }
-        if (raw < base) {
-            points[cid] = @(raw);
-            DHPrivacySaveReadPoints(points, order);
-            dhUnreadGetterAdjusted++;
-            dhUnreadGetterLastProbe = [NSString stringWithFormat:@"重定基线 %@：raw=%ld < 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)raw];
-            DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld < 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)raw]);
-            return raw;
-        }
-        dhUnreadGetterAdjusted++;
-        dhUnreadGetterLastProbe = [NSString stringWithFormat:@"%@：raw=%ld - 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)(raw - base)];
-        DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld - 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)(raw - base)]);
-        return raw - base;
-    }
-    return raw;
-}
-
-// v1.28 (item 2): read the current unreadCount off a chat VC
-// (its conversation / chat model), or -1 when unreadable. Tries
-// the VC's conversation-ish keys, then unreadCount on the object
-// or on its inner chat/conversation.
-static NSInteger DHPrivacyUnreadBaselineForVC(id vc) {
-    if (!vc) return -1;
-    for (NSString *key in @[@"conversation", @"chatModel", @"chat", @"conversationModel"]) {
-        id inner = DHValueForKeySafe(vc, key);
-        if (!inner) continue;
-        id n = DHValueForKeySafe(inner, @"unreadCount");
-        if ([n isKindOfClass:[NSNumber class]]) return [n integerValue];
-        if ([inner respondsToSelector:@selector(unreadCount)]) {
-            @try { return (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(inner, @selector(unreadCount)); } @catch (NSException *e) {}
-        }
-    }
-    id n = DHValueForKeySafe(vc, @"unreadCount");
-    if ([n isKindOfClass:[NSNumber class]]) return [n integerValue];
-    return -1;
-}
-
-
-// v1.28 (item 2): deleted — DHPrivacyConversationIDFromObject
-// (singular), DHPrivacyConversationIDsForBadge,
-// DHPrivacyBadgeShouldHide, DHPrivacyApplyBadgeForIDs,
-// DHPrivacyBadgeLooksLikeRedDot, DHPrivacyApplyBadge and
-// DHPrivacySweepMessageList. The data layer (read-points +
-// AWEIMChatModel unread getters, DHG29) makes the badge render
-// 0, so there is nothing to hide after the fact — hiding after
-// render was the flicker source.
 
 static BOOL DHPrivacyIsBlockObject(id object) {
     if (!object) return NO;
@@ -15765,56 +15508,34 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 }
 %end
 
-%hook AWEIMNewMessageDataController
-- (void)markConversationRead {
-    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markConversationRead"); return; }
-    %orig;
-}
-%end
-
-%hook IESIMMessageDataManager
-- (void)markMessageRead {
-    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markMessageRead"); return; }
-    %orig;
-}
-%end
-
+// v1.33 (badge): only the receipt SEND is blocked. The mark*
+// methods run normally (no hook) so local read-index
+// recording and unread clearing work the way Douyin does
+// them (list red dots disappear, tab total drops, the
+// "新消息" pill goes away). Blocked instead, when the
+// switch is on, are the two pigeon send methods that
+// actually put the read receipt on the wire (binary
+// method list verified in 41.4.0).
+// markAllMessagesAsReadInConversation:mode:completion:
+// runs normally too — its send goes through
+// sendConversationAllReadMesssage... below, so the receipt
+// is still stopped while its completion fires.
+// p_publishLoadedMessageReadIndex is deliberately NOT
+// blocked: it publishes the read index locally (the
+// UI/list update depends on it).
 %hook BDECPigeonConversationManager
 - (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
     if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
     %orig;
 }
-- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSInteger)mode completion:(id)completion {
-    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"markAllMessagesAsReadInConversation"); return; }
+- (void)sendConversationAllReadMesssageWithBizConversationID:(id)bizConversationID conGroupId:(id)conGroupId pigeonBizType:(NSInteger)pigeonBizType {
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
     %orig;
 }
 %end
-// v1.19 (item 1): entering a chat page locally clears that
-// conversation's unread badge; the list sweep + DUXBadge hooks
-// hide it when the list is shown again.
-// 角标组 — %hook AWEIMConversationViewController
-%group DHG26
-%hook AWEIMConversationViewController
-- (void)viewDidAppear:(BOOL)arg1 {
-    %orig;
-    if (!DHBlockChatReadReceiptEnabled()) return;
-    NSArray *ids = DHPrivacyConversationIDsFromObject(self);
-    if (ids.count) DHPrivacyMarkConversationReadPoint(ids, -1, @"进聊天页");
-    else { DHRecordBadgeTrace(@"进聊天页：未取到会话id（已读点未记）"); DHRecordBadgeEnterLeave(@"进聊天页：尝试记录，未取到会话id"); }
-}
-- (void)viewWillDisappear:(BOOL)arg1 {
-    %orig;
-    if (!DHBlockChatReadReceiptEnabled()) return;
-    NSArray *ids = DHPrivacyConversationIDsFromObject(self);
-    if (!ids.count) { DHRecordBadgeTrace(@"离聊天页：未取到会话id（已读点未记）"); DHRecordBadgeEnterLeave(@"离聊天页：尝试记录，未取到会话id"); return; }
-    NSInteger baseline = DHPrivacyUnreadBaselineForVC(self);
-    DHPrivacyMarkConversationReadPoint(ids, baseline, @"离聊天页");
-    if (baseline < 0) { DHRecordBadgeTrace(@"离聊天页：基线未取到（-1，懒捕获）"); DHRecordBadgeEnterLeave(@"离聊天页：基线未取到（-1，懒捕获）"); }
-}
-%end
-%end
-
-
+// v1.33 (badge): DHG26 deleted — enter/leave read-point
+// recording is gone with the read-point dictionary. Local
+// clearing is Douyin's own now.
 // v1.28 (item 2): deleted — the DHG24 (chat-list component VC
 // sweep) and DHG23 (chat-list VC sweep) groups. The sweep hid
 // badges after render on a 1s throttle; it was part of the
@@ -15825,95 +15546,10 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // the badge view after it was drawn is the flicker source; the
 // data layer prevents the draw.
 
-// v1.32 (badge): the four display getters (unreadCount /
-// chatCellDisplayUnreadCount / chatCellDisplayDotUnreadCount /
-// dotUnreadCount) are NO LONGER adjusted — user evidence (both
-// list red dots and the tab 10 still show while the getters
-// return 0 for those conversations) proves neither the list nor
-// the tab renders from them. The real rendering source is the
-// underlying count: AWEIMChatModel realUnreadCount (binary
-// method list verified in 41.4.0) — the value the cell unread
-// component and the tab summation actually read. Hook it (and
-// threadUnreadCount, same semantics) with the same read-point
-// adjustment. Only conversations with a recorded read point are
-// adjusted (raw - baseline, 0 when nothing new arrived); the
-// adjustment is local-only, read receipts are still blocked
-// separately by DHBlockChatReadReceiptEnabled.
-%group DHG29
-%hook AWEIMChatModel
-- (NSInteger)realUnreadCount {
-    dhUnreadGetterCalls++;
-    NSInteger n = %orig;
-    return DHAdjustedUnread(self, n);
-}
-- (NSInteger)threadUnreadCount {
-    dhUnreadGetterCalls++;
-    NSInteger n = %orig;
-    return DHAdjustedUnread(self, n);
-}
-%end
-%end
-
-// v1.32 (badge): render-time backstop + tab probe.
-// The cell red dot is drawn by AWEIMChatCellUnReadPresenter
-// (updateView:withContext: builds/updates the badge view;
-// AWEIMChatPanelCellBadgeView itself only has configTitle:).
-// The tab number is recomputed by
-// AWEBizTabBarMessageUnreadCountManager (updateUnreadCount sets
-// messageBadgeNumberValue). Both classes and methods verified in
-// the 41.4.0 binary method list.
-%group DHG30
-%hook AWEIMChatCellUnReadPresenter
-- (void)updateView:(id)view withContext:(id)context {
-    %orig;
-    // Render backstop: %orig runs first (no stale state on reused
-    // cells); then, if this cell's conversation has a recorded
-    // read point, hide the badge view synchronously in the same
-    // runloop. A view we hid is un-hidden when it is reused for
-    // an unread conversation (associated-object flag).
-    @try {
-        if (![view isKindOfClass:[UIView class]]) return;
-        dhBadgePresenterChecked++;
-        NSArray *ids = DHPrivacyIDsFromCellContext(context);
-        BOOL read = NO;
-        NSMutableDictionary *points = DHPrivacyReadPoints();
-        for (NSString *cid in ids) { if (points[cid]) { read = YES; break; } }
-        UIView *badgeView = (UIView *)view;
-        static char kDHUnreadPresenterHiddenKey;
-        if (read) {
-            if (!badgeView.hidden) {
-                badgeView.hidden = YES;
-                objc_setAssociatedObject(badgeView, &kDHUnreadPresenterHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                dhBadgePresenterSuppressed++;
-            }
-            dhBadgePresenterProbe = [NSString stringWithFormat:@"已读会话 %@ 隐藏角标", [ids componentsJoinedByString:@","]];
-        } else if (objc_getAssociatedObject(badgeView, &kDHUnreadPresenterHiddenKey)) {
-            badgeView.hidden = NO;
-            objc_setAssociatedObject(badgeView, &kDHUnreadPresenterHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        if (!ids.count) dhBadgePresenterProbe = @"上下文未取到会话id";
-    } @catch (NSException *e) { }
-}
-%end
-%end
-%group DHG31
-%hook AWEBizTabBarMessageUnreadCountManager
-- (void)updateUnreadCount {
-    %orig;
-    // Tab probe only (no adjustment here): record the recomputed
-    // tab badge number, so the next report shows whether the tab
-    // moved after the realUnreadCount hook. Adjusting it here
-    // would double-subtract if the tab already sums the adjusted
-    // getters — the probe result decides the next step.
-    @try {
-        dhBadgeTabManagerUpdateCalls++;
-        id v = [(id)self valueForKey:@"messageBadgeNumberValue"];
-        dhBadgeTabManagerLastValue = [NSString stringWithFormat:@"%@", v ?: @"(nil)"];
-    } @catch (NSException *e) { }
-}
-%end
-%end
-
+// v1.33 (badge): DHG29 (real/thread getter adjustment), DHG30
+// (presenter render backstop) and DHG31 (tab probe) deleted —
+// the data-layer patch set is gone; only the receipt send is
+// blocked now (see the pigeon hooks above).
 
 
 %ctor {
@@ -15936,28 +15572,8 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %init(DHG20);
     %init(DHG21);
     %init(DHG22);
-    %init(DHG26);
-    // v1.32 (badge): data-layer unread getters (DHG29) — only
-    // when AWEIMChatModel and realUnreadCount / threadUnreadCount
-    // exist (41.4.0 binary method list verified).
-    @try {
-        Class chatCls = NSClassFromString(@"AWEIMChatModel");
-        if (chatCls && class_getInstanceMethod(chatCls, @selector(realUnreadCount)) && class_getInstanceMethod(chatCls, @selector(threadUnreadCount))) {
-            %init(DHG29);
-        }
-    } @catch (NSException *e) { }
-    // v1.32 (badge): presenter backstop (DHG30) + tab probe (DHG31)
-    // — only when the classes and methods exist.
-    @try {
-        Class presenterCls = NSClassFromString(@"AWEIMChatCellUnReadPresenter");
-        if (presenterCls && class_getInstanceMethod(presenterCls, @selector(updateView:withContext:))) {
-            %init(DHG30);
-        }
-        Class tabMgrCls = NSClassFromString(@"AWEBizTabBarMessageUnreadCountManager");
-        if (tabMgrCls && class_getInstanceMethod(tabMgrCls, @selector(updateUnreadCount))) {
-            %init(DHG31);
-        }
-    } @catch (NSException *e) { }
+    // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
+    // read-point / getter / presenter / tab-probe init any more.
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
