@@ -933,7 +933,7 @@ static void DHProbeCommentTopBlackBlock(void);
 static void DHCommentBlackCoverRestore(void);
 static void DHBlackCoverSweepLoop(void);
 static UIView *DHFindTopmostHUDStatusBarCover(UIWindow *win, UIView *hudView);
-static BOOL DHBlackCoverHideFound(UIView *cover);
+static BOOL DHBlackCoverHideFound(UIView *cover, BOOL countAsFlash);
 static void DHProfileCapsuleApplyAll(void);
 static void DHProfileHeaderApplyCell(UIView *cell);
 static void DHProfilePlusApply(id controller, UIView *anchor);
@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.38"
+#define DH_PLUGIN_VERSION @"1.39"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1350,6 +1350,7 @@ static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
 static BOOL dhSortButtonPositioned = NO;
+static NSString *dhSortButtonColorProbe = nil;
 static BOOL dhCommentPanelVisible = NO;
 // v1.5: share probe (every scan attempt) + factory/container counters.
 static NSInteger dhShareScanAttempts = 0;
@@ -1579,6 +1580,18 @@ static NSInteger dhBlackBlockReappearedCount = 0;
 static NSString *dhBlackBlockHiddenCoverDesc = nil;
 static NSInteger dhBlackBlockLastOpenCandidates = 0;
 static __weak UIView *dhBlackBlockLastHiddenCover = nil;
+// v1.39 (item 1): first-hide latency + flash count. The v1.31
+// 0.5s sweep leaves a window where the cover is visible on open;
+// a hide found by the periodic sweep (or the +0.5s probe) counts
+// as a flash — it was on screen until a delayed check. Hides from
+// the immediate open sweeps / didMoveToWindow happen before the
+// next draw and are not flashes.
+static NSTimeInterval dhBlackBlockOpenStartedAt = 0;
+static NSString *dhBlackBlockFirstHideDesc = nil;
+static BOOL dhBlackBlockFirstHideRecordedThisOpen = NO;
+static NSInteger dhBlackBlockFlashCount = 0;
+// v1.39 (item 4): feed bottom "相关搜索" bar made transparent.
+static NSInteger dhRelatedSearchTransparentCount = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2321,7 +2334,7 @@ static NSString *DHDiagnosisReport(void) {
         dhShareAddTextLastPair ?: @"（未找到过按钮对）",
         dhShareArmEvents.count ? [dhShareArmEvents componentsJoinedByString:@"；"] : @"（无）"];
     [r appendString:@"\n【下载 / 保存】\n"];
-    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n评论顶部黑块: %@（已隐藏黑盖 %ld 次，恢复 %ld 次，藏完又出现 %ld 次，本次候选 %ld 个，藏的是 %@）\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
+    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n评论顶部黑块: %@（已隐藏黑盖 %ld 次，恢复 %ld 次，藏完又出现 %ld 次，本次候选 %ld 个，藏的是 %@，首次隐藏 %@，闪现 %ld 次）\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
         dhDownloadProbe ?: @"（未下载过）",
         dhHomeSaveProbe ?: @"（未保存过）",
         dhAlbumSaveProbe ?: @"（未保存过）",
@@ -2335,12 +2348,16 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhBlackBlockHiddenCount, (long)dhBlackBlockRestoredCount,
         (long)dhBlackBlockReappearedCount, (long)dhBlackBlockLastOpenCandidates,
         dhBlackBlockHiddenCoverDesc ?: @"（未藏过）",
+        dhBlackBlockFirstHideDesc ?: @"（未隐藏）", (long)dhBlackBlockFlashCount,
         dhStickerProbe ?: @"（未保存过表情包）",
         dhImageSaveProbe ?: @"（未保存过图片）",
         dhAwemeSourceProbe ?: @"（未取过）",
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
+    [r appendFormat:@"排序按钮颜色: %@\n相关搜索背景透明: 已应用 %ld 次\n",
+        dhSortButtonColorProbe ?: @"（未安装过）",
+        (long)dhRelatedSearchTransparentCount];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
         dhDownloadBranchProbe ?: @"（未下载过）",
@@ -9688,6 +9705,20 @@ static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
     return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
 
+// v1.39 (item 2): colour probe helpers.
+static NSString *DHColorDesc(UIColor *c) {
+    if (!c) return @"nil";
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return @"?";
+    return [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.2f", r * 255, g * 255, b * 255, a];
+}
+static BOOL DHColorIsGrayscale(UIColor *c) {
+    if (!c) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    return fabs(r - g) < 0.08 && fabs(g - b) < 0.08;
+}
+
 // v1.17 (item 5): the sort button matches the expand/close button
 // next to it — same size, same frosted material, icon in the system
 // default colour (labelColor, never the green/teal accent), smaller
@@ -9700,21 +9731,64 @@ static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
 // on the button any more — it inherits the panel's trait like
 // its neighbours, so light mode is a light frosted base with a
 // dark arrow and dark mode a dark base with a light arrow.
+// v1.39 (item 2): copy the colours of the two native buttons to
+// the right (close X / fullscreen expand) instead of assuming
+// labelColor + blur — they are the reference in both light and
+// dark mode. Copied system colours stay dynamic, and trait
+// changes re-run this function anyway. A tint that is not
+// grayscale (e.g. the inherited default blue tint) is ignored in
+// favour of labelColor.
 static void DHApplySortButtonAppearance(UIView *container, UIButton *btn) {
     if (!container) return;
-    // No extra base colour under the blur — the disc look came from
-    // the white/black translucent fill.
-    container.backgroundColor = [UIColor clearColor];
-    container.layer.borderColor = [UIColor separatorColor].CGColor;
+    UIColor *refTint = nil;
+    UIColor *refBg = nil;
+    UIView *rootView = container.superview;
+    if (rootView) {
+        NSArray<UIButton *> *topRow = DHFindTopRowButtons(rootView);
+        UIButton *ref = topRow.count >= 2 ? topRow[1] : topRow.firstObject;
+        if (ref) {
+            UIColor *t = ref.tintColor;
+            if (t && DHColorIsGrayscale(t)) refTint = t;
+            refBg = ref.backgroundColor;
+            if (!refBg || CGColorGetAlpha(refBg.CGColor) < 0.05) {
+                // No background on the button itself — a disc may
+                // live in a subview (background image view).
+                for (UIView *sub in ref.subviews) {
+                    UIColor *c = sub.backgroundColor;
+                    if (c && CGColorGetAlpha(c.CGColor) > 0.05 &&
+                        CGRectGetWidth(sub.frame) >= CGRectGetWidth(ref.bounds) * 0.6) { refBg = c; break; }
+                }
+            }
+        }
+    }
     UIVisualEffectView *blur = nil;
     for (UIView *sub in container.subviews) {
         if ([sub isKindOfClass:[UIVisualEffectView class]]) { blur = (UIVisualEffectView *)sub; break; }
     }
-    if (blur) blur.effect = DHEffectForTrait(container.traitCollection);
-    if (btn) {
-        btn.tintColor = [UIColor labelColor];
-        [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    BOOL followedBg = (refBg && CGColorGetAlpha(refBg.CGColor) > 0.05);
+    if (followedBg) {
+        // The natives carry their own disc background — match it
+        // exactly and drop our blur + border.
+        container.backgroundColor = refBg;
+        container.layer.borderWidth = 0;
+        if (blur) blur.hidden = YES;
+    } else {
+        // No extra base colour under the blur — the disc look came from
+        // the white/black translucent fill.
+        container.backgroundColor = [UIColor clearColor];
+        container.layer.borderWidth = 0.5;
+        container.layer.borderColor = [UIColor separatorColor].CGColor;
+        if (blur) { blur.hidden = NO; blur.effect = DHEffectForTrait(container.traitCollection); }
     }
+    if (btn) {
+        UIColor *tint = refTint ?: [UIColor labelColor];
+        btn.tintColor = tint;
+        [btn setTitleColor:tint forState:UIControlStateNormal];
+    }
+    dhSortButtonColorProbe = [NSString stringWithFormat:@"tint=%@ bg=%@（%@）",
+        DHColorDesc(refTint ?: [UIColor labelColor]),
+        refBg ? DHColorDesc(refBg) : @"无",
+        followedBg ? @"跟随右边按钮" : @"磨砂"];
 }
 
 // v1.18 (item 9): the sort button container re-tints itself
@@ -11094,9 +11168,16 @@ static void DHCommentBlackCoverRestore(void) {
 // re-appearances. A cover that is a different instance than the
 // last one hidden (or the same instance visible again after being
 // hidden) means the black band came back while the panel was open.
-static BOOL DHBlackCoverHideFound(UIView *cover) {
+static BOOL DHBlackCoverHideFound(UIView *cover, BOOL countAsFlash) {
     if (!cover || cover.hidden) return NO;
     if (dhBlackBlockLastHiddenCover) dhBlackBlockReappearedCount++;
+    if (countAsFlash) dhBlackBlockFlashCount++;
+    // v1.39 (item 1): first-hide latency for this panel open.
+    if (!dhBlackBlockFirstHideRecordedThisOpen && dhBlackBlockOpenStartedAt > 0) {
+        NSTimeInterval ms = ([[NSDate date] timeIntervalSince1970] - dhBlackBlockOpenStartedAt) * 1000.0;
+        dhBlackBlockFirstHideDesc = [NSString stringWithFormat:@"%ldms", (long)llround(ms)];
+        dhBlackBlockFirstHideRecordedThisOpen = YES;
+    }
     cover.hidden = YES;
     objc_setAssociatedObject(cover, &kDHCommentBlackCoverHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dhBlackBlockHiddenCount++;
@@ -11139,20 +11220,22 @@ static UIView *DHFindTopmostHUDStatusBarCover(UIWindow *win, UIView *hudView) {
 }
 
 // v1.31: one light re-check — hide the cover again if it (re-)appeared.
-static void DHBlackCoverSweep(void) {
+// v1.39: fromLoop=YES counts the hide as a flash (the cover was on
+// screen until this delayed check); immediate open sweeps pass NO.
+static void DHBlackCoverSweep(BOOL fromLoop) {
     UIWindow *win = DHKeyWindow();
     if (!win) return;
     id ivc = DHCurrentPlayInteractionVC(win);
     UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
     UIView *cover = DHFindTopmostHUDStatusBarCover(win, hudView);
-    if (cover) DHBlackCoverHideFound(cover);
+    if (cover) DHBlackCoverHideFound(cover, fromLoop);
 }
 
 // v1.31: re-check every 0.5s while the comment panel is open; the
 // loop stops itself as soon as the panel closes.
 static void DHBlackCoverSweepLoop(void) {
     if (!dhCommentPanelVisible) return;
-    DHBlackCoverSweep();
+    DHBlackCoverSweep(YES);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHBlackCoverSweepLoop();
     });
@@ -11181,7 +11264,7 @@ static void DHProbeCommentTopBlackBlock(void) {
     id ivc = DHCurrentPlayInteractionVC(win);
     UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
     UIView *cover = DHFindTopmostHUDStatusBarCover(win, hudView);
-    if (cover) DHBlackCoverHideFound(cover);
+    if (cover) DHBlackCoverHideFound(cover, YES);
     NSString *coverInfo = cover ? [NSString stringWithFormat:@"HUD顶栏黑盖存在%@（高%.0f）", cover.hidden ? @"（已隐藏）" : @"（可见！）", CGRectGetHeight(cover.frame)] : @"HUD顶栏黑盖无";
     CGRect band = CGRectMake(0, panelTop - 140, CGRectGetWidth(win.bounds), 148);
     NSMutableArray *cands = [NSMutableArray array];
@@ -12430,7 +12513,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 1) return 2;
     if (section == 2) return 2;
     if (section == 3) return 3;
-    if (section == 4) return 17;
+    if (section == 4) return 18;
     if (section == 5) return 5;
     if (section == 6) return 3;
     if (section == 7) return 11;
@@ -12520,9 +12603,9 @@ static void DHArmShareTick(NSString *trigger) {
     } else if (indexPath.section == 4) {
         // v1.15: DYKiller profile slimming (own profile only).
         if (indexPath.row == 11) return DHSettingsSwitchCell(tableView, @"隐藏作品空态引导", @"作品为空时的引导卡片", @"rectangle", [DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"], 225);
-        NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹"];
-        NSArray *details = @[@"顶栏右侧添加好友入口", @"顶栏访客入口", @"顶栏搜索图标", @"顶栏左侧栏图标", @"头像右下角的加号", @"名字旁的切换账号箭头", @"抖音号下方的胶囊操作行", @"获赞 / 关注 / 粉丝一行", @"编辑主页入口", @"观看历史等功能区", @"发布引导横幅", @"作品为空时的引导卡片", @"作品分页", @"日常分页", @"收藏分页", @"喜欢分页", @"足迹分页"];
-        NSArray *keys = @[@"DouyinHelperProfileNavAddFriend", @"DouyinHelperProfileNavVisitor", @"DouyinHelperProfileNavSearch", @"DouyinHelperProfileNavMore", @"DouyinHelperProfileAvatarPlus", @"DouyinHelperProfileSwitchAccount", @"DouyinHelperProfileGenericCapsule", @"DouyinHelperProfileDataRow", @"DouyinHelperProfileEditProfile", @"DouyinHelperProfileShortcutRow", @"DouyinHelperProfileGuideBanner", @"", @"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint"];
+        NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹", @"分页·评价"];
+        NSArray *details = @[@"顶栏右侧添加好友入口", @"顶栏访客入口", @"顶栏搜索图标", @"顶栏左侧栏图标", @"头像右下角的加号", @"名字旁的切换账号箭头", @"抖音号下方的胶囊操作行", @"获赞 / 关注 / 粉丝一行", @"编辑主页入口", @"观看历史等功能区", @"发布引导横幅", @"作品为空时的引导卡片", @"作品分页", @"日常分页", @"收藏分页", @"喜欢分页", @"足迹分页", @"评价分页"];
+        NSArray *keys = @[@"DouyinHelperProfileNavAddFriend", @"DouyinHelperProfileNavVisitor", @"DouyinHelperProfileNavSearch", @"DouyinHelperProfileNavMore", @"DouyinHelperProfileAvatarPlus", @"DouyinHelperProfileSwitchAccount", @"DouyinHelperProfileGenericCapsule", @"DouyinHelperProfileDataRow", @"DouyinHelperProfileEditProfile", @"DouyinHelperProfileShortcutRow", @"DouyinHelperProfileGuideBanner", @"", @"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint", @"DouyinHelperProfileTabReview"];
         return DHSettingsModeCell(tableView, titles[indexPath.row], details[indexPath.row], @"person.crop.circle", DHDisplayModeForKey(keys[indexPath.row]));
     } else if (indexPath.section == 5) {
         // v1.19 (item 10): switch ON = HIDE this tab, OFF = show.
@@ -12861,8 +12944,8 @@ static void DHArmShareTick(NSString *trigger) {
         NSArray *titles = @[@"限时日常", @"好友大头像", @"互动消息"];
         [self dhPickDisplayModeWithTitle:titles[indexPath.row] key:keys[indexPath.row] refresh:^{ DHMessageCleanRefreshAll(); }];
     } else if (indexPath.section == 4 && indexPath.row != 11) {
-        NSArray *keys = @[@"DouyinHelperProfileNavAddFriend", @"DouyinHelperProfileNavVisitor", @"DouyinHelperProfileNavSearch", @"DouyinHelperProfileNavMore", @"DouyinHelperProfileAvatarPlus", @"DouyinHelperProfileSwitchAccount", @"DouyinHelperProfileGenericCapsule", @"DouyinHelperProfileDataRow", @"DouyinHelperProfileEditProfile", @"DouyinHelperProfileShortcutRow", @"DouyinHelperProfileGuideBanner", @"", @"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint"];
-        NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹"];
+        NSArray *keys = @[@"DouyinHelperProfileNavAddFriend", @"DouyinHelperProfileNavVisitor", @"DouyinHelperProfileNavSearch", @"DouyinHelperProfileNavMore", @"DouyinHelperProfileAvatarPlus", @"DouyinHelperProfileSwitchAccount", @"DouyinHelperProfileGenericCapsule", @"DouyinHelperProfileDataRow", @"DouyinHelperProfileEditProfile", @"DouyinHelperProfileShortcutRow", @"DouyinHelperProfileGuideBanner", @"", @"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint", @"DouyinHelperProfileTabReview"];
+        NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹", @"分页·评价"];
         [self dhPickDisplayModeWithTitle:titles[indexPath.row] key:keys[indexPath.row] refresh:^{ DHProfileCleanRefreshAll(); }];
     } else if (indexPath.section == 6) {
         if (indexPath.row == 0) [self dhPickTheme];
@@ -13361,6 +13444,20 @@ static void DHOpenSettingsFrom(id settingsVC) {
 }
 // v1.5: panel visibility gates the sort — closing the panel must
 // never trigger a full re-sort / model read (see DHApplySortToViewModel).
+// v1.39 (item 1): the cover flashes during the panel-open
+// animation because the first hide waited for the +0.5s probe.
+// Hide synchronously as the panel starts opening (viewWillAppear)
+// and again in viewDidAppear; the didMoveToWindow hook below
+// catches covers created after this, and the 0.5s loop stays as
+// the backstop until the panel closes.
+- (void)viewWillAppear:(BOOL)arg1 {
+    %orig;
+    dhCommentPanelVisible = YES;
+    dhBlackBlockOpenStartedAt = [[NSDate date] timeIntervalSince1970];
+    dhBlackBlockFirstHideDesc = nil;
+    dhBlackBlockFirstHideRecordedThisOpen = NO;
+    DHBlackCoverSweep(NO);
+}
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
     // v1.14 (3): the list VC / VM is REUSED across videos — this
@@ -13371,6 +13468,7 @@ static void DHOpenSettingsFrom(id settingsVC) {
     // 同一个评论" happened). Record the open in the probe too.
     DHResetCommentSortCache();
     dhCommentPanelVisible = YES;
+    DHBlackCoverSweep(NO); // v1.39 (item 1): hide at once, do not wait for the +0.5s probe.
     dhCommentPanelAppearedAt = [[NSDate date] timeIntervalSince1970];
     // v1.30 (black cover): 0.5s after the panel opens, hide the
     // HUD top black cover if it is there (re-added from v1.25).
@@ -15018,14 +15116,25 @@ static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
     BOOL removeFavorites = DHDisplayModeForKey(@"DouyinHelperProfileTabFavorites") == 2;
     BOOL removeLikes = DHDisplayModeForKey(@"DouyinHelperProfileTabLikes") == 2;
     BOOL removeFootprint = DHDisplayModeForKey(@"DouyinHelperProfileTabFootprint") == 2;
-    if (!removeWorks && !removeDaily && !removeFavorites && !removeLikes && !removeFootprint) return tabs;
+    // v1.39 (item 3): 评价分页 — its profileTabType number is
+    // not in DYKiller's table (0/38/16/2/46), so match by title
+    // instead; the type number is recorded in the probe so a
+    // later version can switch to the type.
+    BOOL removeReview = DHDisplayModeForKey(@"DouyinHelperProfileTabReview") == 2;
+    if (!removeWorks && !removeDaily && !removeFavorites && !removeLikes && !removeFootprint && !removeReview) return tabs;
     NSInteger removed = 0;
+    BOOL droppedReview = NO;
+    NSInteger reviewType = -1;
     NSMutableArray *kept = [NSMutableArray array];
     for (id tab in tabs) {
         if (![tab respondsToSelector:@selector(profileTabType)]) { [kept addObject:tab]; continue; }
         NSInteger type = ((NSInteger (*)(id, SEL))objc_msgSend)(tab, @selector(profileTabType));
-        BOOL drop = (type == 0 && removeWorks) || (type == 38 && removeDaily) || (type == 16 && removeFavorites) || (type == 2 && removeLikes) || (type == 46 && removeFootprint);
-        if (drop) removed++;
+        NSString *tabTitle = DHValueForKeySafe(tab, @"title");
+        if (![tabTitle isKindOfClass:[NSString class]]) tabTitle = nil;
+        BOOL isReview = [tabTitle isEqualToString:@"评价"];
+        if (isReview) reviewType = type;
+        BOOL drop = (type == 0 && removeWorks) || (type == 38 && removeDaily) || (type == 16 && removeFavorites) || (type == 2 && removeLikes) || (type == 46 && removeFootprint) || (isReview && removeReview);
+        if (drop) { removed++; if (isReview) droppedReview = YES; }
         else [kept addObject:tab];
     }
     if (removed) {
@@ -15034,7 +15143,7 @@ static NSArray *DHProfileTabFilter(id helper, NSArray *tabs) {
         // returning the filtered array from this getter is
         // the enforcement.
         dhProfileTabRemovedCount += removed;
-        dhProfileTabProbe = [NSString stringWithFormat:@"过滤 %ld 次，本次去掉 %ld 个分页（作品=%@ 日常=%@ 收藏=%@ 喜欢=%@ 足迹=%@）", (long)dhProfileTabFilterRuns, (long)removed, removeWorks ? @"是" : @"否", removeDaily ? @"是" : @"否", removeFavorites ? @"是" : @"否", removeLikes ? @"是" : @"否", removeFootprint ? @"是" : @"否"];
+        dhProfileTabProbe = [NSString stringWithFormat:@"过滤 %ld 次，本次去掉 %ld 个分页（作品=%@ 日常=%@ 收藏=%@ 喜欢=%@ 足迹=%@ 评价=%@%@）", (long)dhProfileTabFilterRuns, (long)removed, removeWorks ? @"是" : @"否", removeDaily ? @"是" : @"否", removeFavorites ? @"是" : @"否", removeLikes ? @"是" : @"否", removeFootprint ? @"是" : @"否", droppedReview ? @"是" : @"否", reviewType >= 0 ? [NSString stringWithFormat:@"（type=%ld）", (long)reviewType] : @""];
     }
     return kept;
 
@@ -15046,8 +15155,8 @@ static void DHProfileTabsHideRefresh(void) {
     // Hide mode (1) has no DYKiller equivalent for tabs — fade the
     // segment button whose title matches the tab name (v1.18
     // behaviour, kept so the 隐藏 option still does something).
-    NSArray *keys = @[@"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint"];
-    NSArray *names = @[@"作品", @"日常", @"收藏", @"喜欢", @"足迹"];
+    NSArray *keys = @[@"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint", @"DouyinHelperProfileTabReview"];
+    NSArray *names = @[@"作品", @"日常", @"收藏", @"喜欢", @"足迹", @"评价"];
     for (id component in [DHProfileTabComponents() allObjects]) {
         if (!DHProfileTabHelperMine(DHValueForKeySafe(component, @"tabHelper"))) continue;
         id segmentView = DHValueForKeySafe(component, @"segmentView");
@@ -15118,6 +15227,50 @@ static void DHProfileTabsRefresh(void) {
     [DHProfileTabComponents() addObject:self];
     dhProfileTabComponentsSeen++;
     DHProfileTabsHideRefresh();
+}
+%end
+
+// v1.39 (item 1): hide a black cover the moment it enters a window
+// while the comment panel is open — before the next draw, so the
+// open flash never reaches the screen. Gated on the panel flag
+// first: when the panel is closed this is just %orig. Only exact
+// plain UIViews with an opaque black background at the very top
+// (full width, status-bar height) qualify.
+%hook UIView
+- (void)didMoveToWindow {
+    %orig;
+    if (!dhCommentPanelVisible) return;
+    if (!self.window || self.hidden) return;
+    if (object_getClass(self) != [UIView class]) return;
+    if (!DHColorIsOpaqueBlack(self.backgroundColor)) return;
+    UIWindow *win = self.window;
+    CGFloat safeTop = win.safeAreaInsets.top;
+    CGFloat width = CGRectGetWidth(win.bounds);
+    if (safeTop <= 1.0 || width <= 0) return;
+    CGRect f = [self convertRect:self.bounds toView:win];
+    if (fabs(CGRectGetMinX(f)) > 1.0 || fabs(CGRectGetMinY(f)) > 1.0 ||
+        fabs(CGRectGetWidth(f) - width) > 1.0 || fabs(CGRectGetHeight(f) - safeTop) > 2.0) return;
+    DHBlackCoverHideFound(self, NO);
+}
+%end
+
+// v1.39 (item 4): the feed bottom "相关搜索 · xxx" bar carries a
+// grey background — make it transparent, keep the text + arrow.
+// AWEFeedBottomBarRelatedSearchTipView (41.4.0 dump) owns the
+// label, search icon and arrow and answers bgColor; the class is
+// a UIView subclass at runtime (static dump shows NSObject for
+// external superclasses), so configureUI clears the view
+// background too. Always on, no switch.
+%hook AWEFeedBottomBarRelatedSearchTipView
+- (UIColor *)bgColor {
+    return [UIColor clearColor];
+}
+- (void)configureUI {
+    %orig;
+    if ([self isKindOfClass:[UIView class]]) {
+        ((UIView *)self).backgroundColor = [UIColor clearColor];
+        dhRelatedSearchTransparentCount++;
+    }
 }
 %end
 
