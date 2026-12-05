@@ -15451,15 +15451,16 @@ static NSString *DHFeedCardStats(void) {
     DHFeedCardFit((UIView *)((UIViewController *)self).view, DHFeedCardTypeSpecial, YES);
 }
 %end
-// v1.24 bisection: 全屏组 — %hook AWESpecialCardTemplatePureCell (v1.19+ new, gated by DHV124 switches)
-%group DHV124G17
 %hook AWESpecialCardTemplatePureCell
+// v1.24: this hook lives inside the existing %group DHFeedCardSpecial
+// (it shares the group with AWESpecialCardTemplateLynxViewController),
+// so it is gated through that group's conditional %init in %ctor
+// (B13f adds && DHV124FullscreenEnabled()), not via its own %group.
 - (void)configureWithModel:(id)model {
     %orig;
     UIViewController *vc = DHValueForKeySafe(self, @"viewController");
     if ([vc isKindOfClass:[UIViewController class]]) DHFeedCardFit((UIView *)vc.view, DHFeedCardTypeSpecial, YES);
 }
-%end
 %end
 %end
 @interface DHMusicCardController : UIViewController @end
@@ -16297,12 +16298,34 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     // effect (%init happens at load).
     @try {
     DHV124NoteInitStep(DHV124MasterEnabled() ? @"总开关: 开" : @"总开关: 关（仅 v1.18 功能）");
-    if (DHV124FullscreenEnabled()) %init(DHV124G01, DHV124G02, DHV124G03, DHV124G04, DHV124G05, DHV124G06, DHV124G07, DHV124G08, DHV124G09);
-    if (DHV124FullscreenEnabled()) %init(DHV124G10, DHV124G11, DHV124G12, DHV124G13, DHV124G14, DHV124G15, DHV124G16, DHV124G17, DHV124G18, DHV124G19);
-    if (DHV124FullscreenEnabled()) DHV124NoteInitStep(@"全屏组 G01-G19: 已初始化"); else DHV124NoteInitStep(@"全屏组 G01-G19: 未初始化（开关关）");
-    if (DHV124ProfileEnabled()) %init(DHV124G20, DHV124G21, DHV124G22);
+        if (DHV124FullscreenEnabled()) %init(DHV124G01);
+    if (DHV124FullscreenEnabled()) %init(DHV124G02);
+    if (DHV124FullscreenEnabled()) %init(DHV124G03);
+    if (DHV124FullscreenEnabled()) %init(DHV124G04);
+    if (DHV124FullscreenEnabled()) %init(DHV124G05);
+    if (DHV124FullscreenEnabled()) %init(DHV124G06);
+    if (DHV124FullscreenEnabled()) %init(DHV124G07);
+    if (DHV124FullscreenEnabled()) %init(DHV124G08);
+    if (DHV124FullscreenEnabled()) %init(DHV124G09);
+        if (DHV124FullscreenEnabled()) %init(DHV124G10);
+    if (DHV124FullscreenEnabled()) %init(DHV124G11);
+    if (DHV124FullscreenEnabled()) %init(DHV124G12);
+    if (DHV124FullscreenEnabled()) %init(DHV124G13);
+    if (DHV124FullscreenEnabled()) %init(DHV124G14);
+    if (DHV124FullscreenEnabled()) %init(DHV124G15);
+    if (DHV124FullscreenEnabled()) %init(DHV124G16);
+    if (DHV124FullscreenEnabled()) %init(DHV124G18);
+    if (DHV124FullscreenEnabled()) %init(DHV124G19);
+    if (DHV124FullscreenEnabled()) DHV124NoteInitStep(@"全屏组 G01-G19（G17 随 DHFeedCardSpecial 组）: 已初始化"); else DHV124NoteInitStep(@"全屏组 G01-G19（G17 随 DHFeedCardSpecial 组）: 未初始化（开关关）");
+        if (DHV124ProfileEnabled()) %init(DHV124G20);
+    if (DHV124ProfileEnabled()) %init(DHV124G21);
+    if (DHV124ProfileEnabled()) %init(DHV124G22);
     if (DHV124ProfileEnabled()) DHV124NoteInitStep(@"主页精简组 G20-G22: 已初始化"); else DHV124NoteInitStep(@"主页精简组 G20-G22: 未初始化（开关关）");
-    if (DHV124BadgeEnabled()) %init(DHV124G23, DHV124G24, DHV124G25, DHV124G26, DHV124G27);
+        if (DHV124BadgeEnabled()) %init(DHV124G23);
+    if (DHV124BadgeEnabled()) %init(DHV124G24);
+    if (DHV124BadgeEnabled()) %init(DHV124G25);
+    if (DHV124BadgeEnabled()) %init(DHV124G26);
+    if (DHV124BadgeEnabled()) %init(DHV124G27);
     if (DHV124BadgeEnabled()) DHV124NoteInitStep(@"角标组 G23-G27: 已初始化"); else DHV124NoteInitStep(@"角标组 G23-G27: 未初始化（开关关）");
     } @catch (NSException *e) { }
     // NOTE: Logos forbids a second %init of the same group (compile
