@@ -8,8 +8,9 @@
 //   ⑤ 底栏透明 (DKTabBarBackdrop.xm)
 // 开关：一个总开关 DouyinHelperFullscreenEnabled，默认关。
 // 未移植的部分（不在方案第 3 节的 5 环节内）：图文背景延伸/居中/贴底压暗、
-// 直播预览 HUD 抬升、评论态顶部黑遮罩同步、iPad 推荐页行高 (DKVideoPadFeedTable.xm)、
+// 评论态顶部黑遮罩同步、iPad 推荐页行高 (DKVideoPadFeedTable.xm)、
 // FeedCard 相关。见文件末尾注释。
+// v1.42 已移植：直播预览 HUD 抬升（AWELivePreStream4LayerContainerView，⑦）。
 //
 // MIT License
 //
@@ -105,6 +106,18 @@
 @interface AWENormalModeTabBar : UITabBar
 @end
 
+// v1.42 (item 1): 直播预览四层容器（41.4.0 已核实 ivar：
+// controlContainer / bottomContainer / bottomDarkWatermark /
+// gradientContainerView）。表撑高后这些槽位随容器底边下移。
+@interface AWELivePreStream4LayerContainerView : UIView
+@property (nonatomic, readonly, strong) UIView *controlContainer;
+@property (nonatomic, readonly, strong) UIView *gradientContainerView;
+@property (nonatomic, strong) UIView *leftContainer;
+@property (nonatomic, strong) UIView *centerContainer;
+@property (nonatomic, strong) UIView *bottomContainer;
+@property (nonatomic, strong) UIImageView *bottomDarkWatermark;
+@end
+
 // v1.29 (item 1): DKProgressUnderline.xm — the native progress
 // slider's under-view (progressSliderUnderView) is the black band
 // under the progress bar in fullscreen. Methods verified in
@@ -160,6 +173,14 @@ static BOOL gDHDetailListHookInstalled = NO;
 static BOOL gDHLiveCardHookInstalled = NO;
 static BOOL gDHMergeHooksInstalled = NO;
 static BOOL gDHTabBarHookInstalled = NO;
+// v1.42 (item 1): 直播预览 HUD 抬升计数。
+static NSUInteger gDHLiftLiveRuns = 0;
+static NSUInteger gDHLiftLiveTakeovers = 0;
+static CGFloat gDHLiftLiveLast = 0;
+static NSString *gDHLiftLiveProbe = nil;
+static NSHashTable<UIView *> *gDHLiftLiveViews = nil;
+static char kDHLiftLiveTransformKey;
+static BOOL gDHLiftLiveHookInstalled = NO;
 // v1.29 (item 1): progress underline (⑥) counters — declared
 // here (before DHFullscreenStats) rather than with the groups,
 // which sit below the stats function in this file.
@@ -576,6 +597,11 @@ NSString *DHFullscreenStats(void) {
         gDHUnderlineStateInstalled ? @"是" : @"否",
         gDHUnderlineViewClassName ?: @"未见过",
         (unsigned long)gDHUnderlineFades, (unsigned long)gDHUnderlineHidden];
+    // v1.42 (item 1): 直播预览 HUD 抬升。
+    [out appendFormat:@"直播抬升: 安装=%@ 容器布局 跑=%lu 接管=%lu 最近位移=%.1fpt\n",
+        gDHLiftLiveHookInstalled ? @"是" : @"否",
+        (unsigned long)gDHLiftLiveRuns, (unsigned long)gDHLiftLiveTakeovers, gDHLiftLiveLast];
+    if (gDHLiftLiveProbe) [out appendFormat:@"直播抬升探查: %@\n", gDHLiftLiveProbe];
     return out;
 }
 
@@ -819,6 +845,132 @@ static void DHProgressUnderlineRefresh(void) {
 
 %end
 
+// ---------- ⑦ 直播预览 HUD 抬升（DYKiller 0.7.4 DKVideoPageChrome.xm 移植） ----------
+// 视频表撑高后，直播 4 层容器的 controlContainer / bottomContainer /
+// bottomDarkWatermark 随容器底边下移，落进悬浮底栏区——就是用户图一
+// 里直播页底部文案块（@昵称、文案、讲解中商品条）沉到底栏上、跟
+// 首页/消息/我叠在一起的原因。
+// 修法（用户定）：把文案块往上抬回原位，不排除直播页。只叠 transform
+// 抬回，不改根视图 frame（DYKiller 教训：改 frame 会与 IESLive 布局
+// 互相写回导致主线程卡死）。抬升量 = Cell 满高 − 表原高（即表被撑高
+// 的量，约等于底栏高度，文案回到原生位置、与底栏之间恢复原生间隙）。
+// 只在全屏开时抬；表没撑高时抬升量为 0，槽位不接管。
+// center/bounds/anchorPoint 不受 transform 影响，可据此还原应用
+// transform 前的几何。
+static CGRect DHIdentityFrameInSuperview(UIView *view) {
+    CGFloat width = CGRectGetWidth(view.bounds);
+    CGFloat height = CGRectGetHeight(view.bounds);
+    CGFloat minX = view.center.x - width * view.layer.anchorPoint.x;
+    CGFloat minY = view.center.y - height * view.layer.anchorPoint.y;
+    return CGRectMake(minX, minY, width, height);
+}
+
+// 仅接管单位矩阵 transform 的目标，首次接管保存原值以便还原。
+static BOOL DHApplyVerticalLift(UIView *view, const void *baselineKey, CGFloat lift) {
+    if (!view || lift <= kDHGeometryTolerance) return NO;
+    NSValue *baseline = objc_getAssociatedObject(view, baselineKey);
+    if (!baseline) {
+        if (!CGAffineTransformIsIdentity(view.transform)) return NO;
+        baseline = [NSValue valueWithCGAffineTransform:view.transform];
+        objc_setAssociatedObject(view, baselineKey, baseline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGAffineTransform transform = CGAffineTransformMakeTranslation(0.0, -lift);
+    if (!CGAffineTransformEqualToTransform(view.transform, transform)) {
+        view.transform = transform;
+    }
+    return YES;
+}
+
+static void DHRestoreTransformBaseline(UIView *view, const void *baselineKey) {
+    NSValue *baseline = objc_getAssociatedObject(view, baselineKey);
+    if (!baseline) return;
+    view.transform = baseline.CGAffineTransformValue;
+    objc_setAssociatedObject(view, baselineKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// 抬升量 = Cell 满高 − 表原高；表未撑高或容器尚未长高至满高时返回 0。
+static CGFloat DHLiftLiveAmount(UIView *container) {
+    NSNumber *original = DHVideoFeedTableOriginalHeight(DHFeedTableForView(container));
+    UIView *contentView = DHCellContentView(container);
+    if (!original || !contentView) return 0.0;
+    CGFloat full = CGRectGetHeight(contentView.bounds);
+    if (CGRectGetHeight(container.bounds) < full - kDHGeometryTolerance) return 0.0;
+    return full - original.doubleValue;
+}
+
+// 取容器坐标系下的 identity 底边，避免自身 transform 污染判定。
+static CGFloat DHLiftLiveSlotBottom(UIView *slot, UIView *container) {
+    if (!slot || !slot.superview) return 0.0;
+    CGRect frame = DHIdentityFrameInSuperview(slot);
+    return [slot.superview convertPoint:CGPointMake(0.0, CGRectGetMaxY(frame)) toView:container].y;
+}
+
+static void DHLiftLiveApplySlot(UIView *slot, UIView *container, CGFloat lift, BOOL *tookOver) {
+    if (!slot) return;
+    if (lift <= kDHGeometryTolerance) {
+        DHRestoreTransformBaseline(slot, &kDHLiftLiveTransformKey);
+        return;
+    }
+    BOOL inZone = DHLiftLiveSlotBottom(slot, container)
+        > CGRectGetHeight(container.bounds) - lift + kDHGeometryTolerance;
+    if (!inZone) {
+        DHRestoreTransformBaseline(slot, &kDHLiftLiveTransformKey);
+        return;
+    }
+    BOOL managed = objc_getAssociatedObject(slot, &kDHLiftLiveTransformKey) != nil;
+    if (DHApplyVerticalLift(slot, &kDHLiftLiveTransformKey, lift)) {
+        [gDHLiftLiveViews addObject:slot];
+        if (!managed) {
+            gDHLiftLiveTakeovers++;
+            if (tookOver) *tookOver = YES;
+        }
+    }
+}
+
+static void DHLiftLiveSync(AWELivePreStream4LayerContainerView *container) {
+    gDHLiftLiveRuns++;
+    CGFloat lift = DHFullscreenOn() ? DHLiftLiveAmount((UIView *)container) : 0.0;
+    BOOL took = NO;
+    DHLiftLiveApplySlot(container.controlContainer, (UIView *)container, lift, &took);
+    DHLiftLiveApplySlot(container.bottomContainer, (UIView *)container, lift, &took);
+    UIImageView *watermark = container.bottomDarkWatermark;
+    if (watermark && !watermark.hidden) {
+        DHLiftLiveApplySlot(watermark, (UIView *)container, lift, &took);
+    }
+    if (fabs(lift - gDHLiftLiveLast) > 0.5 || took) {
+        gDHLiftLiveLast = lift;
+        CGFloat ch = CGRectGetHeight(((UIView *)container).bounds);
+        UIView *contentView = DHCellContentView((UIView *)container);
+        NSNumber *original = DHVideoFeedTableOriginalHeight(DHFeedTableForView((UIView *)container));
+        gDHLiftLiveProbe = [NSString stringWithFormat:@"容器高=%.0f Cell满高=%.0f 表原高=%@ 位移=%.1f 控制层底=%.0f 底部槽底=%.0f 水印底=%.0f",
+            ch,
+            contentView ? CGRectGetHeight(contentView.bounds) : 0.0,
+            original ? [NSString stringWithFormat:@"%.0f", original.doubleValue] : @"(未撑高)",
+            lift,
+            container.controlContainer ? DHLiftLiveSlotBottom(container.controlContainer, (UIView *)container) : 0.0,
+            container.bottomContainer ? DHLiftLiveSlotBottom(container.bottomContainer, (UIView *)container) : 0.0,
+            watermark ? DHLiftLiveSlotBottom(watermark, (UIView *)container) : 0.0];
+    }
+}
+
+%group DHFSLiveChrome
+
+%hook AWELivePreStream4LayerContainerView
+- (void)layoutSubviews {
+    %orig;
+    DHLiftLiveSync(self);
+}
+%end
+
+%end
+
+static void DHLiftLiveRestore(void) {
+    for (UIView *view in gDHLiftLiveViews.allObjects) {
+        DHRestoreTransformBaseline(view, &kDHLiftLiveTransformKey);
+    }
+    [gDHLiftLiveViews removeAllObjects];
+}
+
 // ---------- 全局 UIView setFrame:（默认组，始终安装；分派逻辑见 DHAdjustFrame） ----------
 %hook UIView
 - (void)setFrame:(CGRect)frame {
@@ -958,13 +1110,27 @@ static void DHVideoFeedTableRestore(void) {
             gDHUnderlineStateInstalled = YES;
         }
     } @catch (NSException *e) {}
+
+    // ⑦：直播预览 HUD 抬升。
+    @try {
+        Class liveCls = NSClassFromString(@"AWELivePreStream4LayerContainerView");
+        if (liveCls && class_getInstanceMethod(liveCls, @selector(layoutSubviews))
+            && class_getInstanceMethod(liveCls, @selector(controlContainer))
+            && class_getInstanceMethod(liveCls, @selector(bottomContainer))
+            && class_getInstanceMethod(liveCls, @selector(bottomDarkWatermark))) {
+            gDHLiftLiveViews = [NSHashTable weakObjectsHashTable];
+            DHFullscreenRegisterRestore(DHLiftLiveRestore);
+            %init(DHFSLiveChrome, AWELivePreStream4LayerContainerView = liveCls);
+            gDHLiftLiveHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
 }
 
 // 未移植（不在方案 5 环节内，需另立项再搬）：
 // - DKVideoPageChrome.xm 的背景延伸（AWEPlayVideoViewController setPlayerBackgroundView /
 //   updatePlayerBackgroundViewIfNeededWhenLandscape / viewDidLayoutSubviews）、图文
 //   （RichContentContainerViewController、AWEKnowledgeGradientView、AWEStoryContainerCollectionView）、
-//   直播预览 HUD 抬升（AWELivePreStream4LayerContainerView）、评论态顶部黑遮罩同步
+//   评论态顶部黑遮罩同步
 //   （AWEPlayInteractionViewController viewDidLayoutSubviews 里的 DKHUDStatusBarCoverSync）、
 //   底部压暗渐变（AWEDPlayerComponentInteraction、AWEGradientView）。
 // - DKVideoPadFeedTable.xm（iPad 推荐页行高）与 DKFeedCardHooks/DKNativeFeedCardHooks。

@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.41"
+#define DH_PLUGIN_VERSION @"1.42"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1602,6 +1602,17 @@ static NSInteger dhRelatedSearchTransparentCount = 0;
 // class has no background subview ivar).
 static NSString *dhRelatedSearchGreyProbe = nil;
 static NSInteger dhRelatedSearchGreyClearedCount = 0;
+// v1.42 (item 2): v1.41 diagnostic — walk ran 123 times, cleared 0,
+// probe "(未找到)". The grey is NOT in subtree depth<=2, NOT in
+// ancestors<=4, or NOT a view backgroundColor / blur effect. Record
+// the FULL ancestor chain of each bar (class, frame, bg RGBA,
+// layer bg RGBA, blur?, gradient?) plus subtree + siblings, and
+// clear through the mechanisms the old walk never touched.
+static NSString *dhRelatedSearchChainProbe = nil;
+static NSString *dhCollectionGreyProbe = nil;
+static NSString *dhCollectionChainProbe = nil;
+static NSInteger dhCollectionTransparentCount = 0;
+static NSInteger dhCollectionGreyClearedCount = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2365,9 +2376,13 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 已应用 %ld 次（清灰层 %ld 次）；灰层：%@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 已应用 %ld 次（清灰层 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次）；灰层：%@\n合集条祖先链: %@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
+        dhRelatedSearchChainProbe ?: @"（未探查）",
+        (long)dhCollectionTransparentCount, (long)dhCollectionGreyClearedCount,
+        dhCollectionGreyProbe ?: @"（未找到）",
+        dhCollectionChainProbe ?: @"（未见过合集条）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -15279,72 +15294,225 @@ static void DHProfileTabsRefresh(void) {
 }
 %end
 
-// v1.41 (item 1): the feed bottom "相关搜索 · xxx" bar carries a
+// v1.42 (item 2): the feed bottom "相关搜索 · xxx" bar carries a
 // grey background — make it transparent, keep the text + arrow.
-// v1.39 cleared bgColor + the tip view's own backgroundColor and
-// the diagnostic still showed the grey. Binary evidence (41.4.0
-// AwemeCore ivars): AWEFeedBottomBarRelatedSearchTipView has NO
-// background subview ivar (only the label, two image views and the
-// recognizer), so the grey is painted by an inline subview (a blur
-// or pill added in configureUI) or by a bar-shaped ancestor
-// container. Walk both at runtime, clear the grey layer, and
-// record which class painted it. Always on, no switch.
-static void DHRelatedSearchClearGreyInView(UIView *v, NSInteger depth, NSString *where, NSMutableString *found) {
-    if (!v || depth > 2) return;
-    for (UIView *sub in v.subviews) {
-        if ([sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIImageView class]] ||
-            [sub isKindOfClass:[UIButton class]] || [sub isKindOfClass:[UIControl class]]) continue;
-        if ([sub isKindOfClass:[UIVisualEffectView class]]) {
-            UIVisualEffectView *fx = (UIVisualEffectView *)sub;
-            if (fx.effect) {
-                [found appendFormat:@"%@:UIVisualEffectView ", where];
-                fx.effect = nil;
-                dhRelatedSearchGreyClearedCount++;
+// v1.41 diagnostic: the walk ran 123 times, cleared 0 layers,
+// probe "(未找到)". The grey is NOT in subtree depth<=2, NOT in
+// ancestors<=4, or NOT a view backgroundColor / blur effect at
+// all. Stop deepening the same walk: record the FULL ancestor
+// chain of the bar (every level: class, frame, backgroundColor
+// RGBA, layer.backgroundColor RGBA, blur?, gradient?) plus the
+// bar's own subtree (incl. UIImageViews — a background image view
+// was skipped by the old walk) and its siblings, and clear through
+// the mechanisms the old walk never touched: layer.backgroundColor,
+// CAGradientLayer sublayers, bar-shaped background image views,
+// grey siblings. The diagnostic prints the chain so the next round
+// can target the exact layer. Always on, no switch.
+// One node of the chain: class, frame, view bg, layer bg, blur,
+// gradient sublayer colours, image presence. CAGradientLayer is
+// resolved by name (no new import): the class lives in QuartzCore
+// and is only ever touched through NSClassFromString/valueForKey.
+static Class DHGradientLayerClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CAGradientLayer"); });
+    return cls;
+}
+
+static void DHBarNodeDesc(UIView *v, NSString *tag, NSMutableString *out) {
+    if (!v) return;
+    [out appendFormat:@"%@:%@ %@ bg=%@ ", tag, NSStringFromClass([v class]),
+        NSStringFromCGRect(v.frame), DHGreyColorDesc(v.backgroundColor)];
+    CGColorRef lbg = v.layer.backgroundColor;
+    if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
+    if ([v isKindOfClass:[UIVisualEffectView class]]) {
+        UIVisualEffectView *fx = (UIVisualEffectView *)v;
+        [out appendFormat:@"blur=%@ ", fx.effect ? NSStringFromClass([fx.effect class]) : @"nil"];
+    }
+    Class gradCls = DHGradientLayerClass();
+    for (CALayer *sub in v.layer.sublayers) {
+        if (gradCls && [sub isKindOfClass:gradCls]) {
+            NSMutableString *cols = [NSMutableString string];
+            NSArray *colors = nil;
+            @try { colors = [sub valueForKey:@"colors"]; } @catch (NSException *e) {}
+            for (id cg in colors) {
+                if (cg && CFGetTypeID((__bridge CFTypeRef)cg) == CGColorGetTypeID()) {
+                    [cols appendFormat:@"%@ ", DHGreyColorDesc([UIColor colorWithCGColor:(CGColorRef)cg])];
+                }
             }
-            continue;
+            [out appendFormat:@"渐变[%@] ", cols];
+            break;
         }
-        UIColor *bg = sub.backgroundColor;
-        if (bg && DHColorIsGreyish(bg)) {
-            [found appendFormat:@"%@:%@ bg=%@ ", where, NSStringFromClass([sub class]), DHGreyColorDesc(bg)];
-            sub.backgroundColor = [UIColor clearColor];
-            dhRelatedSearchGreyClearedCount++;
-        }
-        DHRelatedSearchClearGreyInView(sub, depth + 1, where, found);
+    }
+    if ([v isKindOfClass:[UIImageView class]]) {
+        [out appendFormat:@"图=%@ ", ((UIImageView *)v).image ? @"有" : @"无"];
+    }
+    [out appendString:@"\n"];
+}
+
+static void DHBarSubtreeProbe(UIView *v, NSInteger depth, NSMutableString *out) {
+    if (!v || depth > 3) return;
+    for (UIView *sub in v.subviews) {
+        DHBarNodeDesc(sub, [NSString stringWithFormat:@"子%ld", (long)depth], out);
+        DHBarSubtreeProbe(sub, depth + 1, out);
     }
 }
 
-static void DHRelatedSearchClearGrey(UIView *tipView) {
-    if (!tipView) return;
-    tipView.backgroundColor = [UIColor clearColor];
-    NSMutableString *found = [NSMutableString string];
-    DHRelatedSearchClearGreyInView(tipView, 0, @"子视图", found);
-    // Ancestors: only bar-shaped ones (height close to the tip
-    // bar's, full width) — never the cell / page container above.
-    CGFloat tipH = CGRectGetHeight(tipView.bounds);
-    CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-    UIView *anc = tipView.superview;
-    for (NSInteger level = 1; anc && level <= 4; level++, anc = anc.superview) {
-        CGFloat ah = CGRectGetHeight(anc.bounds);
-        CGFloat aw = CGRectGetWidth(anc.bounds);
-        if (ah > 90) break;
-        if ([anc isKindOfClass:[UIVisualEffectView class]]) {
-            UIVisualEffectView *fx = (UIVisualEffectView *)anc;
-            if (fx.effect) {
-                [found appendFormat:@"父容器%ld:UIVisualEffectView ", (long)level];
-                fx.effect = nil;
-                dhRelatedSearchGreyClearedCount++;
-            }
-            continue;
-        }
-        UIColor *bg = anc.backgroundColor;
-        if (bg && DHColorIsGreyish(bg) && fabs(ah - tipH) <= 12 && fabs(aw - screenW) <= 2) {
-            [found appendFormat:@"父容器%ld:%@ bg=%@ ", (long)level, NSStringFromClass([anc class]), DHGreyColorDesc(bg)];
-            anc.backgroundColor = [UIColor clearColor];
-            dhRelatedSearchGreyClearedCount++;
+// Full chain for one bar: itself, own subtree, siblings, every
+// ancestor to the window. Bounded — the diagnostic must stay
+// readable.
+static NSString *DHBarFullChainProbe(UIView *bar, NSString *tag) {
+    if (!bar) return nil;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"【%@】\n", tag];
+    DHBarNodeDesc(bar, @"本条", out);
+    DHBarSubtreeProbe(bar, 0, out);
+    UIView *parent = bar.superview;
+    if (parent) {
+        for (UIView *sib in parent.subviews) {
+            if (sib == bar) continue;
+            DHBarNodeDesc(sib, @"同级", out);
         }
     }
-    if (found.length) dhRelatedSearchGreyProbe = [found copy];
-    dhRelatedSearchTransparentCount++;
+    UIView *anc = bar.superview;
+    for (NSInteger level = 1; anc; level++, anc = anc.superview) {
+        DHBarNodeDesc(anc, [NSString stringWithFormat:@"上%ld", (long)level], out);
+        if ([anc isKindOfClass:[UIWindow class]]) break;
+        if (level >= 12) { [out appendString:@"…（祖先链已截断）\n"]; break; }
+    }
+    if (out.length > 4000) {
+        return [[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"];
+    }
+    return out;
+}
+
+// Is this gradient layer painted grey/dark?
+static BOOL DHGradientLayerIsGrey(CALayer *layer) {
+    Class gradCls = DHGradientLayerClass();
+    if (!gradCls || ![layer isKindOfClass:gradCls]) return NO;
+    NSArray *colors = nil;
+    @try { colors = [layer valueForKey:@"colors"]; } @catch (NSException *e) { return NO; }
+    if (!colors.count) return NO;
+    for (id cg in colors) {
+        if (!cg || CFGetTypeID((__bridge CFTypeRef)cg) != CGColorGetTypeID()) return NO;
+        if (!DHColorIsGreyish([UIColor colorWithCGColor:(CGColorRef)cg])) return NO;
+    }
+    return YES;
+}
+
+// Hide grey gradient sublayers of one view; returns how many hid.
+static NSInteger DHBarHideGreyGradients(UIView *v, NSMutableString *found, NSString *where) {
+    NSInteger n = 0;
+    for (CALayer *sub in v.layer.sublayers) {
+        if (!sub.hidden && DHGradientLayerIsGrey(sub)) {
+            [found appendFormat:@"%@:%@ 渐变已藏 ", where, NSStringFromClass([v class])];
+            sub.hidden = YES;
+            n++;
+        }
+    }
+    return n;
+}
+
+// Clear one view's grey through every mechanism: view bg, layer bg,
+// blur effect, grey gradients. Returns how many layers cleared.
+static NSInteger DHBarClearOneView(UIView *v, NSMutableString *found, NSString *where) {
+    NSInteger n = 0;
+    UIColor *bg = v.backgroundColor;
+    if (bg && DHColorIsGreyish(bg)) {
+        [found appendFormat:@"%@:%@ bg=%@ ", where, NSStringFromClass([v class]), DHGreyColorDesc(bg)];
+        v.backgroundColor = [UIColor clearColor];
+        n++;
+    }
+    CGColorRef lbg = v.layer.backgroundColor;
+    if (lbg) {
+        UIColor *lc = [UIColor colorWithCGColor:lbg];
+        if (DHColorIsGreyish(lc)) {
+            [found appendFormat:@"%@:%@ layerBg=%@ ", where, NSStringFromClass([v class]), DHGreyColorDesc(lc)];
+            v.layer.backgroundColor = [UIColor clearColor].CGColor;
+            n++;
+        }
+    }
+    if ([v isKindOfClass:[UIVisualEffectView class]]) {
+        UIVisualEffectView *fx = (UIVisualEffectView *)v;
+        if (fx.effect) {
+            [found appendFormat:@"%@:UIVisualEffectView ", where];
+            fx.effect = nil;
+            n++;
+        }
+    }
+    n += DHBarHideGreyGradients(v, found, where);
+    return n;
+}
+
+// Subtree clear (depth<=3): grey views, plus a bar-shaped
+// background image view covering the bar (the old walk skipped
+// UIImageView entirely, so a background picture was invisible).
+static void DHBarClearSubtree(UIView *v, UIView *bar, NSInteger depth, NSMutableString *found, NSInteger *count) {
+    if (!v || depth > 3) return;
+    for (UIView *sub in v.subviews) {
+        if ([sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIButton class]] ||
+            [sub isKindOfClass:[UIControl class]]) {
+            DHBarClearSubtree(sub, bar, depth + 1, found, count);
+            continue;
+        }
+        if ([sub isKindOfClass:[UIImageView class]]) {
+            UIImageView *iv = (UIImageView *)sub;
+            CGRect f = [sub convertRect:sub.bounds toView:bar];
+            BOOL covers = iv.image && CGRectGetWidth(f) >= CGRectGetWidth(bar.bounds) - 2 &&
+                CGRectGetHeight(f) >= CGRectGetHeight(bar.bounds) - 12;
+            if (covers) {
+                [found appendFormat:@"子视图:%@ 背景图已清 ", NSStringFromClass([sub class])];
+                iv.image = nil;
+                (*count)++;
+            }
+            DHBarClearSubtree(sub, bar, depth + 1, found, count);
+            continue;
+        }
+        *count += DHBarClearOneView(sub, found, @"子视图");
+        DHBarClearSubtree(sub, bar, depth + 1, found, count);
+    }
+}
+
+// Full clear for one bar: itself, subtree, grey siblings, and
+// bar-shaped ancestors along the WHOLE chain (the old walk broke
+// out at height>90 and never looked above). Returns layers cleared;
+// *chainOut receives the full chain probe for the diagnostic.
+static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut) {
+    if (!bar) return 0;
+    NSMutableString *found = [NSMutableString string];
+    NSInteger cleared = 0;
+    cleared += DHBarClearOneView(bar, found, @"本条");
+    DHBarClearSubtree(bar, bar, 0, found, &cleared);
+    // Siblings: a background pill is often a sibling, not a child.
+    UIView *parent = bar.superview;
+    if (parent) {
+        CGRect barF = [bar convertRect:bar.bounds toView:parent];
+        for (UIView *sib in parent.subviews) {
+            if (sib == bar) continue;
+            if ([sib isKindOfClass:[UILabel class]] || [sib isKindOfClass:[UIImageView class]] ||
+                [sib isKindOfClass:[UIButton class]] || [sib isKindOfClass:[UIControl class]]) continue;
+            if (!CGRectIntersectsRect(sib.frame, barF)) continue;
+            cleared += DHBarClearOneView(sib, found, @"同级");
+        }
+    }
+    // Ancestors: whole chain, only bar-shaped ones cleared.
+    CGFloat barH = CGRectGetHeight(bar.bounds);
+    CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
+    UIView *anc = bar.superview;
+    for (NSInteger level = 1; anc; level++, anc = anc.superview) {
+        CGFloat ah = CGRectGetHeight(anc.bounds);
+        CGFloat aw = CGRectGetWidth(anc.bounds);
+        if (fabs(ah - barH) <= 12 && fabs(aw - screenW) <= 2) {
+            cleared += DHBarClearOneView(anc, found, [NSString stringWithFormat:@"父容器%ld", (long)level]);
+        }
+        if ([anc isKindOfClass:[UIWindow class]]) break;
+    }
+    if (found.length) {
+        if ([tag isEqualToString:@"相关搜索"]) dhRelatedSearchGreyProbe = [found copy];
+        else dhCollectionGreyProbe = [found copy];
+    }
+    if (chainOut) *chainOut = DHBarFullChainProbe(bar, tag);
+    return cleared;
 }
 
 %hook AWEFeedBottomBarRelatedSearchTipView
@@ -15357,20 +15525,58 @@ static void DHRelatedSearchClearGrey(UIView *tipView) {
     // to id before any message send, or the build fails with
     // "receiver type ... is a forward declaration".
     if ([(id)self isKindOfClass:[UIView class]]) {
-        DHRelatedSearchClearGrey((UIView *)(id)self);
+        NSString *chain = nil;
+        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
+        dhRelatedSearchChainProbe = chain;
+        dhRelatedSearchTransparentCount++;
     }
 }
 - (void)didMoveToWindow {
     %orig;
     if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) {
-        DHRelatedSearchClearGrey((UIView *)(id)self);
+        NSString *chain = nil;
+        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
+        dhRelatedSearchChainProbe = chain;
+        dhRelatedSearchTransparentCount++;
     }
 }
 - (void)applyFeedBottomBarHeight:(CGFloat)height {
     %orig;
     if ([(id)self isKindOfClass:[UIView class]]) {
-        DHRelatedSearchClearGrey((UIView *)(id)self);
+        NSString *chain = nil;
+        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
+        dhRelatedSearchChainProbe = chain;
+        dhRelatedSearchTransparentCount++;
     }
+}
+%end
+
+// v1.42 (item 2): the "合集 · xxx" bar is a different bar from the
+// related-search one — most likely the generic AWEFeedBottomBarTipView
+// (41.4.0 dump: titleLabel + rightButton "下一集" + leftImageView +
+// backgroundImageView — the grey band may be that background image
+// view, which the old walk skipped as UIImageView). Only bars whose
+// title contains "合集" are touched; other tip views are left alone.
+// Same chain probe + clear as the related-search bar.
+static void DHCollectionBarMaybe(UIView *bar) {
+    if (!bar) return;
+    id titleLabel = DHValueForKeySafe((id)bar, @"titleLabel");
+    NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
+    if (!title || [title rangeOfString:@"合集"].location == NSNotFound) return;
+    NSString *chain = nil;
+    dhCollectionGreyClearedCount += DHBarClearGrey(bar, @"合集", &chain);
+    dhCollectionChainProbe = chain;
+    dhCollectionTransparentCount++;
+}
+
+%hook AWEFeedBottomBarTipView
+- (void)configSubViews {
+    %orig;
+    if ([(id)self isKindOfClass:[UIView class]]) DHCollectionBarMaybe((UIView *)(id)self);
+}
+- (void)didMoveToWindow {
+    %orig;
+    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) DHCollectionBarMaybe((UIView *)(id)self);
 }
 %end
 
