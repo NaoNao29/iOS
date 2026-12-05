@@ -2269,7 +2269,7 @@ static void DHReloadVisibleSettingsTable(void) {
     UIViewController *top = DHTopViewController();
     Class settingsCls = NSClassFromString(@"DHSettingsViewController");
     if (!settingsCls || ![top isKindOfClass:settingsCls]) return;
-    @try { [(UITableViewController *)top.tableView reloadData]; } @catch (NSException *e) {}
+    @try { [((UITableViewController *)top).tableView reloadData]; } @catch (NSException *e) {}
 }
 
 static UIViewController *DHFindVC(UIViewController *root, NSString *className) {
@@ -4796,7 +4796,7 @@ static void DHSaveGIFDataToPhotosVerified(NSData *gifData, NSString *detailPrefi
             NSString *uti = nil;
             if (localId.length) {
                 PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[localId] options:nil].firstObject;
-                uti = asset.uniformTypeIdentifier;
+                uti = [[PHAssetResource assetResourcesForAsset:asset].firstObject uniformTypeIdentifier];
             }
             BOOL verified = [uti isEqualToString:@"com.compuserve.gif"];
             if (completion) completion(YES, verified, [NSString stringWithFormat:@"%@ GIF %lld字节 入库格式=com.compuserve.gif 校验=%@", detailPrefix ?: @"", (long long)gifData.length, verified ? @"com.compuserve.gif ✓" : [NSString stringWithFormat:@"%@（不是GIF！）", uti ?: @"取不到asset"]]);
@@ -4861,7 +4861,7 @@ static BOOL DHTrySaveAnimatedDataViaYYDecoder(NSData *data, NSString *format, NS
     NSString *delaySummary = DHDelayListSummary(delays);
     NSUInteger savedFrames = added;
     long long gifBytes = (long long)gifData.length;
-    DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，YYImageDecoder %lu帧，延时%@", fmtLabel, (unsigned long)savedFrames, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
+    DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，YYImageDecoder %lu帧 %lld字节，延时%@", fmtLabel, (unsigned long)savedFrames, gifBytes, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
         if (vSuccess && verifiedGIF) completion(YES, [NSString stringWithFormat:@"已按动图保存（%@，校验GIF ✓）", detail]);
         else if (vSuccess) completion(YES, [NSString stringWithFormat:@"已保存，GIF校验失败：%@", detail]);
         else completion(NO, [NSString stringWithFormat:@"YYImageDecoder转码GIF入库失败 %@", detail]);
@@ -4955,7 +4955,7 @@ static BOOL DHTrySaveImageDataTranscoded(NSData *data, NSString *format, NSStrin
         NSString *delaySummary = DHDelayListSummary(delays);
         long long gifBytes = (long long)gifData.length;
         NSUInteger savedFrames = added;
-        DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，ImageIO %lu帧，延时%@", fmtLabel, (unsigned long)savedFrames, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
+        DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，ImageIO %lu帧 %lld字节，延时%@", fmtLabel, (unsigned long)savedFrames, gifBytes, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
             if (vSuccess && verifiedGIF) completion(YES, [NSString stringWithFormat:@"已按动图保存（%@，校验GIF ✓）", detail]);
             else if (vSuccess) completion(YES, [NSString stringWithFormat:@"已保存，GIF校验失败：%@", detail]);
             else completion(NO, [NSString stringWithFormat:@"动图转码GIF入库失败 %@", detail]);
@@ -5246,7 +5246,7 @@ static void DHSaveStickerFramesExpectAnimated(UIImage *image, BOOL expectAnimate
             // actually holds a GIF. Only a verified GIF toasts GIF.
             NSData *gifFileData = [NSData dataWithContentsOfFile:tmpPath];
             [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-            DHSaveGIFDataToPhotosVerified(gifFileData, [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ %@ 延时%@", (long)frameCount, frameSource ?: @"?", perFrame ? @"逐帧延时" : @"均匀延时"], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
+            DHSaveGIFDataToPhotosVerified(gifFileData, [NSString stringWithFormat:@"表情长按重建GIF %ld帧 %@ 延时%@", (long)frameCount, frameSource ?: @"?", perFrame ? @"逐帧延时" : @"均匀延时"], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
                 if (vSuccess && verifiedGIF) {
                     dhCommentSaveProbe = [NSString stringWithFormat:@"表情长按 %ld帧 已保存 GIF", (long)frameCount];
                     dhStickerProbe = [detail copy];
@@ -6703,7 +6703,7 @@ static BOOL DHTrySaveAnimatedDataViaHeicDecoder(NSData *data, NSString *format, 
     NSString *delaySummary = DHDelayListSummary(delays);
     NSUInteger savedFrames = added;
     long long gifBytes = (long long)gifData.length;
-    DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，BDImageDecoderHeic %lu帧，延时%@", fmtLabel, (unsigned long)savedFrames, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
+    DHSaveGIFDataToPhotosVerified(gifData, [NSString stringWithFormat:@"原格式%@→GIF，BDImageDecoderHeic %lu帧 %lld字节，延时%@", fmtLabel, (unsigned long)savedFrames, gifBytes, delaySummary], ^(BOOL vSuccess, BOOL verifiedGIF, NSString *detail) {
         if (vSuccess && verifiedGIF) completion(YES, [NSString stringWithFormat:@"已按动图保存（%@，校验GIF ✓）", detail]);
         else if (vSuccess) completion(YES, [NSString stringWithFormat:@"已保存，GIF校验失败：%@", detail]);
         else completion(NO, [NSString stringWithFormat:@"BDImageDecoderHeic转码GIF入库失败 %@", detail]);
@@ -11998,11 +11998,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
     // container is actually on screen and its inner VC is alive in
     // the same window, and never let our install crash the layout.
     @try {
-        if (!self.view.window) return;
+        if (!((UIViewController *)self).view.window) return;
         if (dhInnerVC) {
             UIView *innerView = nil;
             @try { innerView = [(UIViewController *)dhInnerVC view]; } @catch (NSException *e) { innerView = nil; }
-            if (innerView && innerView.window == self.view.window) DHInstallSortButton(dhInnerVC);
+            if (innerView && innerView.window == ((UIViewController *)self).view.window) DHInstallSortButton(dhInnerVC);
         }
         DHRepositionSortButton();
     } @catch (NSException *e) {}
@@ -14463,12 +14463,13 @@ static void DHFullscreenProbeTabBar(id bar, BOOL applied) {
         NSStringFromClass([tabBar class]), DHColorDesc(tabBar.backgroundColor),
         tabBar.opaque ? @"YES" : @"NO", applied ? @"已应用" : @"未应用"];
     if ([tabBar isKindOfClass:[UITabBar class]]) {
-        id stdApp = tabBar.standardAppearance;
-        id edgeApp = tabBar.scrollEdgeAppearance;
+        UITabBarAppearance *stdApp = tabBar.standardAppearance;
+        UITabBarAppearance *edgeApp = nil;
+        if (@available(iOS 15.0, *)) edgeApp = tabBar.scrollEdgeAppearance;
         [out appendFormat:@" 外观bg=%@/%@ effect=%@/%@",
-            DHColorDesc([stdApp backgroundColor]), DHColorDesc([edgeApp backgroundColor]),
-            [stdApp backgroundEffect] ? NSStringFromClass([[stdApp backgroundEffect] class]) : @"nil",
-            [edgeApp backgroundEffect] ? NSStringFromClass([[edgeApp backgroundEffect] class]) : @"nil"];
+            DHColorDesc(stdApp.backgroundColor), DHColorDesc(edgeApp.backgroundColor),
+            stdApp.backgroundEffect ? NSStringFromClass([stdApp.backgroundEffect class]) : @"nil",
+            edgeApp.backgroundEffect ? NSStringFromClass([edgeApp.backgroundEffect class]) : @"nil"];
     }
     NSMutableArray *all = [NSMutableArray array];
     DHFindViewsOfClass(tabBar, [UIView class], all);
@@ -14524,12 +14525,12 @@ static void DHFullscreenTabBarClearExtras(UITabBar *tabBar, BOOL clear) {
     if (clear) {
         if (!objc_getAssociatedObject(tabBar, &kDHTabBarOrigAppearanceKey)) {
             objc_setAssociatedObject(tabBar, &kDHTabBarOrigAppearanceKey, tabBar.standardAppearance ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(tabBar, &kDHTabBarOrigScrollEdgeKey, tabBar.scrollEdgeAppearance ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (@available(iOS 15.0, *)) objc_setAssociatedObject(tabBar, &kDHTabBarOrigScrollEdgeKey, tabBar.scrollEdgeAppearance ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         UITabBarAppearance *clearApp = [[UITabBarAppearance alloc] init];
         [clearApp configureWithTransparentBackground];
         tabBar.standardAppearance = clearApp;
-        tabBar.scrollEdgeAppearance = clearApp;
+        if (@available(iOS 15.0, *)) tabBar.scrollEdgeAppearance = clearApp;
         NSMutableArray *all = [NSMutableArray array];
         DHFindViewsOfClass(tabBar, [UIView class], all);
         for (UIView *v in all) {
@@ -14590,7 +14591,7 @@ static void DHFullscreenTabBarClearExtras(UITabBar *tabBar, BOOL clear) {
         id origApp = objc_getAssociatedObject(tabBar, &kDHTabBarOrigAppearanceKey);
         if (origApp && origApp != (id)[NSNull null]) tabBar.standardAppearance = (UITabBarAppearance *)origApp;
         id origEdge = objc_getAssociatedObject(tabBar, &kDHTabBarOrigScrollEdgeKey);
-        if (origEdge && origEdge != (id)[NSNull null]) tabBar.scrollEdgeAppearance = (UITabBarAppearance *)origEdge;
+        if (@available(iOS 15.0, *)) { if (origEdge && origEdge != (id)[NSNull null]) tabBar.scrollEdgeAppearance = (UITabBarAppearance *)origEdge; }
         objc_setAssociatedObject(tabBar, &kDHTabBarOrigAppearanceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(tabBar, &kDHTabBarOrigScrollEdgeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         for (UIView *v in [DHFullscreenTabBarTouchedViews() allObjects]) {
