@@ -868,7 +868,6 @@ static void DHFullscreenRefreshAll(void);
 static void DHDurationRefreshAll(void);
 // v1.18 (item 3): fullscreen backdrop / transparency helpers.
 static void DHFullscreenTabBarBackdropSync(id bar);
-static void DHFullscreenProbeTabBar(id bar, BOOL applied);
 static NSUserDefaults *DHDefaults(void);
 static void DHNoteLastAction(NSString *desc);
 static void DHFullscreenSpeedSync(UIView *view);
@@ -1414,7 +1413,6 @@ static NSInteger dhFullscreenHUDPinCount = 0;
 static NSInteger dhFullscreenDetailPrepareCount = 0;
 static NSInteger dhFullscreenDetailRowCount = 0;
 static NSInteger dhFullscreenTabBarBgClearedCount = 0;
-static NSString *dhFullscreenTabBarProbe = nil;
 static NSInteger dhFullscreenFeedCardFitCount = 0;
 static NSInteger dhFullscreenPurePageCount = 0;
 static NSInteger dhFullscreenImmersionCount = 0;
@@ -2197,7 +2195,6 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentMenuSectionCalls, (long)dhCommentMenuModelCalls,
         (long)dhCommentMenuModelsSeen,
         dhCommentMenuProbe ? [@"\n  " stringByAppendingString:dhCommentMenuProbe] : @""];    [r appendFormat:@"卡片收短: %@\n", DHFeedCardStats()];
-    [r appendFormat:@"底栏背景探查: %@\n", dhFullscreenTabBarProbe ?: @"（全屏透明未应用过）"];
     [r appendFormat:@"打开评论验证: %@\n", dhCommentOpenVerifyProbe ?: dhCommentOpenProbe ?: @"（未用手势打开过评论）"];
     [r appendFormat:@"评论顶部黑块探查: %@（已隐藏黑盖 %ld 次）\n", dhCommentBlackBlockProbe ?: @"（未探查）", (long)dhBlackBlockHiddenCount];
     [r appendFormat:@"全局缩放: %@（已应用 %ld 次）\n探查: %@\n", DHGlobalScaleDisplayText(), (long)dhGlobalScaleAppliedCount, dhGlobalScaleProbe ?: @"（未应用过）"];
@@ -14852,81 +14849,14 @@ static void DHSyncPlayerBackdrop(id controller) {
     BOOL on = DHFullscreenEnabled();
     DHSyncBackdrop(controller, anchor, on ? DHPlayerBackdropColor(controller) : nil);
 }
-// v1.22 (item 5): "rgba(r,g,b,a)" for the tab-bar probe.
-static NSString *DHColorDesc(UIColor *c) {
-    if (!c) return @"nil";
-    if (c == [UIColor clearColor]) return @"clear";
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if ([c getRed:&r green:&g blue:&b alpha:&a]) {
-        return [NSString stringWithFormat:@"rgba(%.2f,%.2f,%.2f,%.2f)", r, g, b, a];
-    }
-    CGFloat w = 0;
-    if ([c getWhite:&w alpha:&a]) {
-        return [NSString stringWithFormat:@"gray(%.2f,%.2f)", w, a];
-    }
-    return @"?";
-}
 
-// v1.22 (item 5): record the tab bar's REAL background on 41.4.0 —
-// appearance effects, every subview's class + background color, the
-// floating platter's glassEffect, and the filler below the bar. This
-// is the evidence for what actually paints the black home tab bar;
-// no more guessing from DYKiller's class names.
-static void DHFullscreenProbeTabBar(id bar, BOOL applied) {
-    @try {
-    if (![bar isKindOfClass:[UIView class]]) return;
-    UITabBar *tabBar = (UITabBar *)bar;
-    NSMutableString *out = [NSMutableString stringWithFormat:@"%@ 背景=%@ opaque=%@ 透明%@",
-        NSStringFromClass([tabBar class]), DHColorDesc(tabBar.backgroundColor),
-        tabBar.opaque ? @"YES" : @"NO", applied ? @"已应用" : @"未应用"];
-    if ([tabBar isKindOfClass:[UITabBar class]]) {
-        UITabBarAppearance *stdApp = tabBar.standardAppearance;
-        UITabBarAppearance *edgeApp = nil;
-        if (@available(iOS 15.0, *)) edgeApp = tabBar.scrollEdgeAppearance;
-        [out appendFormat:@" 外观bg=%@/%@ effect=%@/%@",
-            DHColorDesc(stdApp.backgroundColor), DHColorDesc(edgeApp.backgroundColor),
-            stdApp.backgroundEffect ? NSStringFromClass([stdApp.backgroundEffect class]) : @"nil",
-            edgeApp.backgroundEffect ? NSStringFromClass([edgeApp.backgroundEffect class]) : @"nil"];
-    }
-    NSMutableArray *all = [NSMutableArray array];
-    DHFindViewsOfClass(tabBar, [UIView class], all);
-    NSInteger shown = 0;
-    for (UIView *v in all) {
-        if (v == tabBar) continue;
-        NSString *cn = NSStringFromClass([v class]);
-        BOOL interesting = [cn containsString:@"Background"] || [cn containsString:@"Platter"] ||
-            [cn containsString:@"Blur"] || [v isKindOfClass:[UIVisualEffectView class]];
-        if (!interesting) continue;
-        id glass = nil;
-        @try { glass = [v valueForKey:@"glassEffect"]; } @catch (NSException *e) { glass = nil; }
-        [out appendFormat:@" [%@ bg=%@ a=%.2f%@%@]",
-            cn, DHColorDesc(v.backgroundColor), v.alpha,
-            v.hidden ? @" hidden" : @"",
-            glass ? @" glassEffect有" : @""];
-        if (++shown >= 6) break;
-    }
-    if (tabBar.superview) {
-        [out appendFormat:@" 父=%@ bg=%@ 子数=%lu",
-            NSStringFromClass([tabBar.superview class]), DHColorDesc(tabBar.superview.backgroundColor),
-            (unsigned long)tabBar.superview.subviews.count];
-        for (UIView *sib in tabBar.superview.subviews) {
-            if (sib == tabBar) continue;
-            if (CGRectGetMinY(sib.frame) < CGRectGetMaxY(tabBar.frame) - 1) continue;
-            [out appendFormat:@" 下方填充=%@ bg=%@", NSStringFromClass([sib class]), DHColorDesc(sib.backgroundColor)];
-        }
-    }
-    if (out.length > 900) out = [[out substringToIndex:900] mutableCopy];
-    dhFullscreenTabBarProbe = [out copy];
-    } @catch (NSException *e) { return; }
-}
 
-// v1.22 (item 5): clear/restore the tab bar's real background layers.
-// v1.19 only cleared backgroundColor/backgroundImage + 4 ivars, but on
-// 41.4.0/iOS 27 the home bar is a floating capsule: its background comes
-// from the UITabBarAppearance (standard/scrollEdge) and the platter's
-// glassEffect, neither of which the v1.19 clear touched — that is why
-// the bar stayed black. Everything cleared here is saved per-view and
-// restored when fullscreen/transparent turns off.
+// v1.25 (item 1): the v1.22 appearance/glassEffect/filler clear is
+// deleted — tab-bar transparency is the 4-ivar fade (DYKiller
+// DKTabBarBackdrop) plus the v1.19-level own-background clear below.
+// (The probe that recorded the tab bar's real background layers and
+// its DHColorDesc helper went with it — their only caller was the
+// deleted clear.)
 static void DHFullscreenTabBarBackdropSync(id bar) {
     @try {
     if (!DHV124FullscreenEnabled()) return;
