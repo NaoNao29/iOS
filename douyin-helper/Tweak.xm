@@ -9927,6 +9927,9 @@ static BOOL DHOpenShareBySimulatedTap(UIView *interactionView, id aweme) {
 // The element — not the button — owns the viewModel and the tap
 // handlers; v1.26 looked for the viewModel on the button itself,
 // which is why attempts 2/3 never dispatched.
+// (Forward declaration: the full @interface sits with the
+// AWEFeedVideoButton interface below, after DHFindCommentButton.)
+@class AWEPlayInteractionCommentElement;
 static AWEPlayInteractionCommentElement *DHCommentElementAncestor(UIView *v) {
     for (UIView *a = v; a; a = a.superview) {
         NSString *cn = NSStringFromClass([a class]);
