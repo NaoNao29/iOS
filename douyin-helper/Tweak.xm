@@ -1491,6 +1491,13 @@ static NSString *dhGlobalScaleProbe = nil;
 // v1.33: tab badge probe only — the DUXBadge text read when the
 // message list appears (evidence that local clearing works).
 static NSString *dhBadgeTabProbe = nil;
+// v1.34 (badge): read-receipt probe storage (helpers defined in
+// the privacy section, below the diagnostic builder).
+static NSMutableDictionary *dhReadProbeCounts = nil;
+static NSMutableDictionary *dhReadProbeTimes = nil;
+static NSMutableArray *dhReadProbeNetURLs = nil;
+static NSObject *dhReadProbeLock = nil;
+static NSString *dhReadProbeInstall = nil;
 // v1.30 (black cover): comment-panel HUD top black cover, re-added
 // from v1.25 — lost in the v1.26 revert to the v1.24 baseline
 // (which never had it). Hide when the panel opens, restore when
@@ -15445,11 +15452,6 @@ static void DHPrivacyNoteReadBlocked(NSString *source) {
 // receipt goes another way. Each candidate call notes name +
 // count + last time; %orig always runs. The next diagnostic
 // names the real send path; the block lands in v1.35.
-static NSMutableDictionary *dhReadProbeCounts = nil;
-static NSMutableDictionary *dhReadProbeTimes = nil;
-static NSMutableArray *dhReadProbeNetURLs = nil;
-static NSObject *dhReadProbeLock = nil;
-static NSString *dhReadProbeInstall = nil;
 static void DHReadProbeInitIfNeeded(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
