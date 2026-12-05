@@ -801,6 +801,13 @@ static void DHProfileNameAreaRefresh(void);
 static void DHProfileTabsRefresh(void);
 static BOOL DHProfileTabsForceRefreshEnabled(void);
 static NSString *DHProfileCleanStatusReport(void);
+// v1.30: forward declarations (defined after the viewDidAppear
+// fallback hook that calls them).
+static void DHRecordBadgeTrace(NSString *line);
+static NSString *DHMessageTabBadgeText(void);
+static NSMutableDictionary<NSString *, NSNumber *> *DHPrivacyReadPoints(void);
+static void DHProbeCommentTopBlackBlock(void);
+static void DHCommentBlackCoverRestore(void);
 static void DHProfileCapsuleApplyAll(void);
 static void DHProfileHeaderApplyCell(UIView *cell);
 static void DHProfilePlusApply(id controller, UIView *anchor);
@@ -1147,7 +1154,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.29"
+#define DH_PLUGIN_VERSION @"1.30"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1245,6 +1252,20 @@ static NSString *dhShareAddTextOverlayClassName = nil;
 static NSString *dhShareAddTextButtonClassName = nil;
 static NSString *dhShareAddTextLastHost = nil;
 static NSString *dhShareAddTextLastPair = nil;
+// v1.30 (item b): install proof + extra triggers for the comment
+// share input area — the v1.28 report showed the layout hook
+// never fired (0) while the section callback fired 3 times and
+// never found the overlay. dhShareAddTextInstallProbe records
+// whether the classes were found and %init ran at startup;
+// didMoveToWindow/didMoveToSuperview fire when the overlay is
+// added (the class implements both — 41.4.0 method list), which
+// is earlier and more reliable than layoutSubviews for a lazily
+// created view.
+static NSString *dhShareAddTextInstallProbe = nil;
+static NSInteger dhShareAddTextWindowCount = 0;
+static NSInteger dhShareAddTextSuperviewCount = 0;
+static NSInteger dhShareAddTextRetryCount = 0;
+static NSString *dhShareAddTextSearchProbe = nil;
 static NSTimeInterval dhStartupTime = 0;
 // v1.21: crash-on-return-home tracing — last changed setting +
 // which settings-change refreshes ran (last 10). Shown in the
@@ -1306,6 +1327,18 @@ static NSString *dhCommentOpenProbe = nil;
 static NSString *dhCommentButtonFindProbe = nil;
 static NSString *dhCommentOpenPollProbe = nil;
 static NSString *dhCommentOpenMethod = nil;
+// v1.30 (item a): the v1.28 premise "the element is in the view
+// tree" is false — 13 rows and 6 right-rail rows scanned, zero
+// matches. New routes: (1) capture the element instance by
+// hooking its lifecycle (viewController_willDisplay /
+// activateInfoWithData:), (2) find the button by identity
+// (AWEFeedVideoButton + accessibility label containing 评论),
+// (3) the old element-first search as a fallback, (4) the
+// interactor.commentViewModel path with no button at all.
+static __weak id dhCapturedCommentElement = nil;
+static NSString *dhCapturedCommentElementProbe = nil;
+static NSInteger dhCapturedCommentElementCount = 0;
+static NSString *dhCommentButtonLabelProbe = nil;
 // v1.14 (3): whether the "面板打开时读到N条" tail of
 // dhCommentOpenProbe has been refreshed with the loaded list for
 // the current panel open (reset by DHResetCommentSortCache).
@@ -1401,6 +1434,27 @@ static NSInteger dhUnreadGetterCalls = 0;
 static NSInteger dhUnreadGetterAdjusted = 0;
 static NSString *dhUnreadGetterLastProbe = nil;
 static NSString *dhReadPointProbe = nil;
+// v1.30 (item i): badge read-point trace — the user entered a
+// chat but the badge stayed. Three possibilities to tell apart:
+// (1) no read point recorded (leave hook never fired / no ids),
+// (2) recorded but the getter adjustment misses this
+// conversation (id mismatch / wrong baseline), (3) the list red
+// dot and the tab-bar total are not the same getter's number.
+// The trace ring records enter/leave (ids + baseline + time),
+// getter results for recorded conversations, and the tab-bar
+// badge value when the message list appears. Behaviour is
+// unchanged — diagnostics only.
+static NSMutableArray<NSString *> *dhBadgeTrace = nil;
+static NSInteger dhUnreadGetterNoIDs = 0;
+static NSString *dhBadgeTabProbe = nil;
+// v1.30 (black cover): comment-panel HUD top black cover, re-added
+// from v1.25 — lost in the v1.26 revert to the v1.24 baseline
+// (which never had it). Hide when the panel opens, restore when
+// it closes; the comment key is separate from fullscreen's key
+// so the two hiders never fight. Counts hide + restore events.
+static NSString *dhCommentBlackBlockProbe = nil;
+static NSInteger dhBlackBlockHiddenCount = 0;
+static NSInteger dhBlackBlockRestoredCount = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2124,18 +2178,20 @@ static NSString *DHDiagnosisReport(void) {
         dhShareTickDisarmReason ?: @"（未停用）",
         dhShareApplyProbe ?: @"（未应用过）",
         dhShareOpenProbe ?: @"（未用手势打开过分享）"];
-    [r appendFormat:@"评论分享输入区: 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 找到按钮对 %ld 次 / 隐藏 %ld 次 / 扩宽 %ld 次\n选人回调 %ld 次（其中找到输入区 %ld 次）/ 视频面板跳过 %ld 次\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
+    [r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏 %ld 次 / 扩宽 %ld 次\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
+        dhShareAddTextInstallProbe ?: @"（未记录）",
         dhShareAddTextOverlayClassName ?: @"未找到",
         dhShareAddTextButtonClassName ?: @"未找到",
-        (long)dhShareAddTextLayoutCount, (long)dhShareAddTextFoundCount,
+        (long)dhShareAddTextLayoutCount, (long)dhShareAddTextWindowCount, (long)dhShareAddTextSuperviewCount, (long)dhShareAddTextFoundCount,
         (long)dhShareAddTextHideCount, (long)dhShareAddTextWidenCount,
-        (long)dhShareAddTextSectionCount, (long)dhShareAddTextSectionOverlayCount,
+        (long)dhShareAddTextSectionCount, (long)dhShareAddTextSectionOverlayCount, (long)dhShareAddTextRetryCount,
         (long)dhShareAddTextVideoSkippedCount,
+        dhShareAddTextSearchProbe ?: @"（未搜索过）",
         dhShareAddTextLastHost ?: @"（未见过）",
         dhShareAddTextLastPair ?: @"（未找到过按钮对）",
         dhShareArmEvents.count ? [dhShareArmEvents componentsJoinedByString:@"；"] : @"（无）"];
     [r appendString:@"\n【下载 / 保存】\n"];
-    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
+    [r appendFormat:@"下载探查: %@\n首页保存: %@\n图文保存: %@\n评论保存探查: %@\n菜单显隐探查: %@\n预览页保存: %@\n实况探查: %@\n聊天表情探查: %@\n打开评论探查: %@\n评论顶部黑块: %@（已隐藏黑盖 %ld 次，恢复 %ld 次）\n表情格式探查: %@\n图片保存探查: %@\naweme来源: %@\ncurrentImageIndex: %ld\n",
         dhDownloadProbe ?: @"（未下载过）",
         dhHomeSaveProbe ?: @"（未保存过）",
         dhAlbumSaveProbe ?: @"（未保存过）",
@@ -2145,6 +2201,8 @@ static NSString *DHDiagnosisReport(void) {
         dhLivePhotoProbe ?: @"（无实况）",
         dhChatSaveProbe ?: @"（未保存过）",
         dhCommentOpenProbe ?: @"（未用手势打开过评论）",
+        dhCommentBlackBlockProbe ?: @"（未探查）",
+        (long)dhBlackBlockHiddenCount, (long)dhBlackBlockRestoredCount,
         dhStickerProbe ?: @"（未保存过表情包）",
         dhImageSaveProbe ?: @"（未保存过图片）",
         dhAwemeSourceProbe ?: @"（未取过）",
@@ -2211,7 +2269,7 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         dhPrivacyVisitBlockedProbe ?: @"（未拦截过访客上传）",
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
-    [r appendFormat:@"本机清角标（数据层）: 已读点 %ld 个会话（未读 getter 调用 %ld 次，调整 %ld 次）\n探查: %@\n  未读调整最近: %@\n  已读点最近: %@\n", (long)dhPrivacyLocalBadgeClearedCount, (long)dhUnreadGetterCalls, (long)dhUnreadGetterAdjusted, dhPrivacyLocalBadgeProbe ?: @"（未进过聊天）", dhUnreadGetterLastProbe ?: @"（getter 未触发过）", dhReadPointProbe ?: @"（未记录过）"];
+    [r appendFormat:@"本机清角标（数据层）: 已读点 %ld 个会话（未读 getter 调用 %ld 次，调整 %ld 次，模型无id %ld 次）\n探查: %@\n  未读调整最近: %@\n  已读点最近: %@\n  消息tab角标: %@\n  已读点追踪:\n%@\n", (long)dhPrivacyLocalBadgeClearedCount, (long)dhUnreadGetterCalls, (long)dhUnreadGetterAdjusted, (long)dhUnreadGetterNoIDs, dhPrivacyLocalBadgeProbe ?: @"（未进过聊天）", dhUnreadGetterLastProbe ?: @"（getter 未触发过）", dhReadPointProbe ?: @"（未记录过）", dhBadgeTabProbe ?: @"（未回过消息列表）", dhBadgeTrace.count ? [dhBadgeTrace componentsJoinedByString:@"\n"] : @"（无）"];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -3670,17 +3728,20 @@ static NSURLRequest *DHDownloadRequestForURL(NSURL *url, BOOL preferGIF) {
                     });
                     return;
                 }
-                if (bestFrames > 1) {
-                    // Animated bytes, but not a GIF (the CDN
-                    // ignored the Accept or has no GIF): one
-                    // re-download without the GIF preference,
-                    // then local conversion.
-                    dhGIFRetryCount++;
-                    state.saving = NO;
-                    [self dhRetrySameURLWithoutGIFForState:state reason:@"preferGIF返回的不是完整GIF，改不带GIF请求重下"];
-                    return;
-                }
-                // Static image despite the GIF request: save as-is.
+                // v1.30 (item c): preferGIF got non-GIF bytes —
+                // retry WITHOUT the GIF preference, unconditionally.
+                // The v1.28 report proved the old bestFrames>1
+                // gate wrong: the CDN returned an animated HEIF
+                // that every decoder counted as 1 frame, so the
+                // retry never ran and the HEIF was stored directly
+                // as a static image. A non-GIF preferGIF answer
+                // must never be stored as-is; the retry re-enters
+                // with preferGIF=NO and the pre-transcode gate
+                // below decides static vs animated.
+                dhGIFRetryCount++;
+                state.saving = NO;
+                [self dhRetrySameURLWithoutGIFForState:state reason:[NSString stringWithFormat:@"preferGIF返回的不是完整GIF（格式=%@ 帧数 ImageIO=%lu YY=%lu HEIF=%lu），改不带GIF请求重下", preFmt, (unsigned long)ioFrames, (unsigned long)yyFrames, (unsigned long)heicFrames]];
+                return;
             }
             // Sticker chain only: a 1-frame first candidate must
             // not be stored while an animated one may still be in
@@ -4883,6 +4944,16 @@ static void DHAnimatedFrameCountsForData(NSData *data, NSUInteger *imageIOCountO
             if ([dec respondsToSelector:@selector(initWithData:)]) {
                 dec = ((id(*)(id, SEL, NSData *))objc_msgSend)(dec, @selector(initWithData:), data);
                 if (dec && [dec respondsToSelector:@selector(imageCount)]) heic = ((NSUInteger(*)(id, SEL))objc_msgSend)(dec, @selector(imageCount));
+                // v1.30 (item c): imageCount undercounts some
+                // animated HEIF (the v1.28 sticker: every decoder
+                // said 1 frame, yet the sticker animates in-app).
+                // isAnimation is the decoder's own verdict — if
+                // it says animated, count it as 2 so the
+                // pre-transcode gate treats it as animated.
+                if (heic <= 1 && dec && [dec respondsToSelector:@selector(isAnimation)]) {
+                    BOOL anim = ((BOOL(*)(id, SEL))objc_msgSend)(dec, @selector(isAnimation));
+                    if (anim) heic = 2;
+                }
             }
         }
     }
@@ -6911,6 +6982,14 @@ static BOOL DHTrySaveAnimatedDataViaHeicDecoder(NSData *data, NSString *format, 
         return NO;
     }
     NSUInteger frameCount = ((NSUInteger(*)(id, SEL))objc_msgSend)(decoder, @selector(imageCount));
+    // v1.30 (item c): imageCount undercounts some animated HEIF
+    // (the v1.28 sticker). The decoder also exposes a `frames`
+    // array — if it holds more entries than imageCount reports,
+    // trust it; the rebuild loop below decodes by index either way.
+    if (frameCount <= 1 && [decoder respondsToSelector:@selector(frames)]) {
+        id frames = ((id(*)(id, SEL))objc_msgSend)(decoder, @selector(frames));
+        if ([frames isKindOfClass:[NSArray class]] && [(NSArray *)frames count] > 1) frameCount = [(NSArray *)frames count];
+    }
     if (frameCount == 0) { if (noteOut) *noteOut = @"BDImageDecoderHeic 0帧"; return NO; }
     if (frameCount == 1) { if (noteOut) *noteOut = @"BDImageDecoderHeic 仅1帧"; return NO; }
     NSUInteger loopCount = 0;
@@ -9670,6 +9749,10 @@ static void DHRecordShareArmEvent(NSString *event) {
 
 static void DHApplyShareButtonsFrom(id vc, NSString *trigger) {
 if (!vc) return;
+// v1.30 (item b): defense in depth — never scan our own pages
+// (DHShareMenuSettingsViewController etc. carry "Share" in the
+// name and hold UISwitches, not share buttons).
+if ([NSStringFromClass([vc class]) hasPrefix:@"DH"]) return;
 // v1.6: the panel is AWESharePanelViewController (outer DUXSheet
 // panel) or AWEIMShareContactListViewController (half-screen);
 // either way the buttons live in the VIEW TREE, not in VC ivars.
@@ -9946,8 +10029,24 @@ static void DHShareAddTextCollectButtons(UIView *view, NSMutableArray<UIView *> 
 // Find the overlay (direct subview of the list VC's view) from a
 // section controller, mirroring DYKiller
 // DKShareCommentSelectionChanged (viewController is probed, not
-// assumed).
+// assumed). v1.30 (item b): the v1.28 report showed the overlay
+// never found as a direct subview (0/3) — search the whole VC
+// subtree (depth <= 6), then the key window (depth <= 8), and
+// record which search found it. The overlay may be nested inside
+// a container, not a direct subview of the list VC's view.
+static UIView *DHShareAddTextOverlayDeepSearch(UIView *view, Class overlayCls, NSUInteger depth, NSUInteger maxDepth, NSUInteger *nodesOut) {
+    if (!view || !overlayCls || depth > maxDepth) return nil;
+    if (nodesOut) (*nodesOut)++;
+    if ([view isKindOfClass:overlayCls]) return view;
+    for (UIView *sub in view.subviews) {
+        UIView *found = DHShareAddTextOverlayDeepSearch(sub, overlayCls, depth + 1, maxDepth, nodesOut);
+        if (found) return found;
+    }
+    return nil;
+}
 static UIView *DHShareAddTextOverlayForSection(id section) {
+    Class overlayCls = DHShareAddTextOverlayClass();
+    if (!overlayCls) { dhShareAddTextSearchProbe = @"搜索：输入区类未找到"; return nil; }
     id vc = nil;
     if ([section respondsToSelector:@selector(viewController)]) {
         @try { vc = [section viewController]; } @catch (NSException *e) { vc = nil; }
@@ -9956,12 +10055,18 @@ static UIView *DHShareAddTextOverlayForSection(id section) {
     if ([vc respondsToSelector:@selector(view)]) {
         @try { view = [vc view]; } @catch (NSException *e) { view = nil; }
     }
-    if (![view isKindOfClass:[UIView class]]) return nil;
-    Class overlayCls = DHShareAddTextOverlayClass();
-    if (!overlayCls) return nil;
-    for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:overlayCls]) return sub;
+    NSUInteger nodes = 0;
+    if ([view isKindOfClass:[UIView class]]) {
+        UIView *found = DHShareAddTextOverlayDeepSearch(view, overlayCls, 0, 6, &nodes);
+        if (found) { dhShareAddTextSearchProbe = [NSString stringWithFormat:@"搜索：选区VC子树找到（节点%lu）", (unsigned long)nodes]; return found; }
     }
+    UIWindow *win = DHKeyWindow();
+    if (win) {
+        nodes = 0;
+        UIView *found = DHShareAddTextOverlayDeepSearch(win, overlayCls, 0, 8, &nodes);
+        if (found) { dhShareAddTextSearchProbe = [NSString stringWithFormat:@"搜索：keyWindow找到（节点%lu）", (unsigned long)nodes]; return found; }
+    }
+    dhShareAddTextSearchProbe = @"搜索：选区VC子树无，keyWindow无";
     return nil;
 }
 
@@ -10058,6 +10163,27 @@ static void DHFixShareButtons(UIView *overlay) {
     dhShareAddTextLayoutCount++;
     DHFixShareButtons((UIView *)self);
 }
+// v1.30 (item b): the class implements didMoveToWindow and
+// didMoveToSuperview (41.4.0 method list) — they fire the moment
+// the lazily created overlay is added, earlier and more reliably
+// than layoutSubviews (which was 0 in the v1.28 report). A
+// delayed re-apply covers buttons not laid out yet.
+- (void)didMoveToWindow {
+    %orig;
+    if (!self.window) return;
+    dhShareAddTextWindowCount++;
+    UIView *overlay = (UIView *)self;
+    DHFixShareButtons(overlay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (overlay.window) DHFixShareButtons(overlay);
+    });
+}
+- (void)didMoveToSuperview {
+    %orig;
+    if (!self.superview) return;
+    dhShareAddTextSuperviewCount++;
+    DHFixShareButtons((UIView *)self);
+}
 %end
 %end
 
@@ -10066,6 +10192,11 @@ static void DHFixShareButtons(UIView *overlay) {
 - (UIView *)createAdditionTextAndAppendToViewHierarchyWithShareContactList:(id)list {
     UIView *overlay = %orig;
     dhShareAddTextSectionCount++;
+    // v1.30 (item b): do not trust %orig's return value alone —
+    // the Swift method may return Void; if it does, %orig's
+    // return is garbage/nil and the overlay still exists in the
+    // hierarchy. Deep-search when the return is empty.
+    if (!overlay) overlay = DHShareAddTextOverlayForSection(self);
     if (overlay) {
         dhShareAddTextSectionOverlayCount++;
         DHFixShareButtons(overlay);
@@ -10079,6 +10210,19 @@ static void DHFixShareButtons(UIView *overlay) {
     if (overlay) {
         dhShareAddTextSectionOverlayCount++;
         DHFixShareButtons(overlay);
+    } else {
+        // v1.30 (item b): the overlay is created lazily AFTER
+        // the state change — retry once at 0.5s instead of
+        // giving up with 0/3.
+        id sectionSelf = self;
+        dhShareAddTextRetryCount++;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *retryOverlay = DHShareAddTextOverlayForSection(sectionSelf);
+            if (retryOverlay) {
+                dhShareAddTextSectionOverlayCount++;
+                DHFixShareButtons(retryOverlay);
+            }
+        });
     }
 }
 %end
@@ -10567,17 +10711,102 @@ static BOOL DHCommentPanelVisibleNow(void) {
     return NO;
 }
 
-// v1.18 (item 1): black-block probe. 0.5s after the comment panel
-// opens, look at the band above the panel top and at the HUD top
-// cover DYKiller documents ("评论展开时 HUD 顶部会插入安全区高
-// 的纯黑遮罩"): an exact-UIView, opaque, black, full-width,
-// safe-area-high view at the HUD top. Our own sort UI (button
-// container / panel / mask / triangle) is clear, not black - the
-// probe names it explicitly if it ever shows up black, so a
-// misread cannot hide behind "ours". Also records whether the
-// Merge container is shorter than its fullscreen target (the
-// video-shrink gap shows the black player background there).
-
+// v1.30 (black cover): re-added from v1.25 — the v1.26 revert to
+// the v1.24 baseline dropped it (v1.24 never had it). When the
+// comment panel opens, the HUD top black cover (exact-UIView,
+// opaque, black, full-width, safe-area-high at the HUD top)
+// reads as a black band above the video; hide it on open,
+// restore on close. Only the video layout is untouched — the
+// cover view alone is hidden. The comment key is separate from
+// fullscreen's key so the two hiders never fight.
+static BOOL DHColorIsOpaqueBlack(UIColor *color) {
+    if (![color isKindOfClass:[UIColor class]]) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    return a >= 0.95 && r < 0.08 && g < 0.08 && b < 0.08;
+}
+static char kDHCommentBlackCoverHiddenKey;
+static UIView *DHFindHUDStatusBarCover(UIView *hudView) {
+    if (!hudView) return nil;
+    UIWindow *win = hudView.window ?: DHKeyWindow();
+    CGFloat safeTop = win ? win.safeAreaInsets.top : hudView.safeAreaInsets.top;
+    CGFloat width = CGRectGetWidth(hudView.bounds);
+    if (safeTop <= 1.0 || width <= 0) return nil;
+    for (UIView *view in hudView.subviews) {
+        if (object_getClass(view) != [UIView class]) continue;
+        if (!view.opaque || view.hidden) continue;
+        CGRect f = view.frame;
+        if (fabs(CGRectGetMinX(f)) > 1.0 || fabs(CGRectGetMinY(f)) > 1.0 ||
+            fabs(CGRectGetWidth(f) - width) > 1.0 || fabs(CGRectGetHeight(f) - safeTop) > 2.0) continue;
+        if (DHColorIsOpaqueBlack(view.backgroundColor)) return view;
+    }
+    return nil;
+}
+static void DHCommentBlackCoverRestore(void) {
+    id ivc = DHCurrentPlayInteractionVC(DHKeyWindow());
+    UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
+    if (!hudView) return;
+    for (UIView *view in hudView.subviews) {
+        if (!objc_getAssociatedObject(view, &kDHCommentBlackCoverHiddenKey)) continue;
+        view.hidden = NO;
+        objc_setAssociatedObject(view, &kDHCommentBlackCoverHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dhBlackBlockRestoredCount++;
+    }
+}
+static void DHProbeCommentTopBlackBlock(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) { dhCommentBlackBlockProbe = @"黑块探查：无 keyWindow"; return; }
+    UIViewController *panelVC = nil;
+    NSMutableArray *stack = [NSMutableArray array];
+    if (win.rootViewController) [stack addObject:win.rootViewController];
+    while (stack.count && !panelVC) {
+        UIViewController *vc = stack.lastObject;
+        [stack removeLastObject];
+        NSString *name = NSStringFromClass([vc class]);
+        if ([name containsString:@"AWECommentContainerViewController"] ||
+            [name containsString:@"CommentContainerInnerViewController"]) { panelVC = vc; break; }
+        for (UIViewController *child in vc.childViewControllers) [stack addObject:child];
+        if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
+    }
+    UIView *panel = [panelVC isKindOfClass:[UIViewController class]] ? [(UIViewController *)panelVC view] : nil;
+    if (!panel) { dhCommentBlackBlockProbe = @"黑块探查：0.5秒后面板已不在（可能已关闭）"; return; }
+    CGRect panelFrame = [panel convertRect:panel.bounds toView:win];
+    CGFloat panelTop = CGRectGetMinY(panelFrame);
+    CGFloat safeTop = win.safeAreaInsets.top;
+    id ivc = DHCurrentPlayInteractionVC(win);
+    UIView *hudView = [ivc isKindOfClass:[UIViewController class]] ? [(UIViewController *)ivc view] : nil;
+    UIView *cover = DHFindHUDStatusBarCover(hudView);
+    if (cover && !cover.hidden) {
+        cover.hidden = YES;
+        objc_setAssociatedObject(cover, &kDHCommentBlackCoverHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dhBlackBlockHiddenCount++;
+    }
+    NSString *coverInfo = cover ? [NSString stringWithFormat:@"HUD顶栏黑盖存在%@（高%.0f）", cover.hidden ? @"（已隐藏）" : @"（可见！）", CGRectGetHeight(cover.frame)] : @"HUD顶栏黑盖无";
+    CGRect band = CGRectMake(0, panelTop - 140, CGRectGetWidth(win.bounds), 148);
+    NSMutableArray *cands = [NSMutableArray array];
+    NSMutableArray *allViews = [NSMutableArray array];
+    DHFindViewsOfClass(win, [UIView class], allViews);
+    for (UIView *v in allViews) {
+        if (v.hidden || v.alpha < 0.9) continue;
+        if (!DHColorIsOpaqueBlack(v.backgroundColor)) continue;
+        CGRect wf = [v convertRect:v.bounds toView:win];
+        if (!CGRectIntersectsRect(wf, band)) continue;
+        NSString *kind = nil;
+        if (v == dhSortButtonContainer || v == dhSortPanelView || v == dhSortPanelMask || v == dhSortPanelTriangle) kind = @"我们的排序UI";
+        else if (object_getClass(v) == [UIView class] && fabs(CGRectGetMinY(wf)) < 5 && fabs(CGRectGetHeight(wf) - safeTop) <= 2.0) kind = @"HUD顶栏黑盖";
+        else {
+            NSString *cn = NSStringFromClass([v class]);
+            NSString *lower = [cn lowercaseString];
+            if ([lower containsString:@"playerbackground"] || [lower containsString:@"gradient"]) kind = @"播放器背景";
+            else kind = cn;
+        }
+        [cands addObject:[NSString stringWithFormat:@"%@ %@ (%.0f,%.0f %.0fx%.0f)", kind, NSStringFromClass([v class]), CGRectGetMinX(wf), CGRectGetMinY(wf), CGRectGetWidth(wf), CGRectGetHeight(wf)]];
+        if (cands.count >= 6) break;
+    }
+    dhCommentBlackBlockProbe = [NSString stringWithFormat:@"面板顶y=%.0f %@；黑块候选%ld个：%@",
+        panelTop, coverInfo, (long)cands.count,
+        cands.count ? [cands componentsJoinedByString:@"；"] : @"无"];
+}
 
 // v1.28 (item 1): element-first comment opener (user-supplied fix
 // plan in ~/workspace/user/files/upload.txt — replaces the "copy
@@ -10624,6 +10853,12 @@ static BOOL DHCommentPanelVisibleNow(void) {
 - (id)viewModel;
 - (void)onCommentButtonClicked;
 - (void)commentButtonClicked;
+// v1.30 (item a): lifecycle methods, for the capture hook —
+// the element instance is taken from the live element itself,
+// not searched in the view tree.
+- (void)viewController_willDisplay;
+- (void)viewController_didEndDisplaying;
+- (void)activateInfoWithData:(id)data;
 @end
 
 // Attempt-chain state (one chain at a time; a new gesture bumps
@@ -10651,6 +10886,65 @@ static BOOL DHCommentViewIsUsable(UIView *v) {
 // (c) the _element ivar of a right-column row.
 // *branchOut is set only by the branch that produced the element
 // (plan fix 5: no later overwrite).
+// v1.30 (item a): capture the live comment element by hooking
+// its lifecycle — viewController_willDisplay fires for the
+// element on screen, activateInfoWithData: fires per video.
+// The captured element is a weak reference; the opener checks
+// it is still usable and belongs to the current video before
+// trusting it.
+%group DHCommentElementCapture
+%hook AWEPlayInteractionCommentElement
+- (void)viewController_willDisplay {
+    %orig;
+    dhCapturedCommentElement = self;
+    dhCapturedCommentElementCount++;
+    id vm = DHValueForKeySafe(self, @"viewModel");
+    id m = vm ? DHValueForKeySafe(vm, @"model") : nil;
+    dhCapturedCommentElementProbe = [NSString stringWithFormat:@"捕获元素：willDisplay #%ld awemeId=%@（当前视频 %@）", (long)dhCapturedCommentElementCount, m ? DHAwemeID(m) ?: @"?" : @"(viewModel无model)", @"?"];
+}
+- (void)viewController_didEndDisplaying {
+    %orig;
+    if (dhCapturedCommentElement == self) {
+        dhCapturedCommentElement = nil;
+        dhCapturedCommentElementProbe = @"捕获元素：didEndDisplaying，已清除";
+    }
+}
+- (void)activateInfoWithData:(id)data {
+    %orig;
+    dhCapturedCommentElement = self;
+    dhCapturedCommentElementCount++;
+    id m = DHValueForKeySafe(data, @"model");
+    if (!m) m = DHValueForKeySafe(data, @"aweme");
+    dhCapturedCommentElementProbe = [NSString stringWithFormat:@"捕获元素：activateInfo #%ld awemeId=%@", (long)dhCapturedCommentElementCount, m ? DHAwemeID(m) ?: @"?" : @"(data无model)"];
+}
+%end
+%end
+
+// v1.30 (item a) route 2: find the comment button by identity —
+// an AWEFeedVideoButton in the right column whose accessibility
+// label contains 评论. Records every right-rail button's label
+// so the next report shows what the labels actually are.
+static UIView *DHCommentButtonByIdentity(UIView *root, NSString **detailOut) {
+    if (!root) return nil;
+    CGFloat w = CGRectGetWidth(root.bounds);
+    Class btnCls = NSClassFromString(@"AWEFeedVideoButton");
+    if (!btnCls) { if (detailOut) *detailOut = @"AWEFeedVideoButton类未找到"; return nil; }
+    NSMutableArray *btns = [NSMutableArray array];
+    DHFindViewsOfClass(root, btnCls, btns);
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    UIView *found = nil;
+    for (UIView *b in btns) {
+        CGPoint c = b.superview ? [b.superview convertPoint:b.center toView:root] : b.center;
+        if (c.x < w * 0.6) continue;
+        NSString *label = b.accessibilityLabel ?: @"(无标签)";
+        [labels addObject:[NSString stringWithFormat:@"%@ y=%.0f %@", label, c.y, DHCommentViewIsUsable(b) ? @"可用" : @"不可用"]];
+        if (!found && DHCommentViewIsUsable(b) && [label containsString:@"评论"]) found = b;
+    }
+    if (detailOut) *detailOut = [NSString stringWithFormat:@"右栏按钮 %ld 个：%@", (long)labels.count, labels.count ? [labels componentsJoinedByString:@"；"] : @"无"];
+    dhCommentButtonLabelProbe = detailOut ? [*detailOut copy] : nil;
+    return found;
+}
+
 static id DHFindCommentElement(UIView *root, NSString **branchOut, NSString **detailOut) {
     if (!root) return nil;
     CGFloat w = CGRectGetWidth(root.bounds);
@@ -10935,32 +11229,106 @@ static BOOL DHOpenCommentByButtonTap(UIView *interactionView, id aweme, id inter
         dhLastActionFailure = @"打开评论失败：找不到当前播放页";
         return NO;
     }
-    // Find the element first, then the button off the element.
-    NSString *elementBranch = nil, *elementDetail = nil;
-    id element = DHFindCommentElement(root, &elementBranch, &elementDetail);
-    UIView *button = DHCommentButtonFromElement(element);
-    NSString *buttonBranch = @"元素 commentButton";
-    if (!button && element) {
-        button = DHCommentButtonInElementSubtree(element, root);
-        buttonBranch = @"元素子树 AWEFeedVideoButton";
+    // v1.30 (item a): four routes, in order. The v1.28 element-first
+    // search is now route 3 — it scanned 13 rows / 6 right-rail
+    // rows and found nothing, so it can no longer be the only way.
+    // Route 1: the hook-captured live element (its view must be
+    // usable and its viewModel's model must be the current video).
+    // Route 2: button identity (AWEFeedVideoButton + 评论 label).
+    // Route 4: no button at all — the interactor.commentViewModel
+    // chain step (step 4) runs with a nil button.
+    id element = nil;
+    UIView *button = nil;
+    NSString *buttonBranch = nil;
+    NSString *elementDetail = nil;
+    NSString *routeNote = nil;
+    id captured = dhCapturedCommentElement;
+    if (captured) {
+        id cvm = DHValueForKeySafe(captured, @"viewModel");
+        if (!cvm) cvm = DHIvarValue(captured, "viewModel");
+        id cmodel = cvm ? DHValueForKeySafe(cvm, @"model") : nil;
+        // model readable and different -> stale element from
+        // another video, reject. Model unreadable -> accept on
+        // the button being on screen (willDisplay/didEndDisplaying
+        // already scope the capture to the displayed element).
+        BOOL modelOK = (!cmodel || cmodel == aweme);
+        UIView *cb = DHCommentButtonFromElement(captured);
+        if (!cb) cb = DHCommentButtonInElementSubtree(captured, root);
+        if (cb && DHCommentViewIsUsable(cb) && modelOK) {
+            element = captured;
+            button = cb;
+            buttonBranch = @"钩子捕获元素 commentButton";
+            elementDetail = dhCapturedCommentElementProbe ?: @"";
+            routeNote = @"路由1 钩子捕获元素";
+        } else {
+            routeNote = [NSString stringWithFormat:@"路由1 钩子捕获元素不可用（按钮=%@ model匹配=%@）", cb ? @"有" : @"无", modelOK ? @"是" : @"否"];
+        }
+    } else {
+        routeNote = @"路由1 无捕获元素";
+    }
+    if (!button) {
+        NSString *idDetail = nil;
+        UIView *idButton = DHCommentButtonByIdentity(root, &idDetail);
+        if (idButton) {
+            button = idButton;
+            buttonBranch = @"按钮身份（评论标签）";
+            elementDetail = idDetail ?: @"";
+            routeNote = [routeNote stringByAppendingString:@"；路由2 按钮身份命中"];
+        } else {
+            routeNote = [routeNote stringByAppendingString:[NSString stringWithFormat:@"；路由2 按钮身份未命中（%@）", idDetail ?: @"?"]];
+        }
+    }
+    if (!button) {
+        NSString *elementBranch = nil;
+        element = DHFindCommentElement(root, &elementBranch, &elementDetail);
+        button = DHCommentButtonFromElement(element);
+        buttonBranch = @"元素 commentButton";
+        if (!button && element) {
+            button = DHCommentButtonInElementSubtree(element, root);
+            buttonBranch = @"元素子树 AWEFeedVideoButton";
+        }
+        routeNote = [routeNote stringByAppendingString:[NSString stringWithFormat:@"；路由3 元素行（分支=%@，%@）", elementBranch ?: @"无", elementDetail ?: @""]];
     }
     id block = nil;
     if (button) {
         block = DHIvarValue(button, "_touchUpInsideBlock");
         if (!block) block = DHValueForKeySafe(button, @"touchUpInsideBlock");
     }
-    if (!button || !DHCommentViewIsUsable(button)) {
-        dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：元素=%@（分支=%@，%@）按钮=%@ 块=%@（未派发：找不到可用按钮）",
-            element ? NSStringFromClass([element class]) : @"无", elementBranch ?: @"无", elementDetail ?: @"",
-            button ? NSStringFromClass([button class]) : @"无", block ? @"有" : @"无"];
+    if (!button) {
+        // Route 4: no button at all — run the chain with a nil
+        // button; steps 0–3 record why they cannot dispatch and
+        // step 4 (interactor.commentViewModel) is the last chance.
+        id ivm = interactor ? DHValueForKeySafe(interactor, @"commentViewModel") : nil;
+        if (ivm && [ivm respondsToSelector:@selector(onCommentButtonClicked:)]) {
+            dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：%@；路由4 无按钮走interactor.commentViewModel（%@）", routeNote, dhCapturedCommentElementProbe ?: @"无捕获"];
+            dhCommentAttemptID++;
+            dhCommentAttemptButton = nil;
+            dhCommentAttemptElement = nil;
+            dhCommentAttemptVM = ivm;
+            dhCommentAttemptInteractor = interactor;
+            dhCommentAttemptAweme = aweme;
+            dhCommentAttemptAid = aid;
+            dhCommentAttemptMethod = nil;
+            dhCommentAttemptResults = [NSMutableArray array];
+            dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=链式尝试中（1.5秒/种，无按钮）\n%@", aid, dhCommentButtonFindProbe];
+            DHOpenCommentAttemptStep(dhCommentAttemptID, 0);
+            return YES;
+        }
+        dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：%@；路由4 无interactor.commentViewModel（未派发：找不到可用按钮）", routeNote];
+        dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败 面板未出现\n%@", aid, dhCommentButtonFindProbe];
+        dhLastActionFailure = @"打开评论失败，原因见诊断";
+        return NO;
+    }
+    if (!DHCommentViewIsUsable(button)) {
+        dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：%@ 按钮=%@（不可用：隐藏/透明/无窗口）", routeNote, NSStringFromClass([button class])];
         dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败 面板未出现\n%@", aid, dhCommentButtonFindProbe];
         dhLastActionFailure = @"打开评论失败，原因见诊断";
         return NO;
     }
     NSString *favLabel = nil;
     if (!DHCommentButtonAboveFavorite(button, root, &favLabel)) {
-        dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：分支=%@ 类=%@ 标签=%@ frame=(%.0f,%.0f,%.0f,%.0f) 元素=%@ 块=%@ 收藏按钮=%@（未派发：按钮不在收藏按钮上面，疑似找错）",
-            buttonBranch, NSStringFromClass([button class]), button.accessibilityLabel ?: @"(无)",
+        dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：%@ 分支=%@ 类=%@ 标签=%@ frame=(%.0f,%.0f,%.0f,%.0f) 元素=%@ 块=%@ 收藏按钮=%@（未派发：按钮不在收藏按钮上面，疑似找错）",
+            routeNote, buttonBranch, NSStringFromClass([button class]), button.accessibilityLabel ?: @"(无)",
             button.frame.origin.x, button.frame.origin.y, button.frame.size.width, button.frame.size.height,
             element ? NSStringFromClass([element class]) : @"无", block ? @"有" : @"无", favLabel ?: @"?"];
         dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 awemeId=%@ 方式=全部失败 面板未出现\n%@", aid, dhCommentButtonFindProbe];
@@ -10970,8 +11338,8 @@ static BOOL DHOpenCommentByButtonTap(UIView *interactionView, id aweme, id inter
     id vm = DHValueForKeySafe(element, @"viewModel");
     if (!vm) vm = DHIvarValue(element, "viewModel");
     if (!vm && interactor) vm = DHValueForKeySafe(interactor, @"commentViewModel");
-    dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：分支=%@ 类=%@ 标签=%@ frame=(%.0f,%.0f,%.0f,%.0f) 元素=%@（%@）块=%@ 收藏按钮=%@",
-        buttonBranch, NSStringFromClass([button class]), button.accessibilityLabel ?: @"(无)",
+    dhCommentButtonFindProbe = [NSString stringWithFormat:@"按钮查找：%@ 分支=%@ 类=%@ 标签=%@ frame=(%.0f,%.0f,%.0f,%.0f) 元素=%@（%@）块=%@ 收藏按钮=%@",
+        routeNote, buttonBranch, NSStringFromClass([button class]), button.accessibilityLabel ?: @"(无)",
         button.frame.origin.x, button.frame.origin.y, button.frame.size.width, button.frame.size.height,
         element ? NSStringFromClass([element class]) : @"无", elementDetail ?: @"", block ? @"有" : @"无", favLabel ?: @"未找到"];
     dhCommentAttemptID++;
@@ -11302,6 +11670,11 @@ static void DHRecordRecentPage(NSString *clsName) {
 static void DHScanShareThrottled(id vc) {
     if (!vc) return;
     NSString *name = NSStringFromClass([vc class]);
+    // v1.30 (item b): never scan our own settings pages — the
+    // v1.28 report showed the tick arming on
+    // DHShareMenuSettingsViewController and scanning its 14
+    // UISwitches. Any DH* class is ours.
+    if ([name hasPrefix:@"DH"]) return;
     if (![name containsString:@"Share"] && ![name containsString:@"HalfScreen"]) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     // v1.6: panel / outer-container VCs scan on every layout (their
@@ -11354,7 +11727,10 @@ static BOOL DHWindowHasShareText(void) {
 static UIViewController *DHFindSharePanelVC(UIViewController *root) {
     if (!root) return nil;
     NSString *name = NSStringFromClass([root class]);
-    if ([name containsString:@"Share"]) return root;
+    // v1.30 (item b): our own settings pages contain "Share" in
+    // the name (DHShareMenuSettingsViewController) — never match
+    // them, only keep recursing into their children/presented.
+    if (![name hasPrefix:@"DH"] && [name containsString:@"Share"]) return root;
     for (UIViewController *child in root.childViewControllers) {
         UIViewController *found = DHFindSharePanelVC(child);
         if (found) return found;
@@ -12592,6 +12968,11 @@ static void DHOpenSettingsFrom(id settingsVC) {
     DHResetCommentSortCache();
     dhCommentPanelVisible = YES;
     dhCommentPanelAppearedAt = [[NSDate date] timeIntervalSince1970];
+    // v1.30 (black cover): 0.5s after the panel opens, hide the
+    // HUD top black cover if it is there (re-added from v1.25).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (dhCommentPanelVisible) DHProbeCommentTopBlackBlock();
+    });
     // v1.17: capture the panel's aweme id at open time from the
     // validated interactor — the list VC/VM carry no aweme property
     // (41.4.0 dump: only pageContext), so without this the sort
@@ -12609,6 +12990,10 @@ static void DHOpenSettingsFrom(id settingsVC) {
     dhCommentPanelClosedAt = [[NSDate date] timeIntervalSince1970];
     dhCommentPanelAppearedAt = 0;
     dhCommentPanelOpenedAwemeId = nil;
+    // v1.30 (black cover): restore the HUD top black cover the
+    // comment probe hid (separate key from fullscreen's, so the
+    // two never fight).
+    DHCommentBlackCoverRestore();
     %orig;
 }
 - (void)viewDidLayoutSubviews {
@@ -13407,6 +13792,14 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
+    // v1.30 (item i/e): when the message list appears, record the
+    // tab-bar badge value separately from the list cells' adjusted
+    // getters — the tab total may read a different counter.
+    if ([clsName containsString:@"ChatList"]) {
+        NSString *tab = DHMessageTabBadgeText() ?: @"?";
+        dhBadgeTabProbe = [NSString stringWithFormat:@"%@ tab角标=%@", clsName, tab];
+        DHRecordBadgeTrace([NSString stringWithFormat:@"回消息列表 %@ tab角标=%@ 已读点=%ld个", clsName, tab, (long)[[DHPrivacyReadPoints() allKeys] count]]);
+    }
     // Settings page: only the exact root class counts.
     if ([clsName isEqualToString:@"AWESettingsTableViewController"]) dhSeenSettingsVC = [clsName copy];
     if ([clsName isEqualToString:@"_TtC33AWECommentPanelContainerSwiftImpl35CommentContainerInnerViewController"]) {
@@ -13420,8 +13813,11 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
         dhOriginalSections = nil;
         dhOriginalVM = nil;
         dhCurrentTabIndex = -1;
-    } else if ([clsName containsString:@"Share"] || [clsName containsString:@"HalfScreen"]) {
-        // v1.26 (item 2): ANY share-panel host — the comment long-press
+    } else if (([clsName containsString:@"Share"] || [clsName containsString:@"HalfScreen"]) && ![clsName hasPrefix:@"DH"]) {
+        // v1.30 (item b): our own DHShareMenuSettingsViewController
+        // contains "Share" — it used to arm the tick and get
+        // scanned (14 UISwitches). DH* classes are never share
+        // panels. v1.26 (item 2): ANY share-panel host — the comment long-press
         // share panel ("分享评论给") is not AWESharePanelViewController
         // and its host class was never armed, so hide+widen never ran
         // there. Arm the tick + delayed apply for every Share-class VC.
@@ -14988,6 +15384,48 @@ static NSArray<NSString *> *DHPrivacyConversationIDsFromObject(id obj) {
     return out;
     } @catch (NSException *e) { return @[]; }
 }
+// v1.30 (item i): badge read-point trace ring (last 12 events,
+// relative timestamps). Records enter/leave, getter results for
+// recorded conversations, and the tab-bar badge when the message
+// list appears — so the next report can tell the three failure
+// modes apart (no read point / id mismatch / tab total is a
+// different counter).
+static void DHRecordBadgeTrace(NSString *line) {
+    if (!line.length) return;
+    if (!dhBadgeTrace) dhBadgeTrace = [NSMutableArray array];
+    NSString *ts = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
+    [dhBadgeTrace addObject:[NSString stringWithFormat:@"%@ %@", ts, line]];
+    while (dhBadgeTrace.count > 12) [dhBadgeTrace removeObjectAtIndex:0];
+}
+
+// v1.30 (item i/e): read the message tab's badge text (DUXBadge
+// labels in the key window). The tab-bar total may not be the
+// same number as the list cells' adjusted getters — record it
+// separately, never assume.
+static NSString *DHMessageTabBadgeText(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return nil;
+    Class badgeCls = NSClassFromString(@"DUXBadge");
+    NSMutableArray *badges = [NSMutableArray array];
+    if (badgeCls) DHFindViewsOfClass(win, badgeCls, badges);
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    for (UIView *b in badges) {
+        for (UIView *sub in b.subviews) {
+            if ([sub isKindOfClass:[UILabel class]]) {
+                NSString *t = [(UILabel *)sub text];
+                if (t.length) [texts addObject:t];
+            }
+        }
+        if (!texts.count) {
+            // Badge text may sit on the badge view itself.
+            NSString *t = [b valueForKey:@"text"];
+            if ([t isKindOfClass:[NSString class]] && [(NSString *)t length]) [texts addObject:(NSString *)t];
+        }
+    }
+    if (!texts.count) return @"未找到DUXBadge";
+    return [texts componentsJoinedByString:@","];
+}
+
 // v1.28 (item 2): record a read-point for each id (baseline =
 // the unreadCount at the time, or -1 = capture lazily). Source
 // is recorded in the probe for the diagnostic.
@@ -15011,6 +15449,7 @@ static void DHPrivacyMarkConversationReadPoint(NSArray<NSString *> *ids, NSInteg
     DHPrivacySaveReadPoints(points, order);
     dhPrivacyLocalBadgeProbe = [NSString stringWithFormat:@"%@：%@（基线 %ld）", source ?: @"?", [ids componentsJoinedByString:@", "], (long)baseline];
     dhReadPointProbe = [NSString stringWithFormat:@"%@：%@（基线 %ld）", source ?: @"?", [ids componentsJoinedByString:@", "], (long)baseline];
+    DHRecordBadgeTrace([NSString stringWithFormat:@"已读点 %@：%@ 基线=%ld", source ?: @"?", [ids componentsJoinedByString:@","], (long)baseline]);
 }
 
 // v1.28 (item 2): the data-layer adjustment (plan fix 3). The
@@ -15025,7 +15464,14 @@ static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
     if (raw <= 0) return raw;
     if (!chatModel) return raw;
     NSArray *ids = DHPrivacyConversationIDsFromObject(chatModel);
-    if (!ids.count) return raw;
+    if (!ids.count) {
+        // v1.30 (item i): the chat model carries no usable id —
+        // the getter can never match a read point recorded from
+        // the chat VC. Count it so the next report can tell
+        // "id mismatch" from "no ids at all".
+        dhUnreadGetterNoIDs++;
+        return raw;
+    }
     NSMutableDictionary *points = DHPrivacyReadPoints();
     NSMutableArray *order = DHPrivacyReadPointOrder();
     for (NSString *cid in ids) {
@@ -15041,6 +15487,7 @@ static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
                 DHPrivacySaveReadPoints(points, order);
                 dhUnreadGetterAdjusted++;
                 dhUnreadGetterLastProbe = [NSString stringWithFormat:@"迁移旧集合 %@：raw=%ld -> 0", cid, (long)raw];
+                DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld -> 0（迁移旧集合）", cid, (long)raw]);
                 return 0;
             }
             continue;
@@ -15051,6 +15498,7 @@ static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
             DHPrivacySaveReadPoints(points, order);
             dhUnreadGetterAdjusted++;
             dhUnreadGetterLastProbe = [NSString stringWithFormat:@"懒捕获基线 %@：raw=%ld -> 0", cid, (long)raw];
+            DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld -> 0（懒捕获基线）", cid, (long)raw]);
             return 0;
         }
         if (raw < base) {
@@ -15058,10 +15506,12 @@ static NSInteger DHAdjustedUnread(id chatModel, NSInteger raw) {
             DHPrivacySaveReadPoints(points, order);
             dhUnreadGetterAdjusted++;
             dhUnreadGetterLastProbe = [NSString stringWithFormat:@"重定基线 %@：raw=%ld < 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)raw];
+            DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld < 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)raw]);
             return raw;
         }
         dhUnreadGetterAdjusted++;
         dhUnreadGetterLastProbe = [NSString stringWithFormat:@"%@：raw=%ld - 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)(raw - base)];
+        DHRecordBadgeTrace([NSString stringWithFormat:@"getter %@ raw=%ld - 基线=%ld -> %ld", cid, (long)raw, (long)base, (long)(raw - base)]);
         return raw - base;
     }
     return raw;
@@ -15187,14 +15637,16 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     if (!DHBlockChatReadReceiptEnabled()) return;
     NSArray *ids = DHPrivacyConversationIDsFromObject(self);
     if (ids.count) DHPrivacyMarkConversationReadPoint(ids, -1, @"进聊天页");
+    else DHRecordBadgeTrace(@"进聊天页：未取到会话id（已读点未记）");
 }
 - (void)viewWillDisappear:(BOOL)arg1 {
     %orig;
     if (!DHBlockChatReadReceiptEnabled()) return;
     NSArray *ids = DHPrivacyConversationIDsFromObject(self);
-    if (!ids.count) return;
+    if (!ids.count) { DHRecordBadgeTrace(@"离聊天页：未取到会话id（已读点未记）"); return; }
     NSInteger baseline = DHPrivacyUnreadBaselineForVC(self);
     DHPrivacyMarkConversationReadPoint(ids, baseline, @"离聊天页");
+    if (baseline < 0) DHRecordBadgeTrace(@"离聊天页：基线未取到（-1，懒捕获）");
 }
 %end
 %end
@@ -15275,17 +15727,38 @@ static BOOL DHPrivacyIsBlockObject(id object) {
         }
     } @catch (NSException *e) { }
     // v1.28 (item 7): comment long-press share panel (user plan §2).
+    // v1.30 (item b): record whether the classes were found and
+    // %init actually ran — the v1.28 report's "layout 0" must be
+    // provable as "hook installed, overlay never appeared" vs
+    // "hook never installed".
     @try {
         Class addTextCls = NSClassFromString(@"AWEIMShareImpl.ShareAdditionTextView");
+        BOOL addTextInstalled = NO;
         if (addTextCls) {
             dhShareAddTextOverlayClassName = [NSStringFromClass(addTextCls) copy];
             %init(DHShareAddText, DHShareAdditionTextView = addTextCls);
+            addTextInstalled = YES;
         }
         Class sectionCls = NSClassFromString(@"AWEIMShareImpl.ShareCommentHorizontalSectionController");
+        BOOL sectionInstalled = NO;
         if (sectionCls
             && class_getInstanceMethod(sectionCls, @selector(createAdditionTextAndAppendToViewHierarchyWithShareContactList:))
             && class_getInstanceMethod(sectionCls, @selector(shareContactList:stateDidChangeFromState:toState:))) {
             %init(DHShareSection, DHShareCommentSection = sectionCls);
+            sectionInstalled = YES;
+        }
+        dhShareAddTextInstallProbe = [NSString stringWithFormat:@"输入区hook=%@ 选区hook=%@", addTextInstalled ? @"已安装" : @"类未找到", sectionInstalled ? @"已安装" : @"类/方法未找到"];
+    } @catch (NSException *e) { }
+    // v1.30 (item a): capture the live comment element by hooking
+    // its lifecycle (viewController_willDisplay /
+    // activateInfoWithData:).
+    @try {
+        Class cmtElCls = NSClassFromString(@"AWEPlayInteractionCommentElement");
+        if (cmtElCls && class_getInstanceMethod(cmtElCls, @selector(viewController_willDisplay)) && class_getInstanceMethod(cmtElCls, @selector(activateInfoWithData:))) {
+            %init(DHCommentElementCapture);
+            dhCapturedCommentElementProbe = @"钩子安装：已安装（待捕获）";
+        } else {
+            dhCapturedCommentElementProbe = @"钩子安装：类/方法未找到";
         }
     } @catch (NSException *e) { }
     // NOTE: Logos forbids a second %init of the same group (compile
