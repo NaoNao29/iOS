@@ -897,6 +897,7 @@ static void DHInstallSortButton(id innerVC);
 static void DHRepositionSortButton(void);
 static void DHApplyShareButtonsFrom(id vc, NSString *trigger);
 static void DHArmShareTick(NSString *trigger);
+static void DHBarScanWindow(void);
 static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *interactionView, id sourceObj);
 static BOOL DHDownloadAweme(id aweme, UIViewController *fromVC);
 static void DHDownloadURLStringToPhotos(NSString *urlString, BOOL isVideo, NSString *label);
@@ -1282,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.43"
+#define DH_PLUGIN_VERSION @"1.44"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1630,6 +1631,27 @@ static NSString *dhNormalSearchChainProbe = nil;
 static NSInteger dhRelatedSearchResetCount = 0;
 static NSInteger dhCollectionSeenCount = 0;
 static NSInteger dhCollectionResetCount = 0;
+// v1.44: v1.43 diagnostic — normal bar applied 0, collection seen 0,
+// ad bar reset 8 but cleared 0, chain frames all {{0,0},{0,0}} with
+// no ancestors (probe ran pre-layout, superview nil). Prove at
+// runtime whether the classes/methods exist (install probe), learn
+// which concrete class the host element mounts (host hook), and
+// scan the live window for bar instances so the chain is only
+// recorded once the bar is on screen with a real frame.
+static NSString *dhBarInstallProbe = nil;
+static NSInteger dhBarScanCount = 0;
+static NSInteger dhBarScanAdCount = 0;
+static NSInteger dhBarScanNormalCount = 0;
+static NSInteger dhBarScanTipCount = 0;
+static NSInteger dhHostElementSeenCount = 0;
+static NSInteger dhHostAdCount = 0;
+static NSInteger dhHostNormalCount = 0;
+static NSInteger dhHostOtherCount = 0;
+static NSString *dhHostTipClassProbe = nil;
+static NSTimeInterval dhBarScanLastAt = 0;
+static NSInteger dhBarScanNodes = 0;
+static __weak UIView *dhHostLastTip = nil;
+static NSTimeInterval dhHostLastClearAt = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2393,7 +2415,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n条全窗扫描: 扫过 %ld 次（广告条见过 %ld 个，普通条见过 %ld 个，合集条见过 %ld 个）；宿主元素见过 %ld 次，tip 类：%@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2403,6 +2425,9 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCollectionTransparentCount, (long)dhCollectionGreyClearedCount, (long)dhCollectionResetCount, (long)dhCollectionSeenCount,
         dhCollectionGreyProbe ?: @"（未找到）",
         dhCollectionChainProbe ?: @"（未见过合集条）",
+        dhBarInstallProbe ?: @"（未探查）",
+        (long)dhBarScanCount, (long)dhBarScanAdCount, (long)dhBarScanNormalCount, (long)dhBarScanTipCount, (long)dhHostElementSeenCount,
+        dhHostTipClassProbe ?: @"（未见过）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -14364,6 +14389,12 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
+    // v1.44: live-window bar scan backstop (throttled to 2s inside) —
+    // finds bottom-bar instances by runtime class even when no bar
+    // hook fired for them.
+    if ([clsName containsString:@"Feed"] || [clsName containsString:@"PlayVideo"]) {
+        DHBarScanWindow();
+    }
     // v1.33: when the message list appears, record the tab-bar
     // badge value — evidence that local clearing works (tab -> 0
     // after reading). Read-only diagnostic, no badge logic.
@@ -15532,7 +15563,13 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
         else if ([tag isEqualToString:@"相关搜索·普通"]) dhNormalSearchGreyProbe = [found copy];
         else dhCollectionGreyProbe = [found copy];
     }
-    if (chainOut) *chainOut = DHBarFullChainProbe(bar, tag);
+    // v1.44: only record the chain once the bar is on screen with a
+    // real frame — the v1.43 chain was all {{0,0},{0,0}} with no
+    // ancestors because the probe ran pre-layout (superview nil).
+    // Leave *chainOut untouched otherwise, so a good chain is kept.
+    if (chainOut && bar.window && CGRectGetWidth(bar.bounds) > 0 && CGRectGetHeight(bar.bounds) > 0) {
+        *chainOut = DHBarFullChainProbe(bar, tag);
+    }
     return cleared;
 }
 
@@ -15546,6 +15583,47 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     UIColor *cur = v.backgroundColor;
     if (cur && CGColorGetAlpha(cur.CGColor) < 0.05 && resetCount) (*resetCount)++;
     return YES;
+}
+
+// v1.44: runtime install probe — proves at %ctor (and on every scan)
+// whether each bar class and each hooked selector exists in this
+// build, so a 0 in the diagnostic can be told apart as "hook
+// installed, bar never appeared" vs "class/method missing, hook
+// never installed". NOTE: layoutSubviews / didMoveToWindow /
+// setBackgroundColor: are UIView methods, so they read "有" whenever
+// the class exists — the class-specific selectors are the
+// informative ones.
+static BOOL DHBarMethodExists(Class cls, SEL sel) {
+    if (!cls || !sel) return NO;
+    return class_getInstanceMethod(cls, sel) != NULL;
+}
+
+static NSString *DHBarInstallProbeString(void) {
+    NSMutableString *s = [NSMutableString string];
+    Class adCls = NSClassFromString(@"AWEFeedBottomBarRelatedSearchTipView");
+    Class normalCls = NSClassFromString(@"AWEFeedRelatedSearchTipView");
+    Class tipCls = NSClassFromString(@"AWEFeedBottomBarTipView");
+    Class hostCls = NSClassFromString(@"AWEPlayInteractionNewRelatedSearchElement");
+    [s appendFormat:@"广告条类=%@ configureUI=%@ didMoveToWindow=%@ 高度=%@ | ",
+        adCls ? @"有" : @"无",
+        DHBarMethodExists(adCls, @selector(configureUI)) ? @"有" : @"无",
+        DHBarMethodExists(adCls, @selector(didMoveToWindow)) ? @"有" : @"无",
+        DHBarMethodExists(adCls, @selector(applyFeedBottomBarHeight:)) ? @"有" : @"无"];
+    [s appendFormat:@"普通条类=%@ reload=%@ layout=%@ | ",
+        normalCls ? @"有" : @"无",
+        DHBarMethodExists(normalCls, @selector(reloadWithModel:)) ? @"有" : @"无",
+        DHBarMethodExists(normalCls, @selector(layoutSubviews)) ? @"有" : @"无"];
+    [s appendFormat:@"合集条类=%@ configSubViews=%@ configWithModel=%@ layout=%@ | ",
+        tipCls ? @"有" : @"无",
+        DHBarMethodExists(tipCls, @selector(configSubViews)) ? @"有" : @"无",
+        DHBarMethodExists(tipCls, @selector(configWithModel:indexPath:isClickToEnter:)) ? @"有" : @"无",
+        DHBarMethodExists(tipCls, @selector(layoutSubviews)) ? @"有" : @"无"];
+    [s appendFormat:@"宿主元素类=%@ updateTip=%@ layout=%@ didDisplay=%@",
+        hostCls ? @"有" : @"无",
+        DHBarMethodExists(hostCls, @selector(updateRelatedSearchTipView)) ? @"有" : @"无",
+        DHBarMethodExists(hostCls, @selector(layoutElementView)) ? @"有" : @"无",
+        DHBarMethodExists(hostCls, @selector(viewController_didDisplay)) ? @"有" : @"无"];
+    return s;
 }
 
 %hook AWEFeedBottomBarRelatedSearchTipView
@@ -15569,7 +15647,7 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     if ([(id)self isKindOfClass:[UIView class]]) {
         NSString *chain = nil;
         dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        dhRelatedSearchChainProbe = chain;
+        if (chain) dhRelatedSearchChainProbe = chain;
         dhRelatedSearchTransparentCount++;
     }
 }
@@ -15578,7 +15656,7 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) {
         NSString *chain = nil;
         dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        dhRelatedSearchChainProbe = chain;
+        if (chain) dhRelatedSearchChainProbe = chain;
         dhRelatedSearchTransparentCount++;
     }
 }
@@ -15587,7 +15665,18 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     if ([(id)self isKindOfClass:[UIView class]]) {
         NSString *chain = nil;
         dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        dhRelatedSearchChainProbe = chain;
+        if (chain) dhRelatedSearchChainProbe = chain;
+        dhRelatedSearchTransparentCount++;
+    }
+}
+- (void)layoutSubviews {
+    %orig;
+    // v1.44: post-layout pass — the chain probe only records once
+    // the bar is in a window with a real frame (see DHBarClearGrey).
+    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window && CGRectGetWidth(((UIView *)(id)self).bounds) > 0) {
+        NSString *chain = nil;
+        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
+        if (chain) dhRelatedSearchChainProbe = chain;
         dhRelatedSearchTransparentCount++;
     }
 }
@@ -15607,7 +15696,7 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     if ([(id)self isKindOfClass:[UIView class]]) {
         NSString *chain = nil;
         dhNormalSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索·普通", &chain);
-        dhNormalSearchChainProbe = chain;
+        if (chain) dhNormalSearchChainProbe = chain;
         dhNormalSearchTransparentCount++;
     }
 }
@@ -15616,7 +15705,7 @@ static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) 
     if ([(id)self isKindOfClass:[UIView class]]) {
         NSString *chain = nil;
         dhNormalSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索·普通", &chain);
-        dhNormalSearchChainProbe = chain;
+        if (chain) dhNormalSearchChainProbe = chain;
         dhNormalSearchTransparentCount++;
     }
 }
@@ -15644,13 +15733,18 @@ static void DHCollectionBarMaybe(UIView *bar) {
     // ran. Always record the chain (the diagnostic needs it even
     // before the title lands); only CLEAR once the title says 合集.
     dhCollectionSeenCount++;
-    dhCollectionChainProbe = DHBarFullChainProbe(bar, @"合集");
+    // v1.44: only record the chain once on screen — the v1.43
+    // unconditional probe recorded a {{0,0},{0,0}} chain with no
+    // ancestors (pre-layout, superview nil).
+    if (bar.window && CGRectGetWidth(bar.bounds) > 0 && CGRectGetHeight(bar.bounds) > 0) {
+        dhCollectionChainProbe = DHBarFullChainProbe(bar, @"合集");
+    }
     id titleLabel = DHValueForKeySafe((id)bar, @"titleLabel");
     NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
     if (!title || [title rangeOfString:@"合集"].location == NSNotFound) return;
     NSString *chain = nil;
     dhCollectionGreyClearedCount += DHBarClearGrey(bar, @"合集", &chain);
-    dhCollectionChainProbe = chain;
+    if (chain) dhCollectionChainProbe = chain;
     dhCollectionTransparentCount++;
 }
 
@@ -15687,6 +15781,109 @@ static void DHCollectionBarMaybe(UIView *bar) {
         }
     }
     %orig(color);
+}
+%end
+
+// v1.44: live-window scan — finds bar instances by runtime class
+// name no matter which hook (if any) fired for them, counts them,
+// and clears + probes only once they are on screen with a real
+// frame (the v1.43 chain was all {{0,0},{0,0}} because the probe
+// ran pre-layout with superview nil). Bounded (depth<=8, 2000
+// nodes) and throttled to one run per 2s. No new timer.
+static void DHBarScanView(UIView *v, NSInteger depth) {
+    if (!v || depth > 8 || dhBarScanNodes >= 2000) return;
+    dhBarScanNodes++;
+    NSString *cn = NSStringFromClass([v class]);
+    BOOL isAd = [cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"];
+    BOOL isNormal = [cn isEqualToString:@"AWEFeedRelatedSearchTipView"];
+    BOOL isTip = [cn isEqualToString:@"AWEFeedBottomBarTipView"];
+    if (isAd || isNormal || isTip) {
+        if (isAd) dhBarScanAdCount++;
+        else if (isNormal) dhBarScanNormalCount++;
+        else dhBarScanTipCount++;
+        if (v.window && CGRectGetWidth(v.bounds) > 0 && CGRectGetHeight(v.bounds) > 0) {
+            NSString *chain = nil;
+            if (isAd) {
+                dhRelatedSearchGreyClearedCount += DHBarClearGrey(v, @"相关搜索", &chain);
+                if (chain) dhRelatedSearchChainProbe = chain;
+                dhRelatedSearchTransparentCount++;
+            } else if (isNormal) {
+                dhNormalSearchGreyClearedCount += DHBarClearGrey(v, @"相关搜索·普通", &chain);
+                if (chain) dhNormalSearchChainProbe = chain;
+                dhNormalSearchTransparentCount++;
+            } else {
+                DHCollectionBarMaybe(v);
+            }
+        }
+    }
+    for (UIView *sub in v.subviews) DHBarScanView(sub, depth + 1);
+}
+
+static void DHBarScanWindow(void) {
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - dhBarScanLastAt < 2.0) return;
+    dhBarScanLastAt = now;
+    dhBarScanCount++;
+    dhBarScanNodes = 0;
+    dhBarInstallProbe = DHBarInstallProbeString();
+    DHBarScanView(win, 0);
+}
+
+// v1.44: the host element mounts the tip view — hook it to learn
+// which concrete class normal videos actually use (ad class,
+// normal class, or something else entirely), and clear the mounted
+// tip view regardless of which class it is. Binary-verified:
+// updateRelatedSearchTipView / layoutElementView /
+// viewController_didDisplay all exist (v16@0:8);
+// _relatedSearchTipView is UIView<AWEFeedCommerceBottomTipProtocol>.
+// Clear is throttled: a new tip instance, or >2s since the last
+// clear (layoutElementView can fire often); the scan above is the
+// backstop for grey written back later.
+static void DHBarHostElementSeen(id element) {
+    if (!element) return;
+    dhHostElementSeenCount++;
+    id tip = DHValueForKeySafe(element, @"relatedSearchTipView");
+    if (![tip isKindOfClass:[UIView class]]) return;
+    UIView *tipView = (UIView *)tip;
+    NSString *cn = NSStringFromClass([tipView class]);
+    if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) dhHostAdCount++;
+    else if ([cn isEqualToString:@"AWEFeedRelatedSearchTipView"]) dhHostNormalCount++;
+    else dhHostOtherCount++;
+    dhHostTipClassProbe = [NSString stringWithFormat:@"最近=%@（广告条 %ld / 普通条 %ld / 其他 %ld）", cn, (long)dhHostAdCount, (long)dhHostNormalCount, (long)dhHostOtherCount];
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (tipView != dhHostLastTip || now - dhHostLastClearAt > 2.0) {
+        dhHostLastTip = tipView;
+        dhHostLastClearAt = now;
+        NSString *chain = nil;
+        if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) {
+            dhRelatedSearchGreyClearedCount += DHBarClearGrey(tipView, @"相关搜索", &chain);
+            if (chain) dhRelatedSearchChainProbe = chain;
+            dhRelatedSearchTransparentCount++;
+        } else {
+            // Normal class, or an unknown concrete class — clear it
+            // anyway and record the chain under the normal line.
+            dhNormalSearchGreyClearedCount += DHBarClearGrey(tipView, @"相关搜索·普通", &chain);
+            if (chain) dhNormalSearchChainProbe = chain;
+            dhNormalSearchTransparentCount++;
+        }
+    }
+    DHBarScanWindow();
+}
+
+%hook AWEPlayInteractionNewRelatedSearchElement
+- (void)updateRelatedSearchTipView {
+    %orig;
+    DHBarHostElementSeen((id)self);
+}
+- (void)layoutElementView {
+    %orig;
+    DHBarHostElementSeen((id)self);
+}
+- (void)viewController_didDisplay {
+    %orig;
+    DHBarHostElementSeen((id)self);
 }
 %end
 
@@ -16584,6 +16781,9 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
     DHLogHookClasses(@"load");
+    // v1.44: record whether the bar classes / hooked selectors exist
+    // in this build (refreshed again on every window scan).
+    dhBarInstallProbe = DHBarInstallProbeString();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
         DHNoteLastAction(@"启动完成 2秒");
