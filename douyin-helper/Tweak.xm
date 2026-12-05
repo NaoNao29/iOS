@@ -10170,7 +10170,7 @@ static void DHFixShareButtons(UIView *overlay) {
 // delayed re-apply covers buttons not laid out yet.
 - (void)didMoveToWindow {
     %orig;
-    if (!self.window) return;
+    if (!((UIView *)self).window) return;
     dhShareAddTextWindowCount++;
     UIView *overlay = (UIView *)self;
     DHFixShareButtons(overlay);
@@ -10180,7 +10180,7 @@ static void DHFixShareButtons(UIView *overlay) {
 }
 - (void)didMoveToSuperview {
     %orig;
-    if (!self.superview) return;
+    if (!((UIView *)self).superview) return;
     dhShareAddTextSuperviewCount++;
     DHFixShareButtons((UIView *)self);
 }
