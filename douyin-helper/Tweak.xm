@@ -1673,7 +1673,7 @@ static NSString *dhDownloadBranchProbe = nil;
 // v1.9: the anchored sort panel + its outside-tap mask (both live
 // inside the comment panel root view, so they vanish with it).
 static UIView *dhSortPanelView = nil;
-static UIButton *dhSortPanelMask = nil;
+static UIView *dhSortPanelMask = nil;
 static UIView *dhSortPanelTriangle = nil;
 static __weak UIViewController *dhSortSheetVC = nil;
 static NSMutableArray<NSString *> *dhDownloadProbeLines = nil;
@@ -16053,7 +16053,7 @@ static void DHInstallShareLiveNoWatermark(void) {
                     DHPatchLiveWatermarkSelector(c, method_getName(ml[k]), isObj, log);
                 }
                 free(ml);
-                if (dump.count < 8 && [cn containsString:@"LivePhoto"] | [cn isEqualToString:@"AWEMediaDownloadConfig"] | [cn containsString:@"NoWatermark"]) {
+                if (dump.count < 8 && [cn containsString:@"LivePhoto"] || [cn isEqualToString:@"AWEMediaDownloadConfig"] || [cn containsString:@"NoWatermark"]) {
                     NSArray *firstMs = ms.count > 40 ? [ms subarrayWithRange:NSMakeRange(0, 40)] : ms;
                     [dump addObject:[NSString stringWithFormat:@"%@{%@}", cn, [firstMs componentsJoinedByString:@" "]]];
                 }

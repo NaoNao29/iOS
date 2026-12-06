@@ -52,3 +52,8 @@
   按一贯做法先按上传文件原样推、等构建日志定罪；若报错，修法就是把声明
   改成 `static UIView *dhSortPanelMask = nil;` 一行（其余用法都是 UIView 级别：
   10473 行 `UIView *mask = dhSortPanelMask`、removeFromSuperview、判等）。
+
+## 构建修复（运行 #171 失败后，3 处报错只修这两处）
+- 运行 #171（run 47685725756，commit 255b5ab7）3 个错误：1676 行 `static UIButton *dhSortPanelMask` 与 10502 行 `DHSortOutsideCatcher *` 赋值类型不兼容；16056 行两处按位或 `|` 接 BOOL 操作数（-Werror）。
+- 修法：1676 行声明改成 `static UIView *dhSortPanelMask = nil;`；16056 行两个 `|` 改成 `||`。版本号 `@"1.7-0"` / control 1.70.0 不动，不升版。
+- diff 核对：与用户上传的 Tweak-5f266d01.xm 相比只差这两行；logos 预处理 exit 0。
