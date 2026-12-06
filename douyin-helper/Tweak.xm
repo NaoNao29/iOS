@@ -15697,8 +15697,7 @@ static void DHBarFindPlayerWalk(UIView *v, NSInteger depth, NSInteger *nodes, UI
 // @16@0:8 (the OS render view). TTPlayerView2 has getOsView but
 // no videoAreaFrame — there the OS view frame is the picture
 // proxy. All calls are guarded by respondsToSelector.
-@class TTPlayerView;
-@interface TTPlayerView (DHVideoArea)
+@interface TTPlayerView : UIView
 - (CGRect)videoAreaFrame;
 - (UIView *)getOsView;
 @end
