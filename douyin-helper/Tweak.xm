@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.47"
+#define DH_PLUGIN_VERSION @"1.48"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1681,6 +1681,10 @@ static NSString *dhBarFrameProbe = nil;
 static NSString *dhBarHeightProbe = nil;
 static NSTimeInterval dhBarProbeLastAt = 0;
 static NSTimeInterval dhBarHeightProbeLastAt = 0;
+// v1.48: readiness counter + player-layout probe (see DHBarReadyForProbe).
+static NSInteger dhBarReadyCount = 0;
+static NSString *dhBarPlayerLayoutProbe = nil;
+static NSTimeInterval dhBarPlayerLayoutLastAt = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2444,7 +2448,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n条中心像素: %@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（入窗有 frame %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n条中心像素: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2458,10 +2462,12 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
         dhBarFrameProbe ?: @"（未探查）",
+        (long)dhBarReadyCount,
         dhBarHeightProbe ?: @"（未探查）",
         dhBarBehindSiblingsProbe ?: @"（未探查）",
         dhBarDescendantGreyProbe ?: @"（未探查）",
         dhBarCenterPixelProbe ?: @"（未探查）",
+        dhBarPlayerLayoutProbe ?: @"（未探查）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -15542,7 +15548,8 @@ static void DHBarClearSubtree(UIView *v, UIView *bar, NSInteger depth, NSMutable
         if ([sub isKindOfClass:[UIImageView class]]) {
             UIImageView *iv = (UIImageView *)sub;
             CGRect f = [sub convertRect:sub.bounds toView:bar];
-            BOOL covers = iv.image && CGRectGetWidth(f) >= CGRectGetWidth(bar.bounds) - 2 &&
+            BOOL barHasFrame = CGRectGetWidth(bar.bounds) > 100 && CGRectGetHeight(bar.bounds) > 10;
+            BOOL covers = barHasFrame && iv.image && CGRectGetWidth(f) >= CGRectGetWidth(bar.bounds) - 2 &&
                 CGRectGetHeight(f) >= CGRectGetHeight(bar.bounds) - 12;
             if (covers) {
                 [found appendFormat:@"子视图:%@ 背景图已清 ", NSStringFromClass([sub class])];
@@ -15638,6 +15645,25 @@ static BOOL DHBarSampleWindowPixel(UIWindow *win, CGPoint p, CGFloat *r, CGFloat
     return YES;
 }
 
+// v1.48: readiness gate — ALL validity checks BEFORE taking a throttle
+// slot (user root cause, 2026-12-06 08:48). v1.47 took the 2s slot in
+// DHBarClearGrey first, then the sub-probes found no window and
+// returned; the real in-window calls all landed in the same 2s and
+// were throttled away, so every bar stayed "未探查". The bar appears
+// as configureUI (not yet in a window) -> didMoveToWindow ->
+// layoutSubviews, only milliseconds apart — configureUI grabbed the
+// slot first. dhBarReadyCount counts how many times a bar was
+// actually ready (in a window with a real frame): if the next report
+// is still unprobed but this count is 0, the bar class never got on
+// screen and the grey bar seen is some other view.
+static BOOL DHBarReadyForProbe(UIView *bar) {
+    if (!bar.window) return NO;
+    CGRect f = [bar convertRect:bar.bounds toView:nil];
+    BOOL ok = CGRectGetWidth(f) > 0 && CGRectGetHeight(f) > 0 && !bar.hidden && bar.alpha > 0.01;
+    if (ok) dhBarReadyCount++;
+    return ok;
+}
+
 // v1.47: shared 2s throttle for the expensive bar probes (chain /
 // siblings / descendants / frames). layoutSubviews can fire every
 // scroll frame; without this the probes walk the whole tree each
@@ -15650,26 +15676,59 @@ static BOOL DHBarProbeThrottleOK(NSTimeInterval *lastAt) {
     return YES;
 }
 
+// v1.48: find the player view for the three-frame probe.
+// (1) ancestor walk (v1.47): first ancestor whose class name contains
+//     Player or VideoView.
+// (2) if not found: search the cell's subtree (DFS depth<=6, node cap
+//     400) for the largest view whose class name contains Player or
+//     VideoView (e.g. TTPlayerView). The player is a SIBLING subtree,
+//     not an ancestor of the bar — the v1.44 chain has no Player-named
+//     ancestor, so the ancestor-only walk can never find it.
+// (3) if still not found: record the largest big view in the cell
+//     subtree (frame width>=400, height>=700) as a diagnostic
+//     candidate only — never use it for the verdict (it is usually
+//     the cell container, not the player).
+static void DHBarFindPlayerWalk(UIView *v, NSInteger depth, NSInteger *nodes, UIView **bestName, CGFloat *bestNameArea, UIView **bestBig, CGFloat *bestBigArea) {
+    if (!v || depth > 6 || !nodes || *nodes >= 400) return;
+    (*nodes)++;
+    NSString *cn = NSStringFromClass([v class]);
+    BOOL nameHit = ([cn rangeOfString:@"Player"].location != NSNotFound ||
+                    [cn rangeOfString:@"VideoView"].location != NSNotFound);
+    CGFloat w = CGRectGetWidth(v.frame), h = CGRectGetHeight(v.frame);
+    CGFloat area = w * h;
+    if (nameHit && area > *bestNameArea) { *bestName = v; *bestNameArea = area; }
+    if (depth >= 1 && w >= 400 && h >= 700 && area > *bestBigArea) { *bestBig = v; *bestBigArea = area; }
+    for (UIView *sub in v.subviews) {
+        DHBarFindPlayerWalk(sub, depth + 1, nodes, bestName, bestNameArea, bestBig, bestBigArea);
+        if (*nodes >= 400) return;
+    }
+}
+
 // v1.47: three-frame probe — the user's root-cause hypothesis:
 // Douyin shortens the player to make room for the bottom tip bar,
 // so behind the (already transparent) bar there is only the cell /
 // container base colour, not a grey layer. Record in window
-// coordinates: (1) the bar, (2) the player view (first ancestor
-// whose class name contains Player or VideoView), (3) the cell
-// (first ancestor whose class name contains Cell). Verdict:
-// player bottom == cell bottom - bar height (within 1pt) means
-// the player was shortened to make room for the bar.
+// coordinates: (1) the bar, (2) the player view, (3) the cell.
+// v1.48: the verdict no longer compares against the cell bottom —
+// the 956-tall cell includes the 83pt tab-bar zone below the video
+// area, so "cell bottom - bar height" is off by 83pt. Instead compare
+// the player bottom against the BAR's own edges (scroll-invariant,
+// same coordinate space): player bottom == bar top means shortened
+// to make room for the bar; player bottom == bar bottom means the
+// player extends under the bar.
 static void DHBarFrameProbe(UIView *bar, NSString *tag) {
     if (!bar || !bar.window) return;
     CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
     if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
     UIView *player = nil;
     UIView *cell = nil;
+    NSString *playerHow = nil;
     for (UIView *anc = bar.superview; anc; anc = anc.superview) {
         NSString *cn = NSStringFromClass([anc class]);
         if (!player && ([cn rangeOfString:@"Player"].location != NSNotFound ||
                         [cn rangeOfString:@"VideoView"].location != NSNotFound)) {
             player = anc;
+            playerHow = @"祖先";
         }
         if (!cell && [cn rangeOfString:@"Cell"].location != NSNotFound) {
             cell = anc;
@@ -15677,25 +15736,41 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
         if (player && cell) break;
         if ([anc isKindOfClass:[UIWindow class]]) break;
     }
-    NSString *playerDesc = @"（未找到播放器视图）";
+    UIView *bigFallback = nil;
+    if (!player && cell) {
+        UIView *bestName = nil; CGFloat bestNameArea = 0;
+        UIView *bestBig = nil; CGFloat bestBigArea = 0;
+        NSInteger nodes = 0;
+        for (UIView *sub in cell.subviews) {
+            DHBarFindPlayerWalk(sub, 1, &nodes, &bestName, &bestNameArea, &bestBig, &bestBigArea);
+            if (nodes >= 400) break;
+        }
+        if (bestName) { player = bestName; playerHow = @"cell子树·类名"; }
+        bigFallback = bestBig;
+    }
     NSString *cellDesc = @"（未找到 cell）";
+    if (cell) {
+        CGRect cf = [cell convertRect:cell.bounds toView:nil];
+        cellDesc = [NSString stringWithFormat:@"%@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf)];
+    }
+    NSString *playerDesc = @"（未找到播放器视图）";
     NSString *verdict = @"播放器被缩短：无法判断";
     if (player) {
         CGRect pf = [player convertRect:player.bounds toView:nil];
-        playerDesc = [NSString stringWithFormat:@"%@ %@", NSStringFromClass([player class]), NSStringFromCGRect(pf)];
-        if (cell) {
-            CGRect cf = [cell convertRect:cell.bounds toView:nil];
-            cellDesc = [NSString stringWithFormat:@"%@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf)];
-            CGFloat playerBottom = CGRectGetMaxY(pf);
-            CGFloat expected = CGRectGetMaxY(cf) - CGRectGetHeight(barWinF);
-            CGFloat diff = playerBottom - expected;
-            BOOL shortened = fabs(diff) <= 1.0;
-            verdict = [NSString stringWithFormat:@"播放器被缩短：%@（播放器底边 %.1f，cell 底边−条高 %.1f，差 %+.1fpt）",
-                       shortened ? @"是" : @"否", playerBottom, expected, diff];
+        playerDesc = [NSString stringWithFormat:@"%@ %@（%@）", NSStringFromClass([player class]), NSStringFromCGRect(pf), playerHow];
+        CGFloat playerBottom = CGRectGetMaxY(pf);
+        CGFloat barTop = CGRectGetMinY(barWinF);
+        CGFloat barBottom = CGRectGetMaxY(barWinF);
+        if (fabs(playerBottom - barTop) <= 2.0) {
+            verdict = [NSString stringWithFormat:@"播放器被缩短：是（播放器底边 %.1f ≈ 条顶边 %.1f，差 %+.1fpt）", playerBottom, barTop, playerBottom - barTop];
+        } else if (fabs(playerBottom - barBottom) <= 2.0) {
+            verdict = [NSString stringWithFormat:@"播放器被缩短：否（播放器底边 %.1f ≈ 条底边 %.1f，铺满到条下，差 %+.1fpt）", playerBottom, barBottom, playerBottom - barBottom];
+        } else {
+            verdict = [NSString stringWithFormat:@"播放器被缩短：无法判断（播放器底边 %.1f，条顶边 %.1f，条底边 %.1f）", playerBottom, barTop, barBottom];
         }
-    } else if (cell) {
-        CGRect cf = [cell convertRect:cell.bounds toView:nil];
-        cellDesc = [NSString stringWithFormat:@"%@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf)];
+    } else if (bigFallback) {
+        CGRect bf = [bigFallback convertRect:bigFallback.bounds toView:nil];
+        playerDesc = [NSString stringWithFormat:@"（未找到播放器视图；cell 子树最大候选 %@ %@，只作参考，不作结论）", NSStringFromClass([bigFallback class]), NSStringFromCGRect(bf)];
     }
     dhBarFrameProbe = [NSString stringWithFormat:@"【%@】条=%@ 播放器=%@ cell=%@ %@", tag, NSStringFromCGRect(barWinF), playerDesc, cellDesc, verdict];
 }
@@ -15706,10 +15781,13 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
 // its own. Throttled to once per 2s — renderInContext walks the
 // whole window layer tree.
 static void DHBarCenterPixelProbe(UIView *bar, NSString *tag) {
-    if (!bar || !bar.window) return;
+    // v1.48: readiness FIRST, throttle LAST (same starvation bug as
+    // the frame probe — didMoveToWindow ran with bounds still 0,
+    // took the slot, then returned; the following layoutSubviews
+    // was throttled away).
+    if (!DHBarReadyForProbe(bar)) return;
     if (!DHBarProbeThrottleOK(&dhBarCenterPixelLastAt)) return;
     CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
     UIWindow *win = bar.window;
     CGPoint c = CGPointMake(CGRectGetMidX(barWinF), CGRectGetMidY(barWinF));
     CGPoint ref = CGPointMake(c.x, c.y - CGRectGetHeight(barWinF) - 24);
@@ -15832,7 +15910,10 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
     // the grey is the container base showing through where the
     // player was shortened, not a layer. Only the bar itself is
     // still cleared (above). The v1.46 pixel sample stays.
-    if (DHBarProbeThrottleOK(&dhBarProbeLastAt)) {
+    // v1.48: readiness FIRST, throttle LAST (user root cause,
+    // 2026-12-06 08:48) — the old order let configureUI (pre-window)
+    // eat the 2s slot and starve every later in-window call.
+    if (DHBarReadyForProbe(bar) && DHBarProbeThrottleOK(&dhBarProbeLastAt)) {
         DHBarBehindSiblingsProbe(bar, tag);
         DHBarDescendantGreyProbe(bar, tag);
         DHBarFrameProbe(bar, tag);
@@ -15906,6 +15987,54 @@ static NSString *DHBarInstallProbeString(void) {
         DHBarMethodExists(hostCls, @selector(viewController_didDisplay)) ? @"有" : @"无"];
     return s;
 }
+
+// v1.48: player-layout deep dive — who sets the player to ~833 high.
+// Three probe points, one shared output string (source-tagged) and one
+// shared 2s throttle slot: TTPlayerView / TTPlayerView2 layoutSubviews
+// (both verified v16@0:8 on the class) and AWEElementStackView
+// layoutSubviews (merged into its existing hook below — a second
+// layoutSubviews hook on the same class would be a duplicate symbol).
+// Probe-only: record the laid-out frame + the first 8 stack frames,
+// never change anything.
+static void DHBarRecordPlayerLayout(NSString *source, CGRect frame) {
+    if (!DHBarProbeThrottleOK(&dhBarPlayerLayoutLastAt)) return;
+    NSArray *stack = [NSThread callStackSymbols];
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"【%@】frame=%@ 调用栈:\n", source, NSStringFromCGRect(frame)];
+    NSInteger n = 0;
+    for (NSString *f in stack) {
+        if (n >= 8) break;
+        [s appendFormat:@"%@\n", f];
+        n++;
+    }
+    dhBarPlayerLayoutProbe = [s copy];
+}
+
+%hook TTPlayerView
+- (void)layoutSubviews {
+    %orig;
+    UIView *v = (UIView *)(id)self;
+    if (v.window) {
+        CGRect wf = [v convertRect:v.bounds toView:nil];
+        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 800 && CGRectGetHeight(wf) <= 880) {
+            DHBarRecordPlayerLayout(@"TTPlayerView.layoutSubviews", wf);
+        }
+    }
+}
+%end
+
+%hook TTPlayerView2
+- (void)layoutSubviews {
+    %orig;
+    UIView *v = (UIView *)(id)self;
+    if (v.window) {
+        CGRect wf = [v convertRect:v.bounds toView:nil];
+        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 800 && CGRectGetHeight(wf) <= 880) {
+            DHBarRecordPlayerLayout(@"TTPlayerView2.layoutSubviews", wf);
+        }
+    }
+}
+%end
 
 %hook AWEFeedBottomBarRelatedSearchTipView
 - (UIColor *)bgColor {
@@ -16433,6 +16562,15 @@ static void DHGlobalScaleRefreshAll(void) {
     %orig;
     DHInfoLongPressCopyApplyStack(self);
     DHGlobalScaleApplyStack(self);
+    // v1.48: player-layout deep dive — record the layout pass when
+    // this stack is the bar's container (440x40 at y>800). Probe-only.
+    UIView *sv = (UIView *)(id)self;
+    if (sv.window) {
+        CGRect wf = [sv convertRect:sv.bounds toView:nil];
+        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 30 && CGRectGetHeight(wf) <= 50 && CGRectGetMinY(wf) > 800) {
+            DHBarRecordPlayerLayout(@"AWEElementStackView.layoutSubviews", wf);
+        }
+    }
 }
 - (NSArray<__kindof UIView *> *)arrangedSubviews {
     // DYYY applies the left-stack scale here too (layoutSubviews
