@@ -1280,7 +1280,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.53"
+#define DH_PLUGIN_VERSION @"1.54"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1604,6 +1604,9 @@ static NSString *dhHostTipClassProbe = nil;
 static NSInteger dhBarBandScanCount = 0;
 static NSTimeInterval dhBarBandScanLastAt = 0;
 static NSString *dhBarBandScanProbe = nil;
+// v1.54: hit-test penetration chain + deep gradient scan (record-only).
+static NSString *dhBarHitChainProbe = nil;
+static NSString *dhBarGradientDeepProbe = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2352,10 +2355,12 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhRelatedBarRestoredCount,
         (long)dhRelatedBarSkippedControlsLastPass,
         dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）"];
-    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n条位置扫描: %@\n",
+    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n",
         (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
-        dhBarBandScanProbe ?: @"（未扫描）"];
+        dhBarBandScanProbe ?: @"（未扫描）",
+        dhBarHitChainProbe ?: @"（未探查）",
+        dhBarGradientDeepProbe ?: @"（未探查）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
@@ -16216,6 +16221,154 @@ static void DHBarBandScanWalk(UIView *v, UIWindow *win, CGRect band, NSInteger d
     for (UIView *sub in v.subviews) DHBarBandScanWalk(sub, win, band, depth + 1, visited, cands, grads);
 }
 
+// v1.54: hit-test penetration chain + deep gradient scan (record-only).
+// The v1.53 band scan found AWENormalModeTabBarBlurView {{0,873},{440,83}}
+// bg 0.09 opaque covering the bar band, but recorded neither its alpha
+// nor its z-order vs the bar — and the fullscreen tab-bar fade works
+// through layer.mask (view.alpha stays 1), so alpha alone cannot clear
+// it. This probe walks the hit chain at the bar centre point and
+// records, for the blur view and the tab-bar fade ivars, alpha AND
+// mask factor. The deep gradient scan walks full layer subtrees
+// (v1.53 only checked direct sublayers). Never modifies any view.
+static CGFloat DHBarMaskFactor(UIView *v) {
+    if (!v) return 1.0;
+    CALayer *mask = nil;
+    @try { mask = v.layer.mask; } @catch (NSException *e) { return 1.0; }
+    if (!mask) return 1.0;
+    CGFloat a = 1.0;
+    @try { CGColorRef c = mask.backgroundColor; if (c) a = CGColorGetAlpha(c); } @catch (NSException *e) {}
+    return a;
+}
+
+static NSString *DHBarChainLevelLine(UIView *v, UIWindow *win) {
+    CGRect wf;
+    @try { wf = [v convertRect:v.bounds toView:win]; } @catch (NSException *e) { wf = CGRectZero; }
+    return [NSString stringWithFormat:@"%@ a=%.2f m=%.2f bg=%@ {{%.0f,%.0f},{%.0f,%.0f}}",
+        NSStringFromClass([v class]), v.alpha, DHBarMaskFactor(v), DHGreyColorDesc(v.backgroundColor),
+        wf.origin.x, wf.origin.y, wf.size.width, wf.size.height];
+}
+
+static NSString *DHBarHitChainProbe(UIWindow *win) {
+    CGFloat ww = win.bounds.size.width;
+    CGFloat wh = win.bounds.size.height;
+    CGPoint pt = CGPointMake(ww / 2, wh - 63);
+    UIView *bar = dhRelatedBarLastAdBar;
+    if (bar && bar.window == win) {
+        @try { pt = [bar convertPoint:CGPointMake(CGRectGetMidX(bar.bounds), CGRectGetMidY(bar.bounds)) toView:win]; } @catch (NSException *e) {}
+    }
+    // Manual top-down hit walk: at each level take the frontmost
+    // (last in subviews order) hittable subview containing the point.
+    NSMutableArray<NSString *> *levels = [NSMutableArray array];
+    UIView *cur = win;
+    NSInteger barLevel = -1, blurLevel = -1;
+    for (NSInteger i = 0; i < 21; i++) {
+        [levels addObject:DHBarChainLevelLine(cur, win)];
+        NSString *cn = NSStringFromClass([cur class]);
+        if (barLevel < 0 && ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"] || [cn isEqualToString:@"AWEFeedBottomBarTipView"])) barLevel = (NSInteger)levels.count - 1;
+        if (blurLevel < 0 && [cn isEqualToString:@"AWENormalModeTabBarBlurView"]) blurLevel = (NSInteger)levels.count - 1;
+        UIView *next = nil;
+        for (UIView *sub in [[cur.subviews reverseObjectEnumerator] allObjects]) {
+            if (sub.hidden || sub.alpha <= 0.01 || !sub.userInteractionEnabled) continue;
+            CGPoint pInSub;
+            @try { pInSub = [cur convertPoint:pt toView:sub]; } @catch (NSException *e) { continue; }
+            BOOL inside = NO;
+            @try { inside = [sub pointInside:pInSub withEvent:nil]; } @catch (NSException *e) { inside = CGRectContainsPoint(sub.bounds, pInSub); }
+            if (inside) { next = sub; break; }
+        }
+        if (!next) break;
+        cur = next;
+    }
+    NSString *verdict;
+    if (barLevel >= 0 && blurLevel >= 0) {
+        verdict = blurLevel > barLevel ? @"blur在条前面" : @"blur在条后面";
+    } else if (barLevel >= 0) {
+        verdict = @"条在最上层，blur不在穿透链上";
+    } else if (blurLevel >= 0) {
+        verdict = @"blur在最上层，条不在穿透链上";
+    } else {
+        verdict = @"条和blur都不在穿透链上";
+    }
+    // Standalone blur view: alpha + mask + whether it covers the point,
+    // and the tab-bar fade ivars (are they this blur view? alpha? mask?).
+    NSMutableArray<NSString *> *blurBits = [NSMutableArray array];
+    Class blurCls = NSClassFromString(@"AWENormalModeTabBarBlurView");
+    NSMutableArray *blurs = [NSMutableArray array];
+    if (blurCls) DHFindViewsOfClass(win, blurCls, blurs);
+    UIView *firstBlur = blurs.firstObject;
+    for (UIView *bv in blurs) {
+        CGRect bf;
+        @try { bf = [bv convertRect:bv.bounds toView:win]; } @catch (NSException *e) { bf = CGRectZero; }
+        [blurBits addObject:[NSString stringWithFormat:@"blur a=%.2f m=%.2f 含点=%@ {{%.0f,%.0f},{%.0f,%.0f}}",
+            bv.alpha, DHBarMaskFactor(bv), CGRectContainsPoint(bf, pt) ? @"是" : @"否",
+            bf.origin.x, bf.origin.y, bf.size.width, bf.size.height]];
+        if (blurBits.count >= 2) break;
+    }
+    if (!blurs.count) [blurBits addObject:@"blur 未找到"];
+    Class tabBarCls = NSClassFromString(@"AWENormalModeTabBar");
+    NSMutableArray *bars = [NSMutableArray array];
+    if (tabBarCls) DHFindViewsOfClass(win, tabBarCls, bars);
+    static const char *const kDHBarFadeIvars[] = { "_backgroundView", "_awe_blurView", "_skinContainerView", "_separatorLine" };
+    for (UIView *tb in bars) {
+        for (NSUInteger k = 0; k < 4; k++) {
+            id iv = DHIvarValue(tb, kDHBarFadeIvars[k]);
+            NSString *name = [NSString stringWithUTF8String:kDHBarFadeIvars[k]];
+            if (![iv isKindOfClass:[UIView class]]) {
+                [blurBits addObject:[NSString stringWithFormat:@"%@=%@", name, iv ? NSStringFromClass([iv class]) : @"nil"]];
+            } else {
+                UIView *ivv = (UIView *)iv;
+                [blurBits addObject:[NSString stringWithFormat:@"%@=%@ a=%.2f m=%.2f 是blur=%@",
+                    name, NSStringFromClass([ivv class]), ivv.alpha, DHBarMaskFactor(ivv), (ivv == firstBlur) ? @"是" : @"否"]];
+            }
+        }
+        break;
+    }
+    if (!bars.count) [blurBits addObject:@"底栏未找到"];
+    NSString *out = [NSString stringWithFormat:@"点(%.0f,%.0f) %@；链=%@；%@",
+        pt.x, pt.y, verdict, [levels componentsJoinedByString:@" → "], [blurBits componentsJoinedByString:@"；"]];
+    if (out.length > 1200) out = [[out substringToIndex:1200] stringByAppendingString:@"…"];
+    return out;
+}
+
+static void DHBarGradientDeepWalkLayer(CALayer *layer, UIView *owner, CGRect ownerWindowFrame, NSInteger depth, NSMutableArray<NSString *> *grads) {
+    if (!layer || depth > 6 || grads.count >= 6) return;
+    Class gradCls = DHBarGradientLayerClass();
+    if (gradCls && [layer isKindOfClass:gradCls]) {
+        [grads addObject:DHBarBandGradientLine(layer, owner, ownerWindowFrame)];
+    }
+    for (CALayer *sub in layer.sublayers) {
+        DHBarGradientDeepWalkLayer(sub, owner, ownerWindowFrame, depth + 1, grads);
+        if (grads.count >= 6) return;
+    }
+}
+
+static void DHBarGradientDeepWalkView(UIView *v, UIWindow *win, CGRect band, NSInteger depth, NSInteger *visited, NSMutableArray<NSString *> *grads) {
+    if (!v || depth > 8 || *visited >= 2000 || grads.count >= 6) return;
+    (*visited)++;
+    if (v.hidden || v.alpha <= 0.01) return;
+    CGRect wf;
+    @try { wf = [v convertRect:v.bounds toView:win]; } @catch (NSException *e) { return; }
+    if (!CGRectIntersectsRect(wf, band)) return;
+    DHBarGradientDeepWalkLayer(v.layer, v, wf, 0, grads);
+    for (UIView *sub in v.subviews) {
+        DHBarGradientDeepWalkView(sub, win, band, depth + 1, visited, grads);
+        if (grads.count >= 6) return;
+    }
+}
+
+static NSString *DHBarGradientDeepProbe(UIWindow *win, CGRect band) {
+    NSMutableArray<NSString *> *grads = [NSMutableArray array];
+    NSInteger visited = 0;
+    @try {
+        DHBarGradientDeepWalkView(win, win, band, 0, &visited, grads);
+    } @catch (NSException *e) {
+        return @"（深查异常）";
+    }
+    if (!grads.count) return [NSString stringWithFormat:@"未找到（已扫 %ld 个视图）", (long)visited];
+    NSString *joined = [grads componentsJoinedByString:@"；"];
+    if (joined.length > 1000) joined = [[joined substringToIndex:1000] stringByAppendingString:@"…"];
+    return [NSString stringWithFormat:@"找到 %ld 条：%@", (long)grads.count, joined];
+}
+
 static void DHBarBandScanIfNeeded(void) {
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
     if (now - dhBarBandScanLastAt < 2.0) return;
@@ -16232,6 +16385,10 @@ static void DHBarBandScanIfNeeded(void) {
         DHBarBandScanWalk(win, win, band, 0, &visited, cands, grads);
     } @catch (NSException *e) {}
     dhBarBandScanCount++;
+    // v1.54: hit-test penetration chain + deep gradient scan (record-only,
+    // same 2s throttle as the band scan).
+    @try { dhBarHitChainProbe = DHBarHitChainProbe(win); } @catch (NSException *e) { dhBarHitChainProbe = @"（探查异常）"; }
+    @try { dhBarGradientDeepProbe = DHBarGradientDeepProbe(win, band); } @catch (NSException *e) { dhBarGradientDeepProbe = @"（探查异常）"; }
     NSString *gradDesc = grads.count ? [grads componentsJoinedByString:@"；"] : @"未找到";
     if (gradDesc.length > 800) gradDesc = [[gradDesc substringToIndex:800] stringByAppendingString:@"…"];
     if (!cands.count) {
