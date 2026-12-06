@@ -1678,8 +1678,6 @@ static NSString *dhBarDescendantGreyProbe = nil;
 // bar's own bgColor / setBackgroundColor: guard still clears.
 static NSString *dhBarFrameProbe = nil;
 static NSString *dhBarHeightProbe = nil;
-// v1.50: video bottom-fade probe (see DHBarVideoGradientProbe).
-static NSString *dhBarVideoGradientProbe = nil;
 static NSTimeInterval dhBarProbeLastAt = 0;
 static NSTimeInterval dhBarHeightProbeLastAt = 0;
 // v1.48: readiness counter + player-layout probe (see DHBarReadyForProbe).
@@ -2449,7 +2447,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（条可见 %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n视频底部渐变: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（条可见 %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2467,7 +2465,6 @@ static NSString *DHDiagnosisReport(void) {
         dhBarHeightProbe ?: @"（未探查）",
         dhBarBehindSiblingsProbe ?: @"（未探查）",
         dhBarDescendantGreyProbe ?: @"（未探查）",
-        dhBarVideoGradientProbe ?: @"（未探查）",
         dhBarPlayerLayoutProbe ?: @"（未探查）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
@@ -14275,9 +14272,17 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     UIView *rootView = DHTopViewController().view;
     if (!rootView) rootView = DHKeyWindow();
     if (rootView) {
-        if (DHPointInSpeedEdgeStrip(arg1, rootView.bounds.size)) {
+        UIGestureRecognizer *speedGr = nil;
+        for (NSString *k in @[@"longPressFastSpeedGesture", @"realGesture"]) {
+            id g = DHValueForKeySafe(self, k);
+            if ([g isKindOfClass:[UIGestureRecognizer class]] && [(UIGestureRecognizer *)g view]) { speedGr = g; break; }
+        }
+        UIView *gv = speedGr.view;
+        CGPoint sp = gv ? [speedGr locationInView:gv] : arg1;
+        CGSize ss = gv ? gv.bounds.size : rootView.bounds.size;
+        dhSpeedRectProbe = [NSString stringWithFormat:@"arg1=(%.0f,%.0f) 真实=(%.0f,%.0f) 宽%.0f", arg1.x, arg1.y, sp.x, sp.y, ss.width];
+        if (DHPointInSpeedEdgeStrip(sp, ss)) {
             dhSpeedEdgeTriggeredCount++;
-            dhSpeedRectProbe = [NSString stringWithFormat:@"长按 (%.0f,%.0f) 在边缘倍速条内（宽%.0fpt）→ 原生倍速", arg1.x, arg1.y, DHSpeedEdgeWidth()];
             DHRecordGestureEvent(@"长按 边缘倍速条内 → 原生倍速");
             %orig;
             return;
@@ -14307,10 +14312,8 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     // and forwarded a mismatched argument to %orig.
 
     @try {
-        UIView *rootView = DHTopViewController().view;
-        if (!rootView) rootView = DHKeyWindow();
-        CGPoint p = (rootView && [gesture isKindOfClass:[UIGestureRecognizer class]]) ? [gesture locationInView:rootView] : CGPointZero;
-        if (rootView && !DHPointInSpeedEdgeStrip(p, rootView.bounds.size)) return;
+        UIView *v = [gesture isKindOfClass:[UIGestureRecognizer class]] ? gesture.view : nil;
+        if (v && !DHPointInSpeedEdgeStrip([gesture locationInView:v], v.bounds.size)) return;
     } @catch (NSException *e) { return; }
     %orig;
 }
@@ -15793,14 +15796,11 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
         // videoAreaFrame and its window conversion are recorded, so
         // the coordinate space can be checked from the report.
         CGFloat pictureBottom = NAN;
-        CGFloat pictureW = 0, pictureH = 0;
         if ([player respondsToSelector:@selector(videoAreaFrame)]) {
             CGRect va = [(TTPlayerView *)player videoAreaFrame];
             CGRect vaWin = [player convertRect:va toView:nil];
             pictureDesc = [NSString stringWithFormat:@"画面=videoAreaFrame%@→窗口%@", NSStringFromCGRect(va), NSStringFromCGRect(vaWin)];
             pictureBottom = CGRectGetMaxY(vaWin);
-            pictureW = CGRectGetWidth(vaWin);
-            pictureH = CGRectGetHeight(vaWin);
         }
         if (isnan(pictureBottom) && [player respondsToSelector:@selector(getOsView)]) {
             UIView *osView = [(TTPlayerView *)player getOsView];
@@ -15808,8 +15808,6 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
                 CGRect osWin = [osView convertRect:osView.bounds toView:nil];
                 pictureDesc = [NSString stringWithFormat:@"画面=getOsView %@ %@", NSStringFromClass([osView class]), NSStringFromCGRect(osWin)];
                 pictureBottom = CGRectGetMaxY(osWin);
-                pictureW = CGRectGetWidth(osWin);
-                pictureH = CGRectGetHeight(osWin);
             }
         }
         if (isnan(pictureBottom)) {
@@ -15825,40 +15823,15 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
             [subs appendString:@"）"];
             pictureDesc = [subs copy];
         }
-        if (pictureW > 0 && pictureH > 0) {
-            // v1.50: record the picture aspect ratio — a picture
-            // wider than the screen is aspect-fill cropped, a
-            // narrower one is letterboxed (horizontal video with
-            // black bars). v1.49's picture was 537.75x956 on a
-            // 440-wide screen.
-            CGSize ws = bar.window.bounds.size;
-            CGFloat screenAr = ws.height > 0 ? ws.width / ws.height : 0;
-            CGFloat ar = pictureW / pictureH;
-            NSString *fit = @"≈屏";
-            if (screenAr > 0 && ar > screenAr + 0.01) fit = @"宽于屏·裁切";
-            else if (screenAr > 0 && ar < screenAr - 0.01) fit = @"窄于屏·留黑";
-            pictureDesc = [pictureDesc stringByAppendingFormat:@" 宽高比%.3f（屏%.0f×%.0f=%.3f，%@）", ar, ws.width, ws.height, screenAr, fit];
-        }
         CGFloat barTop = CGRectGetMinY(barWinF);
         CGFloat barBottom = CGRectGetMaxY(barWinF);
         if (!isnan(pictureBottom)) {
-            // v1.50: the v1.49 formula missed the third case — a
-            // picture bottom clearly BELOW the bar bottom means the
-            // picture extends under the bar (not shortened); v1.49
-            // printed 无法判断 for exactly that case (picture 956
-            // vs bar bottom 913.7). Symmetric case above the bar
-            // top is shortened too; only a bottom landing inside
-            // the bar's own span stays undecidable.
             if (fabs(pictureBottom - barTop) <= 2.0) {
                 verdict = [NSString stringWithFormat:@"画面被缩短：是（画面底边 %.1f ≈ 条顶边 %.1f，差 %+.1fpt）", pictureBottom, barTop, pictureBottom - barTop];
             } else if (fabs(pictureBottom - barBottom) <= 2.0) {
-                verdict = [NSString stringWithFormat:@"画面被缩短：否（画面底边 %.1f ≈ 条底边 %.1f，画面止于条底边，差 %+.1fpt）", pictureBottom, barBottom, pictureBottom - barBottom];
-            } else if (pictureBottom > barBottom + 2.0) {
-                verdict = [NSString stringWithFormat:@"画面被缩短：否（画面底边 %.1f 低于条底边 %.1f %.1fpt，铺满到条下）", pictureBottom, barBottom, pictureBottom - barBottom];
-            } else if (pictureBottom < barTop - 2.0) {
-                verdict = [NSString stringWithFormat:@"画面被缩短：是（画面底边 %.1f 高于条顶边 %.1f %.1fpt，画面止于条上方）", pictureBottom, barTop, barTop - pictureBottom];
+                verdict = [NSString stringWithFormat:@"画面被缩短：否（画面底边 %.1f ≈ 条底边 %.1f，铺满到条下，差 %+.1fpt）", pictureBottom, barBottom, pictureBottom - barBottom];
             } else {
-                verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（画面底边 %.1f 在条内，条顶边 %.1f，条底边 %.1f）", pictureBottom, barTop, barBottom];
+                verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（画面底边 %.1f，条顶边 %.1f，条底边 %.1f）", pictureBottom, barTop, barBottom];
             }
         } else {
             verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（无画面接口；条顶边 %.1f，条底边 %.1f）", barTop, barBottom];
@@ -15960,119 +15933,6 @@ static void DHBarDescendantGreyProbe(UIView *bar, NSString *tag) {
     dhBarDescendantGreyProbe = [out copy];
 }
 
-// v1.50: probe the video's own bottom fade — the next suspect after
-// the v1.49 report proved the picture extends under the bar
-// (picture bottom 956 vs bar bottom 913.7), so the "shortened
-// player reveals container base" hypothesis does not hold for that
-// video. A CAGradientLayer or a semi-transparent dark overlay is
-// not a backgroundColor, so no bg probe ever saw it. Record only,
-// never modify. Suspect zone: the bar rect plus 160pt above it
-// (the legibility fade sits just above / under the bar) and 40pt
-// below it (to the player bottom).
-static void DHBarGradientDesc(CALayer *sl, NSMutableString *out) {
-    NSArray *colors = nil;
-    NSArray *locs = nil;
-    @try { colors = [sl valueForKey:@"colors"]; } @catch (NSException *e) {}
-    @try { locs = [sl valueForKey:@"locations"]; } @catch (NSException *e) {}
-    NSMutableString *cols = [NSMutableString string];
-    for (id cg in colors) {
-        if (cg && CFGetTypeID((__bridge CFTypeRef)cg) == CGColorGetTypeID()) {
-            [cols appendFormat:@"%@ ", DHGreyColorDesc([UIColor colorWithCGColor:(CGColorRef)cg])];
-        }
-    }
-    CGPoint sp = CGPointZero, ep = CGPointZero;
-    @try { sp = [[sl valueForKey:@"startPoint"] CGPointValue]; } @catch (NSException *e) {}
-    @try { ep = [[sl valueForKey:@"endPoint"] CGPointValue]; } @catch (NSException *e) {}
-    [out appendFormat:@"渐变[色:%@位置:%@ %@→%@ α=%.2f] ", cols, locs ? [locs description] : @"—", NSStringFromCGPoint(sp), NSStringFromCGPoint(ep), sl.opacity];
-}
-
-// Dark translucent overlay? A solid translucent dark bg (or layer
-// bg) whose effective alpha (colour alpha x view alpha) is strictly
-// partial — opaque black is the container base, clear is nothing.
-static BOOL DHBarIsDarkTint(UIColor *c, CGFloat viewAlpha, CGFloat *effOut) {
-    if (!c) return NO;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
-    CGFloat eff = a * viewAlpha;
-    if (effOut) *effOut = eff;
-    return eff > 0.05 && eff < 0.95 && r < 0.5 && g < 0.5 && b < 0.5;
-}
-
-static void DHBarVideoGradientWalk(UIView *v, CGRect zoneWinF, NSInteger depth, NSMutableString *out, NSInteger *recorded) {
-    if (!v || depth > 4 || !out || !recorded || *recorded >= 8) return;
-    if (v.hidden || v.alpha <= 0.01) return;
-    CGRect vf = [v convertRect:v.bounds toView:nil];
-    BOOL overlaps = CGRectIntersectsRect(vf, zoneWinF);
-    Class gradCls = DHGradientLayerClass();
-    for (CALayer *sl in v.layer.sublayers) {
-        if (*recorded >= 8) return;
-        if (!gradCls || ![sl isKindOfClass:gradCls] || sl.hidden) continue;
-        CGRect lf = [v convertRect:sl.frame toView:nil];
-        if (!CGRectIntersectsRect(lf, zoneWinF)) continue;
-        [out appendFormat:@"%@ %@ 层%@ ", NSStringFromClass([v class]), NSStringFromCGRect(vf), NSStringFromCGRect(lf)];
-        DHBarGradientDesc(sl, out);
-        (*recorded)++;
-    }
-    if (overlaps) {
-        BOOL isText = [v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIButton class]] ||
-            [v isKindOfClass:[UIControl class]];
-        if (!isText) {
-            CGFloat eff = 0;
-            if (DHBarIsDarkTint(v.backgroundColor, v.alpha, &eff)) {
-                [out appendFormat:@"遮罩:%@ %@ bg=%@ 效α=%.2f ", NSStringFromClass([v class]), NSStringFromCGRect(vf), DHGreyColorDesc(v.backgroundColor), eff];
-                (*recorded)++;
-            }
-            CGColorRef lbg = v.layer.backgroundColor;
-            if (lbg && *recorded < 8) {
-                UIColor *lc = [UIColor colorWithCGColor:lbg];
-                if (DHBarIsDarkTint(lc, v.alpha, &eff)) {
-                    [out appendFormat:@"遮罩层:%@ %@ layerBg=%@ 效α=%.2f ", NSStringFromClass([v class]), NSStringFromCGRect(vf), DHGreyColorDesc(lc), eff];
-                    (*recorded)++;
-                }
-            }
-        }
-    }
-    for (UIView *sub in v.subviews) {
-        if (*recorded >= 8) return;
-        DHBarVideoGradientWalk(sub, zoneWinF, depth + 1, out, recorded);
-    }
-}
-
-static void DHBarVideoGradientProbe(UIView *bar, NSString *tag) {
-    if (!bar || !bar.window) return;
-    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
-    CGRect zone = CGRectMake(CGRectGetMinX(barWinF), CGRectGetMinY(barWinF) - 160, CGRectGetWidth(barWinF), CGRectGetHeight(barWinF) + 200);
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
-    NSInteger recorded = 0;
-    UIView *player = nil;
-    for (UIView *anc = bar.superview; anc; anc = anc.superview) {
-        NSString *cn = NSStringFromClass([anc class]);
-        if ([cn rangeOfString:@"Player"].location != NSNotFound ||
-            [cn rangeOfString:@"VideoView"].location != NSNotFound) { player = anc; break; }
-        if ([anc isKindOfClass:[UIWindow class]]) break;
-    }
-    if (player) {
-        DHBarVideoGradientWalk(player, zone, 0, out, &recorded);
-        UIView *parent = player.superview;
-        if (parent) {
-            for (UIView *sib in parent.subviews) {
-                if (recorded >= 8) break;
-                if (sib == player) continue;
-                CGRect sf = [sib convertRect:sib.bounds toView:nil];
-                if (!CGRectIntersectsRect(sf, zone)) continue;
-                DHBarVideoGradientWalk(sib, zone, 0, out, &recorded);
-            }
-        }
-    }
-    [out appendFormat:@"（渐变/遮罩 %ld 个）", (long)recorded];
-    if (out.length > 4000) {
-        out = [NSMutableString stringWithString:[[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"]];
-    }
-    dhBarVideoGradientProbe = [out copy];
-}
-
 // Clear for one bar: itself + its own subtree only. The sibling /
 // descendant / chain / frame passes are diagnostic probes (v1.47),
 // not clears — the grey is the container base showing through
@@ -16098,7 +15958,6 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
         DHBarBehindSiblingsProbe(bar, tag);
         DHBarDescendantGreyProbe(bar, tag);
         DHBarFrameProbe(bar, tag);
-        DHBarVideoGradientProbe(bar, tag);
         // v1.44: only record the chain once the bar is on screen
         // with a real frame — the v1.43 chain was all {{0,0},{0,0}}
         // with no ancestors because the probe ran pre-layout
