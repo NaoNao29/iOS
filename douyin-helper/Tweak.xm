@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-0"
+#define DH_PLUGIN_VERSION @"1.7-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1498,6 +1498,8 @@ static NSInteger dhShareLiveHits = 0;
 static NSMutableDictionary<NSString *, NSNumber *> *dhShareLiveHitMap = nil;   // v1.7-0 per-hook hits
 static NSString *dhShareLiveMethodDump = nil;
 static NSString *dhSortTapProbe = nil;
+static NSMutableArray<NSString *> *dhShareLiveURLLog = nil;   // v1.7-1 URLs requested while armed
+static BOOL DHShareLiveArmed(void);
 static void DHShareLiveHit(NSString *k) {
     dhShareLiveHits++;
     if (!dhShareLiveHitMap) dhShareLiveHitMap = [NSMutableDictionary dictionary];
@@ -2416,6 +2418,7 @@ static NSString *DHDiagnosisReport(void) {
         for (NSString *k in dhShareLiveHitMap) [hm addObject:[NSString stringWithFormat:@"%@=%@", k, dhShareLiveHitMap[k]]];
         [r appendFormat:@"实况拦截明细: %@\n", hm.count ? [hm componentsJoinedByString:@"，"] : @"（无）"];
         [r appendFormat:@"实况配置类方法: %@\n", dhShareLiveMethodDump ?: @"（未扫描）"];
+        [r appendFormat:@"实况期间请求: %@\n", dhShareLiveURLLog.count ? [dhShareLiveURLLog componentsJoinedByString:@"；"] : @"（无 NSURLSession 请求）"];
     }
     [r appendFormat:@"排序按钮点击: %@\n", dhSortTapProbe ?: @"（未点过）"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，setDataSource过滤调用 %ld 次、本次过滤掉 %ld 项、累计过滤 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuSetDataSourceCalls, (long)dhShareMenuSetDataSourceLastFiltered, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
@@ -2728,10 +2731,40 @@ static void DHSetFixedCorners(UIView *v, CGFloat radius) {
         if (cfg) ((void (*)(id, SEL, id))objc_msgSend)(v, setSel, cfg);
     } @catch (NSException *e) {}
 }
+// v1.7-3: iOS 26 glass draws itself as a capsule whatever the layer
+// radius says. A plain clip view with a fixed radius holds the glass,
+// and the glass is made much taller than the row (its capsule ends sit
+// far outside the clip), so only its straight middle shows: a rounded
+// rectangle. The radius is re-applied on every layout in case the cell
+// resets it.
+@interface DHFixedCornerClipView : UIView
+@property (nonatomic, assign) CGFloat dhRadius;
+@property (nonatomic, weak) UIView *dhGlass;
+@end
+@implementation DHFixedCornerClipView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize sz = self.bounds.size;
+    CGFloat extra = sz.width + 40;
+    self.dhGlass.frame = CGRectMake(-1, -extra, sz.width + 2, sz.height + extra * 2);
+    DHSetFixedCorners(self, MIN(self.dhRadius, sz.height / 2));
+}
+@end
 // v1.69: radius < 0 = style default; list rows pass 14 so they are not capsules.
 static UIView *DHPanelCardBackgroundViewR(CGFloat radius) {
     UIView *card = nil;
-    if (DHPanelStyle() == 1) {
+    if (DHPanelStyle() == 1 && radius >= 0) {
+        UIVisualEffect *glass = DHLiquidGlassEffect();
+        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:glass ?: [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+        ev.userInteractionEnabled = NO;
+        DHFixedCornerClipView *clip = [[DHFixedCornerClipView alloc] init];
+        clip.dhRadius = radius;
+        clip.dhGlass = ev;
+        [clip addSubview:ev];
+        clip.layer.borderWidth = 0.5;
+        clip.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
+        card = clip;
+    } else if (DHPanelStyle() == 1) {
         UIVisualEffect *glass = DHLiquidGlassEffect();
         UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:glass ?: [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
         card = ev;
@@ -15495,8 +15528,17 @@ static void DHPresentSettingsSheet(void) {
     DHPresentSettingsSheet();
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    if (!DHTwoFingerSettingsEnabled() || !dhBarFeedVisible) return NO;
+    if (!DHTwoFingerSettingsEnabled()) return NO;
     UIWindow *win = (UIWindow *)g.view;
+    if (!dhBarFeedVisible && [win isKindOfClass:[UIWindow class]]) {
+        // v1.7-1: a share panel closed by 实况照片 / save never gives the
+        // feed a viewDidAppear, so the flag stayed NO. If the feed is
+        // what is actually under the finger area, it is visible again.
+        UIViewController *feed = DHFindViewControllerNamed(@"AWEFeedTableViewController");
+        UIView *hit = [win hitTest:CGPointMake(CGRectGetMidX(win.bounds), CGRectGetMidY(win.bounds)) withEvent:nil];
+        if (feed.isViewLoaded && feed.view.window == win && hit && [hit isDescendantOfView:feed.view]) DHBarFeedVisibilityChanged(YES);
+    }
+    if (!dhBarFeedVisible) return NO;
     UIViewController *root = [win isKindOfClass:[UIWindow class]] ? win.rootViewController : nil;
     UIViewController *top = DHTopViewController();
     // a sheet, panel or page presented over the feed keeps its own gestures
@@ -15935,6 +15977,9 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
     if (!own) return;
     IMP orig = method_getImplementation(own);
     const char *types = method_getTypeEncoding(own);
+    // v1.7-1: forbidWatermark / shouldForbidWartermark mean "no watermark"
+    // when YES; v1.7-0 returned NO there, which asked for the watermark.
+    BOOL forbid = [NSStringFromSelector(sel) rangeOfString:@"forbid" options:NSCaseInsensitiveSearch].location != NSNotFound;
     if (isObject) {
         if (!types || types[0] != '@') return;
         id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
@@ -15951,7 +15996,7 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
             long long (*fi)(id, SEL) = (long long (*)(id, SEL))orig;
             IMP iimp = imp_implementationWithBlock(^long long(id self_) {
                 BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
-                if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return 0; }
+                if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return forbid ? 1 : 0; }
                 return fi(self_, sel);
             });
             method_setImplementation(own, iimp);
@@ -15962,7 +16007,7 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
         BOOL (*fb)(id, SEL) = (BOOL (*)(id, SEL))orig;
         IMP imp = imp_implementationWithBlock(^BOOL(id self_) {
             BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
-            if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return NO; }
+            if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return forbid ? YES : NO; }
             return fb(self_, sel);
         });
         method_setImplementation(own, imp);
@@ -16046,7 +16091,8 @@ static void DHInstallShareLiveNoWatermark(void) {
                     NSString *sn = NSStringFromSelector(method_getName(ml[k]));
                     if ([sn containsString:@":"] || [sn hasPrefix:@"."] || [sn hasPrefix:@"set"]) continue;
                     [ms addObject:sn];
-                    if ([sn rangeOfString:@"watermark" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+                    if ([sn rangeOfString:@"watermark" options:NSCaseInsensitiveSearch].location == NSNotFound
+                        && [sn rangeOfString:@"wartermark" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
                     if ([log containsObject:[NSString stringWithFormat:@"%@.%@", cn, sn]]) continue;
                     const char *ty = method_getTypeEncoding(ml[k]);
                     BOOL isObj = ty && ty[0] == '@';
@@ -16074,6 +16120,7 @@ static void DHInstallShareLiveNoWatermark(void) {
         dhShareLiveArmedUntil = CFAbsoluteTimeGetCurrent() + 45;
         dhShareLiveHits = 0;
         [dhShareLiveHitMap removeAllObjects];
+        [dhShareLiveURLLog removeAllObjects];
         dhShareLiveWMProbe2 = @"已点实况照片，拦截窗口 45 秒";
     }
     self.state = UIGestureRecognizerStateFailed;
@@ -18732,25 +18779,36 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     if (!root) { dhBarGapProbe = @"找不到播放页"; return; }
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
-    if (knownBar && knownBar.window == win && [knownBar isDescendantOfView:root]) [views addObject:knownBar];
+    if (knownBar && knownBar.window == win && !knownBar.hidden) [views addObject:knownBar];
     NSInteger visited = 0;
     if (!views.count) { @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
-    // the block to move: label's ancestor just under the common ancestor
-    NSHashTable *chain = [NSHashTable weakObjectsHashTable];
-    for (UIView *u = label; u; u = u.superview) [chain addObject:u];
-    UIView *bar = nil, *common = nil;
+    // v1.7-1: the bar is often not inside the play VC's view / cell
+    // (diag: 候选 0 个), so fall back to the whole window
+    if (!views.count) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
+    CGRect labelF = [label convertRect:label.bounds toView:win];
+    CGFloat labelBottom0 = CGRectGetMaxY(labelF);
+    UIView *bar = nil;
     CGFloat barTop = 0;
-    CGFloat labelBottom0 = CGRectGetMaxY([label convertRect:label.bounds toView:win]);
     for (UIView *v in views) {
-        UIView *c = v;
-        while (c && ![chain containsObject:c]) c = c.superview;
-        if (!c || c == label || [label isDescendantOfView:v]) continue;
+        if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) continue;
         CGRect f = [v convertRect:v.bounds toView:win];
         if (CGRectGetMinY(f) < labelBottom0 - 80) continue;   // not the bar under this line
-        if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); common = c; }
+        if (CGRectGetMinY(f) > labelBottom0 + 200) continue;   // far below: not this row
+        if (CGRectGetMaxX(f) < CGRectGetMinX(labelF) || CGRectGetMinX(f) > CGRectGetMaxX(labelF) + 40) continue;
+        if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); }
     }
+    // the block to move: the highest ancestor of the label that does not
+    // contain the bar and is no taller than the left info area
     UIView *block = nil;
-    if (common) for (UIView *u = label; u && u.superview; u = u.superview) if (u.superview == common) { block = u; break; }
+    if (bar) {
+        CGFloat maxH = win.bounds.size.height * 0.45;
+        for (UIView *u = label; u && u != win; u = u.superview) {
+            if ([bar isDescendantOfView:u]) break;
+            if ([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]] || [u isKindOfClass:[UIScrollView class]]) break;
+            if (u.bounds.size.height > maxH) break;
+            block = u;
+        }
+    }
     // undo our shift on any earlier block of this row
     UIView *prev = objc_getAssociatedObject(label, &kDHBarGapShiftKey);
     if (prev && prev != block && [objc_getAssociatedObject(prev, &kDHBarGapShiftKey) boolValue]) {
@@ -18831,6 +18889,65 @@ static void DHBarFeedVisibilityChanged(BOOL feedVisible) {
     if (feedVisible) DHBarTickTimerEnsure();
     else DHBarTickTimerStop();
 }
+
+// v1.7-1: share 实况照片 — while armed, (a) log what NSURLSession fetches
+// and turn known watermark addresses into clean ones (playwm -> play,
+// watermark=1 -> 0), (b) drop the CoreAnimation overlay (the logo layer)
+// from any export composition. Douyin's own flow is otherwise untouched.
+static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
+    if (!DHShareLiveArmed() || !req.URL) return req;
+    NSString *u = req.URL.absoluteString;
+    if (!dhShareLiveURLLog) dhShareLiveURLLog = [NSMutableArray array];
+    NSString *clean = u;
+    if ([clean containsString:@"/playwm/"]) clean = [clean stringByReplacingOccurrencesOfString:@"/playwm/" withString:@"/play/"];
+    if ([clean containsString:@"watermark=1"]) clean = [clean stringByReplacingOccurrencesOfString:@"watermark=1" withString:@"watermark=0"];
+    BOOL changed = ![clean isEqualToString:u];
+    if (dhShareLiveURLLog.count < 8) {
+        NSString *q = req.URL.query ?: @"";
+        NSMutableArray *keys = [NSMutableArray array];
+        for (NSString *kv in [q componentsSeparatedByString:@"&"]) { NSString *k = [kv componentsSeparatedByString:@"="].firstObject; if (k.length && keys.count < 10) [keys addObject:k]; }
+        [dhShareLiveURLLog addObject:[NSString stringWithFormat:@"%@%@ ?%@%@", req.URL.host ?: @"?", req.URL.path.length > 60 ? [req.URL.path substringToIndex:60] : (req.URL.path ?: @""), [keys componentsJoinedByString:@","], changed ? @"（已改无水印）" : @""]];
+    }
+    if (!changed) return req;
+    NSURL *nu = [NSURL URLWithString:clean];
+    if (!nu) return req;
+    DHShareLiveHit(@"NSURLSession.水印地址改写");
+    NSMutableURLRequest *m = [req mutableCopy];
+    m.URL = nu;
+    return m;
+}
+%hook NSURLSession
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
+    return %orig(DHShareLiveRewriteRequest(request), completionHandler);
+}
+- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
+    return %orig(DHShareLiveRewriteRequest(request), completionHandler);
+}
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+    return %orig(DHShareLiveRewriteRequest(request));
+}
+- (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request {
+    return %orig(DHShareLiveRewriteRequest(request));
+}
+%end
+%hook AVAssetExportSession
+- (void)exportAsynchronouslyWithCompletionHandler:(void (^)(void))handler {
+    if (DHShareLiveArmed()) {
+        AVVideoComposition *vc = self.videoComposition;
+        if (vc.animationTool) {
+            AVMutableVideoComposition *m = [vc mutableCopy];
+            m.animationTool = nil;
+            self.videoComposition = m;
+            DHShareLiveHit(@"AVAssetExportSession.去掉叠加层");
+        } else if (vc) {
+            DHShareLiveHit(@"AVAssetExportSession.有合成无叠加层");
+        } else {
+            DHShareLiveHit(@"AVAssetExportSession.无合成");
+        }
+    }
+    %orig;
+}
+%end
 
 %ctor {
     %init;
