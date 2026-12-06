@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.6-9"
+#define DH_PLUGIN_VERSION @"1.7-0"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1494,7 +1494,15 @@ static NSString *dhSortPanelProbe = nil;
 static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
 static NSString *dhShareLiveWMProbe = nil;
 static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
-static NSInteger dhShareLiveHits = 0;   // v1.68 share 实况照片 watermark patch
+static NSInteger dhShareLiveHits = 0;
+static NSMutableDictionary<NSString *, NSNumber *> *dhShareLiveHitMap = nil;   // v1.7-0 per-hook hits
+static NSString *dhShareLiveMethodDump = nil;
+static NSString *dhSortTapProbe = nil;
+static void DHShareLiveHit(NSString *k) {
+    dhShareLiveHits++;
+    if (!dhShareLiveHitMap) dhShareLiveHitMap = [NSMutableDictionary dictionary];
+    dhShareLiveHitMap[k] = @([dhShareLiveHitMap[k] integerValue] + 1);
+}   // v1.68 share 实况照片 watermark patch
 static NSString *dhAwemeSourceProbe = nil;
 // v1.9: download resolve probe (awemeId/author/type/URL counts) and
 // the sticker-bubble companion-button probe.
@@ -2403,6 +2411,13 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
+    {
+        NSMutableArray *hm = [NSMutableArray array];
+        for (NSString *k in dhShareLiveHitMap) [hm addObject:[NSString stringWithFormat:@"%@=%@", k, dhShareLiveHitMap[k]]];
+        [r appendFormat:@"实况拦截明细: %@\n", hm.count ? [hm componentsJoinedByString:@"，"] : @"（无）"];
+        [r appendFormat:@"实况配置类方法: %@\n", dhShareLiveMethodDump ?: @"（未扫描）"];
+    }
+    [r appendFormat:@"排序按钮点击: %@\n", dhSortTapProbe ?: @"（未点过）"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，setDataSource过滤调用 %ld 次、本次过滤掉 %ld 项、累计过滤 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuSetDataSourceCalls, (long)dhShareMenuSetDataSourceLastFiltered, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
@@ -2695,6 +2710,24 @@ static UIView *DHCardHost(UIView *card) {
 }
 // One card's background for the main page's category cards.
 static UIView *DHPanelCardBackgroundViewR(CGFloat radius);
+// v1.7-0: on iOS 26 a glass effect view draws its own capsule shape and
+// ignores layer.cornerRadius; its shape comes from cornerConfiguration.
+// Looked up at runtime so older SDKs / iOS versions skip it.
+static void DHSetFixedCorners(UIView *v, CGFloat radius) {
+    if (!v) return;
+    v.layer.cornerRadius = radius;
+    Class cfgCls = NSClassFromString(@"UICornerConfiguration");
+    Class radCls = NSClassFromString(@"UICornerRadius");
+    SEL setSel = NSSelectorFromString(@"setCornerConfiguration:");
+    SEL fixedSel = NSSelectorFromString(@"fixedRadius:");
+    SEL uniSel = NSSelectorFromString(@"configurationWithUniformRadius:");
+    if (!cfgCls || !radCls || ![v respondsToSelector:setSel] || ![radCls respondsToSelector:fixedSel] || ![cfgCls respondsToSelector:uniSel]) return;
+    @try {
+        id r = ((id (*)(id, SEL, CGFloat))objc_msgSend)(radCls, fixedSel, radius);
+        id cfg = r ? ((id (*)(id, SEL, id))objc_msgSend)(cfgCls, uniSel, r) : nil;
+        if (cfg) ((void (*)(id, SEL, id))objc_msgSend)(v, setSel, cfg);
+    } @catch (NSException *e) {}
+}
 // v1.69: radius < 0 = style default; list rows pass 14 so they are not capsules.
 static UIView *DHPanelCardBackgroundViewR(CGFloat radius) {
     UIView *card = nil;
@@ -2710,7 +2743,7 @@ static UIView *DHPanelCardBackgroundViewR(CGFloat radius) {
         card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
         card.layer.cornerRadius = 14;
     }
-    if (radius >= 0) card.layer.cornerRadius = radius;
+    if (radius >= 0) DHSetFixedCorners(card, radius);
     if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
     card.clipsToBounds = YES;
     card.tag = 4343;
@@ -7167,6 +7200,9 @@ static void DHApplyCurrentSort(void) {
 
 - (void)sortButtonTapped:(UIButton *)sender {
     // v1.22: v1.5 UIAlertController actionSheet (see DHShowSortPanelFromButton).
+    static NSInteger taps = 0;
+    taps++;
+    dhSortTapProbe = [NSString stringWithFormat:@"第 %ld 次 @%.1fs", (long)taps, CACurrentMediaTime()];
     DHShowSortPanelFromButton(sender);
 }
 
@@ -10377,7 +10413,6 @@ static void DHDownloadLivePhotoCandidates(NSArray<NSDictionary *> *imageCandidat
 static void DHDismissSortPanel(void);
 @implementation DHSortMenuTarget
 + (instancetype)shared { static DHSortMenuTarget *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [DHSortMenuTarget new]; }); return t; }
-- (void)dhMask { DHDismissSortPanel(); }
 - (void)dhPick:(UIButton *)b {
     NSArray *modes = DHAllSortModes();
     if (b.tag < 0 || b.tag >= (NSInteger)modes.count) { DHDismissSortPanel(); return; }
@@ -10390,6 +10425,23 @@ static void DHDismissSortPanel(void);
 @end
 
 static CGPoint dhSortPanelOrigin;   // the button centre in window coords
+// v1.7-0 (item 2): the outside-tap catcher never takes a touch. The
+// v1.68/1.69 full-window UIButton swallowed the closing touch and was
+// pulled out from under it mid-touch, which left the comment panel and
+// the sort button deaf for a while. This view returns nil from hitTest
+// (the touch goes to whatever is underneath) and just closes the panel;
+// a touch on the sort button itself is left to the button's own toggle.
+@interface DHSortOutsideCatcher : UIView
+@property (nonatomic, weak) UIView *dhKeep;
+@end
+@implementation DHSortOutsideCatcher
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *keep = self.dhKeep;
+    BOOL onButton = keep.window && CGRectContainsPoint(CGRectInset([keep convertRect:keep.bounds toView:self], -8, -8), point);
+    if (!onButton) dispatch_async(dispatch_get_main_queue(), ^{ DHDismissSortPanel(); });
+    return nil;
+}
+@end
 static UIColor *dhSortButtonTintBefore = nil;
 static void DHSortButtonOpenState(BOOL open) {
     UIView *c = dhSortButtonContainer;
@@ -10443,10 +10495,9 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     CGRect bf = [sender convertRect:sender.bounds toView:win];
     dhSortPanelOrigin = CGPointMake(CGRectGetMidX(bf), CGRectGetMidY(bf));
 
-    UIButton *mask = [UIButton buttonWithType:UIButtonTypeCustom];
-    mask.frame = win.bounds;
+    DHSortOutsideCatcher *mask = [[DHSortOutsideCatcher alloc] initWithFrame:win.bounds];
     mask.backgroundColor = [UIColor clearColor];
-    [mask addTarget:[DHSortMenuTarget shared] action:@selector(dhMask) forControlEvents:UIControlEventTouchDown];
+    mask.dhKeep = dhSortButtonContainer ?: sender;
     [win addSubview:mask];
     dhSortPanelMask = mask;
 
@@ -15889,16 +15940,29 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
         id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
         IMP imp = imp_implementationWithBlock(^id(id self_) {
             BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
-            if (strip) { dhShareLiveHits++; return nil; }
+            if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return nil; }
             return fo(self_, sel);
         });
         method_setImplementation(own, imp);
     } else {
-        if (!types || (types[0] != 'B' && types[0] != 'c')) return;
+        if (!types) return;
+        if (types[0] == 'q' || types[0] == 'Q' || types[0] == 'i' || types[0] == 'I' || types[0] == 'l' || types[0] == 'L') {
+            // integer watermark switches / types -> 0 while armed
+            long long (*fi)(id, SEL) = (long long (*)(id, SEL))orig;
+            IMP iimp = imp_implementationWithBlock(^long long(id self_) {
+                BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
+                if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return 0; }
+                return fi(self_, sel);
+            });
+            method_setImplementation(own, iimp);
+            [log addObject:[NSString stringWithFormat:@"%s.%@", class_getName(cls), NSStringFromSelector(sel)]];
+            return;
+        }
+        if (types[0] != 'B' && types[0] != 'c') return;
         BOOL (*fb)(id, SEL) = (BOOL (*)(id, SEL))orig;
         IMP imp = imp_implementationWithBlock(^BOOL(id self_) {
             BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
-            if (strip) { dhShareLiveHits++; return NO; }
+            if (strip) { DHShareLiveHit([NSString stringWithFormat:@"%s.%@", class_getName(object_getClass(self_)), NSStringFromSelector(sel)]); return NO; }
             return fb(self_, sel);
         });
         method_setImplementation(own, imp);
@@ -15919,7 +15983,7 @@ static void DHPatchVideoDownloadURL(Class cls, NSString *selName, NSMutableArray
         if (!DHShareLiveArmed()) return o;
         for (NSString *k in @[@"playURL", @"h264URL", @"playAddr"]) {
             id clean = DHValueForKeySafe(self_, k);
-            if (clean && clean != o) { dhShareLiveHits++; return clean; }
+            if (clean && clean != o) { DHShareLiveHit([@"AWEVideoModel." stringByAppendingString:selName]); return clean; }
         }
         return o;
     });
@@ -15961,6 +16025,43 @@ static void DHInstallShareLiveNoWatermark(void) {
         }
         free(names);
     }
+    // v1.7-0: every AWEMediaDownloadConfig* class (and its own superclass
+    // chain): any no-argument getter whose name mentions watermark.
+    NSMutableArray *dump = [NSMutableArray array];
+    NSMutableSet *patched = [NSMutableSet set];
+    for (NSString *img in images) {
+        unsigned int count = 0;
+        const char **names = objc_copyClassNamesForImage(img.UTF8String, &count);
+        if (!names) continue;
+        for (unsigned int i = 0; i < count; i++) {
+            if (strncmp(names[i], "AWEMediaDownloadConfig", 22) != 0) continue;
+            for (Class c = objc_getClass(names[i]); c && c != [NSObject class]; c = class_getSuperclass(c)) {
+                NSString *cn = @(class_getName(c));
+                if ([patched containsObject:cn]) break;
+                [patched addObject:cn];
+                unsigned int mc = 0;
+                Method *ml = class_copyMethodList(c, &mc);
+                NSMutableArray *ms = [NSMutableArray array];
+                for (unsigned int k = 0; k < mc; k++) {
+                    NSString *sn = NSStringFromSelector(method_getName(ml[k]));
+                    if ([sn containsString:@":"] || [sn hasPrefix:@"."] || [sn hasPrefix:@"set"]) continue;
+                    [ms addObject:sn];
+                    if ([sn rangeOfString:@"watermark" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+                    if ([log containsObject:[NSString stringWithFormat:@"%@.%@", cn, sn]]) continue;
+                    const char *ty = method_getTypeEncoding(ml[k]);
+                    BOOL isObj = ty && ty[0] == '@';
+                    DHPatchLiveWatermarkSelector(c, method_getName(ml[k]), isObj, log);
+                }
+                free(ml);
+                if (dump.count < 8 && [cn containsString:@"LivePhoto"] | [cn isEqualToString:@"AWEMediaDownloadConfig"] | [cn containsString:@"NoWatermark"]) {
+                    NSArray *firstMs = ms.count > 40 ? [ms subarrayWithRange:NSMakeRange(0, 40)] : ms;
+                    [dump addObject:[NSString stringWithFormat:@"%@{%@}", cn, [firstMs componentsJoinedByString:@" "]]];
+                }
+            }
+        }
+        free(names);
+    }
+    dhShareLiveMethodDump = dump.count ? [dump componentsJoinedByString:@"；"] : @"（没找到 AWEMediaDownloadConfig 类）";
     dhShareLiveWMProbe = log.count ? [NSString stringWithFormat:@"已挂 %lu 处：%@", (unsigned long)log.count, [log componentsJoinedByString:@"，"]] : @"没找到可拦截的方法";
 }
 
@@ -15972,6 +16073,7 @@ static void DHInstallShareLiveNoWatermark(void) {
     if (DHShareLivePhotoNoWatermarkEnabled()) {
         dhShareLiveArmedUntil = CFAbsoluteTimeGetCurrent() + 45;
         dhShareLiveHits = 0;
+        [dhShareLiveHitMap removeAllObjects];
         dhShareLiveWMProbe2 = @"已点实况照片，拦截窗口 45 秒";
     }
     self.state = UIGestureRecognizerStateFailed;
@@ -18618,10 +18720,16 @@ static char kDHBarGapShiftKey;
 static char kDHPublishLabelKey;
 static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
-    if (!win || label.hidden) return;
+    if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
     UIViewController *vc = DHCurrentPlayInteractionVC(label);
     UIView *root = [vc isKindOfClass:[UIViewController class]] ? vc.view : nil;
-    if (!root) return;
+    if (!root) {   // v1.7-0: climb to the feed cell instead of giving up
+        for (UIView *u = label.superview; u; u = u.superview) {
+            root = u;
+            if ([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]]) break;
+        }
+    }
+    if (!root) { dhBarGapProbe = @"找不到播放页"; return; }
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
     if (knownBar && knownBar.window == win && [knownBar isDescendantOfView:root]) [views addObject:knownBar];
@@ -18632,11 +18740,13 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     for (UIView *u = label; u; u = u.superview) [chain addObject:u];
     UIView *bar = nil, *common = nil;
     CGFloat barTop = 0;
+    CGFloat labelBottom0 = CGRectGetMaxY([label convertRect:label.bounds toView:win]);
     for (UIView *v in views) {
         UIView *c = v;
         while (c && ![chain containsObject:c]) c = c.superview;
         if (!c || c == label || [label isDescendantOfView:v]) continue;
         CGRect f = [v convertRect:v.bounds toView:win];
+        if (CGRectGetMinY(f) < labelBottom0 - 80) continue;   // not the bar under this line
         if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); common = c; }
     }
     UIView *block = nil;
@@ -18649,14 +18759,15 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     }
     if (!block || !bar) {
         if (prev) objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方"];
         return;
     }
-    if (!CGAffineTransformIsIdentity(block.transform) && ![objc_getAssociatedObject(block, &kDHBarGapShiftKey) boolValue]) return;   // Douyin animates it
+    if (!CGAffineTransformIsIdentity(block.transform) && ![objc_getAssociatedObject(block, &kDHBarGapShiftKey) boolValue]) { dhBarGapProbe = [NSString stringWithFormat:@"%@ 正被抖音位移，跳过", NSStringFromClass([block class])]; return; }
     CGFloat shift = block.transform.ty;
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
     CGFloat gap = barTop - labelBottom;
     CGFloat want = (gap > 6 && gap < 140) ? MIN(gap - 2, 64) : 0;   // v1.69: tighter (bar row has its own padding)
-    if (fabs(want - shift) < 0.5) return;
+    if (fabs(want - shift) < 0.5) { dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@，已是目标）", gap, want, NSStringFromClass([block class])]; return; }
     block.transform = want > 0 ? CGAffineTransformMakeTranslation(0, want) : CGAffineTransformIdentity;
     objc_setAssociatedObject(block, &kDHBarGapShiftKey, want > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
