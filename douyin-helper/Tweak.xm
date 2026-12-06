@@ -1286,7 +1286,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.63"
+#define DH_PLUGIN_VERSION @"1.65"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1910,6 +1910,11 @@ static BOOL DHBlockChatReadReceiptEnabled(void) {
 }
 // v1.19 (item 5): diagnosis floating button, default OFF — the
 // report itself is always reachable from the settings page.
+// v1.64: hide Douyin's "版本更新 / 当前应用版本过低" popup, default on.
+static BOOL DHBlockUpgradeAlertEnabled(void) {
+    if (DHPrefObject(@"DouyinHelperBlockUpgradeAlert") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperBlockUpgradeAlert");
+}
 // v1.63: two-finger long press on the feed opens settings (DYYY port), default on.
 static BOOL DHTwoFingerSettingsEnabled(void) {
     if (DHPrefObject(@"DouyinHelperTwoFingerSettings") == nil) return YES;
@@ -2525,23 +2530,225 @@ static UIBlurEffect *DHEffectForWindowMode(void) {
 // this device), whatever the system theme is. The sort BUTTON is
 // untouched — it still follows its own trait (v1.18 item 9).
 // v1.22 (item 3): DHEffectForSortPanel deleted with the custom panel.
+// v1.64: Douyin's own theme (DYYY DYYYUtils isDarkMode). Douyin's dark
+// mode is not always the UIKit trait, so "跟随系统" follows Douyin.
+static BOOL DHDouyinIsDark(void) {
+    Class cls = NSClassFromString(@"AWEUIThemeManager");
+    SEL sel = NSSelectorFromString(@"isLightTheme");
+    if (cls && [cls respondsToSelector:sel]) return !((BOOL (*)(id, SEL))objc_msgSend)(cls, sel);
+    if (cls) {
+        id mgr = nil;
+        SEL shared = NSSelectorFromString(@"sharedManager");
+        SEL inst = NSSelectorFromString(@"sharedInstance");
+        if ([cls respondsToSelector:shared]) mgr = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+        else if ([cls respondsToSelector:inst]) mgr = ((id (*)(id, SEL))objc_msgSend)(cls, inst);
+        if (mgr && [mgr respondsToSelector:sel]) return !((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel);
+    }
+    return DHWindowIsDark();
+}
+static BOOL DHSettingsWantsDark(void) {
+    NSString *theme = DHAppearanceTheme();
+    if ([theme isEqualToString:@"light"]) return NO;
+    if ([theme isEqualToString:@"dark"]) return YES;
+    return DHDouyinIsDark();
+}
+// Page and card colours copied from Douyin's own settings page when it
+// is seen (index 0 light, 1 dark); fallbacks match Douyin's palette.
+static UIColor *dhNativeSettingsBG[2] = {nil, nil};
+static UIColor *dhNativeSettingsCard[2] = {nil, nil};
+static UIColor *DHSettingsPageBGColor(void) {
+    static UIColor *c = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        c = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+            BOOL dark = t.userInterfaceStyle == UIUserInterfaceStyleDark;
+            UIColor *n = dhNativeSettingsBG[dark ? 1 : 0];
+            if (n) return n;
+            return dark ? [UIColor colorWithRed:22/255.0 green:24/255.0 blue:35/255.0 alpha:1] : [UIColor colorWithWhite:239/255.0 alpha:1];
+        }];
+    });
+    return c;
+}
+static UIColor *DHSettingsCardColor(void) {
+    static UIColor *c = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        c = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+            BOOL dark = t.userInterfaceStyle == UIUserInterfaceStyleDark;
+            UIColor *n = dhNativeSettingsCard[dark ? 1 : 0];
+            if (n) return n;
+            return dark ? [UIColor colorWithRed:37/255.0 green:39/255.0 blue:51/255.0 alpha:1] : [UIColor whiteColor];
+        }];
+    });
+    return c;
+}
+static NSString *const kDHSettingsThemeNote = @"DouyinHelperSettingsThemeChanged";
+static void DHPostSettingsThemeChanged(void) {
+    static BOOL pending = NO;
+    if (pending) return;
+    pending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending = NO;
+        [[NSNotificationCenter defaultCenter] postNotificationName:kDHSettingsThemeNote object:nil];
+    });
+}
+
+// v1.65: the two-finger sheet uses DYYY's dark frosted-glass list
+// (DYYYSettingViewController): dark blur + 30% black, clear table,
+// white text, cells white 10%. Every page pushed inside that sheet
+// gets the same look; pages opened from 抖音 设置 keep the Douyin look.
+static const char kDHGlassNavKey = 0;
+static BOOL DHSettingsIsGlass(UIViewController *vc) {
+    UINavigationController *nav = [vc isKindOfClass:[UINavigationController class]] ? (UINavigationController *)vc : vc.navigationController;
+    return nav && [objc_getAssociatedObject(nav, &kDHGlassNavKey) boolValue];
+}
+static UIView *DHGlassBackgroundView(void) {
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+    UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:blur];
+    UIView *overlay = [[UIView alloc] initWithFrame:bv.bounds];
+    overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.3];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [bv.contentView addSubview:overlay];
+    return bv;
+}
+static void DHGlassStyleNavBar(UINavigationController *nav) {
+    if (!nav) return;
+    if (@available(iOS 13.0, *)) {
+        UINavigationBarAppearance *ap = [[UINavigationBarAppearance alloc] init];
+        [ap configureWithTransparentBackground];
+        ap.titleTextAttributes = @{NSForegroundColorAttributeName: [UIColor whiteColor]};
+        ap.largeTitleTextAttributes = @{NSForegroundColorAttributeName: [UIColor whiteColor]};
+        UINavigationBarAppearance *scrolled = [[UINavigationBarAppearance alloc] init];
+        [scrolled configureWithDefaultBackground];
+        scrolled.backgroundEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+        scrolled.backgroundColor = [UIColor colorWithWhite:0 alpha:0.2];
+        scrolled.titleTextAttributes = ap.titleTextAttributes;
+        scrolled.largeTitleTextAttributes = ap.largeTitleTextAttributes;
+        nav.navigationBar.standardAppearance = scrolled;
+        nav.navigationBar.compactAppearance = scrolled;
+        nav.navigationBar.scrollEdgeAppearance = ap;
+    }
+    nav.navigationBar.tintColor = [UIColor whiteColor];
+    nav.navigationBar.prefersLargeTitles = YES;
+}
+// DYYY addTitleGradientAnimation: red→blue title, animating to yellow→green.
+static void DHGlassGradientTitle(UIViewController *vc) {
+    CAGradientLayer *gradient = [CAGradientLayer layer];
+    gradient.colors = @[(__bridge id)[UIColor systemRedColor].CGColor, (__bridge id)[UIColor systemBlueColor].CGColor];
+    gradient.startPoint = CGPointMake(0, 0);
+    gradient.endPoint = CGPointMake(1, 0);
+    gradient.frame = CGRectMake(0, 0, 160, 30);
+    UIView *titleView = [[UIView alloc] initWithFrame:gradient.frame];
+    [titleView.layer addSublayer:gradient];
+    UILabel *label = [[UILabel alloc] initWithFrame:titleView.bounds];
+    label.text = vc.title;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.font = [UIFont boldSystemFontOfSize:20];
+    gradient.mask = label.layer;
+    vc.navigationItem.titleView = titleView;
+    CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"colors"];
+    anim.toValue = @[(__bridge id)[UIColor systemYellowColor].CGColor, (__bridge id)[UIColor systemGreenColor].CGColor];
+    anim.duration = 2.0;
+    anim.autoreverses = YES;
+    anim.repeatCount = HUGE_VALF;
+    [gradient addAnimation:anim forKey:@"dhTitleColors"];
+}
+// Added at runtime to every plugin settings page (see %ctor): restyles
+// cells and section headers only inside the glass sheet.
+static void DHGlassWillDisplayCell(id self, SEL _cmd, UITableView *tv, UITableViewCell *cell, NSIndexPath *ip) {
+    if (!DHSettingsIsGlass((UIViewController *)self)) return;
+    cell.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
+    cell.textLabel.textColor = [UIColor whiteColor];
+    cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+    cell.tintColor = [UIColor whiteColor];
+    if (!cell.selectedBackgroundView || cell.selectedBackgroundView.tag != 4242) {
+        UIView *sel = [[UIView alloc] init];
+        sel.tag = 4242;
+        sel.backgroundColor = [UIColor colorWithRed:84/255.0 green:84/255.0 blue:84/255.0 alpha:1];
+        cell.selectedBackgroundView = sel;
+    }
+}
+static void DHGlassWillDisplayHeader(id self, SEL _cmd, UITableView *tv, UIView *view, NSInteger section) {
+    if (!DHSettingsIsGlass((UIViewController *)self)) return;
+    if ([view isKindOfClass:[UITableViewHeaderFooterView class]]) {
+        UITableViewHeaderFooterView *h = (UITableViewHeaderFooterView *)view;
+        h.textLabel.textColor = [UIColor whiteColor];
+        h.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    }
+}
+static void DHGlassWillDisplayFooter(id self, SEL _cmd, UITableView *tv, UIView *view, NSInteger section) {
+    if (!DHSettingsIsGlass((UIViewController *)self)) return;
+    if ([view isKindOfClass:[UITableViewHeaderFooterView class]]) {
+        ((UITableViewHeaderFooterView *)view).textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+    }
+}
+
 static void DHMatchWindowAppearanceForVC(UIViewController *vc) {
     if (!vc) return;
     if (@available(iOS 13.0, *)) {
-        // v1.17 (item 4): always set the override explicitly — the
-        // old code only set it when the VC's transient trait at
-        // viewDidLoad differed from the target, so when Douyin's
-        // settings nav later forced light, the page followed it
-        // into light even in dark mode. The plugin's own theme
-        // setting wins; "system" follows the key window's trait
-        // (the system trait), never the nav controller's forced one.
-        NSString *theme = DHAppearanceTheme();
-        UIUserInterfaceStyle want;
-        if ([theme isEqualToString:@"light"]) want = UIUserInterfaceStyleLight;
-        else if ([theme isEqualToString:@"dark"]) want = UIUserInterfaceStyleDark;
-        else want = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        vc.overrideUserInterfaceStyle = want;
+        if (DHSettingsIsGlass(vc)) {
+            vc.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            vc.navigationController.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            return;
+        }
+        // v1.64: the wanted style is the plugin theme, or Douyin's own
+        // theme for "跟随系统"; re-run on every theme change (live).
+        UIUserInterfaceStyle want64 = DHSettingsWantsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+        if (vc.overrideUserInterfaceStyle != want64) vc.overrideUserInterfaceStyle = want64;
+        UINavigationController *nav = vc.navigationController;
+        if (nav && [NSStringFromClass([nav.viewControllers.firstObject class]) hasPrefix:@"DH"] && nav.overrideUserInterfaceStyle != want64) {
+            nav.overrideUserInterfaceStyle = want64;   // our own sheet: bar follows too
+        }
     }
+}
+
+@interface DHThemeObserverHolder : NSObject
+@property (nonatomic, strong) id token;
+@end
+@implementation DHThemeObserverHolder
+- (void)dealloc { if (self.token) [[NSNotificationCenter defaultCenter] removeObserver:self.token]; }
+@end
+static const char kDHThemeObserverKey = 0;
+// v1.64: every plugin settings page: Douyin page colour, the right
+// style now, and a live re-apply whenever the theme changes.
+static void DHSettingsThemeAttach(UIViewController *vc) {
+    if (!vc) return;
+    DHMatchWindowAppearanceForVC(vc);
+    if (DHSettingsIsGlass(vc)) {
+        UITableView *gt = [vc isKindOfClass:[UITableViewController class]] ? ((UITableViewController *)vc).tableView : nil;
+        if (!gt) for (UIView *sub in vc.view.subviews) if ([sub isKindOfClass:[UITableView class]]) { gt = (UITableView *)sub; break; }
+        if (gt) {
+            gt.backgroundColor = [UIColor clearColor];
+            gt.backgroundView = DHGlassBackgroundView();
+            gt.separatorColor = [UIColor colorWithWhite:1 alpha:0.12];
+        }
+        if (!gt || gt.superview == vc.view) {
+            vc.view.backgroundColor = [UIColor clearColor];
+            if (gt != (id)vc.view) {
+                UIView *bg = DHGlassBackgroundView();
+                bg.frame = vc.view.bounds;
+                bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                [vc.view insertSubview:bg atIndex:0];
+            }
+        }
+        BOOL isRoot = vc.navigationController.viewControllers.firstObject == vc;
+        vc.navigationItem.largeTitleDisplayMode = isRoot ? UINavigationItemLargeTitleDisplayModeAlways : UINavigationItemLargeTitleDisplayModeNever;
+        DHGlassStyleNavBar(vc.navigationController);
+        if (isRoot) DHGlassGradientTitle(vc);
+        return;   // fixed dark look, no theme observer needed
+    }
+    if ([vc isKindOfClass:[UITableViewController class]]) ((UITableViewController *)vc).tableView.backgroundColor = DHSettingsPageBGColor();
+    else vc.view.backgroundColor = DHSettingsPageBGColor();
+    if (objc_getAssociatedObject(vc, &kDHThemeObserverKey)) return;
+    DHThemeObserverHolder *h = [[DHThemeObserverHolder alloc] init];
+    __weak UIViewController *wvc = vc;
+    h.token = [[NSNotificationCenter defaultCenter] addObserverForName:kDHSettingsThemeNote object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
+        UIViewController *v = wvc;
+        if (!v) return;
+        DHMatchWindowAppearanceForVC(v);
+        if ([v isKindOfClass:[UITableViewController class]]) [((UITableViewController *)v).tableView reloadData];
+    }];
+    objc_setAssociatedObject(vc, &kDHThemeObserverKey, h, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static UIViewController *DHTopViewController(void) {
@@ -6883,6 +7090,7 @@ static void DHApplyCurrentSort(void) {
         case 279: key = @"DouyinHelperRelatedBarTransparent"; break;
         case 280: key = @"DouyinHelperCollectionBarTransparent"; break;
         case 281: key = @"DouyinHelperTwoFingerSettings"; break;
+        case 282: key = @"DouyinHelperBlockUpgradeAlert"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -7775,6 +7983,8 @@ static UITableViewCell *DHSettingsSwitchCell(UITableView *tv, NSString *title, N
     UISwitch *sw = (UISwitch *)cell.accessoryView;
     sw.on = on;
     sw.tag = tag;
+    cell.backgroundColor = DHSettingsCardColor();
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     return cell;
 }
 static UITableViewCell *DHSettingsModeCell(UITableView *tv, NSString *title, NSString *detail, NSString *icon, NSInteger mode) {
@@ -7788,6 +7998,7 @@ static UITableViewCell *DHSettingsModeCell(UITableView *tv, NSString *title, NSS
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", detail, DHDisplayModeName(mode)];
     cell.imageView.image = [UIImage systemImageNamed:icon ?: @"circle"];
     cell.imageView.tintColor = DHIconTintColor();
+    cell.backgroundColor = DHSettingsCardColor();
     return cell;
 }
 static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSString *value, NSString *icon) {
@@ -7801,6 +8012,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     cell.detailTextLabel.text = value;
     cell.imageView.image = [UIImage systemImageNamed:icon ?: @"circle"];
     cell.imageView.tintColor = DHIconTintColor();
+    cell.backgroundColor = DHSettingsCardColor();
     return cell;
 }
 
@@ -7856,9 +8068,8 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 @implementation DHCommentSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.title = @"评论设置";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -7915,9 +8126,8 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 @implementation DHChannelSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.title = @"顶部频道";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -7965,9 +8175,8 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 @implementation DHWorkMenuSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.title = @"作品长按菜单";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -8008,9 +8217,8 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 @implementation DHCommentMenuSettingsViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.title = @"评论长按菜单";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -8674,10 +8882,17 @@ static CGFloat DHPublishFontSize(void) {
     return dhPublishNativeFontSize > 0 ? dhPublishNativeFontSize : 12;
 }
 
+static const char kDHPublishSigKey = 0;
 static void DHPublishInfoApplyToElement(id element) {
     if (!element) return;
     UILabel *label = DHValueForKeySafe(element, @"timestampLabel");
     if (![label isKindOfClass:[UILabel class]]) return;
+    // v1.64: skip the whole pass when nothing changed since the last
+    // apply (same video, same settings, our text still on the label).
+    id sigModel = DHValueForKeySafe(element, @"model");
+    NSString *sig = [NSString stringWithFormat:@"%p|%d%d|%@|%.0f", sigModel, DHShowPublishTimeEnabled(), DHShowPublishRegionEnabled(), DHPublishFormat(), DHPublishFontSize()];
+    NSArray *last = objc_getAssociatedObject(element, &kDHPublishSigKey);
+    if (last.count == 2 && [last[0] isEqualToString:sig] && [label.text isEqualToString:last[1]]) return;
     // v1.17 (item 1): register FIRST — the v1.16 probe read the set
     // count before adding, so it always reported "已登记元素=0".
     [DHPublishElements() addObject:element];
@@ -8751,6 +8966,7 @@ static void DHPublishInfoApplyToElement(id element) {
             if (dhRowShrunk) dhLabelFrame.origin.y = 0;
             label.frame = dhLabelFrame;
         }
+        objc_setAssociatedObject(element, &kDHPublishSigKey, @[sig, line], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (![label.text isEqualToString:line]) {
             label.text = line;
             dhPublishInfoAppliedCount++;
@@ -8781,6 +8997,7 @@ static void DHPublishInfoApplyToElement(id element) {
             }
         }
     } else {
+        objc_setAssociatedObject(element, &kDHPublishSigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSString *base = objc_getAssociatedObject(element, &kDHPublishBaseTextKey);
         if (base) {
             if (![label.text isEqualToString:base]) label.text = base;
@@ -12411,7 +12628,7 @@ static void DHArmShareTick(NSString *trigger) {
     // v1.13: same window-trait match as the settings page (the
     // picker inherits the settings page's possibly light-forced
     // trait otherwise).
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.view.backgroundColor = [UIColor clearColor];
     self.modalPresentationStyle = UIModalPresentationOverFullScreen;
     UIButton *dim = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -12562,8 +12779,7 @@ static void DHArmShareTick(NSString *trigger) {
     // a theme picked earlier is not lost when the app was relaunched
     // before any window existed.
     DHApplyAppearanceTheme();
-    DHMatchWindowAppearanceForVC(self);
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    DHSettingsThemeAttach(self);
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
@@ -12718,6 +12934,7 @@ static void DHArmShareTick(NSString *trigger) {
     } else if (indexPath.section == 12) {
         // v1.18 (item 12): privacy. Copy per the user's screenshots.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
+        if (indexPath.row == 2) return DHSettingsSwitchCell(tableView, @"屏蔽版本更新弹窗", @"不再弹出低版本的“立即升级”提示", @"arrow.up.circle", DHBlockUpgradeAlertEnabled(), 282);
         return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后对方收不到已读回执；本地红点、tab 总数照常清除", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
@@ -12750,6 +12967,7 @@ static void DHArmShareTick(NSString *trigger) {
             [DHDefaults() setObject:values[i] forKey:@"DouyinHelperAppearanceTheme"];
             [DHDefaults() synchronize]; DHPrefCacheReset();
             DHApplyAppearanceTheme();
+            DHPostSettingsThemeChanged();
             [self.tableView reloadData];
         }]];
     }
@@ -12855,39 +13073,61 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 - (void)dhPublishFontSliderChanged:(UISlider *)slider {
+    // v1.64: snap to whole points and only act when the value really
+    // changes. v1.28–v1.63 reloaded the settings table under the alert
+    // on every pixel of travel, which made the alert flicker.
     CGFloat v = roundf(slider.value);
+    if (fabs(slider.value - v) > 0.001) slider.value = (float)v;
+    if (fabs(DHPublishFontSize() - v) < 0.01 && [DHPrefObject(@"DouyinHelperPublishTimeFontSize") respondsToSelector:@selector(doubleValue)]) return;
     UILabel *label = objc_getAssociatedObject(slider, &kDHPublishFontLabelKey);
     if (label) label.text = [NSString stringWithFormat:@"%.0f pt", v];
     [DHDefaults() setObject:@(v) forKey:@"DouyinHelperPublishTimeFontSize"];
-    [DHDefaults() synchronize]; DHPrefCacheReset();
+    DHPrefCacheReset();
     DHRefreshPublishInfo();
-    [self.tableView reloadData];
 }
 
 - (void)dhPickPublishFontSize {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"发布时间字号" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    UIView *content = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 64)];
-    UILabel *valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 250, 22)];
+    // v1.64: a real content controller with Auto Layout, so the value
+    // and the slider are centred in the alert (v1.28 passed a fixed
+    // 250pt UIView, which sat off-centre).
+    UIViewController *content = [[UIViewController alloc] init];
+    content.preferredContentSize = CGSizeMake(270, 72);
+    UILabel *valueLabel = [[UILabel alloc] init];
     valueLabel.textAlignment = NSTextAlignmentCenter;
-    valueLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(8, 28, 234, 30)];
+    valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];
+    valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *slider = [[UISlider alloc] init];
+    slider.translatesAutoresizingMaskIntoConstraints = NO;
     slider.minimumValue = 10;
     slider.maximumValue = 20;
-    slider.value = (float)DHPublishFontSize();
+    slider.value = (float)roundf(DHPublishFontSize());
     slider.continuous = YES;
     valueLabel.text = [NSString stringWithFormat:@"%.0f pt", slider.value];
     objc_setAssociatedObject(slider, &kDHPublishFontLabelKey, valueLabel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [slider addTarget:self action:@selector(dhPublishFontSliderChanged:) forControlEvents:UIControlEventValueChanged];
-    [content addSubview:valueLabel];
-    [content addSubview:slider];
+    [content.view addSubview:valueLabel];
+    [content.view addSubview:slider];
+    [NSLayoutConstraint activateConstraints:@[
+        [valueLabel.topAnchor constraintEqualToAnchor:content.view.topAnchor constant:4],
+        [valueLabel.centerXAnchor constraintEqualToAnchor:content.view.centerXAnchor],
+        [slider.topAnchor constraintEqualToAnchor:valueLabel.bottomAnchor constant:8],
+        [slider.leadingAnchor constraintEqualToAnchor:content.view.leadingAnchor constant:20],
+        [slider.trailingAnchor constraintEqualToAnchor:content.view.trailingAnchor constant:-20],
+        [slider.centerXAnchor constraintEqualToAnchor:content.view.centerXAnchor],
+    ]];
     [alert setValue:content forKey:@"contentViewController"];
-    UIAlertAction *reset = [UIAlertAction actionWithTitle:@"恢复默认 12pt" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *reset = [UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         [DHDefaults() removeObjectForKey:@"DouyinHelperPublishTimeFontSize"];
         [DHDefaults() synchronize]; DHPrefCacheReset();
         DHRefreshPublishInfo();
-        [self.tableView reloadData];
+        [weakSelf.tableView reloadData];
     }];
-    UIAlertAction *done = [UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleCancel handler:nil];
+    UIAlertAction *done = [UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        [DHDefaults() synchronize];
+        [weakSelf.tableView reloadData];   // the "xx pt" value, once
+    }];
     [alert addAction:reset];
     [alert addAction:done];
     [self presentViewController:alert animated:YES completion:nil];
@@ -13014,12 +13254,10 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
     switch (page) {
         case 0: return @[
             @{@"t": @"进度条", @"f": @"时长显示在进度条旁，播放页立即生效。", @"i": DHRows(7, @[@0, @1, @6])},
-            @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2]]},
-            @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4])},
-        ];
-        case 1: return @[
             @{@"t": @"发布信息", @"f": @"显示在视频左下角，播放页立即生效。", @"i": DHRows(7, @[@7, @8, @9, @10])},
+            @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2]]},
             @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
+            @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4])},
         ];
         case 2: return @[
             @{@"t": @"双击 / 长按", @"f": @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。", @"i": DHRowRange(9, 8)},
@@ -13044,7 +13282,8 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"实验", @"f": @"", @"i": @[@[@10, @5]]},
         ];
         case 8: return @[
-            @{@"t": @"", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
+            @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
+            @{@"t": @"弹窗", @"f": @"只是不显示弹窗；低版本被服务器拦下的登录、发布等操作仍会失败。", @"i": @[@[@12, @2]]},
         ];
         case 9: return @[
             @{@"t": @"外观", @"f": @"全局缩放作用于右侧栏与昵称文案。", @"i": DHRows(6, @[@0, @2])},
@@ -13069,17 +13308,16 @@ static NSString *DHGestureConfiguredText(void) {
 // (page id >= 0 a list page, -1 comment settings, -2 media save, -3 about).
 static NSArray<NSDictionary *> *DHSettingsMainLayout(void) {
     return @[
-        @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"信息显示与复制", @"text.alignleft", @1], @[@"四区手势", @"hand.tap", @2]]},
+        @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"四区手势", @"hand.tap", @2]]},
         @{@"t": @"互动", @"r": @[@[@"评论", @"text.bubble", @-1], @[@"分享", @"square.and.arrow.up", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
         @{@"t": @"界面精简", @"r": @[@[@"首页与底栏", @"rectangle.3.offgrid", @4], @[@"长按菜单", @"list.bullet.rectangle", @5], @[@"消息页", @"message", @6], @[@"个人主页", @"person.crop.circle", @7]]},
-        @{@"t": @"其他", @"r": @[@[@"隐私", @"eye.slash", @8], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
+        @{@"t": @"其他", @"r": @[@[@"隐私与弹窗", @"eye.slash", @8], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
     ];
 }
 static NSString *DHSettingsMainSubtitle(NSInteger page) {
     switch (page) {
         case -1: return DHCommentSettingsStatusText();
-        case 0: return @"进度条 · 全屏 · 倍速 · 底部条";
-        case 1: return @"发布时间 · 地区 · 长按复制";
+        case 0: return @"进度条 · 发布信息 · 全屏 · 倍速 · 复制";
         case 2: return DHGestureConfiguredText();
         case 3: return DHShareHideEnabled() ? @"隐藏建群并发送 · 已开启" : @"建群按钮 · 功能行";
         case -2: return @"作品 · 评论 · 聊天表情";
@@ -13091,8 +13329,8 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
         case 6: return @"列表顶部精简";
         case 7: return @"顶栏 · 数据行 · 分页";
         case 8: {
-            NSInteger n = (DHBlockProfileVisitEnabled() ? 1 : 0) + (DHBlockChatReadReceiptEnabled() ? 1 : 0);
-            return n ? [NSString stringWithFormat:@"已开启 %ld 项", (long)n] : @"访客 · 已读";
+            NSInteger n = (DHBlockProfileVisitEnabled() ? 1 : 0) + (DHBlockChatReadReceiptEnabled() ? 1 : 0) + (DHBlockUpgradeAlertEnabled() ? 1 : 0);
+            return n ? [NSString stringWithFormat:@"已开启 %ld 项", (long)n] : @"访客 · 已读 · 更新弹窗";
         }
         case 9: {
             NSString *t = DHAppearanceTheme();
@@ -13112,8 +13350,7 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     DHApplyAppearanceTheme();
-    DHMatchWindowAppearanceForVC(self);
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    DHSettingsThemeAttach(self);
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
@@ -13172,8 +13409,7 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    DHSettingsThemeAttach(self);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
@@ -13206,8 +13442,7 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    DHMatchWindowAppearanceForVC(self);
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    DHSettingsThemeAttach(self);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -13261,7 +13496,7 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     // v1.13: match the key window's dark/light mode.
-    DHMatchWindowAppearanceForVC(self);
+    DHSettingsThemeAttach(self);
     self.title = @"DouyinHelper 诊断";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -13363,109 +13598,32 @@ static void DHRecordSettingsInfo(id settingsVC) {
 // of that, so it floated outside the card. This subclass rebuilds
 // the container (approach ② in the report — the native-cell route
 // needs a cellType enum value that is not statically known).
-@interface DHSettingsRowCell : UITableViewCell
-@property (nonatomic, strong) UIView *dhContainer;
-@property (nonatomic, strong) UILabel *dhTitleLabel;
-@property (nonatomic, strong) UILabel *dhValueLabel;
+// v1.64: the entry is its own card ABOVE Douyin's list (the table's
+// header view), so Douyin's rows, their corner rounding and their
+// index paths are untouched (v1.3–v1.63 inserted a row into section 0,
+// which broke the native last row's bottom corners). Colours, font,
+// icon size/position and chevron are copied live from the native first
+// row, so dark/light follow Douyin on every layout.
+static void DHOpenSettingsFrom(id settingsVC);
+
+@interface DHSettingsEntryHeader : UIView
+@property (nonatomic, weak) UIViewController *dhVC;
+@property (nonatomic, weak) UITableView *dhTable;
+@property (nonatomic, strong) UIView *dhCard;
 @property (nonatomic, strong) UIImageView *dhIcon;
+@property (nonatomic, strong) UILabel *dhTitle;
+@property (nonatomic, strong) UILabel *dhValue;
 @property (nonatomic, strong) UIImageView *dhChevron;
-@property (nonatomic, assign) CGRect dhIconFrame;      // copied from the native row, container coords
+@property (nonatomic, strong) UIView *dhOldHeader;
+@property (nonatomic, assign) CGFloat dhCardX;
+@property (nonatomic, assign) CGFloat dhCardH;
+@property (nonatomic, assign) CGRect dhIconFrame;
 @property (nonatomic, assign) CGFloat dhTitleX;
 @property (nonatomic, assign) CGRect dhChevronFrame;
-@property (nonatomic, assign) BOOL dhAdopted;
-@end
-
-// v1.63: the row is now styled from the native row below it
-// ("账号与安全"): card colour, title font/colour, icon size/position
-// and chevron are read off that cell. Douyin's dark theme is not the
-// UIKit trait, so the v1.4 BGCardSolid/labelColor read resolved light
-// (black title on a navy card in dark mode). Before a native row has
-// been seen the row picks dark/light from the table background.
-static __weak UITableViewCell *dhNativeSettingsRow = nil;
-
-@implementation DHSettingsRowCell
-
-- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
-    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
-    if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.selectionStyle = UITableViewCellSelectionStyleNone;
-        UIView *container = [[UIView alloc] init];
-        [self.contentView addSubview:container];
-        self.dhContainer = container;
-        UIImage *img = [UIImage systemImageNamed:@"puzzlepiece.extension"] ?: [UIImage systemImageNamed:@"slider.horizontal.3"];
-        UIImageView *icon = [[UIImageView alloc] initWithImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
-        icon.contentMode = UIViewContentModeScaleAspectFit;
-        [container addSubview:icon];
-        self.dhIcon = icon;
-        UILabel *title = [[UILabel alloc] init];
-        title.text = @"DouyinHelper";
-        title.font = [UIFont systemFontOfSize:16];
-        [container addSubview:title];
-        self.dhTitleLabel = title;
-        UILabel *value = [[UILabel alloc] init];
-        value.font = [UIFont systemFontOfSize:14];
-        value.textAlignment = NSTextAlignmentRight;
-        [container addSubview:value];
-        self.dhValueLabel = value;
-        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
-        chevron.contentMode = UIViewContentModeScaleAspectFit;
-        [container addSubview:chevron];
-        self.dhChevron = chevron;
-        [self dhApplyFallbackColours];
-    }
-    return self;
-}
-
-- (void)dhApplyFallbackColours {
-    if (self.dhAdopted) return;
-    BOOL dark = self.superview ? DHViewSitsOnDark(self) : DHWindowIsDark();
-    self.dhContainer.backgroundColor = dark ? [UIColor colorWithWhite:0.15 alpha:1] : [UIColor whiteColor];
-    UIColor *text = dark ? [UIColor colorWithWhite:1 alpha:0.9] : [UIColor colorWithWhite:0.08 alpha:1];
-    self.dhTitleLabel.textColor = text;
-    self.dhIcon.tintColor = text;
-    UIColor *dim = dark ? [UIColor colorWithWhite:1 alpha:0.35] : [UIColor colorWithWhite:0 alpha:0.3];
-    self.dhValueLabel.textColor = dim;
-    self.dhChevron.tintColor = dim;
-}
-
-- (void)didMoveToWindow {
-    [super didMoveToWindow];
-    if (self.window) [self dhApplyFallbackColours];
-}
-
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat w = self.contentView.bounds.size.width;
-    CGFloat h = self.contentView.bounds.size.height;
-    if (w <= 0 || h <= 0) return;
-    self.dhContainer.frame = CGRectMake(16, 0, w - 32, h);
-    CGFloat cw = w - 32;
-    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:self.dhContainer.bounds
-        byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
-        cornerRadii:CGSizeMake(10, 10)];
-    CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.frame = self.dhContainer.bounds;
-    mask.path = path.CGPath;
-    self.dhContainer.layer.mask = mask;
-    CGRect icon = self.dhIconFrame;
-    if (icon.size.width <= 0) icon = CGRectMake(16, (h - 22) / 2, 22, 22);
-    else icon.origin.y = (h - icon.size.height) / 2;
-    self.dhIcon.frame = icon;
-    CGRect chev = self.dhChevronFrame;
-    if (chev.size.width <= 0) chev = CGRectMake(cw - 16 - 8, (h - 14) / 2, 8, 14);
-    else chev.origin.y = (h - chev.size.height) / 2;
-    self.dhChevron.frame = chev;
-    CGFloat tx = self.dhTitleX > 0 ? self.dhTitleX : CGRectGetMaxX(icon) + 14;
-    CGFloat vw = 60;
-    self.dhValueLabel.frame = CGRectMake(CGRectGetMinX(chev) - 8 - vw, 0, vw, h);
-    self.dhTitleLabel.frame = CGRectMake(tx, 0, CGRectGetMinX(self.dhValueLabel.frame) - tx - 8, h);
-}
-
 @end
 
 static UILabel *DHFirstTextLabel(UIView *v, NSInteger depth) {
-    if (!v || depth > 4) return nil;
+    if (!v || depth > 5) return nil;
     if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length && !v.hidden) return (UILabel *)v;
     for (UIView *sub in v.subviews) {
         UILabel *l = DHFirstTextLabel(sub, depth + 1);
@@ -13474,71 +13632,184 @@ static UILabel *DHFirstTextLabel(UIView *v, NSInteger depth) {
     return nil;
 }
 static void DHCollectImageViews(UIView *v, NSInteger depth, NSMutableArray<UIImageView *> *out) {
-    if (!v || depth > 4) return;
+    if (!v || depth > 5) return;
     if ([v isKindOfClass:[UIImageView class]] && !v.hidden && ((UIImageView *)v).image && v.bounds.size.width > 4) [out addObject:(UIImageView *)v];
     for (UIView *sub in v.subviews) DHCollectImageViews(sub, depth + 1, out);
 }
 
-static void DHSettingsRowAdoptNative(DHSettingsRowCell *cell, UITableViewCell *native) {
-    if (!cell || !native) return;
-    UIView *nc = DHValueForKeySafe(native, @"containerView");
-    if (![nc isKindOfClass:[UIView class]]) {
-        nc = nil;
-        for (UIView *sub in native.contentView.subviews) if (!nc || sub.bounds.size.width > nc.bounds.size.width) nc = sub;
+@implementation DHSettingsEntryHeader
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        UIView *card = [[UIView alloc] init];
+        card.layer.cornerRadius = 12;
+        if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.clipsToBounds = YES;
+        [self addSubview:card];
+        self.dhCard = card;
+        UIImage *img = [UIImage systemImageNamed:@"puzzlepiece.extension"] ?: [UIImage systemImageNamed:@"slider.horizontal.3"];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [card addSubview:icon];
+        self.dhIcon = icon;
+        UILabel *title = [[UILabel alloc] init];
+        title.text = @"DouyinHelper";
+        title.font = [UIFont systemFontOfSize:16];
+        [card addSubview:title];
+        self.dhTitle = title;
+        UILabel *value = [[UILabel alloc] init];
+        value.font = [UIFont systemFontOfSize:14];
+        value.textAlignment = NSTextAlignmentRight;
+        value.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
+        [card addSubview:value];
+        self.dhValue = value;
+        UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        chevron.contentMode = UIViewContentModeScaleAspectFit;
+        [card addSubview:chevron];
+        self.dhChevron = chevron;
+        UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(dhPress:)];
+        press.minimumPressDuration = 0;
+        [card addGestureRecognizer:press];
+        [self dhApplyFallback];
     }
-    if (!nc || nc.bounds.size.width <= 0) return;
+    return self;
+}
+- (void)dhApplyFallback {
+    BOOL dark = DHDouyinIsDark();
+    self.dhCard.backgroundColor = dark ? [UIColor colorWithRed:37/255.0 green:39/255.0 blue:51/255.0 alpha:1] : [UIColor whiteColor];
+    UIColor *text = dark ? [UIColor colorWithWhite:1 alpha:0.9] : [UIColor colorWithWhite:0.08 alpha:1];
+    self.dhTitle.textColor = text;
+    self.dhIcon.tintColor = text;
+    UIColor *dim = dark ? [UIColor colorWithWhite:1 alpha:0.35] : [UIColor colorWithWhite:0 alpha:0.3];
+    self.dhValue.textColor = dim;
+    self.dhChevron.tintColor = dim;
+}
+- (void)dhPress:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.dhCard.alpha = 0.6;
+    } else if (g.state == UIGestureRecognizerStateEnded) {
+        self.dhCard.alpha = 1;
+        CGPoint p = [g locationInView:self.dhCard];
+        if (CGRectContainsPoint(self.dhCard.bounds, p) && self.dhVC) DHOpenSettingsFrom(self.dhVC);
+    } else if (g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+        self.dhCard.alpha = 1;
+    }
+}
+// Read the native first row: card x/height, colours, font, icon, chevron.
+- (void)dhAdoptFromTable {
+    UITableView *t = self.dhTable;
+    if (!t || [t numberOfSections] < 1 || [t numberOfRowsInSection:0] < 1) { [self dhApplyFallback]; return; }
+    UITableViewCell *native = [t cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+    if (!native) { [self dhApplyFallback]; return; }
+    UIView *nc = nil;
+    @try { id v = [native valueForKey:@"containerView"]; if ([v isKindOfClass:[UIView class]]) nc = v; } @catch (NSException *e) {}
+    if (!nc) for (UIView *sub in native.contentView.subviews) if (!nc || sub.bounds.size.width > nc.bounds.size.width) nc = sub;
+    if (!nc || nc.bounds.size.width <= 0) { [self dhApplyFallback]; return; }
     UIColor *bg = DHOpaqueBgOf(nc);
     UILabel *title = DHFirstTextLabel(nc, 0);
-    if (!bg || !title) return;
-    cell.dhContainer.backgroundColor = bg;
-    cell.dhTitleLabel.textColor = title.textColor;
-    cell.dhTitleLabel.font = title.font;
-    cell.dhIcon.tintColor = title.textColor;
-    cell.dhTitleX = [title convertRect:title.bounds toView:nc].origin.x;
+    if (!bg || !title) { [self dhApplyFallback]; return; }
+    CGRect ncInTable = [nc convertRect:nc.bounds toView:t];
+    self.dhCardX = CGRectGetMinX(ncInTable);
+    self.dhCardH = CGRectGetHeight(ncInTable);
+    self.dhCard.backgroundColor = bg;
+    self.dhTitle.textColor = title.textColor;
+    self.dhTitle.font = title.font;
+    self.dhTitleX = [title convertRect:title.bounds toView:nc].origin.x;
     NSMutableArray<UIImageView *> *imgs = [NSMutableArray array];
     DHCollectImageViews(nc, 0, imgs);
     CGFloat mid = nc.bounds.size.width / 2;
+    UIImageView *bestLeft = nil;
     for (UIImageView *iv in imgs) {
         CGRect f = [iv convertRect:iv.bounds toView:nc];
         if (CGRectGetMidX(f) < mid) {
-            cell.dhIconFrame = f;
+            if (!bestLeft || f.size.width * f.size.height > bestLeft.bounds.size.width * bestLeft.bounds.size.height) bestLeft = iv;
         } else {
-            cell.dhChevronFrame = f;
-            cell.dhChevron.image = iv.image;
-            cell.dhChevron.tintColor = iv.tintColor;
-            cell.dhValueLabel.textColor = iv.tintColor;
+            self.dhChevronFrame = f;
+            self.dhChevron.image = iv.image;
+            self.dhChevron.tintColor = iv.tintColor;
+            self.dhValue.textColor = iv.tintColor;
         }
     }
-    cell.dhAdopted = YES;
-    [cell setNeedsLayout];
-}
-
-static UITableViewCell *DHMakeSettingsRowCell(UITableView *tableView) {
-    DHSettingsRowCell *cell = (DHSettingsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"DHSettingsRow"];
-    if (!cell) {
-        cell = [[DHSettingsRowCell alloc] initWithStyle:UITableViewCellStyleDefault
-                                        reuseIdentifier:@"DHSettingsRow"];
+    if (bestLeft) {
+        self.dhIconFrame = [bestLeft convertRect:bestLeft.bounds toView:nc];
+        self.dhIcon.tintColor = bestLeft.tintColor ?: title.textColor;
+        CGFloat side = MIN(self.dhIconFrame.size.width, self.dhIconFrame.size.height);
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:side * 0.82 weight:UIImageSymbolWeightRegular];
+        self.dhIcon.preferredSymbolConfiguration = cfg;
+    } else {
+        self.dhIcon.tintColor = title.textColor;
     }
-    cell.dhTitleLabel.text = @"DouyinHelper";
-    cell.dhValueLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
-    if (dhNativeSettingsRow) DHSettingsRowAdoptNative(cell, dhNativeSettingsRow);
-    return cell;
+    // remember Douyin's palette for the plugin pages
+    NSInteger idx = DHDouyinIsDark() ? 1 : 0;
+    dhNativeSettingsCard[idx] = bg;
+    UIColor *pageBG = DHOpaqueBgOf(t);
+    if (pageBG) dhNativeSettingsBG[idx] = pageBG;
+    [self setNeedsLayout];
 }
+- (CGFloat)dhHeightForWidth:(CGFloat)w {
+    CGFloat h = (self.dhCardH > 20 ? self.dhCardH : 56) + 14;
+    if (self.dhOldHeader) h += self.dhOldHeader.frame.size.height;
+    return h;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat x = self.dhCardX > 0 ? self.dhCardX : 16;
+    CGFloat h = self.dhCardH > 20 ? self.dhCardH : 56;
+    self.dhCard.frame = CGRectMake(x, 10, w - 2 * x, h);
+    CGFloat cw = w - 2 * x;
+    CGRect icon = self.dhIconFrame;
+    if (icon.size.width <= 0) icon = CGRectMake(16, 0, 24, 24);
+    icon.origin.y = (h - icon.size.height) / 2;
+    self.dhIcon.frame = icon;
+    CGRect chev = self.dhChevronFrame;
+    if (chev.size.width <= 0) chev = CGRectMake(cw - 16 - 8, 0, 8, 14);
+    chev.origin.y = (h - chev.size.height) / 2;
+    self.dhChevron.frame = chev;
+    CGFloat tx = self.dhTitleX > 0 ? self.dhTitleX : CGRectGetMaxX(icon) + 14;
+    CGFloat vw = 64;
+    self.dhValue.frame = CGRectMake(CGRectGetMinX(chev) - 6 - vw, 0, vw, h);
+    self.dhTitle.frame = CGRectMake(tx, 0, CGRectGetMinX(self.dhValue.frame) - tx - 8, h);
+    if (self.dhOldHeader) {
+        CGRect f = self.dhOldHeader.frame;
+        f.origin = CGPointMake(0, CGRectGetMaxY(self.dhCard.frame) + 4);
+        f.size.width = w;
+        self.dhOldHeader.frame = f;
+    }
+}
+@end
 
-// Called once the native row below ours exists and is laid out.
-static void DHSettingsRowRestyleFrom(UITableView *tableView, UITableViewCell *native) {
-    if (!native) return;
-    dhNativeSettingsRow = native;
-    __weak UITableView *wt = tableView;
-    __weak UITableViewCell *wn = native;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UITableView *t = wt;
-        UITableViewCell *n = wn;
-        if (!t || !n) return;
-        [n layoutIfNeeded];
-        UITableViewCell *mine = [t cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
-        if ([mine isKindOfClass:[DHSettingsRowCell class]]) DHSettingsRowAdoptNative((DHSettingsRowCell *)mine, n);
-    });
+static const char kDHEntryHeaderKey = 0;
+// Install (once) and refresh the header card on the root settings table.
+static void DHSettingsEntryRefresh(UIViewController *vc, UITableView *tableView) {
+    if (!vc || !tableView || tableView.bounds.size.width <= 0) return;
+    DHSettingsEntryHeader *hdr = objc_getAssociatedObject(tableView, &kDHEntryHeaderKey);
+    if (!hdr) {
+        hdr = [[DHSettingsEntryHeader alloc] initWithFrame:CGRectMake(0, 0, tableView.bounds.size.width, 70)];
+        UIView *old = tableView.tableHeaderView;
+        if (old && ![old isKindOfClass:[DHSettingsEntryHeader class]] && old.frame.size.height > 1) {
+            hdr.dhOldHeader = old;
+            [hdr addSubview:old];
+        }
+        objc_setAssociatedObject(tableView, &kDHEntryHeaderKey, hdr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // the native rows usually exist only after the first layout
+        __weak UIViewController *wvc = vc;
+        __weak UITableView *wt = tableView;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (wvc && wt) DHSettingsEntryRefresh(wvc, wt);
+        });
+    }
+    hdr.dhVC = vc;
+    hdr.dhTable = tableView;
+    [hdr dhAdoptFromTable];
+    CGFloat w = tableView.bounds.size.width;
+    CGFloat h = [hdr dhHeightForWidth:w];
+    if (tableView.tableHeaderView != hdr || fabs(hdr.frame.size.height - h) > 0.5 || fabs(hdr.frame.size.width - w) > 0.5) {
+        hdr.frame = CGRectMake(0, 0, w, h);
+        tableView.tableHeaderView = hdr;
+    }
+    hdr.dhValue.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
 }
 
 static void DHOpenSettingsFrom(id settingsVC) {
@@ -13556,6 +13827,75 @@ static void DHOpenSettingsFrom(id settingsVC) {
     UIViewController *top = DHTopViewController();
     [top presentViewController:modalNav animated:YES completion:nil];
 }
+
+// ---------- v1.64: block the "版本更新" popup ----------
+// Douyin shows it as a view on a window, a separate window, or a
+// presented controller. Each entry point checks the new view tree for
+// the popup's own words (cheap: only views added to a window / shown
+// windows / presented controllers are walked, max depth 8).
+static NSInteger dhUpgradeBlockedCount = 0;
+static BOOL DHTreeHasUpgradeText(UIView *v, NSInteger depth) {
+    if (!v || depth > 8) return NO;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (!t.length) t = ((UILabel *)v).attributedText.string;
+        if ([t containsString:@"版本过低"] || [t containsString:@"非官方渠道下载"]) return YES;
+    } else if ([v isKindOfClass:[UITextView class]]) {
+        NSString *t = ((UITextView *)v).text;
+        if ([t containsString:@"版本过低"] || [t containsString:@"非官方渠道下载"]) return YES;
+    }
+    for (UIView *sub in v.subviews) if (DHTreeHasUpgradeText(sub, depth + 1)) return YES;
+    return NO;
+}
+static void DHUpgradeCheckView(UIView *view) {
+    if (!DHBlockUpgradeAlertEnabled() || !view) return;
+    __weak UIView *wv = view;
+    // the labels get their text right after the view is added
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *v = wv;
+        if (!v || !v.superview) return;
+        if (!DHTreeHasUpgradeText(v, 0)) return;
+        v.hidden = YES;
+        [v removeFromSuperview];
+        dhUpgradeBlockedCount++;
+        DHNoteLastAction(@"屏蔽版本更新弹窗");
+    });
+}
+
+%hook UIWindow
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    %orig;
+    if (@available(iOS 13.0, *)) {
+        if (previous && previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) DHPostSettingsThemeChanged();
+    }
+}
+- (void)addSubview:(UIView *)view {
+    %orig;
+    if (DHBlockUpgradeAlertEnabled()) DHUpgradeCheckView(view);
+}
+- (void)makeKeyAndVisible {
+    %orig;
+    if (!DHBlockUpgradeAlertEnabled()) return;
+    __weak UIWindow *ww = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = ww;
+        if (!w || w.hidden) return;
+        UIView *root = w.rootViewController.view ?: w;
+        if (w.windowLevel > UIWindowLevelNormal && DHTreeHasUpgradeText(root, 0)) {
+            w.hidden = YES;
+            dhUpgradeBlockedCount++;
+            DHNoteLastAction(@"屏蔽版本更新弹窗（窗口）");
+            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *other in ((UIWindowScene *)scene).windows) {
+                    if (other != w && !other.hidden && other.windowLevel == UIWindowLevelNormal) { [other makeKeyWindow]; return; }
+                }
+            }
+        }
+    });
+}
+%end
+
 
 // ---------- v1.63: two-finger long press opens settings (DYYY port) ----------
 // DYYY adds a 2-touch UILongPressGestureRecognizer to every window and
@@ -13590,13 +13930,16 @@ static void DHPresentSettingsSheet(void) {
     UIViewController *top = DHTopViewController();
     if (!top) return;
     DHSettingsMainViewController *vc = [[DHSettingsMainViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UINavigationController *nav = [[UINavigationController alloc] init];
+    objc_setAssociatedObject(nav, &kDHGlassNavKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nav.viewControllers = @[vc];
     BOOL pad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
     nav.modalPresentationStyle = pad ? UIModalPresentationFullScreen : UIModalPresentationPageSheet;
     if (@available(iOS 15.0, *)) {
         UISheetPresentationController *sheet = nav.sheetPresentationController;
         if (sheet) {
             sheet.prefersGrabberVisible = YES;
+            sheet.preferredCornerRadius = 16;
             sheet.detents = @[[UISheetPresentationControllerDetent largeDetent]];
         }
     }
@@ -14505,62 +14848,15 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
 // AWESettingsTableViewController / FlowKit are deleted.
 %hook AWESettingBaseViewController
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (!DHIsRootSettingsPage(self)) return %orig;
-    if (section == 0) DHRecordSettingsInfo(self);
-    NSInteger n = %orig;
-    return section == 0 ? n + 1 : n;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!DHIsRootSettingsPage(self)) return %orig;
-    if (indexPath.section == 0 && indexPath.row == 0) return DHMakeSettingsRowCell(tableView);
-    if (indexPath.section == 0) {
-        NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
-        UITableViewCell *cell = %orig(tableView, translated);
-        // v1.4 (C): the native first row (translated row 0) gets
-        // cornerType 1 (top rounded) from %orig, but our row above
-        // it already rounds the card top. Reset it to 0 (middle, no
-        // rounding) so the junction has no double-rounded notch.
-        if (indexPath.row == 1 && [cell respondsToSelector:@selector(setCornerType:)]) {
-            @try { [(AWESettingsTableViewCell *)cell setCornerType:0]; } @catch (NSException *e) {}
-        }
-        if (indexPath.row == 1) DHSettingsRowRestyleFrom(tableView, cell);
-        return cell;
-    }
+    if (section == 0 && DHIsRootSettingsPage(self)) DHRecordSettingsInfo(self);
     return %orig;
 }
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!DHIsRootSettingsPage(self)) { %orig; return; }
-    if (indexPath.section == 0 && indexPath.row == 0) {
-        [tableView deselectRowAtIndexPath:indexPath animated:YES];
-        DHOpenSettingsFrom(self);
-        return;
-    }
-    if (indexPath.section == 0) {
-        NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
-        %orig(tableView, translated);
-        return;
-    }
+- (void)viewDidLayoutSubviews {
     %orig;
-}
-- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!DHIsRootSettingsPage(self)) { %orig; return; }
-    if (indexPath.section == 0 && indexPath.row == 0) return;
-    if (indexPath.section == 0) {
-        NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
-        %orig(tableView, cell, translated);
-        return;
-    }
-    %orig;
-}
-- (void)tableView:(UITableView *)tableView didEndDisplayingCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!DHIsRootSettingsPage(self)) { %orig; return; }
-    if (indexPath.section == 0 && indexPath.row == 0) return;
-    if (indexPath.section == 0) {
-        NSIndexPath *translated = [NSIndexPath indexPathForRow:indexPath.row - 1 inSection:0];
-        %orig(tableView, cell, translated);
-        return;
-    }
-    %orig;
+    if (!DHIsRootSettingsPage(self)) return;
+    UITableView *t = nil;
+    @try { id v = [(id)self valueForKey:@"tableView"]; if ([v isKindOfClass:[UITableView class]]) t = v; } @catch (NSException *e) {}
+    if (t) DHSettingsEntryRefresh((UIViewController *)self, t);
 }
 %end
 
@@ -14570,6 +14866,38 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
 // dispatches by runtime class name. It records the last 30 real pages
 // and runs the throttled share scan on layout. No footer is installed.
 %hook UIViewController
+- (void)presentViewController:(UIViewController *)vc animated:(BOOL)animated completion:(void (^)(void))completion {
+    UIViewController *dhRootOfVC = [vc isKindOfClass:[UINavigationController class]] ? ((UINavigationController *)vc).viewControllers.firstObject : vc;
+    if (DHBlockUpgradeAlertEnabled() && vc && ![vc isKindOfClass:[UIAlertController class]] && ![NSStringFromClass([dhRootOfVC class]) hasPrefix:@"DH"]) {
+        NSString *cn = NSStringFromClass([vc class]);
+        BOOL suspect = [cn rangeOfString:@"Upgrade" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                       [cn rangeOfString:@"Update" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                       [cn rangeOfString:@"Alert" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                       [cn rangeOfString:@"Popup" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                       [cn rangeOfString:@"Dialog" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (suspect && vc.isViewLoaded == NO) [vc loadViewIfNeeded];
+        if (suspect && DHTreeHasUpgradeText(vc.view, 0)) {
+            dhUpgradeBlockedCount++;
+            DHNoteLastAction([@"屏蔽版本更新弹窗 " stringByAppendingString:cn]);
+            return;
+        }
+        if (!suspect) {
+            %orig;
+            // other popups fill their labels after presenting: check once
+            __weak UIViewController *wvc = vc;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *p = wvc;
+                if (p && p.presentingViewController && p.isViewLoaded && DHTreeHasUpgradeText(p.view, 0)) {
+                    dhUpgradeBlockedCount++;
+                    DHNoteLastAction(@"屏蔽版本更新弹窗（已呈现）");
+                    [p dismissViewControllerAnimated:NO completion:nil];
+                }
+            });
+            return;
+        }
+    }
+    %orig;
+}
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
     // v1.5 perf: keep this hook light — class-name checks first,
@@ -15975,6 +16303,20 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
     %orig;
     DHPublishInfoApplyToElement(self);
 }
+// v1.64 (DYYY DYYY.xm AWEPlayInteractionTimestampElement -timestampLabel):
+// apply in the label getter too, so the text is ours before Douyin
+// draws it (no native-text flash). Re-entry guard: the apply itself
+// reads timestampLabel.
+- (id)timestampLabel {
+    id label = %orig;
+    static BOOL inApply = NO;
+    if (!inApply && (DHShowPublishTimeEnabled() || DHShowPublishRegionEnabled())) {
+        inApply = YES;
+        DHPublishInfoApplyToElement(self);
+        inApply = NO;
+    }
+    return label;
+}
 %end
 
 // ---------- DYKiller Progress: video duration at the progress bar's right end ----------
@@ -16493,6 +16835,22 @@ static void DHBarFeedVisibilityChanged(BOOL feedVisible) {
 
 %ctor {
     %init;
+    // v1.64: plugin pages get Douyin's card colour on every cell (Douyin's
+    // global cell appearance made them transparent on the grey page).
+    {
+        NSArray *dhPageClasses = @[[DHSettingsViewController class], [DHSettingsMainViewController class], [DHAboutViewController class],
+            [DHMediaSaveSettingsViewController class], [DHShareMenuSettingsViewController class], [DHCommentSettingsViewController class],
+            [DHChannelSettingsViewController class], [DHWorkMenuSettingsViewController class], [DHCommentMenuSettingsViewController class],
+            [DHGestureActionPickerViewController class], [DHDiagnosisViewController class]];
+        for (Class c in dhPageClasses) {
+            [[UITableViewCell appearanceWhenContainedInInstancesOfClasses:@[c]] setBackgroundColor:DHSettingsCardColor()];
+            // v1.65: glass-sheet restyle hooks (only added where the page
+            // does not implement them itself; subclasses inherit).
+            class_addMethod(c, @selector(tableView:willDisplayCell:forRowAtIndexPath:), (IMP)DHGlassWillDisplayCell, "v@:@@@");
+            class_addMethod(c, @selector(tableView:willDisplayHeaderView:forSection:), (IMP)DHGlassWillDisplayHeader, "v@:@@q");
+            class_addMethod(c, @selector(tableView:willDisplayFooterView:forSection:), (IMP)DHGlassWillDisplayFooter, "v@:@@q");
+        }
+    }
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
     NSLog(@"[DouyinHelper] loaded v%@", DH_PLUGIN_VERSION);
     DHNoteLastAction(@"启动 App");
