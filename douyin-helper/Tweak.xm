@@ -15617,7 +15617,7 @@ static NSInteger DHBarBehindSiblingsProbeAndClear(UIView *bar, NSString *tag, NS
     }
     [out appendFormat:@"（重叠同级 %ld 个）", (long)seen];
     if (out.length > 4000) {
-        out = [[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"];
+        out = [NSMutableString stringWithString:[[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"]];
     }
     dhBarBehindSiblingsProbe = [out copy];
     dhBarBehindSiblingsClearedCount += cleared;
