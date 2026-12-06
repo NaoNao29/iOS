@@ -1286,7 +1286,8 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.66"
+// v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
+#define DH_PLUGIN_VERSION @"1.6-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2040,6 +2041,12 @@ static BOOL DHMediaSaveFeedMusicEnabled(void) {
     if (DHPrefObject(@"DouyinHelperMediaSaveFeedMusic") == nil) return NO;
     return DHPrefBool(@"DouyinHelperMediaSaveFeedMusic");
 }
+// v1.67 (item 7): share panel 实况照片 saves the NO-watermark video as a
+// Live Photo. Default ON.
+static BOOL DHShareLivePhotoNoWatermarkEnabled(void) {
+    if (DHPrefObject(@"DouyinHelperShareLivePhotoNoWatermark") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperShareLivePhotoNoWatermark");
+}
 static BOOL DHMediaSaveHapticEnabled(void) {
     if (DHPrefObject(@"DouyinHelperMediaSaveHaptic") == nil) return YES;
     return DHPrefBool(@"DouyinHelperMediaSaveHaptic");
@@ -2598,6 +2605,13 @@ static void DHPostSettingsThemeChanged(void) {
 // white text, cells white 10%. Every page pushed inside that sheet
 // gets the same look; pages opened from 抖音 设置 keep the Douyin look.
 static const char kDHGlassNavKey = 0;
+// v1.67: the two-finger panel is a centred floating card (XUU style),
+// not a bottom sheet. Its nav controller carries this flag.
+static const char kDHFloatingNavKey = 0;
+static BOOL DHSettingsIsFloating(UIViewController *vc) {
+    UINavigationController *nav = [vc isKindOfClass:[UINavigationController class]] ? (UINavigationController *)vc : vc.navigationController;
+    return nav && [objc_getAssociatedObject(nav, &kDHFloatingNavKey) boolValue];
+}
 static BOOL DHSettingsIsGlass(UIViewController *vc) {
     UINavigationController *nav = [vc isKindOfClass:[UINavigationController class]] ? (UINavigationController *)vc : vc.navigationController;
     return nav && [objc_getAssociatedObject(nav, &kDHGlassNavKey) boolValue];
@@ -7186,6 +7200,7 @@ static void DHApplyCurrentSort(void) {
         case 280: key = @"DouyinHelperCollectionBarTransparent"; break;
         case 281: key = @"DouyinHelperTwoFingerSettings"; break;
         case 282: key = @"DouyinHelperBlockUpgradeAlert"; break;
+        case 283: key = @"DouyinHelperShareLivePhotoNoWatermark"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -8786,6 +8801,27 @@ static void DHFeedSaveVideo(id aweme, NSString *source) {
     DHDownloadCandidatesToPhotos(vidCands, YES, @"视频", musicURL);
 }
 
+// v1.67 (item 7): video -> Live Photo with the no-watermark video
+// candidates (same picker as 保存视频) and the cover as the still.
+// Uses the existing pair pipeline (identifier-tagged JPEG + MOV).
+static void DHSaveVideoAsLivePhotoNoWatermark(id aweme, NSString *source) {
+    DHDownloadResolveProbe(aweme, source);
+    id video = DHValueForKeySafe(aweme, @"video");
+    if (!video) { DHShowToast(@"拿不到视频地址"); DHMediaSaveRecord(source, @"—", @"无视频"); return; }
+    NSMutableArray *coverURLs = [NSMutableArray array];
+    for (id src in @[video, aweme]) {
+        for (NSString *k in @[@"originCoverURL", @"coverURL"]) {
+            NSString *c = DHOriginURLString(DHValueForKeySafe(src, k));
+            if (c.length && ![coverURLs containsObject:c]) [coverURLs addObject:c];
+        }
+    }
+    NSArray *imgCands = DHSelectImageCandidates(coverURLs, nil);
+    NSArray *vidCands = DHSelectVideoCandidates(video);
+    if (!imgCands.count || !vidCands.count) { DHShowToast(@"拿不到实况地址"); DHMediaSaveRecord(source, @"—", @"封面或视频候选为空"); return; }
+    DHDownloadLivePhotoCandidates(imgCands, vidCands, @"实况照片");
+    DHMediaSaveRecord(source, @"封面+无水印视频", @"已开始保存实况");
+}
+
 static void DHSaveAllAlbumImages(id aweme, NSString *source) {
     DHDownloadResolveProbe(aweme, source);
     NSArray *album = DHAlbumImagesOfAweme(aweme);
@@ -8929,6 +8965,489 @@ static NSHashTable *DHPublishElements(void) {
     return t;
 }
 
+// v1.67 (item 4): 地级市. Code -> "省 市" table ported verbatim from
+// DYYY CityManager (MIT, huami1314/DYYY 3.0.2); values already carry
+// the province and city separated by a space ("江西 赣州").
+static NSDictionary<NSString *, NSString *> *DHCityCodeMap(void) {
+    static NSDictionary *m = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ m = @{
+        // 直辖市（包含省级和市级代码）
+        @"110000" : @"北京",
+        @"110100" : @"北京",
+        @"120000" : @"天津",
+        @"120100" : @"天津",
+        @"310000" : @"上海",
+        @"310100" : @"上海",
+        @"500000" : @"重庆",
+        @"500100" : @"重庆",
+        // 河北省
+        @"130000" : @"河北",
+        @"130100" : @"河北 石家庄",
+        @"130200" : @"河北 唐山",
+        @"130300" : @"河北 秦皇岛",
+        @"130400" : @"河北 邯郸",
+        @"130500" : @"河北 邢台",
+        @"130600" : @"河北 保定",
+        @"130700" : @"河北 张家口",
+        @"130800" : @"河北 承德",
+        @"130900" : @"河北 沧州",
+        @"131000" : @"河北 廊坊",
+        @"131100" : @"河北 衡水",
+        // 山西省
+        @"140000" : @"山西",
+        @"140100" : @"山西 太原",
+        @"140200" : @"山西 大同",
+        @"140300" : @"山西 阳泉",
+        @"140400" : @"山西 长治",
+        @"140500" : @"山西 晋城",
+        @"140600" : @"山西 朔州",
+        @"140700" : @"山西 晋中",
+        @"140800" : @"山西 运城",
+        @"140900" : @"山西 忻州",
+        @"141000" : @"山西 临汾",
+        @"141100" : @"山西 吕梁",
+        // 内蒙古自治区
+        @"150000" : @"内蒙古",
+        @"150100" : @"内蒙古 呼和浩特",
+        @"150200" : @"内蒙古 包头",
+        @"150300" : @"内蒙古 乌海",
+        @"150400" : @"内蒙古 赤峰",
+        @"150500" : @"内蒙古 通辽",
+        @"150600" : @"内蒙古 鄂尔多斯",
+        @"150700" : @"内蒙古 呼伦贝尔",
+        @"150800" : @"内蒙古 巴彦淖尔",
+        @"150900" : @"内蒙古 乌兰察布",
+        @"152200" : @"内蒙古 兴安",
+        @"152500" : @"内蒙古 锡林郭勒",
+        @"152900" : @"内蒙古 阿拉善",
+        // 辽宁省
+        @"210000" : @"辽宁",
+        @"210100" : @"辽宁 沈阳",
+        @"210200" : @"辽宁 大连",
+        @"210300" : @"辽宁 鞍山",
+        @"210400" : @"辽宁 抚顺",
+        @"210500" : @"辽宁 本溪",
+        @"210600" : @"辽宁 丹东",
+        @"210700" : @"辽宁 锦州",
+        @"210800" : @"辽宁 营口",
+        @"210900" : @"辽宁 阜新",
+        @"211000" : @"辽宁 辽阳",
+        @"211100" : @"辽宁 盘锦",
+        @"211200" : @"辽宁 铁岭",
+        @"211300" : @"辽宁 朝阳",
+        @"211400" : @"辽宁 葫芦岛",
+        // 吉林省
+        @"220000" : @"吉林",
+        @"220100" : @"吉林 长春",
+        @"220200" : @"吉林 吉林",
+        @"220300" : @"吉林 四平",
+        @"220400" : @"吉林 辽源",
+        @"220500" : @"吉林 通化",
+        @"220600" : @"吉林 白山",
+        @"220700" : @"吉林 松原",
+        @"220800" : @"吉林 白城",
+        @"222400" : @"吉林 延边",
+        // 黑龙江省
+        @"230000" : @"黑龙江",
+        @"230100" : @"黑龙江 哈尔滨",
+        @"230200" : @"黑龙江 齐齐哈尔",
+        @"230300" : @"黑龙江 鸡西",
+        @"230400" : @"黑龙江 鹤岗",
+        @"230500" : @"黑龙江 双鸭山",
+        @"230600" : @"黑龙江 大庆",
+        @"230700" : @"黑龙江 伊春",
+        @"230800" : @"黑龙江 佳木斯",
+        @"230900" : @"黑龙江 七台河",
+        @"231000" : @"黑龙江 牡丹江",
+        @"231100" : @"黑龙江 黑河",
+        @"231200" : @"黑龙江 绥化",
+        @"232700" : @"黑龙江 大兴安岭",
+        // 江苏省
+        @"320000" : @"江苏",
+        @"320100" : @"江苏 南京",
+        @"320200" : @"江苏 无锡",
+        @"320300" : @"江苏 徐州",
+        @"320400" : @"江苏 常州",
+        @"320500" : @"江苏 苏州",
+        @"320600" : @"江苏 南通",
+        @"320700" : @"江苏 连云港",
+        @"320800" : @"江苏 淮安",
+        @"320900" : @"江苏 盐城",
+        @"321000" : @"江苏 扬州",
+        @"321100" : @"江苏 镇江",
+        @"321200" : @"江苏 泰州",
+        @"321300" : @"江苏 宿迁",
+        // 浙江省
+        @"330000" : @"浙江",
+        @"330100" : @"浙江 杭州",
+        @"330200" : @"浙江 宁波",
+        @"330300" : @"浙江 温州",
+        @"330400" : @"浙江 嘉兴",
+        @"330500" : @"浙江 湖州",
+        @"330600" : @"浙江 绍兴",
+        @"330700" : @"浙江 金华",
+        @"330800" : @"浙江 衢州",
+        @"330900" : @"浙江 舟山",
+        @"331000" : @"浙江 台州",
+        @"331100" : @"浙江 丽水",
+        // 安徽省
+        @"340000" : @"安徽",
+        @"340100" : @"安徽 合肥",
+        @"340200" : @"安徽 芜湖",
+        @"340300" : @"安徽 蚌埠",
+        @"340400" : @"安徽 淮南",
+        @"340500" : @"安徽 马鞍山",
+        @"340600" : @"安徽 淮北",
+        @"340700" : @"安徽 铜陵",
+        @"340800" : @"安徽 安庆",
+        @"341000" : @"安徽 黄山",
+        @"341100" : @"安徽 滁州",
+        @"341200" : @"安徽 阜阳",
+        @"341300" : @"安徽 宿州",
+        @"341500" : @"安徽 六安",
+        @"341600" : @"安徽 亳州",
+        @"341700" : @"安徽 池州",
+        @"341800" : @"安徽 宣城",
+        // 福建省
+        @"350000" : @"福建",
+        @"350100" : @"福建 福州",
+        @"350200" : @"福建 厦门",
+        @"350300" : @"福建 莆田",
+        @"350400" : @"福建 三明",
+        @"350500" : @"福建 泉州",
+        @"350600" : @"福建 漳州",
+        @"350700" : @"福建 南平",
+        @"350800" : @"福建 龙岩",
+        @"350900" : @"福建 宁德",
+        // 江西省
+        @"360000" : @"江西",
+        @"360100" : @"江西 南昌",
+        @"360200" : @"江西 景德镇",
+        @"360300" : @"江西 萍乡",
+        @"360400" : @"江西 九江",
+        @"360500" : @"江西 新余",
+        @"360600" : @"江西 鹰潭",
+        @"360700" : @"江西 赣州",
+        @"360800" : @"江西 吉安",
+        @"360900" : @"江西 宜春",
+        @"361000" : @"江西 抚州",
+        @"361100" : @"江西 上饶",
+        // 山东省
+        @"370000" : @"山东",
+        @"370100" : @"山东 济南",
+        @"370200" : @"山东 青岛",
+        @"370300" : @"山东 淄博",
+        @"370400" : @"山东 枣庄",
+        @"370500" : @"山东 东营",
+        @"370600" : @"山东 烟台",
+        @"370700" : @"山东 潍坊",
+        @"370800" : @"山东 济宁",
+        @"370900" : @"山东 泰安",
+        @"371000" : @"山东 威海",
+        @"371100" : @"山东 日照",
+        @"371200" : @"山东 莱芜",
+        @"371300" : @"山东 临沂",
+        @"371400" : @"山东 德州",
+        @"371500" : @"山东 聊城",
+        @"371600" : @"山东 滨州",
+        @"371700" : @"山东 菏泽",
+        // 河南省
+        @"410000" : @"河南",
+        @"410100" : @"河南 郑州",
+        @"410200" : @"河南 开封",
+        @"410300" : @"河南 洛阳",
+        @"410400" : @"河南 平顶山",
+        @"410500" : @"河南 安阳",
+        @"410600" : @"河南 鹤壁",
+        @"410700" : @"河南 新乡",
+        @"410800" : @"河南 焦作",
+        @"410900" : @"河南 濮阳",
+        @"411000" : @"河南 许昌",
+        @"411100" : @"河南 漯河",
+        @"411200" : @"河南 三门峡",
+        @"411300" : @"河南 南阳",
+        @"411400" : @"河南 商丘",
+        @"411500" : @"河南 信阳",
+        @"411600" : @"河南 周口",
+        @"411700" : @"河南 驻马店",
+        @"419001" : @"河南 济源",
+        // 湖北省
+        @"420000" : @"湖北",
+        @"420100" : @"湖北 武汉",
+        @"420200" : @"湖北 黄石",
+        @"420300" : @"湖北 十堰",
+        @"420500" : @"湖北 宜昌",
+        @"420600" : @"湖北 襄阳",
+        @"420700" : @"湖北 鄂州",
+        @"420800" : @"湖北 荆门",
+        @"420900" : @"湖北 孝感",
+        @"421000" : @"湖北 荆州",
+        @"421100" : @"湖北 黄冈",
+        @"421200" : @"湖北 咸宁",
+        @"421300" : @"湖北 随州",
+        @"422800" : @"湖北 恩施",
+        @"429004" : @"湖北 仙桃",
+        @"429005" : @"湖北 潜江",
+        @"429006" : @"湖北 天门",
+        @"429021" : @"湖北 神农架",
+        // 湖南省
+        @"430000" : @"湖南",
+        @"430100" : @"湖南 长沙",
+        @"430200" : @"湖南 株洲",
+        @"430300" : @"湖南 湘潭",
+        @"430400" : @"湖南 衡阳",
+        @"430500" : @"湖南 邵阳",
+        @"430600" : @"湖南 岳阳",
+        @"430700" : @"湖南 常德",
+        @"430800" : @"湖南 张家界",
+        @"430900" : @"湖南 益阳",
+        @"431000" : @"湖南 郴州",
+        @"431100" : @"湖南 永州",
+        @"431200" : @"湖南 怀化",
+        @"431300" : @"湖南 娄底",
+        @"433100" : @"湖南 湘西",
+        // 广东省
+        @"440000" : @"广东",
+        @"440100" : @"广东 广州",
+        @"440200" : @"广东 韶关",
+        @"440300" : @"广东 深圳",
+        @"440400" : @"广东 珠海",
+        @"440500" : @"广东 汕头",
+        @"440600" : @"广东 佛山",
+        @"440700" : @"广东 江门",
+        @"440800" : @"广东 湛江",
+        @"440900" : @"广东 茂名",
+        @"441200" : @"广东 肇庆",
+        @"441300" : @"广东 惠州",
+        @"441400" : @"广东 梅州",
+        @"441500" : @"广东 汕尾",
+        @"441600" : @"广东 河源",
+        @"441700" : @"广东 阳江",
+        @"441800" : @"广东 清远",
+        @"441900" : @"广东 东莞",
+        @"442000" : @"广东 中山",
+        @"445100" : @"广东 潮州",
+        @"445200" : @"广东 揭阳",
+        @"445300" : @"广东 云浮",
+        // 广西壮族自治区
+        @"450000" : @"广西",
+        @"450100" : @"广西 南宁",
+        @"450200" : @"广西 柳州",
+        @"450300" : @"广西 桂林",
+        @"450400" : @"广西 梧州",
+        @"450500" : @"广西 北海",
+        @"450600" : @"广西 防城港",
+        @"450700" : @"广西 钦州",
+        @"450800" : @"广西 贵港",
+        @"450900" : @"广西 玉林",
+        @"451000" : @"广西 百色",
+        @"451100" : @"广西 贺州",
+        @"451200" : @"广西 河池",
+        @"451300" : @"广西 来宾",
+        @"451400" : @"广西 崇左",
+        // 海南省
+        @"460000" : @"海南",
+        @"460100" : @"海南 海口",
+        @"460200" : @"海南 三亚",
+        @"460300" : @"海南 三沙",
+        @"460400" : @"海南 儋州",
+        @"469001" : @"海南 五指山",
+        @"469002" : @"海南 琼海",
+        @"469005" : @"海南 文昌",
+        @"469006" : @"海南 万宁",
+        @"469007" : @"海南 东方",
+        @"469021" : @"海南 定安",
+        @"469022" : @"海南 屯昌",
+        @"469023" : @"海南 澄迈",
+        @"469024" : @"海南 临高",
+        @"469025" : @"海南 白沙",
+        @"469026" : @"海南 昌江",
+        @"469027" : @"海南 乐东",
+        @"469028" : @"海南 陵水",
+        @"469029" : @"海南 保亭",
+        @"469030" : @"海南 琼中",
+        // 四川省
+        @"510000" : @"四川",
+        @"510100" : @"四川 成都",
+        @"510300" : @"四川 自贡",
+        @"510400" : @"四川 攀枝花",
+        @"510500" : @"四川 泸州",
+        @"510600" : @"四川 德阳",
+        @"510700" : @"四川 绵阳",
+        @"510800" : @"四川 广元",
+        @"510900" : @"四川 遂宁",
+        @"511000" : @"四川 内江",
+        @"511100" : @"四川 乐山",
+        @"511300" : @"四川 南充",
+        @"511400" : @"四川 眉山",
+        @"511500" : @"四川 宜宾",
+        @"511600" : @"四川 广安",
+        @"511700" : @"四川 达州",
+        @"511800" : @"四川 雅安",
+        @"511900" : @"四川 巴中",
+        @"512000" : @"四川 资阳",
+        @"513200" : @"四川 阿坝",
+        @"513300" : @"四川 甘孜",
+        @"513400" : @"四川 凉山",
+        // 贵州省
+        @"520000" : @"贵州",
+        @"520100" : @"贵州 贵阳",
+        @"520200" : @"贵州 六盘水",
+        @"520300" : @"贵州 遵义",
+        @"520400" : @"贵州 安顺",
+        @"520500" : @"贵州 毕节",
+        @"520600" : @"贵州 铜仁",
+        @"522300" : @"贵州 黔西南",
+        @"522600" : @"贵州 黔东南",
+        @"522700" : @"贵州 黔南",
+        // 云南省
+        @"530000" : @"云南",
+        @"530100" : @"云南 昆明",
+        @"530300" : @"云南 曲靖",
+        @"530400" : @"云南 玉溪",
+        @"530500" : @"云南 保山",
+        @"530600" : @"云南 昭通",
+        @"530700" : @"云南 丽江",
+        @"530800" : @"云南 普洱",
+        @"530900" : @"云南 临沧",
+        @"532300" : @"云南 楚雄",
+        @"532500" : @"云南 红河",
+        @"532600" : @"云南 文山",
+        @"532800" : @"云南 西双版纳",
+        @"532900" : @"云南 大理",
+        @"533100" : @"云南 德宏",
+        @"533300" : @"云南 怒江",
+        @"533400" : @"云南 迪庆",
+        // 西藏自治区
+        @"540000" : @"西藏",
+        @"540100" : @"西藏 拉萨",
+        @"540200" : @"西藏 日喀则",
+        @"540300" : @"西藏 昌都",
+        @"540400" : @"西藏 林芝",
+        @"540500" : @"西藏 山南",
+        @"542400" : @"西藏 那曲",
+        @"542500" : @"西藏 阿里",
+        // 陕西省
+        @"610000" : @"陕西",
+        @"610100" : @"陕西 西安",
+        @"610200" : @"陕西 铜川",
+        @"610300" : @"陕西 宝鸡",
+        @"610400" : @"陕西 咸阳",
+        @"610500" : @"陕西 渭南",
+        @"610600" : @"陕西 延安",
+        @"610700" : @"陕西 汉中",
+        @"610800" : @"陕西 榆林",
+        @"610900" : @"陕西 安康",
+        @"611000" : @"陕西 商洛",
+        // 甘肃省
+        @"620000" : @"甘肃",
+        @"620100" : @"甘肃 兰州",
+        @"620200" : @"甘肃 嘉峪关",
+        @"620300" : @"甘肃 金昌",
+        @"620400" : @"甘肃 白银",
+        @"620500" : @"甘肃 天水",
+        @"620600" : @"甘肃 武威",
+        @"620700" : @"甘肃 张掖",
+        @"620800" : @"甘肃 平凉",
+        @"620900" : @"甘肃 酒泉",
+        @"621000" : @"甘肃 庆阳",
+        @"621100" : @"甘肃 定西",
+        @"621200" : @"甘肃 陇南",
+        @"622900" : @"甘肃 临夏",
+        @"623000" : @"甘肃 甘南",
+        // 青海省
+        @"630000" : @"青海",
+        @"630100" : @"青海 西宁",
+        @"630200" : @"青海 海东",
+        @"632200" : @"青海 海北",
+        @"632300" : @"青海 黄南",
+        @"632500" : @"青海 海南",
+        @"632600" : @"青海 果洛",
+        @"632700" : @"青海 玉树",
+        @"632800" : @"青海 海西",
+        // 宁夏回族自治区
+        @"640000" : @"宁夏",
+        @"640100" : @"宁夏 银川",
+        @"640200" : @"宁夏 石嘴山",
+        @"640300" : @"宁夏 吴忠",
+        @"640400" : @"宁夏 固原",
+        @"640500" : @"宁夏 中卫",
+        // 新疆维吾尔自治区
+        @"650000" : @"新疆",
+        @"650100" : @"新疆 乌鲁木齐",
+        @"650200" : @"新疆 克拉玛依",
+        @"650400" : @"新疆 吐鲁番",
+        @"650500" : @"新疆 哈密",
+        @"652300" : @"新疆 昌吉",
+        @"652700" : @"新疆 博尔塔拉",
+        @"652800" : @"新疆 巴音郭楞",
+        @"652900" : @"新疆 阿克苏",
+        @"653000" : @"新疆 克孜勒苏",
+        @"653100" : @"新疆 喀什",
+        @"653200" : @"新疆 和田",
+        @"654000" : @"新疆 伊犁",
+        @"654200" : @"新疆 塔城",
+        @"654300" : @"新疆 阿勒泰",
+        @"659001" : @"新疆 石河子",
+        @"659002" : @"新疆 阿拉尔",
+        @"659003" : @"新疆 图木舒克",
+        @"659004" : @"新疆 五家渠",
+        @"659005" : @"新疆 北屯",
+        @"659006" : @"新疆 铁门关",
+        @"659007" : @"新疆 双河",
+        @"659008" : @"新疆 可克达拉",
+        // 台湾省
+        @"710000" : @"中国台湾",
+        @"710100" : @"中国台湾 台北",
+        @"710200" : @"中国台湾 高雄",
+        @"710300" : @"中国台湾 台中",
+        @"710400" : @"中国台湾 台北",
+        @"710500" : @"中国台湾 桃园",
+        @"710600" : @"中国台湾 台南",
+        @"710700" : @"中国台湾 彰化",
+        @"710800" : @"中国台湾 屏东",
+        @"710900" : @"中国台湾 云林",
+        @"711000" : @"中国台湾 苗栗",
+        @"711100" : @"中国台湾",
+        @"711200" : @"中国台湾 嘉义县",
+        @"711300" : @"中国台湾 南投",
+        @"711400" : @"中国台湾 宜兰",
+        @"711500" : @"中国台湾",
+        @"711600" : @"中国台湾",
+        @"711700" : @"中国台湾 花莲",
+        @"711800" : @"中国台湾 嘉义市",
+        @"711900" : @"中国台湾 台东",
+        @"712100" : @"中国台湾 澎湖",
+        // 香港特别行政区
+        @"810000" : @"中国香港",
+        @"810100" : @"中国香港 香港岛",
+        @"810200" : @"中国香港 九龙",
+        @"810300" : @"中国香港 新界",
+        // 澳门特别行政区
+        @"820000" : @"中国澳门",
+        @"820100" : @"中国澳门 澳门半岛",
+        @"820200" : @"中国澳门 氹仔",
+        @"820300" : @"中国澳门 路环",
+        @"820400" : @"中国澳门 无堂",
+        @"820500" : @"中国澳门",
+        @"820600" : @"中国澳门",
+        @"820700" : @"中国澳门",
+    }; });
+    return m;
+}
+static NSString *DHCityNameForCode(id code) {
+    NSString *c = [code isKindOfClass:[NSString class]] ? code : ([code respondsToSelector:@selector(stringValue)] ? [code stringValue] : nil);
+    if (c.length < 6 || [c integerValue] == 0) return nil;
+    NSString *name = DHCityCodeMap()[c];
+    if (!name.length) {
+        // unknown county-level code: fall back to its city, then province
+        name = DHCityCodeMap()[[[c substringToIndex:4] stringByAppendingString:@"00"]];
+        if (!name.length) name = DHCityCodeMap()[[[c substringToIndex:2] stringByAppendingString:@"0000"]];
+    }
+    return name.length ? name : nil;
+}
+
 static NSString *DHPublishLineForModel(id model) {
     NSMutableArray *parts = [NSMutableArray array];
     if (DHShowPublishTimeEnabled()) {
@@ -8962,13 +9481,18 @@ static NSString *DHPublishLineForModel(id model) {
         if ([ip isKindOfClass:[NSString class]] && [(NSString *)ip length]) {
             region = [(NSString *)ip stringByReplacingOccurrencesOfString:@"IP属地：" withString:@""];
         }
+        // v1.67: add the prefecture city ("江西 赣州"). cityCode is the
+        // publish city's admin code; only use it when it agrees with
+        // the IP province (or there is no IP text), so a stale code
+        // never shows a different province.
+        NSString *city = DHCityNameForCode(DHValueForKeySafe(model, @"cityCode"));
+        if (city.length) {
+            NSString *prov = [[city componentsSeparatedByString:@" "] firstObject];
+            if (!region.length || [region hasPrefix:prov] || [prov hasPrefix:region]) region = city;
+        }
         if (!region.length) {
             id r = DHValueForKeySafe(model, @"region");
             if ([r isKindOfClass:[NSString class]]) region = r;
-        }
-        if (!region.length) {
-            id c = DHValueForKeySafe(model, @"cityCode");
-            if ([c isKindOfClass:[NSString class]]) region = c;
         }
         if (region.length) [parts addObject:region];
     }
@@ -9841,8 +10365,42 @@ static void DHDismissSortPanel(void) {
 // UIVisualEffectView rebuild (210pt, forced light, 24pt corners,
 // systemGray5 rows) is deleted, not tweaked: every attempt to
 // re-approximate the sheet drifted from it.
+// v1.67 (item 5): the sort list is now the button's own UIMenu. On
+// iOS 26 that is the system liquid-glass menu: it grows out of the
+// button, opens below it (the button sits at the top of the panel),
+// and morphs back into the button on close - Apple's own glass
+// animation, nothing hand-made. The items are built fresh every time
+// the menu opens, so the ✓ always marks the current mode. Older iOS
+// keeps the actionSheet below.
+static void DHAttachSortMenu(UIButton *btn) {
+    if (!btn) return;
+    if (@available(iOS 15.0, *)) {
+        UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+            NSMutableArray *acts = [NSMutableArray array];
+            NSString *current = DHSortMode();
+            for (NSString *mode in DHAllSortModes()) {
+                UIAction *a = [UIAction actionWithTitle:DHSortModeDisplayName(mode) image:nil identifier:nil handler:^(__unused UIAction *x) {
+                    DHSetSortMode(mode);
+                    DHApplyCurrentSort();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        DHApplyCurrentSort();
+                    });
+                }];
+                a.state = [mode isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
+                [acts addObject:a];
+            }
+            dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.67 UIMenu（系统液态玻璃，按钮下方）当前档=%@", DHSortModeDisplayName(current)];
+            completion(acts);
+        }];
+        btn.menu = [UIMenu menuWithTitle:@"评论排序" children:@[items]];
+        btn.showsMenuAsPrimaryAction = YES;
+        if (@available(iOS 16.0, *)) btn.preferredMenuElementOrder = UIContextMenuConfigurationElementOrderFixed;
+    }
+}
+
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender) return;
+    if (sender.showsMenuAsPrimaryAction && sender.menu) return;   // v1.67: the menu handles the tap
     DHDismissSortPanel();
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序"
         message:nil preferredStyle:UIAlertControllerStyleActionSheet];
@@ -10258,6 +10816,7 @@ static void DHInstallSortButton(id innerVC) {
     else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
     sortBtn.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+    DHAttachSortMenu(sortBtn);   // v1.67: system liquid-glass menu under the button
     [blur.contentView addSubview:sortBtn];
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     container.frame = CGRectMake(w - 72, 8, 28, 28);
@@ -11552,6 +12111,7 @@ static UIView *DHFindHUDStatusBarCover(UIView *hudView) {
     }
     return nil;
 }
+static BOOL DHViewIsOwnedHUDCover(UIView *v);
 static BOOL dhCoverRestoring = NO;   // v1.66: lets restore un-hide past the setHidden: guard
 static void DHCommentBlackCoverRestore(void) {
     dhCoverRestoring = YES;
@@ -11561,6 +12121,7 @@ static void DHCommentBlackCoverRestore(void) {
     if (!hudView) { dhBlackBlockLastHiddenCover = nil; return; }
     for (UIView *view in hudView.subviews) {
         if (!objc_getAssociatedObject(view, &kDHCommentBlackCoverHiddenKey)) continue;
+        if (DHViewIsOwnedHUDCover(view)) continue;   // v1.67: the HUD cover stays hidden
         view.hidden = NO;
         objc_setAssociatedObject(view, &kDHCommentBlackCoverHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhBlackBlockRestoredCount++;
@@ -11633,8 +12194,36 @@ static BOOL DHViewIsHUDTopCover(UIView *v) {
     return !(fabs(CGRectGetMinX(f)) > 1.0 || fabs(CGRectGetMinY(f)) > 1.0 ||
              fabs(CGRectGetWidth(f) - width) > 1.0 || fabs(CGRectGetHeight(f) - safeTop) > 2.0);
 }
+// v1.67: v1.66 still flashed on a video's first open. The cover is
+// owned by THAT video's AWEPlayInteractionViewController (one per
+// cell), and it can be built and shown before any comment VC exists,
+// so a time gate keyed on the panel is always a frame late. The
+// cover is now recognised by its owner instead - a plain black
+// status-bar-height strip that is a direct subview of a play-
+// interaction VC's view - and kept hidden at all times, gate or not.
+static Class DHPlayInteractionVCClass(void) {
+    static Class c = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ c = NSClassFromString(@"AWEPlayInteractionViewController"); });
+    return c;
+}
+static BOOL DHViewIsOwnedHUDCover(UIView *v) {
+    if (object_getClass(v) != [UIView class]) return NO;
+    UIView *sup = v.superview;
+    Class pc = DHPlayInteractionVCClass();
+    if (!sup || !pc || ![sup.nextResponder isKindOfClass:pc]) return NO;
+    if (!DHColorIsOpaqueBlack(v.backgroundColor)) return NO;
+    UIWindow *kw = v.window ?: DHKeyWindow();
+    CGFloat safeTop = kw.safeAreaInsets.top;
+    CGFloat width = CGRectGetWidth(sup.bounds);
+    if (safeTop <= 1.0 || width <= 0) return NO;
+    CGRect f = v.frame;
+    return fabs(CGRectGetMinX(f)) <= 1.0 && fabs(CGRectGetMinY(f)) <= 1.0 &&
+           fabs(CGRectGetWidth(f) - width) <= 1.0 && fabs(CGRectGetHeight(f) - safeTop) <= 2.0;
+}
 static void DHHideIfHUDTopCover(UIView *v) {
     if (v.hidden) return;
+    if (DHViewIsOwnedHUDCover(v)) { DHBlackCoverHideFound(v, NO); return; }
     if (!DHCommentCoverGateOpen()) return;
     if (!DHViewIsHUDTopCover(v)) return;
     DHBlackCoverHideFound(v, NO);
@@ -12912,7 +13501,7 @@ static void DHHomeLeftSideRefresh(void);
 @property (nonatomic, copy) NSArray<NSDictionary *> *groups;   // @{@"t": header, @"f": footer, @"i": @[@[@section, @row], ...]}
 @property (nonatomic, copy) NSString *pageTitle;
 @end
-@interface DHSettingsMainViewController : UITableViewController
+@interface DHSettingsMainViewController : UITableViewController <UITextFieldDelegate>
 @end
 @interface DHMediaSaveSettingsViewController : UITableViewController
 @end
@@ -13469,7 +14058,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；分享面板功能行在子页里逐项开关。", @"i": DHRowRange(2, 2)},
         ];
         case 4: return @[
-            @{@"t": @"顶部", @"f": @"首次打开首页时自动记录全部频道。左上角按钮：隐藏只是看不见、位置还在（也点不到）；移除连位置一起去掉。", @"i": @[@[@11, @0], @[@11, @5]]},
+            @{@"t": @"顶部", @"f": @"首次打开首页时自动记录全部频道。左上角按钮：隐藏只藏图标、点原位置照样能打开侧栏；移除连按钮一起去掉。", @"i": @[@[@11, @0], @[@11, @5]]},
             @{@"t": @"底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
             @{@"t": @"侧栏", @"f": @"", @"i": @[@[@10, @1]]},
         ];
@@ -13543,6 +14132,37 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
     }
 }
 
+// v1.67: search index over every engine row reachable from the
+// category pages: title, the row's address, its category, and whether
+// it is a switch that is on (for the header's "N 项设置 · M 项已开启").
+static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
+    static DHSettingsViewController *eng = nil;
+    if (!eng) eng = [[DHSettingsViewController alloc] init];
+    UITableView *tv = eng.tableView;
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *g in DHSettingsMainLayout()) {
+        for (NSArray *r in g[@"r"]) {
+            NSInteger page = [r[2] integerValue];
+            if (page < 0) continue;
+            for (NSDictionary *grp in DHSettingsPage(page)) {
+                for (NSArray *pair in grp[@"i"]) {
+                    NSString *key = [NSString stringWithFormat:@"%@-%@", pair[0], pair[1]];
+                    if ([seen containsObject:key]) continue;
+                    [seen addObject:key];
+                    UITableViewCell *cell = nil;
+                    @try { cell = [eng tableView:tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:[pair[1] integerValue] inSection:[pair[0] integerValue]]]; } @catch (NSException *e) { cell = nil; }
+                    NSString *title = cell.textLabel.text;
+                    if (!title.length) continue;
+                    BOOL on = [cell.accessoryView isKindOfClass:[UISwitch class]] && ((UISwitch *)cell.accessoryView).isOn;
+                    [out addObject:@{@"t": title, @"d": cell.detailTextLabel.text ?: @"", @"p": pair, @"c": r[0], @"page": @(page), @"on": @(on)}];
+                }
+            }
+        }
+    }
+    return out;
+}
+
 @implementation DHSettingsMainViewController
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -13556,10 +14176,202 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
+    if (DHSettingsIsFloating(self)) [self dhBuildFloatingChrome];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (DHSettingsIsFloating(self)) [self dhBuildFloatingChrome];   // counts + theme colour
     [self.tableView reloadData];   // subtitles reflect changes made in sub-pages
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *h = self.tableView.tableHeaderView;
+    if (h && fabs(CGRectGetWidth(h.frame) - CGRectGetWidth(self.tableView.bounds)) > 0.5) {
+        CGRect f = h.frame; f.size.width = CGRectGetWidth(self.tableView.bounds); h.frame = f;
+        self.tableView.tableHeaderView = h;
+        UIView *ft = self.tableView.tableFooterView;
+        if (ft) { CGRect ff = ft.frame; ff.size.width = f.size.width; ft.frame = ff; self.tableView.tableFooterView = ft; }
+    }
+}
+// v1.67 (item 1): XUU-style chrome inside the floating card - a header
+// card (badge, name, version, setting counts, close button), a search
+// capsule, and a bottom row of quick entries.
+- (void)dhBuildFloatingChrome {
+    CGFloat W = MAX(CGRectGetWidth(self.tableView.bounds), 300);
+    UIColor *accent = DHIconTintColor();
+    NSArray *index = DHSettingsSearchIndex();
+    NSInteger onCount = 0;
+    for (NSDictionary *d in index) if ([d[@"on"] boolValue]) onCount++;
+
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 204)];
+    UIView *card = DHPanelCardBackgroundView();
+    card.tag = 0;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:card];
+
+    UIView *badge = [[UIView alloc] init];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.layer.cornerRadius = 32;
+    badge.clipsToBounds = YES;
+    CAGradientLayer *bg = [CAGradientLayer layer];
+    bg.frame = CGRectMake(0, 0, 64, 64);
+    bg.colors = @[(__bridge id)accent.CGColor, (__bridge id)[accent colorWithAlphaComponent:0.55].CGColor];
+    bg.startPoint = CGPointMake(0, 0); bg.endPoint = CGPointMake(1, 1);
+    [badge.layer addSublayer:bg];
+    UILabel *mono = [[UILabel alloc] init];
+    mono.translatesAutoresizingMaskIntoConstraints = NO;
+    mono.text = @"DH";
+    mono.font = [UIFont systemFontOfSize:24 weight:UIFontWeightHeavy];
+    mono.textColor = [UIColor whiteColor];
+    [badge addSubview:mono];
+
+    UILabel *name = [[UILabel alloc] init];
+    name.text = @"DouyinHelper";
+    name.font = [UIFont systemFontOfSize:21 weight:UIFontWeightHeavy];
+    name.textColor = [UIColor whiteColor];
+    UILabel *ver = [[UILabel alloc] init];
+    ver.text = [NSString stringWithFormat:@"抖音助手 · v%@", DH_PLUGIN_VERSION];
+    ver.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    ver.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    UILabel *stat = [[UILabel alloc] init];
+    NSMutableAttributedString *st = [[NSMutableAttributedString alloc] initWithString:@"● " attributes:@{NSForegroundColorAttributeName: [UIColor systemGreenColor], NSFontAttributeName: [UIFont systemFontOfSize:11]}];
+    [st appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%lu 项设置 · %ld 项已开启", (unsigned long)index.count, (long)onCount] attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.75], NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]}]];
+    stat.attributedText = st;
+    UIView *pill = [[UIView alloc] init];
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
+    pill.layer.cornerRadius = 13;
+    stat.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:stat];
+    UIStackView *texts = [[UIStackView alloc] initWithArrangedSubviews:@[name, ver]];
+    texts.axis = UILayoutConstraintAxisVertical;
+    texts.spacing = 3;
+    texts.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightBold]] forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:1 alpha:0.85];
+    close.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    close.layer.cornerRadius = 18;
+    [close addTarget:self action:@selector(dhDone) forControlEvents:UIControlEventTouchUpInside];
+
+    for (UIView *v in @[badge, texts, pill, close]) [card addSubview:v];
+
+    UISearchTextField *search = [[UISearchTextField alloc] init];
+    search.translatesAutoresizingMaskIntoConstraints = NO;
+    search.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"搜索设置" attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.5]}];
+    search.textColor = [UIColor whiteColor];
+    search.tintColor = accent;
+    search.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
+    search.borderStyle = UITextBorderStyleNone;
+    search.layer.cornerRadius = 23;
+    search.layer.borderWidth = 0.5;
+    search.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    search.clipsToBounds = YES;
+    search.returnKeyType = UIReturnKeySearch;
+    search.leftView.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
+    search.delegate = self;
+    [header addSubview:search];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:header.topAnchor constant:14],
+        [card.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [card.heightAnchor constraintEqualToConstant:118],
+        [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [badge.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [badge.widthAnchor constraintEqualToConstant:64],
+        [badge.heightAnchor constraintEqualToConstant:64],
+        [mono.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor],
+        [mono.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor],
+        [texts.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:14],
+        [texts.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [texts.trailingAnchor constraintLessThanOrEqualToAnchor:close.leadingAnchor constant:-8],
+        [pill.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [pill.topAnchor constraintEqualToAnchor:texts.bottomAnchor constant:8],
+        [pill.heightAnchor constraintEqualToConstant:26],
+        [pill.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-14],
+        [stat.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:10],
+        [stat.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-10],
+        [stat.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+        [close.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [close.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [close.widthAnchor constraintEqualToConstant:36],
+        [close.heightAnchor constraintEqualToConstant:36],
+        [search.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:14],
+        [search.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
+        [search.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [search.heightAnchor constraintEqualToConstant:46],
+    ]];
+    self.tableView.tableHeaderView = header;
+
+    // bottom quick entries
+    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 96)];
+    UIView *fcard = DHPanelCardBackgroundView();
+    fcard.tag = 0;
+    fcard.translatesAutoresizingMaskIntoConstraints = NO;
+    [footer addSubview:fcard];
+    NSArray *entries = @[@[@"关于插件", @"info.circle", @-3], @[@"诊断报告", @"stethoscope", @-10], @[@"外观设置", @"paintpalette", @9]];
+    NSMutableArray *btns = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)entries.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = 9100 + i;
+        b.tintColor = accent;
+        UIImage *img = [UIImage systemImageNamed:entries[i][1] withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]];
+        UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+        iv.tintColor = accent;
+        UILabel *l = [[UILabel alloc] init];
+        l.text = entries[i][0];
+        l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        l.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+        UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[iv, l]];
+        sv.axis = UILayoutConstraintAxisVertical;
+        sv.alignment = UIStackViewAlignmentCenter;
+        sv.spacing = 5;
+        sv.userInteractionEnabled = NO;
+        sv.translatesAutoresizingMaskIntoConstraints = NO;
+        [b addSubview:sv];
+        [NSLayoutConstraint activateConstraints:@[[sv.centerXAnchor constraintEqualToAnchor:b.centerXAnchor], [sv.centerYAnchor constraintEqualToAnchor:b.centerYAnchor]]];
+        [b addTarget:self action:@selector(dhQuickEntry:) forControlEvents:UIControlEventTouchUpInside];
+        [btns addObject:b];
+    }
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:btns];
+    row.distribution = UIStackViewDistributionFillEqually;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [fcard addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [fcard.topAnchor constraintEqualToAnchor:footer.topAnchor constant:10],
+        [fcard.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
+        [fcard.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-16],
+        [fcard.heightAnchor constraintEqualToConstant:70],
+        [row.topAnchor constraintEqualToAnchor:fcard.topAnchor],
+        [row.bottomAnchor constraintEqualToAnchor:fcard.bottomAnchor],
+        [row.leadingAnchor constraintEqualToAnchor:fcard.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:fcard.trailingAnchor],
+    ]];
+    self.tableView.tableFooterView = footer;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+}
+- (void)dhQuickEntry:(UIButton *)b {
+    NSInteger i = b.tag - 9100;
+    if (i == 0) [self dhOpenRow:@[@"关于插件", @"info.circle", @-3]];
+    else if (i == 1) DHShowDiagnosis();
+    else [self dhOpenRow:@[@"外观与呼出", @"paintpalette", @9]];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)tf {
+    [tf resignFirstResponder];
+    NSString *q = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (!q.length) return YES;
+    NSMutableArray *pairs = [NSMutableArray array];
+    for (NSDictionary *d in DHSettingsSearchIndex()) {
+        if ([d[@"t"] localizedCaseInsensitiveContainsString:q] || [d[@"d"] localizedCaseInsensitiveContainsString:q] || [d[@"c"] localizedCaseInsensitiveContainsString:q]) [pairs addObject:d[@"p"]];
+    }
+    DHSettingsListViewController *list = [[DHSettingsListViewController alloc] init];
+    list.pageTitle = [NSString stringWithFormat:@"搜索 “%@”", q];
+    list.groups = @[@{@"t": pairs.count ? [NSString stringWithFormat:@"%lu 个结果", (unsigned long)pairs.count] : @"", @"f": pairs.count ? @"" : @"没有找到相关设置，换个词试试。", @"i": pairs}];
+    [self.navigationController pushViewController:list animated:YES];
+    return YES;
 }
 - (void)dhDone {
     UINavigationController *nav = self.navigationController;
@@ -13597,25 +14409,25 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
     return (NSInteger)[DHSettingsMainLayout()[section][@"r"] count];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if ([self dhCards]) { NSString *t = [self dhFlat][section][@"t"]; return t.length ? t : nil; }
+    if ([self dhCards]) return nil;
     return DHSettingsMainLayout()[section][@"t"];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (DHSettingsIsFloating(self)) return nil;   // version lives in the header card
     NSInteger last = [self numberOfSectionsInTableView:tableView] - 1;
     if (section != last) return nil;
     return [NSString stringWithFormat:@"DouyinHelper v%@ · 适用于抖音 41.4.0", DH_PLUGIN_VERSION];
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    return [self dhCards] ? 70 : UITableViewAutomaticDimension;
+    return [self dhCards] ? 62 : UITableViewAutomaticDimension;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if (![self dhCards]) return UITableViewAutomaticDimension;
-    NSString *t = [self dhFlat][section][@"t"];
-    return t.length ? 40 : 10;
+    return section == 0 ? 4 : 10;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     if (![self dhCards]) return UITableViewAutomaticDimension;
-    return section == [self numberOfSectionsInTableView:tableView] - 1 ? UITableViewAutomaticDimension : 0.01;
+    return 0.01;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *row = [self dhRow:indexPath];
@@ -13623,27 +14435,33 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
         static NSString *cid = @"DHCardCell";
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
-            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]];
             chev.tintColor = [UIColor colorWithWhite:1 alpha:0.45];
             cell.accessoryView = chev;
         }
         cell.backgroundView = DHPanelCardBackgroundView();   // rebuilt so a theme switch takes effect
         cell.backgroundColor = [UIColor clearColor];
         cell.textLabel.text = row[0];
-        cell.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+        cell.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
         cell.textLabel.textColor = [UIColor whiteColor];
-        cell.detailTextLabel.text = DHSettingsMainSubtitle([row[2] integerValue]);
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:13];
-        cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
-        cell.imageView.image = DHIconTile(row[1], DHIconTintColor());
+        NSInteger page = [row[2] integerValue];
+        NSInteger n = 0;
+        if (page >= 0) for (NSDictionary *g in DHSettingsPage(page)) n += (NSInteger)[g[@"i"] count];
+        cell.detailTextLabel.text = n > 0 ? [NSString stringWithFormat:@"%ld", (long)n] : @"";
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        cell.imageView.image = [UIImage systemImageNamed:row[1] withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium]];
+        cell.imageView.tintColor = DHIconTintColor();
         return cell;
     }
     return DHSettingsNavCell(tableView, row[0], DHSettingsMainSubtitle([row[2] integerValue]), row[1]);
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSArray *row = [self dhRow:indexPath];
+    [self dhOpenRow:[self dhRow:indexPath]];
+}
+- (void)dhOpenRow:(NSArray *)row {
     NSInteger page = [row[2] integerValue];
     UIViewController *sub = nil;
     if (page == -1) sub = [[DHCommentSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -13670,9 +14488,9 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
     DHSettingsThemeAttach(self);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 2; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return [NSString stringWithFormat:@"DouyinHelper v%@ · 在首页双指长按也能打开设置；诊断报告在设置页“诊断”里。", DH_PLUGIN_VERSION];
+    return @"在首页双指长按也能打开设置；诊断报告在设置页“诊断”里。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -13680,9 +14498,12 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHAboutCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION]; }
-    else if (indexPath.row == 1) { cell.textLabel.text = @"目标抖音"; cell.detailTextLabel.text = @"41.4.0"; }
-    else { cell.textLabel.text = @"源码"; cell.detailTextLabel.text = @"NaoNao29/iOS"; }
+    if (indexPath.row == 0) { cell.textLabel.text = @"插件版本"; cell.detailTextLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION]; }
+    else {
+        NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        cell.textLabel.text = @"抖音版本";
+        cell.detailTextLabel.text = dv.length ? dv : @"41.4.0";
+    }
     return cell;
 }
 @end
@@ -13704,7 +14525,7 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 6;
+    if (section == 0) return 7;
     if (section == 1) return 4;
     if (section == 2) return 1;
     return 1;
@@ -13723,11 +14544,11 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
-        NSArray *titles = @[@"保存视频", @"保存当前图片", @"保存全部图片", @"保存封面", @"保存音乐", @"视频无音轨时补音"];
-        NSArray *details = @[@"长按菜单保存无水印视频", @"只保存当前这张图", @"保存图集全部图片", @"保存视频封面图", @"保存背景音乐（分享面板存文件）", @"无声视频保存时把原声混进去"];
-        NSArray *icons = @[@"video", @"photo", @"photo.on.rectangle", @"rectangle", @"music.note", @"speaker.wave.2"];
-        NSArray *ons = @[@(DHMediaSaveFeedVideoEnabled()), @(DHMediaSaveFeedCurrentImageEnabled()), @(DHMediaSaveFeedAllImagesEnabled()), @(DHMediaSaveFeedCoverEnabled()), @(DHMediaSaveFeedMusicEnabled()), @(DHVideoAudioMixEnabled())];
-        NSArray *tags = @[@260, @261, @262, @263, @264, @211];
+        NSArray *titles = @[@"保存视频", @"保存当前图片", @"保存全部图片", @"保存封面", @"保存音乐", @"视频无音轨时补音", @"分享面板实况照片去水印"];
+        NSArray *details = @[@"长按菜单保存无水印视频", @"只保存当前这张图", @"保存图集全部图片", @"保存视频封面图", @"保存背景音乐（分享面板存文件）", @"无声视频保存时把原声混进去", @"分享面板“实况照片”改存无水印实况，默认开启"];
+        NSArray *icons = @[@"video", @"photo", @"photo.on.rectangle", @"rectangle", @"music.note", @"speaker.wave.2", @"livephoto"];
+        NSArray *ons = @[@(DHMediaSaveFeedVideoEnabled()), @(DHMediaSaveFeedCurrentImageEnabled()), @(DHMediaSaveFeedAllImagesEnabled()), @(DHMediaSaveFeedCoverEnabled()), @(DHMediaSaveFeedMusicEnabled()), @(DHVideoAudioMixEnabled()), @(DHShareLivePhotoNoWatermarkEnabled())];
+        NSArray *tags = @[@260, @261, @262, @263, @264, @211, @283];
         return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], icons[indexPath.row], [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
     }
     if (indexPath.section == 1) {
@@ -14259,6 +15080,8 @@ static NSInteger dhTwoFingerOpenCount = 0;
 }
 - (void)dhInstallBackground {
     [self.dhBackground removeFromSuperview];
+    self.dhBackground = nil;
+    if (DHSettingsIsFloating(self)) return;   // the floating card draws the glass
     UIView *bg = DHPanelBackgroundView();
     bg.frame = self.view.bounds;
     bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -14276,6 +15099,7 @@ static NSInteger dhTwoFingerOpenCount = 0;
 }
 - (void)navigationController:(UINavigationController *)nc willShowViewController:(UIViewController *)vc animated:(BOOL)animated {
     DHGlassStyleVC(vc);
+    if (DHSettingsIsFloating(self)) [nc setNavigationBarHidden:(vc == nc.viewControllers.firstObject) animated:animated];
 }
 - (id<UIViewControllerAnimatedTransitioning>)navigationController:(UINavigationController *)nc animationControllerForOperation:(UINavigationControllerOperation)op fromViewController:(UIViewController *)fromVC toViewController:(UIViewController *)toVC {
     if (op == UINavigationControllerOperationNone) return nil;
@@ -14317,26 +15141,129 @@ static NSInteger dhTwoFingerOpenCount = 0;
 }
 @end
 
+// v1.67 (item 1): centred floating card over the video (XUU style).
+// The card itself is the glass (毛玻璃 or 液态玻璃); the settings
+// navigation lives inside it, so pages push and pop within the card.
+// Tap outside or the ✕ closes it. Open: grows from 88% with a soft
+// spring; close: shrinks and fades - the liquid-glass pop.
+@interface DHFloatingPanelController : UIViewController <UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning>
+@property (nonatomic, strong) UIView *dhDim;
+@property (nonatomic, strong) UIView *dhCard;
+@property (nonatomic, strong) UIView *dhCardBG;
+@property (nonatomic, strong) DHGlassNavController *dhNav;
+@property (nonatomic, assign) BOOL dhPresenting;
+@property (nonatomic, strong) id dhThemeToken;
+@end
+@implementation DHFloatingPanelController
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        self.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        self.transitioningDelegate = self;
+        if (@available(iOS 13.0, *)) self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    self.dhDim = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.dhDim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.dhDim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
+    [self.dhDim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dhClose)]];
+    [self.view addSubview:self.dhDim];
+
+    self.dhCard = [[UIView alloc] init];
+    self.dhCard.layer.cornerRadius = 34;
+    if (@available(iOS 13.0, *)) self.dhCard.layer.cornerCurve = kCACornerCurveContinuous;
+    self.dhCard.clipsToBounds = YES;
+    [self.view addSubview:self.dhCard];
+    [self dhInstallCardBackground];
+
+    DHSettingsMainViewController *root = [[DHSettingsMainViewController alloc] init];
+    DHGlassNavController *nav = [[DHGlassNavController alloc] init];
+    objc_setAssociatedObject(nav, &kDHGlassNavKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(nav, &kDHFloatingNavKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nav.viewControllers = @[root];
+    [nav setNavigationBarHidden:YES animated:NO];
+    [self addChildViewController:nav];
+    nav.view.frame = self.dhCard.bounds;
+    nav.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.dhCard addSubview:nav.view];
+    [nav didMoveToParentViewController:self];
+    self.dhNav = nav;
+
+    __weak DHFloatingPanelController *ws = self;
+    self.dhThemeToken = [[NSNotificationCenter defaultCenter] addObserverForName:kDHSettingsThemeNote object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
+        [ws dhInstallCardBackground];
+    }];
+}
+- (void)dealloc {
+    if (self.dhThemeToken) [[NSNotificationCenter defaultCenter] removeObserver:self.dhThemeToken];
+}
+- (void)dhInstallCardBackground {
+    [self.dhCardBG removeFromSuperview];
+    UIView *bg = DHPanelBackgroundView();
+    bg.frame = self.dhCard.bounds;
+    bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    bg.userInteractionEnabled = NO;
+    [self.dhCard insertSubview:bg atIndex:0];
+    self.dhCardBG = bg;
+    BOOL liquid = DHPanelStyle() == 1;
+    self.dhCard.layer.borderWidth = liquid ? 0.8 : 0.5;
+    self.dhCard.layer.borderColor = [UIColor colorWithWhite:1 alpha:liquid ? 0.32 : 0.12].CGColor;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    UIEdgeInsets sa = self.view.safeAreaInsets;
+    CGFloat w = MIN(CGRectGetWidth(b) - 44, 400);
+    CGFloat h = MIN(CGRectGetHeight(b) - sa.top - sa.bottom - 130, 700);
+    self.dhCard.bounds = CGRectMake(0, 0, w, MAX(h, 360));
+    self.dhCard.center = CGPointMake(CGRectGetMidX(b), sa.top + (CGRectGetHeight(b) - sa.top - sa.bottom) / 2);
+}
+- (void)dhClose { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForPresentedController:(UIViewController *)p presentingController:(UIViewController *)pc sourceController:(UIViewController *)s {
+    self.dhPresenting = YES; return self;
+}
+- (id<UIViewControllerAnimatedTransitioning>)animationControllerForDismissedController:(UIViewController *)d {
+    self.dhPresenting = NO; return self;
+}
+- (NSTimeInterval)transitionDuration:(id<UIViewControllerContextTransitioning>)ctx { return self.dhPresenting ? 0.5 : 0.28; }
+- (void)animateTransition:(id<UIViewControllerContextTransitioning>)ctx {
+    UIView *container = [ctx containerView];
+    if (self.dhPresenting) {
+        self.view.frame = container.bounds;
+        [container addSubview:self.view];
+        [self.view layoutIfNeeded];
+        self.dhDim.alpha = 0;
+        self.dhCard.alpha = 0;
+        self.dhCard.transform = CGAffineTransformMakeScale(0.88, 0.88);
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            self.dhDim.alpha = 1;
+            self.dhCard.alpha = 1;
+            self.dhCard.transform = CGAffineTransformIdentity;
+        } completion:^(__unused BOOL f) { [ctx completeTransition:![ctx transitionWasCancelled]]; }];
+    } else {
+        [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            self.dhDim.alpha = 0;
+            self.dhCard.alpha = 0;
+            self.dhCard.transform = CGAffineTransformMakeScale(0.9, 0.9);
+        } completion:^(__unused BOOL f) {
+            [self.view removeFromSuperview];
+            [ctx completeTransition:![ctx transitionWasCancelled]];
+        }];
+    }
+}
+@end
+
 static void DHPresentSettingsSheet(void) {
     UIViewController *top = DHTopViewController();
     if (!top) return;
-    DHSettingsMainViewController *vc = [[DHSettingsMainViewController alloc] init];
-    DHGlassNavController *nav = [[DHGlassNavController alloc] init];
-    objc_setAssociatedObject(nav, &kDHGlassNavKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    nav.viewControllers = @[vc];
-    BOOL pad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
-    nav.modalPresentationStyle = pad ? UIModalPresentationFullScreen : UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        UISheetPresentationController *sheet = nav.sheetPresentationController;
-        if (sheet) {
-            sheet.prefersGrabberVisible = YES;
-            sheet.preferredCornerRadius = 16;
-            sheet.detents = @[[UISheetPresentationControllerDetent largeDetent]];
-        }
-    }
+    DHFloatingPanelController *panel = [[DHFloatingPanelController alloc] init];
     dhTwoFingerOpenCount++;
     DHNoteLastAction(@"双指长按呼出设置");
-    [top presentViewController:nav animated:YES completion:nil];
+    [top presentViewController:panel animated:YES completion:nil];
 }
 @implementation DHTwoFingerHelper
 - (void)handle:(UILongPressGestureRecognizer *)g {
@@ -14758,6 +15685,66 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 }
 %end
 
+// v1.67 (item 7): take over the share panel's 实况照片 button. The
+// cell holding the "实况照片" label gets our tap recogniser, which
+// cancels the native touch (so Douyin's watermarked save never runs),
+// closes the panel and saves the no-watermark Live Photo.
+@interface DHShareLiveTapTarget : NSObject
++ (instancetype)shared;
+- (void)dhTap:(UITapGestureRecognizer *)g;
+@end
+static char kDHShareLiveTapKey;
+static char kDHShareLiveAwemeKey;
+@implementation DHShareLiveTapTarget
++ (instancetype)shared { static DHShareLiveTapTarget *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [DHShareLiveTapTarget new]; }); return t; }
+- (void)dhTap:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    UIView *v = g.view;
+    id aweme = objc_getAssociatedObject(v, &kDHShareLiveAwemeKey);
+    if (!DHValidateAweme(aweme)) {
+        id ia = dhInteractor ? DHValueForKeySafe(dhInteractor, @"model") : nil;
+        aweme = DHValidateAweme(ia) ? ia : nil;
+    }
+    if (!aweme) { DHShowToast(@"拿不到当前视频"); return; }
+    UIViewController *host = nil;
+    for (UIResponder *r = v.nextResponder; r; r = r.nextResponder) {
+        if ([r isKindOfClass:[UIViewController class]] && ((UIViewController *)r).presentingViewController) { host = (UIViewController *)r; break; }
+    }
+    id a = aweme;
+    void (^go)(void) = ^{ DHSaveVideoAsLivePhotoNoWatermark(a, @"分享面板·实况照片"); };
+    if (host) [host dismissViewControllerAnimated:YES completion:go];
+    else go();
+}
+@end
+static void DHShareLiveInstall(UIViewController *panel) {
+    if (!DHShareLivePhotoNoWatermarkEnabled()) return;
+    UIView *root = panel.view;
+    if (!root) return;
+    id aweme = DHValueForKeySafe(panel, @"awemeModel");
+    if (!DHValidateAweme(aweme)) aweme = DHValueForKeySafe(DHValueForKeySafe(panel, @"shareContext"), @"awemeModel");
+    if (!DHValidateAweme(aweme)) aweme = nil;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+        if (![v isKindOfClass:[UILabel class]] || ![((UILabel *)v).text isEqualToString:@"实况照片"]) continue;
+        UIView *cell = v.superview;
+        for (UIView *up = v.superview; up && up != root; up = up.superview) {
+            if ([up isKindOfClass:[UICollectionViewCell class]] || [up isKindOfClass:[UITableViewCell class]] || [up isKindOfClass:[UIControl class]]) { cell = up; break; }
+        }
+        if (!cell) continue;
+        if (aweme) objc_setAssociatedObject(cell, &kDHShareLiveAwemeKey, aweme, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (objc_getAssociatedObject(cell, &kDHShareLiveTapKey)) continue;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[DHShareLiveTapTarget shared] action:@selector(dhTap:)];
+        tap.cancelsTouchesInView = YES;
+        tap.delaysTouchesBegan = YES;
+        [cell addGestureRecognizer:tap];
+        cell.userInteractionEnabled = YES;
+        objc_setAssociatedObject(cell, &kDHShareLiveTapKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 %hook AWESharePanelViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
@@ -14772,6 +15759,7 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
     dhSharePanelLayoutCount++;
     DHApplyShareButtonsFrom(self, @"面板布局");
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
+    @try { DHShareLiveInstall((UIViewController *)self); } @catch (NSException *e) {}
 }
 %end
 
@@ -16189,11 +17177,18 @@ static void DHProfileTabsRefresh(void) {
     // Douyin un-hiding a cover we hid while the panel is open: keep it
     // hidden (restore on close passes through).
     if (!hidden && !dhCoverRestoring && object_getClass(self) == [UIView class] &&
-        objc_getAssociatedObject(self, &kDHCommentBlackCoverHiddenKey) && DHCommentCoverGateOpen()) {
+        objc_getAssociatedObject(self, &kDHCommentBlackCoverHiddenKey) &&
+        (DHCommentCoverGateOpen() || DHViewIsOwnedHUDCover(self))) {
         %orig(YES);
         return;
     }
     %orig;
+    if (!hidden && object_getClass(self) == [UIView class]) DHHideIfHUDTopCover(self);
+}
+- (void)didMoveToSuperview {
+    %orig;
+    if (object_getClass(self) != [UIView class]) return;
+    DHHideIfHUDTopCover(self);
 }
 %end
 
@@ -16217,17 +17212,29 @@ static BOOL DHLeftSideIsHome(UIView *v) {
     objc_setAssociatedObject(v, &kDHLeftSideHomeKey, @(home), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return home;
 }
+// v1.67 (user): 隐藏 = only the icon (and its badge) disappears, the
+// button keeps working; 移除 = gone and untappable, zero width.
 static void DHApplyHomeLeftSide(UIView *v) {
     if (!DHLeftSideIsHome(v)) return;
     NSInteger mode = DHDisplayModeForKey(@"DouyinHelperHomeLeftSideMode");
-    CGFloat a = mode == 0 ? 1.0 : 0.0;
+    CGFloat a = mode == 2 ? 0.0 : 1.0;
     if (v.alpha != a) v.alpha = a;
-    v.userInteractionEnabled = (mode == 0);
+    v.userInteractionEnabled = (mode != 2);
+    for (UIView *sub in v.subviews) {
+        BOOL icon = [sub isKindOfClass:[UIImageView class]] ||
+                    [NSStringFromClass([sub class]) containsString:@"ImageView"] ||
+                    [NSStringFromClass([sub class]) containsString:@"Badge"];
+        if (!icon) continue;
+        CGFloat ia = mode == 1 ? 0.0 : 1.0;
+        if (sub.alpha != ia) sub.alpha = ia;
+    }
 }
 // v1.66 build fix: the build machine errors "no matching function for call
 // to 'DHApplyHomeLeftSide'" because the class is only forward-declared by
 // %hook, so self cannot convert to UIView *. Declaring the superclass
 // (same fix as v1.49's TTPlayerView) makes the conversion legal.
+// Kept in v1.67: the user's patch base predates this fix, so the uploaded
+// Tweak.xm does not contain it; without it the build fails the same way.
 @interface AWELeftSideBarEntranceView : UIView @end
 %hook AWELeftSideBarEntranceView
 - (void)layoutSubviews {
@@ -16240,7 +17247,7 @@ static void DHApplyHomeLeftSide(UIView *v) {
 }
 - (void)setAlpha:(CGFloat)alpha {
     // Douyin fades the button in/out on its own; keep it hidden.
-    if (alpha > 0 && DHLeftSideIsHome(self) && DHDisplayModeForKey(@"DouyinHelperHomeLeftSideMode") != 0) { %orig(0); return; }
+    if (alpha > 0 && DHLeftSideIsHome(self) && DHDisplayModeForKey(@"DouyinHelperHomeLeftSideMode") == 2) { %orig(0); return; }
     %orig;
 }
 - (void)setFrame:(CGRect)frame {
