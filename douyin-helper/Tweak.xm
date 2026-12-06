@@ -16224,6 +16224,11 @@ static void DHApplyHomeLeftSide(UIView *v) {
     if (v.alpha != a) v.alpha = a;
     v.userInteractionEnabled = (mode == 0);
 }
+// v1.66 build fix: the build machine errors "no matching function for call
+// to 'DHApplyHomeLeftSide'" because the class is only forward-declared by
+// %hook, so self cannot convert to UIView *. Declaring the superclass
+// (same fix as v1.49's TTPlayerView) makes the conversion legal.
+@interface AWELeftSideBarEntranceView : UIView @end
 %hook AWELeftSideBarEntranceView
 - (void)layoutSubviews {
     %orig;
