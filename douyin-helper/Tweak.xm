@@ -913,7 +913,10 @@ static void DHShowDiagnosis(void);
 static NSInteger DHRelatedBarLiveClearedCount(void);
 // v1.53: bar-band position scan (record-only probe), defined near
 // the v1.52 bar hooks; triggered from feed VC appearances.
+// v1.55: feed-visibility switch for the 2s band-scan tick timer
+// (record-only probe), defined near the bar probes.
 static void DHBarBandScanIfNeeded(void);
+static void DHBarFeedVisibilityChanged(BOOL feedVisible);
 // v1.19 forward declarations (defined later, called from earlier code).
 static void DHDiagButtonRefresh(void);
 static NSUInteger DHAnimatedImageFrameCount(UIImage *image);
@@ -1280,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.54"
+#define DH_PLUGIN_VERSION @"1.55"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1607,6 +1610,20 @@ static NSString *dhBarBandScanProbe = nil;
 // v1.54: hit-test penetration chain + deep gradient scan (record-only).
 static NSString *dhBarHitChainProbe = nil;
 static NSString *dhBarGradientDeepProbe = nil;
+// v1.55: host-tip in-window probe + bar-hook last trigger +
+// tick scan + non-合集 tip counting + high-layer overlay scan.
+static NSInteger dhHostInWindowCount = 0;
+static NSString *dhHostTipDetailProbe = nil;
+static NSString *dhRelatedBarAdLastTrigger = nil;
+static NSString *dhRelatedBarCollectionLastTrigger = nil;
+static NSString *dhBarHookLastTriggerProbe = nil;
+static NSInteger dhBarBandScanTickCount = 0;
+static NSString *dhBarBandScanLastSource = nil;
+static NSInteger dhRelatedBarNonCollectionSeen = 0;
+static __weak UIView *dhRelatedBarLastNonCollectionBar = nil;
+static NSString *dhBarOverlayProbe = nil;
+static BOOL dhBarFeedVisible = NO;
+static NSTimer *dhBarTickTimer = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2347,20 +2364,24 @@ static NSString *DHDiagnosisReport(void) {
     }
     [r appendFormat:@"排序面板: %@\n", dhSortPanelProbe ?: @"（未打开过）"];
     [r appendString:@"\n【相关搜索/合集背景透明】\n"];
-    [r appendFormat:@"开关: %@\n广告条: 见过 %ld 条，已清 %ld 个视图\n合集条: 见过 %ld 条，已清 %ld 个视图（只清颜色，不清背景图）\n当前仍清着: %ld 个视图\n已恢复: %ld 个视图\n跳过 UIControl（最近一次）: %ld 个\n已清视图样本: %@\n",
+    [r appendFormat:@"开关: %@\n广告条: 见过 %ld 条，已清 %ld 个视图\n合集条: 见过 %ld 条，已清 %ld 个视图（只清颜色，不清背景图）\n合集条（标题非合集）: 见过 %ld 个（只计数，不清色）\n当前仍清着: %ld 个视图\n已恢复: %ld 个视图\n跳过 UIControl（最近一次）: %ld 个\n已清视图样本: %@\n条钩子最后触发: %@\n",
         DHRelatedBarTransparentEnabled() ? @"开" : @"关",
         (long)dhRelatedBarAdSeen, (long)dhRelatedBarAdCleared,
         (long)dhRelatedBarCollectionSeen, (long)dhRelatedBarCollectionCleared,
+        (long)dhRelatedBarNonCollectionSeen,
         (long)DHRelatedBarLiveClearedCount(),
         (long)dhRelatedBarRestoredCount,
         (long)dhRelatedBarSkippedControlsLastPass,
-        dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）"];
-    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n",
+        dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）",
+        dhBarHookLastTriggerProbe ?: @"（未触发过）"];
+    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n宿主最近 tip：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n高层覆盖扫描: %@\n",
         (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
+        dhHostTipDetailProbe ?: @"（未见过）",
         dhBarBandScanProbe ?: @"（未扫描）",
         dhBarHitChainProbe ?: @"（未探查）",
-        dhBarGradientDeepProbe ?: @"（未探查）"];
+        dhBarGradientDeepProbe ?: @"（未探查）",
+        dhBarOverlayProbe ?: @"（未探查）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
@@ -14280,12 +14301,28 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     // v1.53: bar-band position scan (record-only probe) — only on
     // feed VC appearances, throttled to 2s inside
     // DHBarBandScanIfNeeded. Never modifies any view.
+    // v1.55: the same appearance starts the 2s tick timer so the
+    // scan also catches bars created later, when their data
+    // arrives; leaving the feed stops it.
     if ([clsName isEqualToString:@"AWEFeedTableViewController"] ||
         [clsName isEqualToString:@"AWEFeedCellViewController"] ||
         [clsName isEqualToString:@"AWEPlayVideoViewController"] ||
         [clsName isEqualToString:@"AWEPlayInteractionViewController"] ||
         [clsName isEqualToString:@"AWEDPlayerViewController_Merge"]) {
+        DHBarFeedVisibilityChanged(YES);
         DHBarBandScanIfNeeded();
+    } else if ([clsName isEqualToString:@"AWESettingsTableViewController"] ||
+        [clsName isEqualToString:@"AWEIMChatListViewController"] ||
+        [clsName isEqualToString:@"AWEProfileBaseContainerViewController"] ||
+        [clsName isEqualToString:@"AWEIMConversationViewController"] ||
+        [clsName isEqualToString:@"_TtC33AWECommentPanelContainerSwiftImpl35CommentContainerInnerViewController"] ||
+        [clsName isEqualToString:@"_TtC28AWECommentPanelListSwiftImpl21CommentViewController"] ||
+        [clsName isEqualToString:@"AWESharePanelContainerViewController"] ||
+        [clsName isEqualToString:@"AWEIMHalfScreenContainerViewController"] ||
+        [clsName isEqualToString:@"AWESearchResultViewController"] ||
+        [clsName isEqualToString:@"AWESearchSlidingViewController"] ||
+        [clsName isEqualToString:@"AWEGeneralSearchCachalotViewController"]) {
+        DHBarFeedVisibilityChanged(NO);
     }
     // v1.33: when the message list appears, record the tab-bar
     // badge value — evidence that local clearing works (tab -> 0
@@ -16012,6 +16049,17 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 
 
 // v1.52: related-search / collection bar background transparency.
+// v1.55: record the last in-window trigger of each bar class
+// (time since startup + pointer) so the diagnostic can line the
+// bar hooks up against the host-element mount pointer/time.
+static void DHBarHookNoteTrigger(BOOL isCollection, UIView *bar) {
+    NSTimeInterval t = [[NSDate date] timeIntervalSince1970] - dhStartupTime;
+    NSString *one = [NSString stringWithFormat:@"@%.1fs 指针=%p", t, (void *)bar];
+    if (isCollection) dhRelatedBarCollectionLastTrigger = one; else dhRelatedBarAdLastTrigger = one;
+    dhBarHookLastTriggerProbe = [NSString stringWithFormat:@"广告 %@ / 合集 %@",
+        dhRelatedBarAdLastTrigger ?: @"（未触发）", dhRelatedBarCollectionLastTrigger ?: @"（未触发）"];
+}
+
 // Two triggers per bar (layoutSubviews + didMoveToWindow, both
 // UIView-inherited v16@0:8 — the same methods the v1.39–v1.50 code
 // hooked on these classes and ran on-device). Switch ON: walk the
@@ -16026,6 +16074,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
     UIView *bar = (UIView *)(id)self;
     if (!bar.window) return;
+    DHBarHookNoteTrigger(NO, bar);
     if (DHRelatedBarTransparentEnabled()) {
         if (bar != dhRelatedBarLastAdBar) { dhRelatedBarLastAdBar = bar; dhRelatedBarAdSeen++; }
         DHRelatedBarApplyClear(bar, NO);
@@ -16037,6 +16086,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
     UIView *bar = (UIView *)(id)self;
     if (!bar.window) return;
+    DHBarHookNoteTrigger(NO, bar);
     if (DHRelatedBarTransparentEnabled()) {
         if (bar != dhRelatedBarLastAdBar) { dhRelatedBarLastAdBar = bar; dhRelatedBarAdSeen++; }
         DHRelatedBarApplyClear(bar, NO);
@@ -16051,12 +16101,18 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
     UIView *bar = (UIView *)(id)self;
     if (!bar.window) return;
+    DHBarHookNoteTrigger(YES, bar);
     if (DHRelatedBarTransparentEnabled()) {
         id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
         NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
         if (title && [title rangeOfString:@"合集"].location != NSNotFound) {
             if (bar != dhRelatedBarLastCollectionBar) { dhRelatedBarLastCollectionBar = bar; dhRelatedBarCollectionSeen++; }
             DHRelatedBarApplyClear(bar, YES);
+        } else if (title) {
+            // v1.55: count tip instances whose title is set but is
+            // not 合集 — record-only, never cleared. (Title nil at
+            // layout time cannot be classified, so it is skipped.)
+            if (bar != dhRelatedBarLastNonCollectionBar) { dhRelatedBarLastNonCollectionBar = bar; dhRelatedBarNonCollectionSeen++; }
         }
     } else if (gDYRelatedBarEverApplied) {
         dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
@@ -16066,12 +16122,18 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
     UIView *bar = (UIView *)(id)self;
     if (!bar.window) return;
+    DHBarHookNoteTrigger(YES, bar);
     if (DHRelatedBarTransparentEnabled()) {
         id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
         NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
         if (title && [title rangeOfString:@"合集"].location != NSNotFound) {
             if (bar != dhRelatedBarLastCollectionBar) { dhRelatedBarLastCollectionBar = bar; dhRelatedBarCollectionSeen++; }
             DHRelatedBarApplyClear(bar, YES);
+        } else if (title) {
+            // v1.55: count tip instances whose title is set but is
+            // not 合集 — record-only, never cleared. (Title nil at
+            // layout time cannot be classified, so it is skipped.)
+            if (bar != dhRelatedBarLastNonCollectionBar) { dhRelatedBarLastNonCollectionBar = bar; dhRelatedBarNonCollectionSeen++; }
         }
     } else if (gDYRelatedBarEverApplied) {
         dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
@@ -16094,7 +16156,26 @@ static void DHBarHostElementSeen(id element) {
     if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) dhHostAdCount++;
     else if ([cn isEqualToString:@"AWEFeedRelatedSearchTipView"]) dhHostNormalCount++;
     else dhHostOtherCount++;
-    dhHostTipClassProbe = [NSString stringWithFormat:@"最近=%@（广告条 %ld / 普通条 %ld / 其他 %ld）", cn, (long)dhHostAdCount, (long)dhHostNormalCount, (long)dhHostOtherCount];
+    // v1.55: is the mounted tip actually in a window with a real
+    // frame, or is the mount an offscreen prefetch? Record pointer,
+    // window frame, in-window, alpha, bg — and count mounts that
+    // are really in a window. If all 52 mounts are off-window /
+    // zero-frame, the visible bar is something else; if some are
+    // in-window but the bar hooks never fired, the hooks are the
+    // problem.
+    UIView *tipView = (UIView *)tip;
+    UIWindow *tipWin = tipView.window;
+    BOOL inWin = tipWin != nil;
+    CGRect wf = CGRectZero;
+    if (inWin) {
+        @try { wf = [tipView convertRect:tipView.bounds toView:tipWin]; } @catch (NSException *e) { wf = CGRectZero; }
+    }
+    if (inWin && wf.size.width > 0 && wf.size.height > 0) dhHostInWindowCount++;
+    dhHostTipDetailProbe = [NSString stringWithFormat:@"指针=%p 框{{%.0f,%.0f},{%.0f,%.0f}} 在窗=%@ alpha=%.2f bg=%@",
+        (void *)tipView, wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
+        inWin ? @"是" : @"否", tipView.alpha, DHGreyColorDesc(tipView.backgroundColor)];
+    if (dhHostTipDetailProbe.length > 400) dhHostTipDetailProbe = [[dhHostTipDetailProbe substringToIndex:400] stringByAppendingString:@"…"];
+    dhHostTipClassProbe = [NSString stringWithFormat:@"最近=%@（广告条 %ld / 普通条 %ld / 其他 %ld）在窗内 %ld 次", cn, (long)dhHostAdCount, (long)dhHostNormalCount, (long)dhHostOtherCount, (long)dhHostInWindowCount];
 }
 
 %hook AWEPlayInteractionNewRelatedSearchElement
@@ -16369,9 +16450,79 @@ static NSString *DHBarGradientDeepProbe(UIWindow *win, CGRect band) {
     return [NSString stringWithFormat:@"找到 %ld 条：%@", (long)grads.count, joined];
 }
 
-static void DHBarBandScanIfNeeded(void) {
+// v1.55: the v1.47 narrowed grey test (DHColorIsGreyish was deleted
+// in v1.51 with the old DHBar* machinery): channels within 0.12 of
+// each other AND min channel >= 0.10 — #161823 (min 0.086), pure
+// black and the 0.06 table bg do NOT count as grey.
+static BOOL DHBarColorIsGreyish(UIColor *c) {
+    if (!c) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
+    if (a <= 0.01) return NO;
+    CGFloat mn = MIN(MIN(r, g), b), mx = MAX(MAX(r, g), b);
+    return (mx - mn) <= 0.12 && mn >= 0.10;
+}
+
+// v1.55: high-layer overlay scan (record-only). The v1.54 hit chain
+// is a hit walk: it skips userInteractionEnabled=NO views, so a
+// non-interactive translucent overlay above the bar is invisible to
+// it though visible to the eye. And the v1.53 band scan keeps only
+// the top 5 candidates — v1.53/v1.54 both landed on exactly 5, so
+// the bar or an overlay could sit in the truncated tail. This pass
+// enumerates directly from the key window's top-level subviews
+// (depth <= 4 — covers the AWEMaskWindow / UITransitionView /
+// UILayoutContainerView branch), keeps every view intersecting the
+// band, never skips non-interactive views (only hidden /
+// alpha<=0.01 ones, which cannot be seen), records up to 15, and
+// counts the total. Never modifies any view.
+static void DHBarOverlayScanWalk(UIView *v, UIWindow *win, CGRect band, NSInteger depth, NSInteger *visited, NSInteger *total, NSMutableArray<NSString *> *lines, NSInteger *greyCount, NSInteger *nonInteractiveCount) {
+    if (!v || depth > 4 || *visited >= 500) return;
+    (*visited)++;
+    if (v.hidden || v.alpha <= 0.01) return;
+    BOOL isOurs = [NSStringFromClass([v class]) hasPrefix:@"DH"];
+    if (isOurs) {
+        for (UIView *sub in v.subviews) DHBarOverlayScanWalk(sub, win, band, depth + 1, visited, total, lines, greyCount, nonInteractiveCount);
+        return;
+    }
+    CGRect wf;
+    @try { wf = [v convertRect:v.bounds toView:win]; } @catch (NSException *e) { return; }
+    if (!CGRectIntersectsRect(wf, band)) return;
+    (*total)++;
+    UIColor *bg = v.backgroundColor;
+    CGColorRef layerBg = nil;
+    @try { layerBg = v.layer.backgroundColor; } @catch (NSException *e) {}
+    UIColor *layerBgColor = layerBg ? [UIColor colorWithCGColor:layerBg] : nil;
+    BOOL greyBg = DHBarColorIsGreyish(bg) || (layerBg && CGColorGetAlpha(layerBg) > 0.01 && DHBarColorIsGreyish(layerBgColor));
+    BOOL bgVisible = (bg && CGColorGetAlpha(bg.CGColor) > 0.01) || (layerBg && CGColorGetAlpha(layerBg) > 0.01);
+    BOOL nonInteractiveColored = !v.userInteractionEnabled && v.alpha > 0.01 && bgVisible;
+    if (greyBg) (*greyCount)++;
+    if (nonInteractiveColored) (*nonInteractiveCount)++;
+    if (lines.count < 15) {
+        [lines addObject:[NSString stringWithFormat:@"%@ {{%.0f,%.0f},{%.0f,%.0f}} bg=%@ 层bg=%@ a=%.2f 可交互=%@%@%@",
+            NSStringFromClass([v class]), wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
+            DHGreyColorDesc(bg),
+            layerBg ? DHGreyColorDesc(layerBgColor) : @"nil",
+            v.alpha, v.userInteractionEnabled ? @"是" : @"否",
+            greyBg ? @" [发灰]" : @"", nonInteractiveColored ? @" [不可交互有底色]" : @""]];
+    }
+    for (UIView *sub in v.subviews) DHBarOverlayScanWalk(sub, win, band, depth + 1, visited, total, lines, greyCount, nonInteractiveCount);
+}
+
+static NSString *DHBarOverlayProbe(UIWindow *win, CGRect band) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSInteger visited = 0, total = 0, greyCount = 0, nonInteractiveCount = 0;
+    @try {
+        DHBarOverlayScanWalk(win, win, band, 0, &visited, &total, lines, &greyCount, &nonInteractiveCount);
+    } @catch (NSException *e) {
+        return @"（探查异常）";
+    }
+    NSString *joined = lines.count ? [lines componentsJoinedByString:@"；"] : @"（无相交视图）";
+    if (joined.length > 800) joined = [[joined substringToIndex:800] stringByAppendingString:@"…"];
+    return [NSString stringWithFormat:@"相交 %ld 个（记 %ld 个，已扫 %ld 个视图），发灰 %ld 个，不可交互有底色 %ld 个：%@", (long)total, (long)lines.count, (long)visited, (long)greyCount, (long)nonInteractiveCount, joined];
+}
+
+static void DHBarBandScanRun(BOOL fromTick) {
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (now - dhBarBandScanLastAt < 2.0) return;
     dhBarBandScanLastAt = now;
     UIWindow *win = DHKeyWindow();
     if (!win) return;
@@ -16385,14 +16536,18 @@ static void DHBarBandScanIfNeeded(void) {
         DHBarBandScanWalk(win, win, band, 0, &visited, cands, grads);
     } @catch (NSException *e) {}
     dhBarBandScanCount++;
+    if (fromTick) dhBarBandScanTickCount++;
+    dhBarBandScanLastSource = fromTick ? @"定时tick" : @"viewDidAppear";
     // v1.54: hit-test penetration chain + deep gradient scan (record-only,
     // same 2s throttle as the band scan).
     @try { dhBarHitChainProbe = DHBarHitChainProbe(win); } @catch (NSException *e) { dhBarHitChainProbe = @"（探查异常）"; }
     @try { dhBarGradientDeepProbe = DHBarGradientDeepProbe(win, band); } @catch (NSException *e) { dhBarGradientDeepProbe = @"（探查异常）"; }
+    // v1.55: high-layer overlay scan (record-only).
+    @try { dhBarOverlayProbe = DHBarOverlayProbe(win, band); } @catch (NSException *e) { dhBarOverlayProbe = @"（探查异常）"; }
     NSString *gradDesc = grads.count ? [grads componentsJoinedByString:@"；"] : @"未找到";
     if (gradDesc.length > 800) gradDesc = [[gradDesc substringToIndex:800] stringByAppendingString:@"…"];
     if (!cands.count) {
-        dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次，未找到候选（已扫 %ld 个视图）；渐变：%@", (long)dhBarBandScanCount, (long)visited, gradDesc];
+        dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次（定时tick %ld 次，最近：%@），未找到候选（已扫 %ld 个视图）；渐变：%@", (long)dhBarBandScanCount, (long)dhBarBandScanTickCount, dhBarBandScanLastSource, (long)visited, gradDesc];
         return;
     }
     NSArray *sorted = [cands sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"score" ascending:NO]]];
@@ -16400,7 +16555,50 @@ static void DHBarBandScanIfNeeded(void) {
     for (NSInteger i = 0; i < MIN(5, (NSInteger)sorted.count); i++) [lines addObject:sorted[i][@"line"]];
     NSString *joined = [lines componentsJoinedByString:@"；"];
     if (joined.length > 800) joined = [[joined substringToIndex:800] stringByAppendingString:@"…"];
-    dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次，候选：%@；渐变：%@", (long)dhBarBandScanCount, joined, gradDesc];
+    dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次（定时tick %ld 次，最近：%@），候选：%@；渐变：%@", (long)dhBarBandScanCount, (long)dhBarBandScanTickCount, dhBarBandScanLastSource, joined, gradDesc];
+}
+
+static void DHBarBandScanIfNeeded(void) {
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - dhBarBandScanLastAt < 2.0) return;
+    DHBarBandScanRun(NO);
+}
+
+static void DHBarBandScanTick(void) {
+    DHBarBandScanRun(YES);
+}
+
+// v1.55: 2s repeating band-scan timer (record-only probe). The
+// viewDidAppear trigger fires once when a feed VC appears, but the
+// bar is created later, when its data arrives — dwelling on a video
+// never re-triggers it. The timer re-runs the band scan every 2s
+// while the feed is in the foreground and stops when the user
+// leaves the feed (flag cleared in viewDidAppear for away pages,
+// timer invalidated there too; the tick also stops itself if the
+// flag is ever clear). Main thread only, common run-loop modes so
+// scrolling does not stall it. Never modifies any view.
+static void DHBarTickTimerStop(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHBarTickTimerStop(); }); return; }
+    [dhBarTickTimer invalidate];
+    dhBarTickTimer = nil;
+}
+
+static void DHBarTickTimerEnsure(void) {
+    if (dhBarTickTimer) return;
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHBarTickTimerEnsure(); }); return; }
+    NSTimer *t = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        if (!dhBarFeedVisible) { DHBarTickTimerStop(); return; }
+        DHBarBandScanTick();
+    }];
+    dhBarTickTimer = t;
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
+static void DHBarFeedVisibilityChanged(BOOL feedVisible) {
+    dhBarFeedVisible = feedVisible;
+    if (feedVisible) DHBarTickTimerEnsure();
+    else DHBarTickTimerStop();
 }
 
 %ctor {
