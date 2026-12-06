@@ -911,6 +911,9 @@ static void DHInstallDiagButton(void);
 static void DHShowDiagnosis(void);
 // v1.52: related-search/collection bar background transparency.
 static NSInteger DHRelatedBarLiveClearedCount(void);
+// v1.53: bar-band position scan (record-only probe), defined near
+// the v1.52 bar hooks; triggered from feed VC appearances.
+static void DHBarBandScanIfNeeded(void);
 // v1.19 forward declarations (defined later, called from earlier code).
 static void DHDiagButtonRefresh(void);
 static NSUInteger DHAnimatedImageFrameCount(UIImage *image);
@@ -1277,7 +1280,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.52"
+#define DH_PLUGIN_VERSION @"1.53"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1592,6 +1595,15 @@ static NSInteger dhRelatedBarSkippedControlsLastPass = 0;
 static NSMutableArray<NSString *> *dhRelatedBarClearedSampleClasses = nil;
 static __weak UIView *dhRelatedBarLastAdBar = nil;
 static __weak UIView *dhRelatedBarLastCollectionBar = nil;
+// v1.53: host-element mount probe (record-only) + bar-band scan.
+static NSInteger dhHostElementSeenCount = 0;
+static NSInteger dhHostAdCount = 0;
+static NSInteger dhHostNormalCount = 0;
+static NSInteger dhHostOtherCount = 0;
+static NSString *dhHostTipClassProbe = nil;
+static NSInteger dhBarBandScanCount = 0;
+static NSTimeInterval dhBarBandScanLastAt = 0;
+static NSString *dhBarBandScanProbe = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2340,6 +2352,10 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhRelatedBarRestoredCount,
         (long)dhRelatedBarSkippedControlsLastPass,
         dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）"];
+    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n条位置扫描: %@\n",
+        (long)dhHostElementSeenCount,
+        dhHostTipClassProbe ?: @"（未见过）",
+        dhBarBandScanProbe ?: @"（未扫描）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
@@ -14256,6 +14272,16 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
+    // v1.53: bar-band position scan (record-only probe) — only on
+    // feed VC appearances, throttled to 2s inside
+    // DHBarBandScanIfNeeded. Never modifies any view.
+    if ([clsName isEqualToString:@"AWEFeedTableViewController"] ||
+        [clsName isEqualToString:@"AWEFeedCellViewController"] ||
+        [clsName isEqualToString:@"AWEPlayVideoViewController"] ||
+        [clsName isEqualToString:@"AWEPlayInteractionViewController"] ||
+        [clsName isEqualToString:@"AWEDPlayerViewController_Merge"]) {
+        DHBarBandScanIfNeeded();
+    }
     // v1.33: when the message list appears, record the tab-bar
     // badge value — evidence that local clearing works (tab -> 0
     // after reading). Read-only diagnostic, no badge logic.
@@ -16047,6 +16073,178 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     }
 }
 %end
+
+// v1.53: host-element mount probe (record-only). Restores the
+// v1.44-v1.49 method, stripped to counting only - the v1.52 clear
+// code does the clearing. Binary-verified in 41.4.0:
+// updateRelatedSearchTipView v16@0:8, layoutElementView v16@0:8,
+// relatedSearchTipView @16@0:8. Counts how often the host mounts a
+// tip and which concrete class it is (ad / ordinary / other).
+static void DHBarHostElementSeen(id element) {
+    if (!element) return;
+    dhHostElementSeenCount++;
+    id tip = DHValueForKeySafe(element, @"relatedSearchTipView");
+    if (![tip isKindOfClass:[UIView class]]) return;
+    NSString *cn = NSStringFromClass([tip class]);
+    if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) dhHostAdCount++;
+    else if ([cn isEqualToString:@"AWEFeedRelatedSearchTipView"]) dhHostNormalCount++;
+    else dhHostOtherCount++;
+    dhHostTipClassProbe = [NSString stringWithFormat:@"最近=%@（广告条 %ld / 普通条 %ld / 其他 %ld）", cn, (long)dhHostAdCount, (long)dhHostNormalCount, (long)dhHostOtherCount];
+}
+
+%hook AWEPlayInteractionNewRelatedSearchElement
+- (void)updateRelatedSearchTipView {
+    %orig;
+    DHBarHostElementSeen((id)self);
+}
+- (void)layoutElementView {
+    %orig;
+    DHBarHostElementSeen((id)self);
+}
+%end
+
+// v1.53: bar-band position scan (record-only probe). Triggered from
+// feed VC appearances, throttled to 2s. Walks the key window,
+// pruning branches whose window rect does not intersect the bottom
+// bar band (y = winH-96 .. winH-36, full width - on this 956pt
+// device that is 860-920, where the bar sits). Records the top 5
+// candidates ranked by (has text, visible bg, bar-like height,
+// overlap). Big featureless containers are skipped for recording
+// (they are already known: window, root views, cell) but still
+// descended into; a big view with a visible bg or text is kept as a
+// suspect. Also records CAGradientLayer sublayers on the intersecting
+// views (colours + locations) - a gradient is not a UIView, so a
+// view-only scan cannot see it, and the prime suspect for the grey
+// on ordinary videos is the video's own bottom gradient in the
+// player. Never modifies any view. Node budget 1200, depth <= 16,
+// at most 4 gradient records per scan. (Descendants can in theory
+// overflow a non-intersecting ancestor's frame when clipsToBounds
+// is NO; the bar and its ancestors are all laid out within the
+// band, so pruning is safe for this probe.)
+static Class DHBarGradientLayerClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CAGradientLayer"); });
+    return cls;
+}
+
+static NSString *DHBarBandTextOfView(UIView *v) {
+    @try {
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *t = ((UILabel *)v).text;
+            if (t.length) return t;
+        }
+        if ([v respondsToSelector:@selector(attributedText)]) {
+            NSAttributedString *a = ((id(*)(id, SEL))objc_msgSend)(v, @selector(attributedText));
+            if (a.length) return a.string;
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+static NSString *DHBarBandGradientLine(CALayer *sub, UIView *owner, CGRect ownerWindowFrame) {
+    // Colours: first -> last; locations: as listed; frame is in the
+    // owner view's coordinates (direct sublayer). All read through
+    // valueForKey - CAGradientLayer is resolved by name, no import.
+    NSArray *colors = nil;
+    @try { colors = [sub valueForKey:@"colors"]; } @catch (NSException *e) {}
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (id cg in colors) {
+        if (cg && CFGetTypeID((__bridge CFTypeRef)cg) == CGColorGetTypeID()) {
+            [parts addObject:DHGreyColorDesc([UIColor colorWithCGColor:(CGColorRef)cg])];
+        }
+    }
+    NSString *colDesc = parts.count ? [parts componentsJoinedByString:@"→"] : @"?";
+    NSArray *locs = nil;
+    @try { locs = [sub valueForKey:@"locations"]; } @catch (NSException *e) {}
+    NSString *locDesc = @"?";
+    if ([locs isKindOfClass:[NSArray class]] && locs.count) {
+        NSMutableArray<NSString *> *ls = [NSMutableArray array];
+        for (id n in locs) {
+            if ([n respondsToSelector:@selector(doubleValue)]) [ls addObject:[NSString stringWithFormat:@"%.2f", [n doubleValue]]];
+        }
+        if (ls.count) locDesc = [ls componentsJoinedByString:@","];
+    }
+    CGRect lf = CGRectZero;
+    @try { lf = sub.frame; } @catch (NSException *e) {}
+    return [NSString stringWithFormat:@"渐变 宿主=%@ 视图框{{%.0f,%.0f},{%.0f,%.0f}} 层框{{%.0f,%.0f},{%.0f,%.0f}} 色=%@ 位=%@",
+        NSStringFromClass([owner class]),
+        ownerWindowFrame.origin.x, ownerWindowFrame.origin.y, ownerWindowFrame.size.width, ownerWindowFrame.size.height,
+        lf.origin.x, lf.origin.y, lf.size.width, lf.size.height,
+        colDesc, locDesc];
+}
+
+static void DHBarBandScanWalk(UIView *v, UIWindow *win, CGRect band, NSInteger depth, NSInteger *visited, NSMutableArray<NSDictionary *> *cands, NSMutableArray<NSString *> *grads) {
+    if (!v || depth > 16 || *visited >= 1200) return;
+    (*visited)++;
+    if (v.hidden || v.alpha <= 0.01) return;
+    CGRect wf;
+    @try { wf = [v convertRect:v.bounds toView:win]; } @catch (NSException *e) { return; }
+    if (!CGRectIntersectsRect(wf, band)) return;
+    // Gradient sublayers on this view (direct sublayers only; the
+    // walk visits every intersecting descendant, so their layers
+    // are checked too when they are reached).
+    Class gradCls = DHBarGradientLayerClass();
+    if (gradCls && grads.count < 4) {
+        for (CALayer *sub in v.layer.sublayers) {
+            if (grads.count >= 4) break;
+            if ([sub isKindOfClass:gradCls]) {
+                [grads addObject:DHBarBandGradientLine(sub, v, wf)];
+            }
+        }
+    }
+    BOOL isOurs = [NSStringFromClass([v class]) hasPrefix:@"DH"];
+    NSString *text = isOurs ? nil : DHBarBandTextOfView(v);
+    CGFloat bgA = v.backgroundColor ? CGColorGetAlpha(v.backgroundColor.CGColor) : 0;
+    BOOL bgVisible = !isOurs && bgA > 0.01;
+    if (wf.size.height > 200 && !bgVisible && !text.length) {
+        for (UIView *sub in v.subviews) DHBarBandScanWalk(sub, win, band, depth + 1, visited, cands, grads);
+        return;
+    }
+    if (isOurs) {
+        for (UIView *sub in v.subviews) DHBarBandScanWalk(sub, win, band, depth + 1, visited, cands, grads);
+        return;
+    }
+    CGRect inter = CGRectIntersection(wf, band);
+    CGFloat score = (text.length ? 10000 : 0) + (bgVisible ? 5000 : 0) + MAX((CGFloat)0, 300 - wf.size.height) + MIN(100, inter.size.width * inter.size.height / 200);
+    NSString *shortText = nil;
+    if (text.length) shortText = text.length > 10 ? [[text substringToIndex:10] stringByAppendingString:@"…"] : text;
+    NSString *line = [NSString stringWithFormat:@"%@ {{%.0f,%.0f},{%.0f,%.0f}} 文=%@ bg=%@",
+        NSStringFromClass([v class]), wf.origin.x, wf.origin.y, wf.size.width, wf.size.height,
+        shortText ?: @"无", DHGreyColorDesc(v.backgroundColor)];
+    [cands addObject:@{@"score": @(score), @"line": line}];
+    for (UIView *sub in v.subviews) DHBarBandScanWalk(sub, win, band, depth + 1, visited, cands, grads);
+}
+
+static void DHBarBandScanIfNeeded(void) {
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - dhBarBandScanLastAt < 2.0) return;
+    dhBarBandScanLastAt = now;
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    CGFloat wh = win.bounds.size.height;
+    CGFloat ww = win.bounds.size.width;
+    CGRect band = CGRectMake(0, wh - 96, ww, 60);
+    NSMutableArray<NSDictionary *> *cands = [NSMutableArray array];
+    NSMutableArray<NSString *> *grads = [NSMutableArray array];
+    NSInteger visited = 0;
+    @try {
+        DHBarBandScanWalk(win, win, band, 0, &visited, cands, grads);
+    } @catch (NSException *e) {}
+    dhBarBandScanCount++;
+    NSString *gradDesc = grads.count ? [grads componentsJoinedByString:@"；"] : @"未找到";
+    if (gradDesc.length > 800) gradDesc = [[gradDesc substringToIndex:800] stringByAppendingString:@"…"];
+    if (!cands.count) {
+        dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次，未找到候选（已扫 %ld 个视图）；渐变：%@", (long)dhBarBandScanCount, (long)visited, gradDesc];
+        return;
+    }
+    NSArray *sorted = [cands sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"score" ascending:NO]]];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSInteger i = 0; i < MIN(5, (NSInteger)sorted.count); i++) [lines addObject:sorted[i][@"line"]];
+    NSString *joined = [lines componentsJoinedByString:@"；"];
+    if (joined.length > 800) joined = [[joined substringToIndex:800] stringByAppendingString:@"…"];
+    dhBarBandScanProbe = [NSString stringWithFormat:@"扫描 %ld 次，候选：%@；渐变：%@", (long)dhBarBandScanCount, joined, gradDesc];
+}
 
 %ctor {
     %init;
