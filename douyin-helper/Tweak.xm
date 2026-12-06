@@ -968,6 +968,7 @@ static NSString *DHFileFormatForData(NSData *data);
 static BOOL DHPanelShowing(void);
 static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
+static void DHSchedulePublishBarGap(UIView *label);   // v1.68
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
@@ -1287,11 +1288,12 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.6-7"
+#define DH_PLUGIN_VERSION @"1.6-8"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
 static NSString *const kDHSortModeVoice = @"voice";
+static NSString *const kDHSortModeTime = @"time";   // v1.68: newest first
 
 // ---------- state ----------
 static NSArray *dhOriginalSections = nil;
@@ -1489,6 +1491,8 @@ static NSString *dhCommentShowProbe = nil;
 // (which uses them), so the compiler saw them as undeclared.
 // They live here now, with their only definition.
 static NSString *dhSortPanelProbe = nil;
+static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
+static NSString *dhShareLiveWMProbe = nil;   // v1.68 share 实况照片 watermark patch
 static NSString *dhAwemeSourceProbe = nil;
 // v1.9: download resolve probe (awemeId/author/type/URL counts) and
 // the sticker-bubble companion-button probe.
@@ -2138,15 +2142,24 @@ static NSString *DHActionDisplayName(NSString *action) {
 }
 
 static NSString *DHSortModeDisplayName(NSString *mode) {
-    if ([mode isEqualToString:kDHSortModeLikes]) return @"点赞数高的";
+    if ([mode isEqualToString:kDHSortModeLikes]) return @"热度分类";
+    if ([mode isEqualToString:kDHSortModeTime]) return @"时间分类";
     if ([mode isEqualToString:kDHSortModeImage]) return @"图片分类";
     if ([mode isEqualToString:kDHSortModeEmoji]) return @"表情分类";
     if ([mode isEqualToString:kDHSortModeVoice]) return @"语音分类";
-    return @"抖音默认";
+    return @"默认分类";
 }
-// v1.18: the original 5 modes in panel order.
+static NSString *DHSortModeIcon(NSString *mode) {
+    if ([mode isEqualToString:kDHSortModeLikes]) return @"flame";
+    if ([mode isEqualToString:kDHSortModeTime]) return @"clock";
+    if ([mode isEqualToString:kDHSortModeImage]) return @"photo";
+    if ([mode isEqualToString:kDHSortModeEmoji]) return @"face.smiling";
+    if ([mode isEqualToString:kDHSortModeVoice]) return @"waveform";
+    return @"list.bullet";
+}
+// v1.68: 6 modes in panel order (时间分类 added).
 static NSArray<NSString *> *DHAllSortModes(void) {
-    return @[kDHSortModeLikes, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
+    return @[kDHSortModeLikes, kDHSortModeTime, kDHSortModeImage, kDHSortModeEmoji, kDHSortModeVoice, kDHSortModeDefault];
 }
 
 // ---------- runtime helpers ----------
@@ -2386,6 +2399,8 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhBarSweepCount, (long)dhBarSweepFound,
         (long)dhBarClearedTotal, (long)DHRelatedBarLiveClearedCount(), (long)dhRelatedBarRestoredCount];
     [r appendString:@"\n【v1.15 新功能】\n"];
+    [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
+    [r appendFormat:@"实况照片去水印: %@（%@）\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，setDataSource过滤调用 %ld 次、本次过滤掉 %ld 项、累计过滤 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuSetDataSourceCalls, (long)dhShareMenuSetDataSourceLastFiltered, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
@@ -2656,6 +2671,26 @@ static UIView *DHPanelBackgroundView(void) {
     [tint.layer addSublayer:sheen];
     return bv;
 }
+// v1.68 (crash fix): with 液态玻璃 the card is a UIVisualEffectView,
+// and UIKit throws when subviews are added to the effect view itself.
+// Anything placed on a card goes into this host (its contentView).
+// v1.68: SF symbols differ in width, so titles next to them started at
+// different x. Draw each symbol centred in a fixed square instead.
+static UIImage *DHFixedBoxSymbol(NSString *name, CGFloat pt, CGFloat box) {
+    UIImage *sym = [[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightMedium]] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    if (!sym) return nil;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(box, box)];
+    UIImage *out = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *c) {
+        CGSize sz = sym.size;
+        CGFloat k = MIN(1, MIN(box / MAX(sz.width, 1), box / MAX(sz.height, 1)));
+        CGSize d = CGSizeMake(sz.width * k, sz.height * k);
+        [sym drawInRect:CGRectMake((box - d.width) / 2, (box - d.height) / 2, d.width, d.height)];
+    }];
+    return [out imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+static UIView *DHCardHost(UIView *card) {
+    return [card isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)card).contentView : card;
+}
 // One card's background for the main page's category cards.
 static UIView *DHPanelCardBackgroundView(void) {
     UIView *card = nil;
@@ -2709,7 +2744,7 @@ static void DHGlassStyleNavBar(UINavigationController *nav) {
         nav.navigationBar.scrollEdgeAppearance = ap;
     }
     nav.navigationBar.tintColor = [UIColor whiteColor];
-    nav.navigationBar.prefersLargeTitles = YES;
+    nav.navigationBar.prefersLargeTitles = !DHSettingsIsFloating(nav);   // v1.68: inline titles in the card, no collapse jump
 }
 // DYYY addTitleGradientAnimation: red→blue title, animating to yellow→green.
 static void DHGlassGradientTitle(UIViewController *vc) {
@@ -6629,10 +6664,16 @@ static void DHUpdateCommentProbe(NSArray *sections) {
 // v1.18 (original modes): category checks for the image / emoji /
 // voice partitions. A comment carries its sticker model in
 // `sticker` (or decoratedEmojiInfo), its voice in `audioModel`.
+// v1.68: 实况图 count as images too - besides the flag, a comment can
+// carry its live photo only as a model (AWECommentLivePhotoModel).
 static BOOL DHCommentIsImageLive(id model) {
     if ([DHValueForKeySafe(model, @"imageList") count] > 0) return YES;
     if ([DHValueForKeySafe(model, @"isContainImage") boolValue]) return YES;
     if ([DHValueForKeySafe(model, @"isContainLivePhoto") boolValue]) return YES;
+    for (NSString *k in @[@"livePhoto", @"livePhotoModel", @"commentLivePhoto", @"livePhotoList"]) {
+        id v = DHValueForKeySafe(model, k);
+        if ([v isKindOfClass:[NSArray class]] ? [(NSArray *)v count] > 0 : v != nil) return YES;
+    }
     return NO;
 }
 static BOOL DHCommentIsEmoji(id model) {
@@ -6674,6 +6715,13 @@ static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
             long long da = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"diggCount") longLongValue];
             long long db = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"diggCount") longLongValue];
             if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    } else if ([mode isEqualToString:kDHSortModeTime]) {
+        ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            long long ta = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"createTime") longLongValue];
+            long long tb = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"createTime") longLongValue];
+            if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
             return NSOrderedSame;
         }];
     } else if ([mode isEqualToString:kDHSortModeImage] ||
@@ -8789,27 +8837,6 @@ static void DHFeedSaveVideo(id aweme, NSString *source) {
     DHDownloadCandidatesToPhotos(vidCands, YES, @"视频", musicURL);
 }
 
-// v1.67 (item 7): video -> Live Photo with the no-watermark video
-// candidates (same picker as 保存视频) and the cover as the still.
-// Uses the existing pair pipeline (identifier-tagged JPEG + MOV).
-static void DHSaveVideoAsLivePhotoNoWatermark(id aweme, NSString *source) {
-    DHDownloadResolveProbe(aweme, source);
-    id video = DHValueForKeySafe(aweme, @"video");
-    if (!video) { DHShowToast(@"拿不到视频地址"); DHMediaSaveRecord(source, @"—", @"无视频"); return; }
-    NSMutableArray *coverURLs = [NSMutableArray array];
-    for (id src in @[video, aweme]) {
-        for (NSString *k in @[@"originCoverURL", @"coverURL"]) {
-            NSString *c = DHOriginURLString(DHValueForKeySafe(src, k));
-            if (c.length && ![coverURLs containsObject:c]) [coverURLs addObject:c];
-        }
-    }
-    NSArray *imgCands = DHSelectImageCandidates(coverURLs, nil);
-    NSArray *vidCands = DHSelectVideoCandidates(video);
-    if (!imgCands.count || !vidCands.count) { DHShowToast(@"拿不到实况地址"); DHMediaSaveRecord(source, @"—", @"封面或视频候选为空"); return; }
-    DHDownloadLivePhotoCandidates(imgCands, vidCands, @"实况照片");
-    DHMediaSaveRecord(source, @"封面+无水印视频", @"已开始保存实况");
-}
-
 static void DHSaveAllAlbumImages(id aweme, NSString *source) {
     DHDownloadResolveProbe(aweme, source);
     NSArray *album = DHAlbumImagesOfAweme(aweme);
@@ -10330,6 +10357,46 @@ static void DHDownloadLivePhotoCandidates(NSArray<NSDictionary *> *imageCandidat
 // DHDismissSortPanel dismisses that sheet. The legacy custom-panel views
 // are removed as a safety net (always nil since v1.22).
 
+// v1.68 (item 4): own liquid-glass popover. 160pt wide, rows centred
+// (icon + text), centred under the sort button and 12pt below it,
+// clamped to the screen. It grows out of the button and shrinks back
+// into it; the button dips and turns accent-coloured while open, so
+// the arrow never disappears (the v1.67 system menu lifted it away).
+@interface DHSortMenuTarget : NSObject
++ (instancetype)shared;
+@end
+static void DHDismissSortPanel(void);
+@implementation DHSortMenuTarget
++ (instancetype)shared { static DHSortMenuTarget *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [DHSortMenuTarget new]; }); return t; }
+- (void)dhMask { DHDismissSortPanel(); }
+- (void)dhPick:(UIButton *)b {
+    NSArray *modes = DHAllSortModes();
+    if (b.tag < 0 || b.tag >= (NSInteger)modes.count) { DHDismissSortPanel(); return; }
+    NSString *mode = modes[b.tag];
+    DHSetSortMode(mode);
+    DHApplyCurrentSort();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DHApplyCurrentSort(); });
+    DHDismissSortPanel();
+}
+@end
+
+static CGPoint dhSortPanelOrigin;   // the button centre in window coords
+static UIColor *dhSortButtonTintBefore = nil;
+static void DHSortButtonOpenState(BOOL open) {
+    UIView *c = dhSortButtonContainer;
+    UIButton *btn = dhSortButton;
+    if (open) {
+        if (btn) { dhSortButtonTintBefore = btn.tintColor; btn.tintColor = DHIconTintColor(); }
+        [UIView animateWithDuration:0.12 animations:^{ c.transform = CGAffineTransformMakeScale(0.84, 0.84); } completion:^(__unused BOOL f) {
+            [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0.8 options:0 animations:^{ c.transform = CGAffineTransformIdentity; } completion:nil];
+        }];
+    } else {
+        if (btn && dhSortButtonTintBefore) btn.tintColor = dhSortButtonTintBefore;
+        dhSortButtonTintBefore = nil;
+        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.6 initialSpringVelocity:0.5 options:0 animations:^{ c.transform = CGAffineTransformIdentity; } completion:nil];
+    }
+}
+
 static void DHDismissSortPanel(void) {
     if (dhSortSheetVC) {
         UIViewController *sheet = dhSortSheetVC;
@@ -10338,89 +10405,99 @@ static void DHDismissSortPanel(void) {
             @try { [sheet dismissViewControllerAnimated:YES completion:nil]; } @catch (NSException *e) {}
         }
     }
-    if (dhSortPanelMask) { [dhSortPanelMask removeFromSuperview]; dhSortPanelMask = nil; }
     if (dhSortPanelTriangle) { [dhSortPanelTriangle removeFromSuperview]; dhSortPanelTriangle = nil; }
-    if (dhSortPanelView) { [dhSortPanelView removeFromSuperview]; dhSortPanelView = nil; }
-}
-
-// v1.22 (item 3): sort panel restored to the v1.5 ORIGINAL — a plain
-// UIAlertController actionSheet (title 评论排序, 5 modes + 取消,
-// popover anchored on the sort button), exactly as v1.5 shipped it
-// (commit f63314b35191). On this device the sheet renders as a
-// floating liquid-glass block with darker grey capsule rows, bigger
-// than the v1.8/v1.21 custom 210pt panel and anchored up-left of the
-// button — that is the look in the user's 图三. The v1.14/v1.19 custom
-// UIVisualEffectView rebuild (210pt, forced light, 24pt corners,
-// systemGray5 rows) is deleted, not tweaked: every attempt to
-// re-approximate the sheet drifted from it.
-// v1.67 (item 5): the sort list is now the button's own UIMenu. On
-// iOS 26 that is the system liquid-glass menu: it grows out of the
-// button, opens below it (the button sits at the top of the panel),
-// and morphs back into the button on close - Apple's own glass
-// animation, nothing hand-made. The items are built fresh every time
-// the menu opens, so the ✓ always marks the current mode. Older iOS
-// keeps the actionSheet below.
-static void DHAttachSortMenu(UIButton *btn) {
-    if (!btn) return;
-    if (@available(iOS 15.0, *)) {
-        UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
-            NSMutableArray *acts = [NSMutableArray array];
-            NSString *current = DHSortMode();
-            for (NSString *mode in DHAllSortModes()) {
-                UIAction *a = [UIAction actionWithTitle:DHSortModeDisplayName(mode) image:nil identifier:nil handler:^(__unused UIAction *x) {
-                    DHSetSortMode(mode);
-                    DHApplyCurrentSort();
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        DHApplyCurrentSort();
-                    });
-                }];
-                a.state = [mode isEqualToString:current] ? UIMenuElementStateOn : UIMenuElementStateOff;
-                [acts addObject:a];
-            }
-            dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.67 UIMenu（系统液态玻璃，按钮下方）当前档=%@", DHSortModeDisplayName(current)];
-            completion(acts);
-        }];
-        btn.menu = [UIMenu menuWithTitle:@"评论排序" children:@[items]];
-        btn.showsMenuAsPrimaryAction = YES;
-        if (@available(iOS 16.0, *)) btn.preferredMenuElementOrder = UIContextMenuConfigurationElementOrderFixed;
-    }
+    UIView *panel = dhSortPanelView;
+    UIView *mask = dhSortPanelMask;
+    dhSortPanelView = nil;
+    dhSortPanelMask = nil;
+    if (!panel && !mask) return;
+    DHSortButtonOpenState(NO);
+    [mask removeFromSuperview];
+    if (!panel) return;
+    CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
+    [UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.18, 0.18);
+        panel.alpha = 0;
+    } completion:^(__unused BOOL f) { [panel removeFromSuperview]; }];
 }
 
 static void DHShowSortPanelFromButton(UIButton *sender) {
-    if (!sender) return;
-    if (sender.showsMenuAsPrimaryAction && sender.menu) return;   // v1.67: the menu handles the tap
-    DHDismissSortPanel();
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"评论排序"
-        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    if (!sender || !sender.window) return;
+    if (dhSortPanelView) { DHDismissSortPanel(); return; }   // second tap closes
+    UIWindow *win = sender.window;
+    CGRect bf = [sender convertRect:sender.bounds toView:win];
+    dhSortPanelOrigin = CGPointMake(CGRectGetMidX(bf), CGRectGetMidY(bf));
+
+    UIButton *mask = [UIButton buttonWithType:UIButtonTypeCustom];
+    mask.frame = win.bounds;
+    mask.backgroundColor = [UIColor clearColor];
+    [mask addTarget:[DHSortMenuTarget shared] action:@selector(dhMask) forControlEvents:UIControlEventTouchDown];
+    [win addSubview:mask];
+    dhSortPanelMask = mask;
+
     NSArray *modes = DHAllSortModes();
     NSString *current = DHSortMode();
-    for (NSString *mode in modes) {
-        NSString *title = DHSortModeDisplayName(mode);
-        if ([mode isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:title
-            style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-                DHSetSortMode(mode);
-                DHApplyCurrentSort();
-                // v1.2 (B): re-apply 0.3s later in case the first
-                // application was swallowed by an in-flight list update.
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    DHApplyCurrentSort();
-                });
-            }];
-        [sheet addAction:action];
+    const CGFloat W = 160, rowH = 44, pad = 8;
+    CGFloat H = pad * 2 + rowH * modes.count;
+    CGFloat x = MIN(MAX(CGRectGetMidX(bf) - W / 2, 10), CGRectGetWidth(win.bounds) - W - 10);
+    CGFloat y = CGRectGetMaxY(bf) + 12;
+    UIVisualEffect *eff = DHLiquidGlassEffect() ?: [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:eff];
+    panel.frame = CGRectMake(x, y, W, H);
+    panel.layer.cornerRadius = 24;
+    if (@available(iOS 13.0, *)) panel.layer.cornerCurve = kCACornerCurveContinuous;
+    panel.clipsToBounds = YES;
+    panel.layer.borderWidth = 0.6;
+    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+    if (@available(iOS 13.0, *)) panel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    UIView *tint = [[UIView alloc] initWithFrame:panel.bounds];
+    tint.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    tint.userInteractionEnabled = NO;
+    [panel.contentView addSubview:tint];
+    UIColor *accent = DHIconTintColor();
+    for (NSInteger i = 0; i < (NSInteger)modes.count; i++) {
+        BOOL on = [modes[i] isEqualToString:current];
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.tag = i;
+        row.frame = CGRectMake(pad, pad + rowH * i, W - pad * 2, rowH);
+        row.layer.cornerRadius = 16;
+        if (@available(iOS 13.0, *)) row.layer.cornerCurve = kCACornerCurveContinuous;
+        row.backgroundColor = on ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor clearColor];
+        row.tintColor = on ? accent : [UIColor whiteColor];
+        UIImage *img = [UIImage systemImageNamed:DHSortModeIcon(modes[i]) withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]];
+        [row setImage:img forState:UIControlStateNormal];
+        [row setTitle:DHSortModeDisplayName(modes[i]) forState:UIControlStateNormal];
+        [row setTitleColor:on ? accent : [UIColor whiteColor] forState:UIControlStateNormal];
+        row.titleLabel.font = [UIFont systemFontOfSize:15 weight:on ? UIFontWeightBold : UIFontWeightMedium];
+        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+        if (@available(iOS 15.0, *)) {
+            UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+            cfg.image = img;
+            cfg.imagePadding = 7;
+            cfg.baseForegroundColor = on ? accent : [UIColor whiteColor];
+            NSAttributedString *t = [[NSAttributedString alloc] initWithString:DHSortModeDisplayName(modes[i]) attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:on ? UIFontWeightBold : UIFontWeightMedium]}];
+            cfg.attributedTitle = t;
+            row.configuration = cfg;
+        } else {
+            row.titleEdgeInsets = UIEdgeInsetsMake(0, 7, 0, -7);
+        }
+        [row addTarget:[DHSortMenuTarget shared] action:@selector(dhPick:) forControlEvents:UIControlEventTouchUpInside];
+        [panel.contentView addSubview:row];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    if (sender) {
-        sheet.popoverPresentationController.sourceView = sender;
-        sheet.popoverPresentationController.sourceRect = sender.bounds;
-    }
-    UIViewController *vc = DHTopViewController();
-    // v1.23: never present from a VC whose view is not in a window
-    // (the comment panel can be mid-teardown when the button is hit).
-    if (!vc || !vc.view.window) return;
-    dhSortSheetVC = sheet;
-    @try { [vc presentViewController:sheet animated:YES completion:nil]; } @catch (NSException *e) { dhSortSheetVC = nil; }
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.5 UIAlertController actionSheet（系统液态玻璃）当前档=%@", DHSortModeDisplayName(current)];
+    [win addSubview:panel];
+    dhSortPanelView = panel;
+
+    CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
+    panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.18, 0.18);
+    panel.alpha = 0;
+    DHSortButtonOpenState(YES);
+    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.74 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        panel.transform = CGAffineTransformIdentity;
+        panel.alpha = 1;
+    } completion:nil];
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [fb impactOccurred];
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.68 液态玻璃弹层（按钮下方居中）当前档=%@", DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
@@ -10804,7 +10881,6 @@ static void DHInstallSortButton(id innerVC) {
     else [sortBtn setTitle:@"⇅" forState:UIControlStateNormal];
     sortBtn.imageView.contentMode = UIViewContentModeScaleAspectFit;
     [sortBtn addTarget:DHSortHelperShared() action:@selector(sortButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
-    DHAttachSortMenu(sortBtn);   // v1.67: system liquid-glass menu under the button
     [blur.contentView addSubview:sortBtn];
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     container.frame = CGRectMake(w - 72, 8, 28, 28);
@@ -14142,8 +14218,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
                     @try { cell = [eng tableView:tv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:[pair[1] integerValue] inSection:[pair[0] integerValue]]]; } @catch (NSException *e) { cell = nil; }
                     NSString *title = cell.textLabel.text;
                     if (!title.length) continue;
-                    BOOL on = [cell.accessoryView isKindOfClass:[UISwitch class]] && ((UISwitch *)cell.accessoryView).isOn;
-                    [out addObject:@{@"t": title, @"d": cell.detailTextLabel.text ?: @"", @"p": pair, @"c": r[0], @"page": @(page), @"on": @(on)}];
+                    [out addObject:@{@"t": title, @"d": cell.detailTextLabel.text ?: @"", @"p": pair, @"c": r[0], @"page": @(page)}];
                 }
             }
         }
@@ -14187,11 +14262,16 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 - (void)dhBuildFloatingChrome {
     CGFloat W = MAX(CGRectGetWidth(self.tableView.bounds), 300);
     UIColor *accent = DHIconTintColor();
-    NSArray *index = DHSettingsSearchIndex();
-    NSInteger onCount = 0;
-    for (NSDictionary *d in index) if ([d[@"on"] boolValue]) onCount++;
+    // v1.68: count rows straight from the page layout; the cell-rendering
+    // search index is only built when a search is actually run.
+    NSMutableSet *uniq = [NSMutableSet set];
+    for (NSDictionary *g in DHSettingsMainLayout()) for (NSArray *r in g[@"r"]) {
+        NSInteger page = [r[2] integerValue];
+        if (page < 0) continue;
+        for (NSDictionary *grp in DHSettingsPage(page)) for (NSArray *pair in grp[@"i"]) [uniq addObject:[NSString stringWithFormat:@"%@-%@", pair[0], pair[1]]];
+    }
 
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 204)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 152)];
     UIView *card = DHPanelCardBackgroundView();
     card.tag = 0;
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -14199,52 +14279,52 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 
     UIView *badge = [[UIView alloc] init];
     badge.translatesAutoresizingMaskIntoConstraints = NO;
-    badge.layer.cornerRadius = 32;
+    badge.layer.cornerRadius = 22;
     badge.clipsToBounds = YES;
     CAGradientLayer *bg = [CAGradientLayer layer];
-    bg.frame = CGRectMake(0, 0, 64, 64);
+    bg.frame = CGRectMake(0, 0, 44, 44);
     bg.colors = @[(__bridge id)accent.CGColor, (__bridge id)[accent colorWithAlphaComponent:0.55].CGColor];
     bg.startPoint = CGPointMake(0, 0); bg.endPoint = CGPointMake(1, 1);
     [badge.layer addSublayer:bg];
     UILabel *mono = [[UILabel alloc] init];
     mono.translatesAutoresizingMaskIntoConstraints = NO;
     mono.text = @"DH";
-    mono.font = [UIFont systemFontOfSize:24 weight:UIFontWeightHeavy];
+    mono.font = [UIFont systemFontOfSize:17 weight:UIFontWeightHeavy];
     mono.textColor = [UIColor whiteColor];
     [badge addSubview:mono];
 
     UILabel *name = [[UILabel alloc] init];
     name.text = @"DouyinHelper";
-    name.font = [UIFont systemFontOfSize:21 weight:UIFontWeightHeavy];
+    name.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
     name.textColor = [UIColor whiteColor];
     UILabel *ver = [[UILabel alloc] init];
     ver.text = [NSString stringWithFormat:@"抖音助手 · v%@", DH_PLUGIN_VERSION];
-    ver.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    ver.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     ver.textColor = [UIColor colorWithWhite:1 alpha:0.7];
     UILabel *stat = [[UILabel alloc] init];
-    NSMutableAttributedString *st = [[NSMutableAttributedString alloc] initWithString:@"● " attributes:@{NSForegroundColorAttributeName: [UIColor systemGreenColor], NSFontAttributeName: [UIFont systemFontOfSize:11]}];
-    [st appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%lu 项设置 · %ld 项已开启", (unsigned long)index.count, (long)onCount] attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.75], NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]}]];
+    NSMutableAttributedString *st = [[NSMutableAttributedString alloc] initWithString:@"● " attributes:@{NSForegroundColorAttributeName: [UIColor systemGreenColor], NSFontAttributeName: [UIFont systemFontOfSize:8]}];
+    [st appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%lu 项设置 · 双指长按呼出", (unsigned long)uniq.count] attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.75], NSFontAttributeName: [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]}]];
     stat.attributedText = st;
     UIView *pill = [[UIView alloc] init];
     pill.translatesAutoresizingMaskIntoConstraints = NO;
     pill.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
-    pill.layer.cornerRadius = 13;
+    pill.layer.cornerRadius = 10;
     stat.translatesAutoresizingMaskIntoConstraints = NO;
     [pill addSubview:stat];
     UIStackView *texts = [[UIStackView alloc] initWithArrangedSubviews:@[name, ver]];
     texts.axis = UILayoutConstraintAxisVertical;
-    texts.spacing = 3;
+    texts.spacing = 1;
     texts.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     close.translatesAutoresizingMaskIntoConstraints = NO;
-    [close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightBold]] forState:UIControlStateNormal];
+    [close setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold]] forState:UIControlStateNormal];
     close.tintColor = [UIColor colorWithWhite:1 alpha:0.85];
     close.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    close.layer.cornerRadius = 18;
+    close.layer.cornerRadius = 14;
     [close addTarget:self action:@selector(dhDone) forControlEvents:UIControlEventTouchUpInside];
 
-    for (UIView *v in @[badge, texts, pill, close]) [card addSubview:v];
+    for (UIView *v in @[badge, texts, pill, close]) [DHCardHost(card) addSubview:v];
 
     UISearchTextField *search = [[UISearchTextField alloc] init];
     search.translatesAutoresizingMaskIntoConstraints = NO;
@@ -14253,7 +14333,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     search.tintColor = accent;
     search.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
     search.borderStyle = UITextBorderStyleNone;
-    search.layer.cornerRadius = 23;
+    search.layer.cornerRadius = 18;
     search.layer.borderWidth = 0.5;
     search.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
     search.clipsToBounds = YES;
@@ -14263,39 +14343,39 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     [header addSubview:search];
 
     [NSLayoutConstraint activateConstraints:@[
-        [card.topAnchor constraintEqualToAnchor:header.topAnchor constant:14],
-        [card.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
-        [card.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
-        [card.heightAnchor constraintEqualToConstant:118],
-        [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [card.topAnchor constraintEqualToAnchor:header.topAnchor constant:12],
+        [card.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:14],
+        [card.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-14],
+        [card.heightAnchor constraintEqualToConstant:80],
+        [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
         [badge.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [badge.widthAnchor constraintEqualToConstant:64],
-        [badge.heightAnchor constraintEqualToConstant:64],
+        [badge.widthAnchor constraintEqualToConstant:44],
+        [badge.heightAnchor constraintEqualToConstant:44],
         [mono.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor],
         [mono.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor],
-        [texts.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:14],
-        [texts.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [texts.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:11],
+        [texts.topAnchor constraintEqualToAnchor:card.topAnchor constant:13],
         [texts.trailingAnchor constraintLessThanOrEqualToAnchor:close.leadingAnchor constant:-8],
         [pill.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
-        [pill.topAnchor constraintEqualToAnchor:texts.bottomAnchor constant:8],
-        [pill.heightAnchor constraintEqualToConstant:26],
-        [pill.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-14],
-        [stat.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:10],
-        [stat.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-10],
+        [pill.topAnchor constraintEqualToAnchor:texts.bottomAnchor constant:5],
+        [pill.heightAnchor constraintEqualToConstant:20],
+        [pill.trailingAnchor constraintLessThanOrEqualToAnchor:card.trailingAnchor constant:-12],
+        [stat.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:8],
+        [stat.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-8],
         [stat.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
-        [close.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
-        [close.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-        [close.widthAnchor constraintEqualToConstant:36],
-        [close.heightAnchor constraintEqualToConstant:36],
-        [search.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:14],
-        [search.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
-        [search.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
-        [search.heightAnchor constraintEqualToConstant:46],
+        [close.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [close.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+        [close.widthAnchor constraintEqualToConstant:28],
+        [close.heightAnchor constraintEqualToConstant:28],
+        [search.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:10],
+        [search.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:14],
+        [search.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-14],
+        [search.heightAnchor constraintEqualToConstant:36],
     ]];
     self.tableView.tableHeaderView = header;
 
     // bottom quick entries
-    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 96)];
+    UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 74)];
     UIView *fcard = DHPanelCardBackgroundView();
     fcard.tag = 0;
     fcard.translatesAutoresizingMaskIntoConstraints = NO;
@@ -14306,17 +14386,17 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.tag = 9100 + i;
         b.tintColor = accent;
-        UIImage *img = [UIImage systemImageNamed:entries[i][1] withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium]];
+        UIImage *img = [UIImage systemImageNamed:entries[i][1] withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium]];
         UIImageView *iv = [[UIImageView alloc] initWithImage:img];
         iv.tintColor = accent;
         UILabel *l = [[UILabel alloc] init];
         l.text = entries[i][0];
-        l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        l.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
         l.textColor = [UIColor colorWithWhite:1 alpha:0.7];
         UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[iv, l]];
         sv.axis = UILayoutConstraintAxisVertical;
         sv.alignment = UIStackViewAlignmentCenter;
-        sv.spacing = 5;
+        sv.spacing = 4;
         sv.userInteractionEnabled = NO;
         sv.translatesAutoresizingMaskIntoConstraints = NO;
         [b addSubview:sv];
@@ -14327,12 +14407,12 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:btns];
     row.distribution = UIStackViewDistributionFillEqually;
     row.translatesAutoresizingMaskIntoConstraints = NO;
-    [fcard addSubview:row];
+    [DHCardHost(fcard) addSubview:row];
     [NSLayoutConstraint activateConstraints:@[
-        [fcard.topAnchor constraintEqualToAnchor:footer.topAnchor constant:10],
-        [fcard.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
-        [fcard.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-16],
-        [fcard.heightAnchor constraintEqualToConstant:70],
+        [fcard.topAnchor constraintEqualToAnchor:footer.topAnchor constant:8],
+        [fcard.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:14],
+        [fcard.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-14],
+        [fcard.heightAnchor constraintEqualToConstant:54],
         [row.topAnchor constraintEqualToAnchor:fcard.topAnchor],
         [row.bottomAnchor constraintEqualToAnchor:fcard.bottomAnchor],
         [row.leadingAnchor constraintEqualToAnchor:fcard.leadingAnchor],
@@ -14340,6 +14420,13 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     ]];
     self.tableView.tableFooterView = footer;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    // v1.68: inset-grouped cards follow the table's layout margins (20pt);
+    // pin them to 14pt so every block in the card shares one edge.
+    self.viewRespectsSystemMinimumLayoutMargins = NO;   // else iOS keeps 16-20pt
+    self.tableView.insetsLayoutMarginsFromSafeArea = NO;
+    self.tableView.cellLayoutMarginsFollowReadableWidth = NO;
+    self.tableView.layoutMargins = UIEdgeInsetsMake(0, 14, 0, 14);
+    if (@available(iOS 11.0, *)) self.tableView.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(0, 14, 0, 14);
 }
 - (void)dhQuickEntry:(UIButton *)b {
     NSInteger i = b.tag - 9100;
@@ -14390,6 +14477,9 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     return DHSettingsMainLayout()[ip.section][@"r"][ip.row];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    // v1.68 (item 6): iOS 15 adds 22pt of padding above every section
+    // header; with one card per section that made the gaps ~35pt.
+    if ([self dhCards]) { if (@available(iOS 15.0, *)) tableView.sectionHeaderTopPadding = 0; }
     return (NSInteger)([self dhCards] ? [self dhFlat].count : DHSettingsMainLayout().count);
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -14407,15 +14497,27 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     return [NSString stringWithFormat:@"DouyinHelper v%@ · 适用于抖音 41.4.0", DH_PLUGIN_VERSION];
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    return [self dhCards] ? 62 : UITableViewAutomaticDimension;
+    return [self dhCards] ? 50 : UITableViewAutomaticDimension;   // v1.68: compact
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if (![self dhCards]) return UITableViewAutomaticDimension;
-    return section == 0 ? 4 : 10;
+    return section == 0 ? 2 : 8;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     if (![self dhCards]) return UITableViewAutomaticDimension;
     return 0.01;
+}
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    if (![self dhCards]) return nil;
+    UIView *v = [[UIView alloc] init];
+    v.backgroundColor = [UIColor clearColor];
+    return v;
+}
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    if (![self dhCards]) return nil;
+    UIView *v = [[UIView alloc] init];
+    v.backgroundColor = [UIColor clearColor];
+    return v;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *row = [self dhRow:indexPath];
@@ -14424,22 +14526,19 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
-            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]]];
-            chev.tintColor = [UIColor colorWithWhite:1 alpha:0.45];
+            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]]];
+            chev.tintColor = [UIColor colorWithWhite:1 alpha:0.4];
             cell.accessoryView = chev;
         }
         cell.backgroundView = DHPanelCardBackgroundView();   // rebuilt so a theme switch takes effect
         cell.backgroundColor = [UIColor clearColor];
         cell.textLabel.text = row[0];
-        cell.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+        // v1.68: compact, one style for every row - fixed icon box so all
+        // titles line up, no item count (some pages had none).
+        cell.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
         cell.textLabel.textColor = [UIColor whiteColor];
-        NSInteger page = [row[2] integerValue];
-        NSInteger n = 0;
-        if (page >= 0) for (NSDictionary *g in DHSettingsPage(page)) n += (NSInteger)[g[@"i"] count];
-        cell.detailTextLabel.text = n > 0 ? [NSString stringWithFormat:@"%ld", (long)n] : @"";
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
-        cell.imageView.image = [UIImage systemImageNamed:row[1] withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium]];
+        cell.detailTextLabel.text = @"";
+        cell.imageView.image = DHFixedBoxSymbol(row[1], 16, 24);
         cell.imageView.tintColor = DHIconTintColor();
         return cell;
     }
@@ -14533,7 +14632,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
         NSArray *titles = @[@"保存视频", @"保存当前图片", @"保存全部图片", @"保存封面", @"保存音乐", @"视频无音轨时补音", @"分享面板实况照片去水印"];
-        NSArray *details = @[@"长按菜单保存无水印视频", @"只保存当前这张图", @"保存图集全部图片", @"保存视频封面图", @"保存背景音乐（分享面板存文件）", @"无声视频保存时把原声混进去", @"分享面板“实况照片”改存无水印实况，默认开启"];
+        NSArray *details = @[@"长按菜单保存无水印视频", @"只保存当前这张图", @"保存图集全部图片", @"保存视频封面图", @"保存背景音乐（分享面板存文件）", @"无声视频保存时把原声混进去", @"分享面板“实况照片”保存时不加水印，默认开启"];
         NSArray *icons = @[@"video", @"photo", @"photo.on.rectangle", @"rectangle", @"music.note", @"speaker.wave.2", @"livephoto"];
         NSArray *ons = @[@(DHMediaSaveFeedVideoEnabled()), @(DHMediaSaveFeedCurrentImageEnabled()), @(DHMediaSaveFeedAllImagesEnabled()), @(DHMediaSaveFeedCoverEnabled()), @(DHMediaSaveFeedMusicEnabled()), @(DHVideoAudioMixEnabled()), @(DHShareLivePhotoNoWatermarkEnabled())];
         NSArray *tags = @[@260, @261, @262, @263, @264, @211, @283];
@@ -15011,6 +15110,8 @@ static NSInteger dhTwoFingerOpenCount = 0;
     container.backgroundColor = [UIColor clearColor];
     toV.frame = [ctx finalFrameForViewController:toVC];
     BOOL push = self.pushing;
+    [toV setNeedsLayout];
+    [toV layoutIfNeeded];   // v1.68: land in final layout, no settle after the push
     if (push) [container addSubview:toV];
     else [container insertSubview:toV belowSubview:fromV];
     toV.alpha = 0;
@@ -15087,7 +15188,13 @@ static NSInteger dhTwoFingerOpenCount = 0;
 }
 - (void)navigationController:(UINavigationController *)nc willShowViewController:(UIViewController *)vc animated:(BOOL)animated {
     DHGlassStyleVC(vc);
-    if (DHSettingsIsFloating(self)) [nc setNavigationBarHidden:(vc == nc.viewControllers.firstObject) animated:animated];
+    // v1.68 (item 7): switch the bar before the page is laid out, not
+    // animated with the push - the sliding bar changed the safe area
+    // mid-push, so every page jumped down once it landed.
+    if (DHSettingsIsFloating(self)) {
+        [nc setNavigationBarHidden:(vc == nc.viewControllers.firstObject) animated:NO];
+        vc.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    }
 }
 - (id<UIViewControllerAnimatedTransitioning>)navigationController:(UINavigationController *)nc animationControllerForOperation:(UINavigationControllerOperation)op fromViewController:(UIViewController *)fromVC toViewController:(UIViewController *)toVC {
     if (op == UINavigationControllerOperationNone) return nil;
@@ -15162,7 +15269,7 @@ static NSInteger dhTwoFingerOpenCount = 0;
     [self.view addSubview:self.dhDim];
 
     self.dhCard = [[UIView alloc] init];
-    self.dhCard.layer.cornerRadius = 34;
+    self.dhCard.layer.cornerRadius = 30;
     if (@available(iOS 13.0, *)) self.dhCard.layer.cornerCurve = kCACornerCurveContinuous;
     self.dhCard.clipsToBounds = YES;
     [self.view addSubview:self.dhCard];
@@ -15205,9 +15312,10 @@ static NSInteger dhTwoFingerOpenCount = 0;
     [super viewDidLayoutSubviews];
     CGRect b = self.view.bounds;
     UIEdgeInsets sa = self.view.safeAreaInsets;
-    CGFloat w = MIN(CGRectGetWidth(b) - 44, 400);
-    CGFloat h = MIN(CGRectGetHeight(b) - sa.top - sa.bottom - 130, 700);
-    self.dhCard.bounds = CGRectMake(0, 0, w, MAX(h, 360));
+    // v1.68: smaller card (was up to 400 x 700)
+    CGFloat w = MIN(CGRectGetWidth(b) - 64, 340);
+    CGFloat h = MIN(CGRectGetHeight(b) - sa.top - sa.bottom - 200, 560);
+    self.dhCard.bounds = CGRectMake(0, 0, w, MAX(h, 340));
     self.dhCard.center = CGPointMake(CGRectGetMidX(b), sa.top + (CGRectGetHeight(b) - sa.top - sa.bottom) / 2);
 }
 - (void)dhClose { [self dismissViewControllerAnimated:YES completion:nil]; }
@@ -15673,69 +15781,88 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 }
 %end
 
-// v1.67 (item 7): take over the share panel's 实况照片 button. The
-// cell holding the "实况照片" label gets our tap recogniser, which
-// cancels the native touch (so Douyin's watermarked save never runs),
-// closes the panel and saves the no-watermark Live Photo.
-@interface DHShareLiveTapTarget : NSObject
-+ (instancetype)shared;
-- (void)dhTap:(UITapGestureRecognizer *)g;
-@end
-static char kDHShareLiveTapKey;
-static char kDHShareLiveAwemeKey;
-@implementation DHShareLiveTapTarget
-+ (instancetype)shared { static DHShareLiveTapTarget *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [DHShareLiveTapTarget new]; }); return t; }
-- (void)dhTap:(UITapGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateEnded) return;
-    UIView *v = g.view;
-    id aweme = objc_getAssociatedObject(v, &kDHShareLiveAwemeKey);
-    if (!DHValidateAweme(aweme)) {
-        id ia = dhInteractor ? DHValueForKeySafe(dhInteractor, @"model") : nil;
-        aweme = DHValidateAweme(ia) ? ia : nil;
-    }
-    if (!aweme) { DHShowToast(@"拿不到当前视频"); return; }
-    UIViewController *host = nil;
-    for (UIResponder *r = v.nextResponder; r; r = r.nextResponder) {
-        if ([r isKindOfClass:[UIViewController class]] && ((UIViewController *)r).presentingViewController) { host = (UIViewController *)r; break; }
-    }
-    id a = aweme;
-    void (^go)(void) = ^{ DHSaveVideoAsLivePhotoNoWatermark(a, @"分享面板·实况照片"); };
-    if (host) [host dismissViewControllerAnimated:YES completion:go];
-    else go();
+// v1.68 (item 3, user): keep Douyin's own 实况照片 flow and only stop it
+// from stamping the watermark. Douyin builds each save from a
+// *MediaDownloadConfig* object (DYYY hooks the comment one,
+// AWECommentMediaDownloadConfigLivePhoto: needClientWaterMark /
+// needClientEndWaterMark / watermarkConfig). The feed share panel's
+// 实况照片 uses its own config class whose name is not known for 41.4,
+// so every LivePhoto config class in Douyin's image that implements one
+// of those watermark switches is patched at runtime: the BOOLs return
+// NO and the config returns nil while the switch is on. Comment configs
+// stay on their own switch (原生保存评论实况去水印).
+static BOOL DHShareLiveIsCommentConfig(id obj) {
+    static Class cc = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cc = NSClassFromString(@"AWECommentMediaDownloadConfigLivePhoto"); });
+    return cc && [obj isKindOfClass:cc];
 }
-@end
-static void DHShareLiveInstall(UIViewController *panel) {
-    if (!DHShareLivePhotoNoWatermarkEnabled()) return;
-    UIView *root = panel.view;
-    if (!root) return;
-    id aweme = DHValueForKeySafe(panel, @"awemeModel");
-    if (!DHValidateAweme(aweme)) aweme = DHValueForKeySafe(DHValueForKeySafe(panel, @"shareContext"), @"awemeModel");
-    if (!DHValidateAweme(aweme)) aweme = nil;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
-    while (stack.count) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        for (UIView *sub in v.subviews) [stack addObject:sub];
-        if (![v isKindOfClass:[UILabel class]] || ![((UILabel *)v).text isEqualToString:@"实况照片"]) continue;
-        UIView *cell = v.superview;
-        for (UIView *up = v.superview; up && up != root; up = up.superview) {
-            if ([up isKindOfClass:[UICollectionViewCell class]] || [up isKindOfClass:[UITableViewCell class]] || [up isKindOfClass:[UIControl class]]) { cell = up; break; }
-        }
-        if (!cell) continue;
-        if (aweme) objc_setAssociatedObject(cell, &kDHShareLiveAwemeKey, aweme, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (objc_getAssociatedObject(cell, &kDHShareLiveTapKey)) continue;
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[DHShareLiveTapTarget shared] action:@selector(dhTap:)];
-        tap.cancelsTouchesInView = YES;
-        tap.delaysTouchesBegan = YES;
-        [cell addGestureRecognizer:tap];
-        cell.userInteractionEnabled = YES;
-        objc_setAssociatedObject(cell, &kDHShareLiveTapKey, tap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMutableArray *log) {
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(cls, &n);
+    Method own = NULL;
+    for (unsigned int i = 0; i < n; i++) if (method_getName(list[i]) == sel) { own = list[i]; break; }
+    free(list);
+    if (!own) return;
+    IMP orig = method_getImplementation(own);
+    const char *types = method_getTypeEncoding(own);
+    if (isObject) {
+        if (!types || types[0] != '@') return;
+        id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
+        IMP imp = imp_implementationWithBlock(^id(id self_) {
+            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLivePhotoNoWatermarkEnabled();
+            return strip ? nil : fo(self_, sel);
+        });
+        method_setImplementation(own, imp);
+    } else {
+        if (!types || (types[0] != 'B' && types[0] != 'c')) return;
+        BOOL (*fb)(id, SEL) = (BOOL (*)(id, SEL))orig;
+        IMP imp = imp_implementationWithBlock(^BOOL(id self_) {
+            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLivePhotoNoWatermarkEnabled();
+            return strip ? NO : fb(self_, sel);
+        });
+        method_setImplementation(own, imp);
     }
+    [log addObject:[NSString stringWithFormat:@"%s.%@", class_getName(cls), NSStringFromSelector(sel)]];
+}
+static void DHInstallShareLiveNoWatermark(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    NSMutableSet *images = [NSMutableSet set];
+    Class anchor = NSClassFromString(@"AWECommentMediaDownloadConfigLivePhoto");
+    if (anchor && class_getImageName(anchor)) [images addObject:@(class_getImageName(anchor))];
+    NSString *exe = [[NSBundle mainBundle] executablePath];
+    if (exe.length) [images addObject:exe];
+    NSArray *boolSels = @[@"needClientWaterMark", @"needClientEndWaterMark", @"needWaterMark", @"needWatermark", @"needServerWaterMark", @"shouldAddWaterMark", @"shouldAddWatermark", @"enableWaterMark"];
+    NSArray *objSels = @[@"watermarkConfig", @"waterMarkConfig"];
+    NSMutableArray *log = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSString *img in images) {
+        unsigned int count = 0;
+        const char **names = objc_copyClassNamesForImage(img.UTF8String, &count);
+        if (!names) continue;
+        for (unsigned int i = 0; i < count; i++) {
+            const char *nm = names[i];
+            if (!strstr(nm, "LivePhoto") || !(strstr(nm, "DownloadConfig") || strstr(nm, "SaveConfig") || strstr(nm, "Watermark") || strstr(nm, "WaterMark"))) continue;
+            if (strstr(nm, "AWECommentMediaDownloadConfigLivePhoto")) continue;   // already hooked (%hook)
+            NSString *key = @(nm);
+            if ([seen containsObject:key]) continue;
+            [seen addObject:key];
+            Class cls = objc_getClass(nm);
+            if (!cls) continue;
+            for (NSString *sn in boolSels) DHPatchLiveWatermarkSelector(cls, NSSelectorFromString(sn), NO, log);
+            for (NSString *sn in objSels) DHPatchLiveWatermarkSelector(cls, NSSelectorFromString(sn), YES, log);
+        }
+        free(names);
+    }
+    dhShareLiveWMProbe = log.count ? [NSString stringWithFormat:@"已拦截 %lu 处：%@", (unsigned long)log.count, [log componentsJoinedByString:@"，"]] : @"没找到实况水印开关类";
 }
 
 %hook AWESharePanelViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
+    DHInstallShareLiveNoWatermark();
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
     DHArmShareTick(@"面板出现");
@@ -15747,7 +15874,6 @@ static void DHShareLiveInstall(UIViewController *panel) {
     dhSharePanelLayoutCount++;
     DHApplyShareButtonsFrom(self, @"面板布局");
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
-    @try { DHShareLiveInstall((UIViewController *)self); } @catch (NSException *e) {}
 }
 %end
 
@@ -17783,6 +17909,8 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
 - (void)layoutElementView {
     %orig;
     DHPublishInfoApplyToElement(self);
+    UILabel *dhGapLabel = DHValueForKeySafe(self, @"timestampLabel");
+    if ([dhGapLabel isKindOfClass:[UILabel class]]) DHSchedulePublishBarGap(dhGapLabel);
 }
 // v1.64 (DYYY DYYY.xm AWEPlayInteractionTimestampElement -timestampLabel):
 // apply in the label getter too, so the text is ours before Douyin
@@ -18284,6 +18412,72 @@ static void DHBarSweepRun(void) {
 static void DHBarSweepIfNeeded(void) {
     if (CFAbsoluteTimeGetCurrent() - dhBarSweepLastAt < 2.0) return;
     DHBarSweepRun();
+}
+
+// v1.68 (item 5): when a 相关搜索 / 合集 bar sits under the publish
+// line, Douyin leaves a tall gap between them. The left info block
+// (the ancestor of the timestamp row that does not contain the bar) is
+// moved down so the gap is 6pt. No bar, or a gap already small: our
+// offset is removed. Only our own translation is ever touched.
+static char kDHBarGapShiftKey;
+static void DHTightenPublishBarGap(UIView *label) {
+    UIWindow *win = label.window;
+    if (!win || label.hidden) return;
+    UIViewController *vc = DHCurrentPlayInteractionVC(label);
+    UIView *root = [vc isKindOfClass:[UIViewController class]] ? vc.view : nil;
+    if (!root) return;
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
+    NSInteger visited = 0;
+    @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; }
+    // the block to move: label's ancestor just under the common ancestor
+    NSHashTable *chain = [NSHashTable weakObjectsHashTable];
+    for (UIView *u = label; u; u = u.superview) [chain addObject:u];
+    UIView *bar = nil, *common = nil;
+    CGFloat barTop = 0;
+    for (UIView *v in views) {
+        UIView *c = v;
+        while (c && ![chain containsObject:c]) c = c.superview;
+        if (!c || c == label || [label isDescendantOfView:v]) continue;
+        CGRect f = [v convertRect:v.bounds toView:win];
+        if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); common = c; }
+    }
+    UIView *block = nil;
+    if (common) for (UIView *u = label; u && u.superview; u = u.superview) if (u.superview == common) { block = u; break; }
+    // undo our shift on any earlier block of this row
+    UIView *prev = objc_getAssociatedObject(label, &kDHBarGapShiftKey);
+    if (prev && prev != block && [objc_getAssociatedObject(prev, &kDHBarGapShiftKey) boolValue]) {
+        prev.transform = CGAffineTransformIdentity;
+        objc_setAssociatedObject(prev, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!block || !bar) {
+        if (prev) objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (!CGAffineTransformIsIdentity(block.transform) && ![objc_getAssociatedObject(block, &kDHBarGapShiftKey) boolValue]) return;   // Douyin animates it
+    CGFloat shift = block.transform.ty;
+    CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
+    CGFloat gap = barTop - labelBottom;
+    CGFloat want = (gap > 10 && gap < 120) ? MIN(gap - 6, 48) : 0;
+    if (fabs(want - shift) < 0.5) return;
+    block.transform = want > 0 ? CGAffineTransformMakeTranslation(0, want) : CGAffineTransformIdentity;
+    objc_setAssociatedObject(block, &kDHBarGapShiftKey, want > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@）", gap, want, NSStringFromClass([block class])];
+}
+static void DHSchedulePublishBarGap(UIView *label) {
+    if (!label) return;
+    static NSHashTable *pending = nil;
+    if (!pending) pending = [NSHashTable weakObjectsHashTable];
+    if ([pending containsObject:label]) return;
+    [pending addObject:label];
+    __weak UIView *wl = label;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *l = wl;
+        if (!l) return;
+        [pending removeObject:l];
+        @try { DHTightenPublishBarGap(l); } @catch (NSException *e) {}
+    });
 }
 
 // v1.62: 2s backup-sweep timer, running only while the feed is in the
