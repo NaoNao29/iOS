@@ -2679,21 +2679,9 @@ static UIView *DHPanelCardBackgroundView(void) {
 static UIColor *DHPanelCellColor(void) {
     return [UIColor colorWithWhite:1 alpha:DHPanelStyle() == 1 ? 0.14 : 0.1];
 }
-// accent-filled rounded tile with a white SF Symbol (main-page cards)
-static UIImage *DHIconTile(NSString *symbol, UIColor *color) {
-    CGFloat side = 34;
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
-    UIImage *sym = [[UIImage systemImageNamed:symbol ?: @"circle"] imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
-    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, side, side) cornerRadius:9];
-        [color setFill];
-        [p fill];
-        UIImage *w = [sym imageWithTintColor:[UIColor whiteColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
-        CGSize sz = w.size;
-        [w drawInRect:CGRectMake((side - sz.width) / 2, (side - sz.height) / 2, sz.width, sz.height)];
-    }];
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-}
+// (v1.67 build fix: DHIconTile lived here but was never called; the build
+// machine runs with -Werror, so the unused static function failed the
+// build. Deleted the dead function rather than adding a fake call site.)
 static UIView *DHGlassBackgroundView(void) {
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
     UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:blur];
