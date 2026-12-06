@@ -1283,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.60"
+#define DH_PLUGIN_VERSION @"1.61"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1607,6 +1607,8 @@ static NSInteger dhRelatedBarSweepCount = 0;
 static NSInteger dhRelatedBarSweepAnchors = 0;
 static NSInteger dhRelatedBarSweepCleared = 0;
 static NSString *dhRelatedBarSweepProbe = nil;
+// v1.61: AWEPlayInteractionSearchAnchorView immediate clear.
+static NSInteger dhSearchAnchorHookRuns = 0;
 static NSInteger dhRelatedBarSkippedControlsLastPass = 0;
 // v1.56: grey-rewrite intercept counter (mechanism proof).
 static NSInteger dhRelatedBarGreyRewriteBlocked = 0;
@@ -2402,6 +2404,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhRelatedBarGreyRewriteBlocked];
     [r appendFormat:@"图层级清除(v1.59): 藏装饰子层 %ld 个 / 藏背景图 %ld 个 / 清层底色 %ld 个 / 清层内容 %ld 个；底部容器清除 %ld 次\n",
         (long)dhRelatedBarLayerHidden, (long)dhRelatedBarImageHidden, (long)dhRelatedBarLayerBgCleared, (long)dhRelatedBarContentsCleared, (long)dhRelatedBarBottomStackPasses];
+    [r appendFormat:@"搜索锚点条即时清除(v1.61): 触发 %ld 次\n", (long)dhSearchAnchorHookRuns];
     [r appendFormat:@"屏上扫描(v1.60): 扫 %ld 次，找到锚点 %ld 次，清掉 %ld 处\n屏上实况: %@\n",
         (long)dhRelatedBarSweepCount, (long)dhRelatedBarSweepAnchors, (long)dhRelatedBarSweepCleared, dhRelatedBarSweepProbe ?: @"（没在屏上找到相关搜索/合集条）"];
     [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n宿主最近 tip：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n高层覆盖扫描: %@\n底部容器探查: %@\n条子层深查: %@\n",
@@ -17045,7 +17048,9 @@ static void DHSweepFindAnchors(UIView *v, UIWindow *win, NSInteger depth, NSInte
     static Class adCls = nil, tipCls = nil;
     if (!adCls) adCls = NSClassFromString(@"AWEFeedBottomBarRelatedSearchTipView");
     if (!tipCls) tipCls = NSClassFromString(@"AWEFeedBottomBarTipView");
-    if ((adCls && [v isKindOfClass:adCls]) || (tipCls && [v isKindOfClass:tipCls])) {
+    static Class anchorCls = nil;
+    if (!anchorCls) anchorCls = NSClassFromString(@"AWEPlayInteractionSearchAnchorView");
+    if ((adCls && [v isKindOfClass:adCls]) || (tipCls && [v isKindOfClass:tipCls]) || (anchorCls && [v isKindOfClass:anchorCls])) {
         CGRect f = [v convertRect:v.bounds toView:win];
         if (f.size.width > 1 && f.size.height > 1 && CGRectIntersectsRect(f, win.bounds)) { [out addObject:v]; return; }
     }
@@ -17117,6 +17122,40 @@ static void DHRelatedBarSweep(UIWindow *win) {
     if (joined.length > 1500) joined = [[joined substringToIndex:1500] stringByAppendingString:@"…"];
     dhRelatedBarSweepProbe = [NSString stringWithFormat:@"锚点 %lu 个（已扫 %ld 个视图）：%@", (unsigned long)anchors.count, (long)visited, joined];
 }
+
+// v1.61: the v1.60 report found the visible bar: YYLabel inside
+// AWEPlayInteractionSearchAnchorView {{0,834},{440,40}} (2 image
+// views), under AWEBaseElementView / AWEElementStackView 440x40.
+// The sweep cleared it, but only on the 2s tick, so the grey showed
+// for 1-2s first. Hook the anchor view itself and run the same
+// anchor clear the sweep uses, at layout, at window entry, and once
+// more on the next runloop turn (catches a colour written right after
+// layout). Same recorded clear path, so switch-off restore still works.
+static void DHSearchAnchorClearNow(UIView *v) {
+    if (!v || !v.window || !DHRelatedBarTransparentEnabled()) return;
+    dhSearchAnchorHookRuns++;
+    @try { DHRelatedBarSweepClearFromAnchor(v, v.window, nil); } @catch (NSException *e) { }
+}
+
+%hook AWEPlayInteractionSearchAnchorView
+- (void)layoutSubviews {
+    %orig;
+    UIView *v = (UIView *)(id)self;
+    if (!DHRelatedBarTransparentEnabled()) {
+        if (gDYRelatedBarEverApplied) dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
+        return;
+    }
+    DHSearchAnchorClearNow(v);
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *v = (UIView *)(id)self;
+    if (!v.window || !DHRelatedBarTransparentEnabled()) return;
+    DHSearchAnchorClearNow(v);
+    __weak UIView *wv = v;
+    dispatch_async(dispatch_get_main_queue(), ^{ DHSearchAnchorClearNow(wv); });
+}
+%end
 
 static void DHBarBandScanRun(BOOL fromTick) {
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
