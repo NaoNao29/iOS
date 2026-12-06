@@ -134,8 +134,11 @@
 // ---------- 开关（Tweak.xm 共用同一个 key；默认关） ----------
 static NSString *const kDHFullscreenKey = @"DouyinHelperFullscreenEnabled";
 
+// v1.63 (perf): read through Tweak.xm's main-thread preference cache —
+// this runs inside the global UIView setFrame: hook.
+extern id DHPrefObjectShared(NSString *key);
 BOOL DHFullscreenOn(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kDHFullscreenKey];
+    id v = DHPrefObjectShared(kDHFullscreenKey);
     if (!v) return NO;
     return [v boolValue];
 }

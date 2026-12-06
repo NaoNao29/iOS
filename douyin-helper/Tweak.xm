@@ -8,6 +8,7 @@
 #import <string.h>
 #import <stdlib.h>
 #import <objc/message.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 
 // DouyinHelper v1.37 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
 // v1.37 changes (baseline v1.36): COMMENT STICKER GIF SAVE,
@@ -900,11 +901,9 @@ static BOOL DHHandleCommentLongPressSave(id element);
 static void DHSaveChatStickerFromCell(id cell);
 static void DHSaveEmoticonModel(id model);
 static BOOL DHGestureHapticsEnabled(void);
-static BOOL DHSaveAlbumEnabled(void);
 static BOOL DHSaveCommentImageEnabled(void);
 static BOOL DHSaveCommentStickerEnabled(void);
 static BOOL DHSaveChatStickerEnabled(void);
-static void DHLogHookClasses(NSString *when);
 static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
 static NSString *DHDiagnosisReport(void);
 static void DHInstallDiagButton(void);
@@ -917,6 +916,7 @@ static void DHBarRestoreIfNeeded(void);
 static void DHBarSweepIfNeeded(void);
 static void DHBarSweepRun(void);
 static void DHBarFeedVisibilityChanged(BOOL feedVisible);
+static void DHTwoFingerInstallIfNeeded(void);
 // v1.19 forward declarations (defined later, called from earlier code).
 static void DHDiagButtonRefresh(void);
 static NSUInteger DHAnimatedImageFrameCount(UIImage *image);
@@ -1009,6 +1009,9 @@ static void DHProgressRefreshAll(void);
 static void DHDurationRefreshAll(void);
 // v1.18 (item 3): fullscreen backdrop / transparency helpers.
 static NSUserDefaults *DHDefaults(void);
+static void DHPrefCacheReset(void);
+static id DHPrefObject(NSString *key);
+static BOOL DHPrefBool(NSString *key);
 // v1.28 (item 8): 视频全屏（DYKiller 0.7.4 移植，见 DHFullscreen.xm）。
 // 开关 key 两边一致：DouyinHelperFullscreenEnabled，默认关。
 extern BOOL DHFullscreenOn(void);
@@ -1283,7 +1286,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.62"
+#define DH_PLUGIN_VERSION @"1.63"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1347,7 +1350,7 @@ static BOOL dhSortButtonPositioned = NO;
 // trait), and the trait + colour it applied.
 static NSInteger dhSortButtonAppearanceCount = 0;
 static NSString *dhSortButtonAppearanceProbe = nil;
-static UIUserInterfaceStyle dhSortButtonLastStyle = UIUserInterfaceStyleUnspecified;
+static NSInteger dhSortButtonLastStyle = -1;
 static BOOL dhCommentPanelVisible = NO;
 // v1.5: share probe (every scan attempt) + factory/container counters.
 static NSInteger dhShareScanAttempts = 0;
@@ -1416,7 +1419,7 @@ static void DHNoteLastAction(NSString *desc) {
     dhLastActionProbe = [NSString stringWithFormat:@"%@ @%@", desc, ts];
     @try {
         [DHDefaults() setObject:dhLastActionProbe forKey:@"DouyinHelperLastActionBeforeCrash"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
     } @catch (NSException *e) {}
 }
 // v1.5: download / save probes.
@@ -1696,14 +1699,49 @@ static NSUserDefaults *DHDefaults(void) {
     return [NSUserDefaults standardUserDefaults];
 }
 
+// v1.63 (perf): main-thread cache for preference reads. Hot paths
+// (layout hooks, setFrame:, cell layout) read switches many times a
+// second; NSUserDefaults takes a lock and a CFPreferences lookup on
+// every read. The cache is cleared on every defaults change
+// (NSUserDefaultsDidChangeNotification, synchronous) and after every
+// write of ours (DHPrefCacheReset after synchronize). Off the main
+// thread reads go straight to NSUserDefaults.
+static NSMutableDictionary<NSString *, id> *gDHPrefCache = nil;
+static void DHPrefCacheReset(void) {
+    if ([NSThread isMainThread]) { [gDHPrefCache removeAllObjects]; return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ [gDHPrefCache removeAllObjects]; });
+}
+static id DHPrefObject(NSString *key) {
+    if (!key) return nil;
+    if (![NSThread isMainThread]) return [DHDefaults() objectForKey:key];
+    if (!gDHPrefCache) {
+        gDHPrefCache = [NSMutableDictionary dictionary];
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            (void)note;
+            DHPrefCacheReset();
+        }];
+    }
+    id v = gDHPrefCache[key];
+    if (v) return v == (id)[NSNull null] ? nil : v;
+    v = [DHDefaults() objectForKey:key];
+    gDHPrefCache[key] = v ?: (id)[NSNull null];
+    return v;
+}
+static BOOL DHPrefBool(NSString *key) {
+    id v = DHPrefObject(key);
+    return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : NO;
+}
+// Shared with DHFullscreen.xm (its switch is read in the global setFrame: hook).
+id DHPrefObjectShared(NSString *key) { return DHPrefObject(key); }
+
 static BOOL DHCommentSortEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentSortEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentSortEnabled"];
+    if (DHPrefObject(@"DouyinHelperCommentSortEnabled") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperCommentSortEnabled");
 }
 
 static BOOL DHShareHideEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperHideCreateGroup"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperHideCreateGroup"];
+    if (DHPrefObject(@"DouyinHelperHideCreateGroup") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperHideCreateGroup");
 }
 
 // v1.52: related-search/collection bar background transparency,
@@ -1711,34 +1749,30 @@ static BOOL DHShareHideEnabled(void) {
 // immediately; turning it off restores the original colours
 // through the layoutSubviews restore path).
 static BOOL DHRelatedBarTransparentEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperRelatedBarTransparent"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperRelatedBarTransparent"];
+    if (DHPrefObject(@"DouyinHelperRelatedBarTransparent") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperRelatedBarTransparent");
 }
 
 // v1.5: new save switches (all default on) + gesture haptics (default on).
-static BOOL DHSaveAlbumEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperSaveAlbumEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperSaveAlbumEnabled"];
-}
 
 static BOOL DHSaveCommentImageEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperSaveCommentImageEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperSaveCommentImageEnabled"];
+    if (DHPrefObject(@"DouyinHelperSaveCommentImageEnabled") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperSaveCommentImageEnabled");
 }
 
 static BOOL DHSaveCommentStickerEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperSaveCommentStickerEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperSaveCommentStickerEnabled"];
+    if (DHPrefObject(@"DouyinHelperSaveCommentStickerEnabled") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperSaveCommentStickerEnabled");
 }
 
 static BOOL DHSaveChatStickerEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperSaveChatStickerEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperSaveChatStickerEnabled"];
+    if (DHPrefObject(@"DouyinHelperSaveChatStickerEnabled") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperSaveChatStickerEnabled");
 }
 
 static BOOL DHGestureHapticsEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperGestureHapticsEnabled"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperGestureHapticsEnabled"];
+    if (DHPrefObject(@"DouyinHelperGestureHapticsEnabled") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperGestureHapticsEnabled");
 }
 
 // ---------- v1.15 defaults ----------
@@ -1748,68 +1782,64 @@ static NSString *DHAppearanceTheme(void) {
     NSString *t = [DHDefaults() stringForKey:@"DouyinHelperAppearanceTheme"];
     return t.length ? t : @"system";
 }
-static NSString *DHAccentColorName(void) {
-    NSString *n = [DHDefaults() stringForKey:@"DouyinHelperAccentColor"];
-    return n.length ? n : @"blue";
-}
 // DYKiller feature switches (all default OFF except the two native
 // watermark removals, which only remove a watermark the user already
 // asked to remove everywhere else in this plugin).
 static BOOL DHBlockSideBarSwipeEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperBlockSideBarSwipe"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperBlockSideBarSwipe"];
+    if (DHPrefObject(@"DouyinHelperBlockSideBarSwipe") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperBlockSideBarSwipe");
 }
 static BOOL DHProgressAlwaysVisibleEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperProgressAlwaysVisible"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperProgressAlwaysVisible"];
+    if (DHPrefObject(@"DouyinHelperProgressAlwaysVisible") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperProgressAlwaysVisible");
 }
 static BOOL DHProgressPlayedOnlyEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperProgressPlayedOnly"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperProgressPlayedOnly"];
+    if (DHPrefObject(@"DouyinHelperProgressPlayedOnly") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperProgressPlayedOnly");
 }
 static BOOL DHBlockNowPlayingEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperBlockNowPlaying"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperBlockNowPlaying"];
+    if (DHPrefObject(@"DouyinHelperBlockNowPlaying") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperBlockNowPlaying");
 }
 static BOOL DHLongPressCopyNicknameEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperLongPressCopyNickname"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperLongPressCopyNickname"];
+    if (DHPrefObject(@"DouyinHelperLongPressCopyNickname") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperLongPressCopyNickname");
 }
 static BOOL DHLongPressCopyDescriptionEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperLongPressCopyDescription"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperLongPressCopyDescription"];
+    if (DHPrefObject(@"DouyinHelperLongPressCopyDescription") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperLongPressCopyDescription");
 }
 static BOOL DHCommentCopyWithoutNameEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentCopyWithoutName"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentCopyWithoutName"];
+    if (DHPrefObject(@"DouyinHelperCommentCopyWithoutName") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperCommentCopyWithoutName");
 }
 static BOOL DHVideoAudioMixEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperVideoAudioMix"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperVideoAudioMix"];
+    if (DHPrefObject(@"DouyinHelperVideoAudioMix") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperVideoAudioMix");
 }
 static BOOL DHCommentImageNoWatermarkEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentImageNoWatermark"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentImageNoWatermark"];
+    if (DHPrefObject(@"DouyinHelperCommentImageNoWatermark") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperCommentImageNoWatermark");
 }
 static BOOL DHCommentLiveNoWatermarkEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentLiveNoWatermark"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentLiveNoWatermark"];
+    if (DHPrefObject(@"DouyinHelperCommentLiveNoWatermark") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperCommentLiveNoWatermark");
 }
 // ---------- v1.16 defaults (DY778 comment settings + DYKiller item 3) ----------
 // DY778's own defaults: sort OFF, expand OFF. DYKiller item-3
 // switches: all default OFF.
 static BOOL DHCommentExpandEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentExpandEnabled"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentExpandEnabled"];
+    if (DHPrefObject(@"DouyinHelperCommentExpandEnabled") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperCommentExpandEnabled");
 }
 // ---------- v1.18 defaults (options for copied features) ----------
 // Duration style (DYKiller DKProgressTimeStyle): 0 off, 1 inline
 // (both ends), 2 trailing-above, 3 trailing-below, 4 split-above,
 // 5 split-below. Migration: a v1.16/v1.17 ON switch becomes style 1.
 static NSInteger DHDurationStyle(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDurationStyle"] == nil) {
-        if ([DHDefaults() objectForKey:@"DouyinHelperShowVideoDuration"] != nil &&
-            [DHDefaults() boolForKey:@"DouyinHelperShowVideoDuration"]) return 1;
+    if (DHPrefObject(@"DouyinHelperShowVideoDurationStyle") == nil) {
+        if (DHPrefObject(@"DouyinHelperShowVideoDuration") != nil &&
+            DHPrefBool(@"DouyinHelperShowVideoDuration")) return 1;
         return 0;
     }
     NSInteger v = [DHDefaults() integerForKey:@"DouyinHelperShowVideoDurationStyle"];
@@ -1873,21 +1903,26 @@ static BOOL DHShowDurationEnabled(void) {
 // conGroupId:pigeonBizType:. /aweme/v1/im/read_once/* is
 // view-once, NOT normal chat - excluded.
 static BOOL DHBlockProfileVisitEnabled(void) {
-    return [DHDefaults() boolForKey:@"DouyinHelperBlockProfileVisit"];
+    return DHPrefBool(@"DouyinHelperBlockProfileVisit");
 }
 static BOOL DHBlockChatReadReceiptEnabled(void) {
-    return [DHDefaults() boolForKey:@"DouyinHelperBlockChatReadReceipt"];
+    return DHPrefBool(@"DouyinHelperBlockChatReadReceipt");
 }
 // v1.19 (item 5): diagnosis floating button, default OFF — the
 // report itself is always reachable from the settings page.
+// v1.63: two-finger long press on the feed opens settings (DYYY port), default on.
+static BOOL DHTwoFingerSettingsEnabled(void) {
+    if (DHPrefObject(@"DouyinHelperTwoFingerSettings") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperTwoFingerSettings");
+}
 static BOOL DHShowDiagButtonEnabled(void) {
-    return [DHDefaults() boolForKey:@"DouyinHelperShowDiagButton"];
+    return DHPrefBool(@"DouyinHelperShowDiagButton");
 }
 // v1.19 (item 8): long-press speed edge-strip width in points
 // (each side). Default 40pt; 0 disables edge speed entirely.
 // Stored as a number; clamped to [0, 150].
 static CGFloat DHSpeedEdgeWidth(void) {
-    id v = [DHDefaults() objectForKey:@"DouyinHelperSpeedEdgeWidth"];
+    id v = DHPrefObject(@"DouyinHelperSpeedEdgeWidth");
     if (!v) return 40;
     CGFloat w = [v doubleValue];
     if (w < 0) return 0;
@@ -1936,30 +1971,30 @@ static NSString *DHPublishFormatName(NSString *fmt) {
     return @"完整日期";
 }
 static BOOL DHShowPublishTimeEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperShowPublishTime"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperShowPublishTime"];
+    if (DHPrefObject(@"DouyinHelperShowPublishTime") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperShowPublishTime");
 }
 static BOOL DHShowPublishRegionEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperShowPublishRegion"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperShowPublishRegion"];
+    if (DHPrefObject(@"DouyinHelperShowPublishRegion") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperShowPublishRegion");
 }
 static BOOL DHChannelHidden(NSString *channelID) {
     if (!channelID.length) return NO;
-    return [DHDefaults() boolForKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:channelID]];
+    return DHPrefBool([@"DouyinHelperHideTopChannel." stringByAppendingString:channelID]);
 }
 static BOOL DHWorkMenuHidden(NSString *itemID) {
     if (!itemID.length) return NO;
-    return [DHDefaults() boolForKey:[@"DouyinHelperHideWorkMenu." stringByAppendingString:itemID]];
+    return DHPrefBool([@"DouyinHelperHideWorkMenu." stringByAppendingString:itemID]);
 }
 static BOOL DHCommentMenuHidden(NSString *itemID) {
     if (!itemID.length) return NO;
-    return [DHDefaults() boolForKey:[@"DouyinHelperHideCommentMenu." stringByAppendingString:itemID]];
+    return DHPrefBool([@"DouyinHelperHideCommentMenu." stringByAppendingString:itemID]);
 }
 // v1.22 (item 4): hidden counts for the unified hide-switch diagnosis.
 static NSInteger DHShareMenuHiddenCount(void) {
     NSInteger n = 0;
     for (NSDictionary *item in DHShareMenuCatalog()) {
-        if ([DHDefaults() boolForKey:DHShareMenuHideKey(item[@"id"])]) n++;
+        if (DHPrefBool(DHShareMenuHideKey(item[@"id"]))) n++;
     }
     return n;
 }
@@ -1981,28 +2016,28 @@ static NSInteger DHCommentMenuHiddenCount(void) {
 // 作品长按面板 5 项：视频/当前图/全部图默认开，封面/音乐默认关；
 // 保存完成震动默认开。
 static BOOL DHMediaSaveFeedVideoEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveFeedVideo"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveFeedVideo"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveFeedVideo") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperMediaSaveFeedVideo");
 }
 static BOOL DHMediaSaveFeedCurrentImageEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveFeedCurrentImage"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveFeedCurrentImage"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveFeedCurrentImage") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperMediaSaveFeedCurrentImage");
 }
 static BOOL DHMediaSaveFeedAllImagesEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveFeedAllImages"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveFeedAllImages"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveFeedAllImages") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperMediaSaveFeedAllImages");
 }
 static BOOL DHMediaSaveFeedCoverEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveFeedCover"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveFeedCover"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveFeedCover") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperMediaSaveFeedCover");
 }
 static BOOL DHMediaSaveFeedMusicEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveFeedMusic"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveFeedMusic"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveFeedMusic") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperMediaSaveFeedMusic");
 }
 static BOOL DHMediaSaveHapticEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveHaptic"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveHaptic"];
+    if (DHPrefObject(@"DouyinHelperMediaSaveHaptic") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperMediaSaveHaptic");
 }
 // v1.16 (DY778 Fig 2 status line): "已开启·评论排序、正文展开" etc.
 static NSString *DHCommentSettingsStatusText(void) {
@@ -2016,7 +2051,7 @@ static NSString *DHCommentSettingsStatusText(void) {
 }
 // 3-mode display values (DYKiller DKDisplayMode): 0 show / 1 hide / 2 remove.
 static NSInteger DHDisplayModeForKey(NSString *key) {
-    return [[DHDefaults() objectForKey:key] integerValue];
+    return [DHPrefObject(key) integerValue];
 }
 static NSInteger DHMessageDailyMode(void) { return DHDisplayModeForKey(@"DouyinHelperMessageDailyMode"); }
 static NSInteger DHMessageFriendAvatarMode(void) { return DHDisplayModeForKey(@"DouyinHelperMessageFriendAvatarMode"); }
@@ -2027,7 +2062,7 @@ static NSInteger DHProfileModeForKey(NSString *key) {
 }
 static BOOL DHBottomBarHidden(NSString *tabID) {
 
-    return [DHDefaults() boolForKey:[@"DouyinHelperHideBottomBar." stringByAppendingString:tabID]];
+    return DHPrefBool([@"DouyinHelperHideBottomBar." stringByAppendingString:tabID]);
 }
 
 static NSString *DHSortMode(void) {
@@ -2044,7 +2079,7 @@ static NSString *DHSortMode(void) {
 
 static void DHSetSortMode(NSString *mode) {
     [DHDefaults() setObject:mode forKey:@"DouyinHelperCommentSortMode"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 
 static NSString *DHGestureKey(NSInteger zone, BOOL isLongPress) {
@@ -2058,7 +2093,7 @@ static NSString *DHGestureAction(NSInteger zone, BOOL isLongPress) {
 
 static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *action) {
     [DHDefaults() setObject:action forKey:DHGestureKey(zone, isLongPress)];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 
 static NSArray<NSString *> *DHAllActions(void) {
@@ -2218,12 +2253,6 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
     return names;
 }
 
-static void DHLogHookClasses(NSString *when) {
-    for (NSString *name in DHHookTargetNames()) {
-        Class cls = objc_getClass([name UTF8String]);
-        NSLog(@"[DouyinHelper] %@ class %@ = %@", when, name, cls ? @"found" : @"MISSING");
-    }
-}
 
 // ---------- built-in diagnosis report (v1.2 E) ----------
 // Everything the user used to need ClassInspector for, collected by
@@ -2360,7 +2389,7 @@ static NSString *DHDiagnosisReport(void) {
         dhSortSessionProbe ?: @"（未取到过 aweme id）", (long)dhSortWriteSkippedNoOp];
     [r appendFormat:@"\n【视频全屏】\n%@\n", DHFullscreenStats()];
     [r appendString:@"\n【闪退前最后操作】\n"];
-    [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: ([DHDefaults() objectForKey:@"DouyinHelperLastActionBeforeCrash"] ?: @"（本次启动未记录）")];
+    [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: (DHPrefObject(@"DouyinHelperLastActionBeforeCrash") ?: @"（本次启动未记录）")];
     [r appendString:@"\n【v1.16 新功能】\n"];
     [r appendFormat:@"顶部频道: 目录=%lu项 已隐藏=%ld（%@）\n显示视频时长: %@（样式=%@，hook 调用 %ld 次，已见进度容器 %ld 次，已应用 %ld 次，同行回退下方 %ld 次，文案上移 %ld 次）\n发布时间与地区: %@（格式=%@，字号=%.0f pt 行高=%.0f pt）\n作品长按菜单: 目录=%lu 项（setDataArray 调用 %ld 次，dataArray 取值 %ld 次，见过 %ld 组 %ld 项）%@\n评论长按菜单: 目录=%lu 项（分区调用 %ld 次，模型调用 %ld 次，见过模型 %ld 项）%@\n",
         (unsigned long)DHChannelCatalog().count, (long)DHChannelHiddenCount(),
@@ -6550,7 +6579,6 @@ static void DHApplySortToViewModel(id vm) {
     dhCurrentVM = vm; // the reset above clears it when the video changed
     dhSeenCommentVM = [NSStringFromClass([vm class]) copy];
     dhSortApplyCount++;
-    NSLog(@"[DouyinHelper] apply sort mode=%@ vm=%@", DHSortMode(), NSStringFromClass([vm class]));
     NSArray *current = [vm sectionViewModelsArray];
     if (!current) { dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0; return; }
     if (dhOriginalVM != vm) {
@@ -6724,7 +6752,6 @@ static void DHApplySortToViewModel(id vm) {
         for (id item in dhOriginalSections) if (DHCommentModelFromSectionVM(item)) want++;
         for (id item in reordered) if (DHCommentModelFromSectionVM(item)) got++;
         if (got != want) {
-            NSLog(@"[DouyinHelper] reorder count mismatch want=%lu got=%lu, skipping write-back", (unsigned long)want, (unsigned long)got);
             DHRecordSortWrite(mode, dhOriginalSections, current, reordered, YES);
             dhSortLastMs = (CFAbsoluteTimeGetCurrent() - sortStart) * 1000.0;
             return;
@@ -6786,7 +6813,7 @@ static void DHApplyCurrentSort(void) {
 
 - (void)commentSwitchChanged:(UISwitch *)sender {
     [DHDefaults() setBool:sender.isOn forKey:@"DouyinHelperCommentSortEnabled"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     if (!sender.isOn) {
         DHSetSortMode(kDHSortModeDefault);
     }
@@ -6797,7 +6824,7 @@ static void DHApplyCurrentSort(void) {
 
 - (void)shareSwitchChanged:(UISwitch *)sender {
     [DHDefaults() setBool:sender.isOn forKey:@"DouyinHelperHideCreateGroup"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 
 // v1.5: one handler for the save/haptics switches (tag 101-105).
@@ -6810,13 +6837,12 @@ static void DHApplyCurrentSort(void) {
         NSArray *ids = @[@"homepage_familiar", @"homepage_mall", @"homepage_notification", @"homepage_profile", @"homepage_publish"];
         NSString *tid = ids[sender.tag - 214];
         [DHDefaults() setBool:sender.isOn forKey:[@"DouyinHelperHideBottomBar." stringByAppendingString:tid]];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHTabBarRemovalRefresh();
         return;
     }
     NSString *key = nil;
     switch (sender.tag) {
-        case 101: key = @"DouyinHelperSaveAlbumEnabled"; break;
         case 102: key = @"DouyinHelperSaveCommentImageEnabled"; break;
         case 103: key = @"DouyinHelperSaveCommentStickerEnabled"; break;
         case 104: key = @"DouyinHelperSaveChatStickerEnabled"; break;
@@ -6856,11 +6882,12 @@ static void DHApplyCurrentSort(void) {
         // v1.52: related-search/collection bar background transparency.
         case 279: key = @"DouyinHelperRelatedBarTransparent"; break;
         case 280: key = @"DouyinHelperCollectionBarTransparent"; break;
+        case 281: key = @"DouyinHelperTwoFingerSettings"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     // v1.21: record the last changed setting for crash tracing.
     dhLastChangedSetting = [key copy];
     DHNoteLastAction([NSString stringWithFormat:@"改设置 %@=%@", key, sender.isOn ? @"开" : @"关"]);
@@ -6877,6 +6904,7 @@ static void DHApplyCurrentSort(void) {
     else if (sender.tag == 277) DHProfileCleanRefreshAll();
     else if (sender.tag == 278) DHFullscreenApplyToggle();
     else if (sender.tag == 279 || sender.tag == 280) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
+    else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
 }
 
 @end
@@ -7349,7 +7377,7 @@ static void DHShareMenuRecordSeen(NSArray *dataSource) {
         [merged addObject:d];
     }
     [DHDefaults() setObject:merged forKey:@"DouyinHelperShareMenuCatalogExtra"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 static NSArray *DHShareMenuFilterDataSource(NSArray *dataSource) {
     if (![dataSource isKindOfClass:[NSArray class]]) return dataSource;
@@ -7361,7 +7389,7 @@ static NSArray *DHShareMenuFilterDataSource(NSArray *dataSource) {
         for (id model in models) {
             id fn = DHValueForKeySafe(model, @"function");
             NSString *type = DHValueForKeySafe(fn, @"shareType");
-            if ([type isKindOfClass:[NSString class]] && type.length && [DHDefaults() boolForKey:DHShareMenuHideKey(type)]) continue;
+            if ([type isKindOfClass:[NSString class]] && type.length && DHPrefBool(DHShareMenuHideKey(type))) continue;
             [kept addObject:model];
         }
         if (kept.count) [out addObject:kept];
@@ -7385,7 +7413,7 @@ static void DHShareMenuHideRowsInView(UIView *root) {
     NSMutableSet *hiddenTitles = [NSMutableSet set];
     for (NSDictionary *item in DHShareMenuCatalog()) {
         NSString *tid = item[@"id"];
-        if ([tid isKindOfClass:[NSString class]] && [DHDefaults() boolForKey:DHShareMenuHideKey(tid)]) {
+        if ([tid isKindOfClass:[NSString class]] && DHPrefBool(DHShareMenuHideKey(tid))) {
             NSString *title = item[@"title"];
             if ([title isKindOfClass:[NSString class]] && title.length) [hiddenTitles addObject:title];
         }
@@ -7799,7 +7827,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     cell.textLabel.text = item[@"title"];
     cell.detailTextLabel.text = @"打开后在分享面板隐藏该项";
     UISwitch *sw = [[UISwitch alloc] init];
-    sw.on = [DHDefaults() boolForKey:DHShareMenuHideKey(item[@"id"])];
+    sw.on = DHPrefBool(DHShareMenuHideKey(item[@"id"]));
     sw.tag = 900 + (int)indexPath.row;
     [sw addTarget:self action:@selector(shareMenuSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     cell.accessoryView = sw;
@@ -7811,7 +7839,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     if (idx < 0 || idx >= (NSInteger)cat.count) return;
     NSString *key = DHShareMenuHideKey(cat[idx][@"id"]);
     [DHDefaults() setBool:sw.on forKey:key];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return @"首次打开分享面板时自动记录面板里的全部功能项；这里的开关在下次打开分享面板时生效。";
@@ -7919,7 +7947,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     NSArray *cat = DHChannelCatalog();
     if (idx < 0 || idx >= (NSInteger)cat.count) return;
     [DHDefaults() setBool:sw.on forKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:cat[idx][@"id"]]];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     // v1.17 (item 1): refresh the probe live — the old probe only
     // updated inside the reload hook, so it still showed "已隐藏=0"
     // after toggling until the next home reload.
@@ -7967,7 +7995,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     NSArray *cat = DHWorkMenuCatalog();
     if (idx < 0 || idx >= (NSInteger)cat.count) return;
     [DHDefaults() setBool:sw.on forKey:[@"DouyinHelperHideWorkMenu." stringByAppendingString:cat[idx][@"id"]]];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return @"首次打开作品长按菜单时自动记录菜单里的全部项目；这里的开关在下次打开菜单时生效。";
@@ -8010,7 +8038,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     NSArray *cat = DHCommentMenuCatalog();
     if (idx < 0 || idx >= (NSInteger)cat.count) return;
     [DHDefaults() setBool:sw.on forKey:[@"DouyinHelperHideCommentMenu." stringByAppendingString:cat[idx][@"id"]]];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return @"首次打开评论长按菜单时自动记录菜单里的全部项目；这里的开关在下次打开菜单时生效。";
@@ -8061,7 +8089,7 @@ static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
 
 // ---------- v1.16 (item 3): top-channel catalog (DYKiller TopChannel) ----------
 static NSArray *DHChannelCatalog(void) {
-    id stored = [DHDefaults() objectForKey:@"DouyinHelperTopChannelCatalog"];
+    id stored = DHPrefObject(@"DouyinHelperTopChannelCatalog");
     if (![stored isKindOfClass:[NSArray class]]) return @[];
     NSMutableArray *out = [NSMutableArray array];
     for (id entry in (NSArray *)stored) {
@@ -8110,7 +8138,7 @@ static void DHChannelRecord(NSArray *models, NSArray *channelIDs) {
     }
     if (![catalog isEqualToArray:old]) {
         [DHDefaults() setObject:catalog forKey:@"DouyinHelperTopChannelCatalog"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
     }
 }
 
@@ -8128,12 +8156,12 @@ static void DHSetAllTopChannelsHidden(BOOL hidden) {
         if ([entry[@"locked"] boolValue]) continue;
         [DHDefaults() setBool:hidden forKey:[@"DouyinHelperHideTopChannel." stringByAppendingString:entry[@"id"]]];
     }
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
 }
 
 // ---------- v1.16 (item 3): long-press menu catalogs (DYKiller LongPressMenu) ----------
 static NSArray *DHMenuCatalogForKey(NSString *key) {
-    id stored = [DHDefaults() objectForKey:key];
+    id stored = DHPrefObject(key);
     if (![stored isKindOfClass:[NSArray class]]) return @[];
     NSMutableArray *out = [NSMutableArray array];
     for (id entry in (NSArray *)stored) {
@@ -8156,7 +8184,7 @@ static void DHMenuRecordForKey(NSString *key, NSArray *entries) {
     for (NSDictionary *e in old) if (![seen containsObject:e[@"id"]]) [merged addObject:e];
     if (![merged isEqualToArray:old]) {
         [DHDefaults() setObject:merged forKey:key];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
     }
 }
 
@@ -8638,7 +8666,7 @@ static NSString *DHPublishLineForModel(id model) {
 // applies immediately without restarting Douyin.
 static CGFloat dhPublishNativeFontSize = 0;
 static CGFloat DHPublishFontSize(void) {
-    id saved = [DHDefaults() objectForKey:@"DouyinHelperPublishTimeFontSize"];
+    id saved = DHPrefObject(@"DouyinHelperPublishTimeFontSize");
     if ([saved respondsToSelector:@selector(doubleValue)]) {
         CGFloat v = [saved doubleValue];
         if (v >= 10 && v <= 20) return v;
@@ -9098,7 +9126,7 @@ static BOOL DHToggleDuration(void) {
     NSInteger style = DHDurationStyle();
     NSInteger next = (style == 0) ? 1 : 0;
     [DHDefaults() setInteger:next forKey:@"DouyinHelperShowVideoDurationStyle"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     DHProgressRefreshAll();
     DHDurationRefreshAll();
     DHShowToast(next == 0 ? @"视频时长已关闭" : [NSString stringWithFormat:@"视频时长：%@", DHDurationStyleName(next)]);
@@ -9108,7 +9136,7 @@ static BOOL DHTogglePublishInfo(void) {
     BOOL on = !(DHShowPublishTimeEnabled() || DHShowPublishRegionEnabled());
     [DHDefaults() setBool:on forKey:@"DouyinHelperShowPublishTime"];
     [DHDefaults() setBool:on forKey:@"DouyinHelperShowPublishRegion"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     DHRefreshPublishInfo();
     DHShowToast(on ? @"发布时间与地区已开启" : @"发布时间与地区已关闭");
     return YES;
@@ -9116,7 +9144,7 @@ static BOOL DHTogglePublishInfo(void) {
 static BOOL DHToggleSort(void) {
     BOOL on = !DHCommentSortEnabled();
     [DHDefaults() setBool:on forKey:@"DouyinHelperCommentSortEnabled"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     if (on) DHApplyCurrentSort();
     DHShowToast(on ? @"评论排序已开启" : @"评论排序已关闭");
     return YES;
@@ -9124,7 +9152,7 @@ static BOOL DHToggleSort(void) {
 static BOOL DHToggleExpand(void) {
     BOOL on = !DHCommentExpandEnabled();
     [DHDefaults() setBool:on forKey:@"DouyinHelperCommentExpandEnabled"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     if (on) DHApplyCurrentSort();
     DHShowToast(on ? @"正文展开已开启" : @"正文展开已关闭");
     return YES;
@@ -9142,7 +9170,7 @@ static BOOL DHToggleBottomBar(void) {
     for (NSString *tid in ids) {
         [DHDefaults() setBool:!anyHidden forKey:[@"DouyinHelperHideBottomBar." stringByAppendingString:tid]];
     }
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     DHTabBarRemovalRefresh();
     DHShowToast(!anyHidden ? @"底栏项目已全部隐藏" : @"底栏项目已全部恢复");
     return YES;
@@ -9154,7 +9182,7 @@ static BOOL DHCycleSortMode(void) {
     NSString *next = modes[(idx == NSNotFound || idx + 1 >= modes.count) ? 0 : idx + 1];
     if (!DHCommentSortEnabled()) {
         [DHDefaults() setBool:YES forKey:@"DouyinHelperCommentSortEnabled"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
     }
     DHSetSortMode(next);
     DHApplyCurrentSort();
@@ -9540,31 +9568,6 @@ static UIButton *DHSortInnerButton(UIView *container) {
     return nil;
 }
 
-// v1.18 (item 9): blur material from a trait, not the key
-// window — the comment panel can carry a different trait
-// than the key window, and the button must match its
-// neighbours (the expand/close buttons) in the same panel.
-static UIBlurEffect *DHEffectForTrait(UITraitCollection *trait) {
-    if (@available(iOS 13.0, *)) {
-        UIUserInterfaceStyle style = trait.userInterfaceStyle;
-        if (style == UIUserInterfaceStyleUnspecified) style = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        return [UIBlurEffect effectWithStyle:style == UIUserInterfaceStyleDark ? UIBlurEffectStyleSystemMaterialDark : UIBlurEffectStyleSystemMaterialLight];
-    }
-    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
-}
-
-// v1.17 (item 5): the sort button matches the expand/close button
-// next to it — same size, same frosted material, icon in the system
-// default colour (labelColor, never the green/teal accent), smaller
-// arrow. The old button was a tinted disc (accent-coloured arrow on
-// a translucent white/black base) and read as a grey disc in light
-// mode and a black disc with a green arrow in dark mode.
-// v1.18 (item 9): the material is read from the container's OWN
-// traitCollection (falling back to the key window only before
-// the container is in a hierarchy), and NO override is forced
-// on the button any more — it inherits the panel's trait like
-// its neighbours, so light mode is a light frosted base with a
-// dark arrow and dark mode a dark base with a light arrow.
 // v1.41: shared colour helpers — describe a colour as RGBA and
 // decide whether it is the grey band (greyish or dark, not clear).
 static NSString *DHGreyColorDesc(UIColor *c) {
@@ -9574,59 +9577,89 @@ static NSString *DHGreyColorDesc(UIColor *c) {
     return [NSString stringWithFormat:@"%.2f,%.2f,%.2f,%.2f", r, g, b, a];
 }
 
-// v1.40: dark mode only — the v1.38 disc was a SystemMaterialDark
-// blur over a clear background, which read lighter than the two
-// native buttons' solid dark discs. Lay the codebase's dark
-// translucent base (black 0.35, same value as the settings dim
-// views) under the blur in dark mode so the disc matches. Light
-// mode is untouched (v1.38: clear + SystemMaterialLight blur).
-// The v1.39 runtime colour copy is deleted: hiding the blur hid
-// the button itself (it lives in blur.contentView), which made
-// the button untappable and invisible.
-// v1.41 (item 2): the disc colour only landed after the user
-// entered the plugin settings page once — before that it was the
-// wrong light colour, then recovered on its own. Root cause: this
-// function read container.traitCollection directly, with no
-// fallback for Unspecified. At creation the trait has not resolved
-// yet, so the first application wrote the light (clear) base; it
-// only got re-applied later (trait change / reposition with a
-// moved anchor). Fix: resolve Unspecified with the same
-// DHWindowIsDark() fallback DHEffectForTrait uses, and re-apply
-// on every appearance — creation, panel open, window entry,
-// layout and trait change — so the first frame is right without
-// entering settings. The probe records the trait + colour of
-// every real application and which path applied it.
+// v1.63: Douyin's dark theme is not the UIKit trait — the comment
+// panel's trait can say light while Douyin paints it dark, so the
+// v1.40/v1.41 trait-based disc came out light grey next to two dark
+// native discs. Now the button copies its neighbours: dark/light is
+// read from the first opaque background behind the button, and the
+// disc colour is copied from the expand button (the anchor). The
+// blur is only used in light mode when the neighbour has no colour.
+static __weak UIView *dhSortAnchorButton = nil;
+static UIColor *DHOpaqueBgOf(UIView *v) {
+    if (!v) return nil;
+    UIColor *c = v.backgroundColor;
+    if (c && CGColorGetAlpha(c.CGColor) > 0.02) return c;
+    if (v.layer.backgroundColor && CGColorGetAlpha(v.layer.backgroundColor) > 0.02) return [UIColor colorWithCGColor:v.layer.backgroundColor];
+    return nil;
+}
+static UIColor *DHButtonDiscColor(UIView *b) {
+    if (!b) return nil;
+    UIColor *c = DHOpaqueBgOf(b);
+    if (c) return c;
+    CGSize s = b.bounds.size;
+    if (s.width <= 0 || s.height <= 0) return nil;
+    for (UIView *sub in b.subviews) {
+        if (sub.hidden || sub.bounds.size.width < s.width * 0.7 || sub.bounds.size.height < s.height * 0.7) continue;
+        c = DHOpaqueBgOf(sub);
+        if (c) return c;
+        for (UIView *s2 in sub.subviews) {
+            if (s2.hidden || s2.bounds.size.width < s.width * 0.7 || s2.bounds.size.height < s.height * 0.7) continue;
+            c = DHOpaqueBgOf(s2);
+            if (c) return c;
+        }
+    }
+    UIView *sup = b.superview;
+    if (sup && fabs(sup.bounds.size.width - s.width) < 2 && fabs(sup.bounds.size.height - s.height) < 2) return DHOpaqueBgOf(sup);
+    return nil;
+}
+static CGFloat DHColorLuma(UIColor *c) {
+    CGFloat r = 0, g = 0, bl = 0, a = 0, w = 0;
+    if ([c getRed:&r green:&g blue:&bl alpha:&a]) return 0.299 * r + 0.587 * g + 0.114 * bl;
+    if ([c getWhite:&w alpha:&a]) return w;
+    return 0.5;
+}
+static BOOL DHViewSitsOnDark(UIView *v) {
+    for (UIView *a = v.superview; a; a = a.superview) {
+        UIColor *c = DHOpaqueBgOf(a);
+        if (c && CGColorGetAlpha(c.CGColor) > 0.5) return DHColorLuma(c) < 0.5;
+    }
+    return DHWindowIsDark();
+}
 static void DHApplySortButtonAppearance(UIView *container, UIButton *btn, NSString *source) {
     if (!container) return;
-    UIUserInterfaceStyle style = UIUserInterfaceStyleLight;
-    UIColor *base = nil;
-    if (@available(iOS 13.0, *)) {
-        style = container.traitCollection.userInterfaceStyle;
-        if (style == UIUserInterfaceStyleUnspecified) style = DHWindowIsDark() ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
-        base = style == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0 alpha:0.35] : [UIColor clearColor];
-    } else {
-        base = [UIColor clearColor];
-    }
-    CGColorRef cur = container.backgroundColor.CGColor;
-    BOOL changed = !cur || !CGColorEqualToColor(cur, base.CGColor) || style != dhSortButtonLastStyle;
-    container.backgroundColor = base;
-    container.layer.borderColor = [UIColor separatorColor].CGColor;
+    BOOL dark = DHViewSitsOnDark(container);
+    UIColor *disc = DHButtonDiscColor(dhSortAnchorButton);
     UIVisualEffectView *blur = nil;
     for (UIView *sub in container.subviews) {
         if ([sub isKindOfClass:[UIVisualEffectView class]]) { blur = (UIVisualEffectView *)sub; break; }
     }
-    if (blur) blur.effect = DHEffectForTrait(container.traitCollection);
+    UIColor *base = nil;
+    UIVisualEffect *effect = nil;
+    if (dark) {
+        base = disc ?: [UIColor colorWithWhite:1 alpha:0.12];
+    } else if (disc) {
+        base = disc;
+    } else {
+        base = [UIColor clearColor];
+        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialLight];
+    }
+    UIColor *iconColor = dark ? [UIColor colorWithWhite:1 alpha:0.92] : [UIColor colorWithWhite:0.1 alpha:1];
+    if (@available(iOS 13.0, *)) container.overrideUserInterfaceStyle = dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    CGColorRef cur = container.backgroundColor.CGColor;
+    BOOL changed = !cur || !CGColorEqualToColor(cur, base.CGColor) || (NSInteger)dark != (NSInteger)dhSortButtonLastStyle;
+    container.backgroundColor = base;
+    container.layer.borderWidth = effect ? 0.5 : 0;
+    container.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.12].CGColor;
+    if (blur) blur.effect = effect;
     if (btn) {
-        btn.tintColor = [UIColor labelColor];
-        [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        btn.tintColor = iconColor;
+        [btn setTitleColor:iconColor forState:UIControlStateNormal];
     }
     if (changed) {
-        dhSortButtonLastStyle = style;
+        dhSortButtonLastStyle = dark ? 1 : 0;
         dhSortButtonAppearanceCount++;
-        dhSortButtonAppearanceProbe = [NSString stringWithFormat:@"%@ bg=%@ blur=%@（落色 %ld 次，最近 %@）",
-            style == UIUserInterfaceStyleDark ? @"深色" : @"浅色",
-            DHGreyColorDesc(base),
-            style == UIUserInterfaceStyleDark ? @"深色" : @"浅色",
+        dhSortButtonAppearanceProbe = [NSString stringWithFormat:@"%@ 底色=%@（%@）（落色 %ld 次，最近 %@）",
+            dark ? @"深色" : @"浅色", DHGreyColorDesc(base), disc ? @"抄自展开按钮" : (effect ? @"毛玻璃" : @"默认深色"),
             (long)dhSortButtonAppearanceCount, source ?: @"?"];
     }
 }
@@ -9658,8 +9691,8 @@ static NSInteger gDHBarAppliedKindMask = 0;
 static NSInteger gDHBarClearingKind = 0;
 
 static BOOL DHCollectionBarTransparentEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCollectionBarTransparent"] == nil) return YES;
-    return [DHDefaults() boolForKey:@"DouyinHelperCollectionBarTransparent"];
+    if (DHPrefObject(@"DouyinHelperCollectionBarTransparent") == nil) return YES;
+    return DHPrefBool(@"DouyinHelperCollectionBarTransparent");
 }
 
 static BOOL DHBarKindEnabled(NSInteger kind) {
@@ -9912,13 +9945,6 @@ static void DHInstallSortButton(id innerVC) {
     dhSortButtonPositioned = NO;
     dhSortAnchorFrame = CGRectZero;
     container.hidden = !DHCommentSortEnabled();
-    if ([innerVC respondsToSelector:@selector(currentTab)]) {
-        @try {
-            NSUInteger tab = (NSUInteger)[innerVC performSelector:@selector(currentTab)];
-            NSLog(@"[DouyinHelper] comment currentTab=%lu", (unsigned long)tab);
-        } @catch (NSException *e) {}
-    }
-    NSLog(@"[DouyinHelper] sort button installed in %@", NSStringFromClass([innerVC class]));
     DHRepositionSortButton();
 }
 
@@ -9939,6 +9965,7 @@ static void DHRepositionSortButton(void) {
     CGFloat w = rootView.bounds.size.width > 0 ? rootView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     NSArray<UIButton *> *topRow = DHFindTopRowButtons(rootView);
     UIButton *anchor = topRow.count >= 2 ? topRow[1] : topRow.firstObject;
+    dhSortAnchorButton = anchor;
     if (anchor && anchor.superview) {
         CGRect f = anchor.frame;
         if (anchor.superview != container.superview) {
@@ -10314,7 +10341,6 @@ b.hidden = NO;
 return;
 }
 if (!createGroupBtn ||!sendBtn) {
-NSLog(@"[DouyinHelper] share: found %lu buttons, could not identify pair", (unsigned long)candidates.count);
 dhShareApplyProbe = [NSString stringWithFormat:@"触发=%@ VC=%@ 未识别到按钮对：候选=%ld个 分别发送标签=%ld个 建群标签=%ld个", trigger ?: @"?", NSStringFromClass([vc class]), (long)candidates.count, (long)DHShareLabelCount(vcView, @"分别发送"), (long)DHShareLabelCount(vcView, @"建群")];
 
 return;
@@ -10329,7 +10355,6 @@ DHCountViewsWithNameSubstring(vcView, @"UICollectionView", &collectionBefore, ni
 }
 CGRect sendBefore = sendBtn.frame;
 CGRect groupBefore = createGroupBtn.frame;
-NSLog(@"[DouyinHelper] share: hiding '%@', widening '%@'", DHButtonTitle(createGroupBtn), DHButtonTitle(sendBtn));
 createGroupBtn.hidden = YES;
 // Unify both frames into their nearest common superview (NOT
 // bottomButtonView — the outer panel has none), take MIN/MAX
@@ -10407,10 +10432,6 @@ sendAfterWidth, s.frame.size.width, wantWidth, fabs(s.frame.size.width - wantWid
 weakGroup.hidden ? @"是" : @"否", s.frame.origin.x, s.frame.origin.y, s.frame.size.width, s.frame.size.height,
 (long)dhShareCandidatesFound, labelFallbackUsed ? @"是" : @"否"];
 (void)weakVC;
-if (fabs(s.frame.size.width - wantWidth) > 1.0) {
-NSLog(@"[DouyinHelper] share: widen reverted (now %.0f, want %.0f, translatesAutoresizingMask=%d)",
-s.frame.size.width, wantWidth, (int)s.translatesAutoresizingMaskIntoConstraints);
-}
 });
 }
 
@@ -12505,13 +12526,13 @@ static void DHArmShareTick(NSString *trigger) {
 @interface DHSettingsViewController : UITableViewController
 @end
 
-// v1.17 (item 3): two-level settings. The 12-section engine stays in
-// DHSettingsViewController; DHSettingsGroupViewController hosts a
-// subset of its sections under one category title, and
+// v1.63: the cell engine stays in DHSettingsViewController (every
+// row keeps its tag, key and picker). DHSettingsListViewController
+// shows any set of engine rows, regrouped under its own headers;
 // DHSettingsMainViewController is the category list.
-@interface DHSettingsGroupViewController : DHSettingsViewController
-@property (nonatomic, copy) NSArray<NSNumber *> *sections;
-@property (nonatomic, copy) NSString *groupTitle;
+@interface DHSettingsListViewController : DHSettingsViewController
+@property (nonatomic, copy) NSArray<NSDictionary *> *groups;   // @{@"t": header, @"f": footer, @"i": @[@[@section, @row], ...]}
+@property (nonatomic, copy) NSString *pageTitle;
 @end
 @interface DHSettingsMainViewController : UITableViewController
 @end
@@ -12549,63 +12570,14 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 - (void)dhDone {
-    // v1.3: pushed from the Settings top row -> pop; modal fallback -> dismiss.
-    if (self.navigationController) {
-        [self.navigationController popViewControllerAnimated:YES];
+    // v1.3: pushed from the Settings top row -> pop; modal (fallback or
+    // the v1.63 two-finger gesture) -> dismiss.
+    UINavigationController *nav = self.navigationController;
+    if (nav && nav.viewControllers.firstObject != self) {
+        [nav popViewControllerAnimated:YES];
     } else {
         [self dismissViewControllerAnimated:YES completion:nil];
     }
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 13; }
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 1;
-    if (section == 1) return 0;
-    if (section == 2) return 2;
-    if (section == 3) return 3;
-    if (section == 4) return 18;
-    if (section == 5) return 5;
-    if (section == 6) return 3;
-    if (section == 7) return 11;
-    if (section == 8) return 7;
-    if (section == 9) return 8;
-    if (section == 10) return 7;
-    if (section == 11) return 5;
-    if (section == 12) return 2;
-    return 3;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"评论设置";
-    if (section == 1) return nil;
-    if (section == 2) return @"分享";
-    if (section == 3) return @"消息精简";
-    if (section == 4) return @"个人主页精简";
-    if (section == 5) return @"底栏";
-    if (section == 6) return @"外观";
-    if (section == 7) return @"功能增强";
-    if (section == 8) return @"保存（无水印）";
-    if (section == 9) return @"四区手势（双击 / 长按）";
-    if (section == 10) return @"工具与外观";
-    if (section == 12) return @"隐私";
-    return @"界面精简";
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"排序、展开都在子页里；状态会显示在行尾。";
-    if (section == 1) return nil;
-    if (section == 2) return @"多选联系人时，底部只留“分别发送”，并拉宽到整行；分享面板功能行的精简在子页里逐项开关。";
-    if (section == 3) return @"隐藏保留占位、只看不见；移除连占位一起去掉。";
-    if (section == 4) return @"只对自己的个人主页生效；改动后返回主页即生效。";
-    if (section == 5) return @"打开隐藏该项，关闭显示；默认全部关闭（五项都显示）。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。";
-    if (section == 6) return @"主题跟随系统/浅色/深色；点缀色暂无使用处（排序按钮已改回系统色）。";
-    if (section == 7) return @"进度条与复制类增强；时长与发布时间在播放页立即生效。";
-    if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
-    if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return [NSString stringWithFormat:@"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v%@ · 评论排序 · 分享去建群 · 四区手势 · 无水印保存", DH_PLUGIN_VERSION];
-    if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。";
-    return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。相关搜索/合集背景透明：去掉底部条的灰底，关掉后恢复原色。";
 }
 
 - (NSString *)zoneLabel:(NSInteger)row {
@@ -12649,7 +12621,7 @@ static void DHArmShareTick(NSString *trigger) {
         return DHSettingsModeCell(tableView, titles[indexPath.row], details[indexPath.row], @"message", DHDisplayModeForKey(keys[indexPath.row]));
     } else if (indexPath.section == 4) {
         // v1.15: DYKiller profile slimming (own profile only).
-        if (indexPath.row == 11) return DHSettingsSwitchCell(tableView, @"隐藏作品空态引导", @"作品为空时的引导卡片", @"rectangle", [DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"], 225);
+        if (indexPath.row == 11) return DHSettingsSwitchCell(tableView, @"隐藏作品空态引导", @"作品为空时的引导卡片", @"rectangle", DHPrefBool(@"DouyinHelperProfileHideEmptyGuide"), 225);
         NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹", @"分页·评价"];
         NSArray *details = @[@"顶栏右侧添加好友入口", @"顶栏访客入口", @"顶栏搜索图标", @"顶栏左侧栏图标", @"头像右下角的加号", @"名字旁的切换账号箭头", @"抖音号下方的胶囊操作行", @"获赞 / 关注 / 粉丝一行", @"编辑主页入口", @"观看历史等功能区", @"发布引导横幅", @"作品为空时的引导卡片", @"作品分页", @"日常分页", @"收藏分页", @"喜欢分页", @"足迹分页", @"评价分页"];
         NSArray *keys = @[@"DouyinHelperProfileNavAddFriend", @"DouyinHelperProfileNavVisitor", @"DouyinHelperProfileNavSearch", @"DouyinHelperProfileNavMore", @"DouyinHelperProfileAvatarPlus", @"DouyinHelperProfileSwitchAccount", @"DouyinHelperProfileGenericCapsule", @"DouyinHelperProfileDataRow", @"DouyinHelperProfileEditProfile", @"DouyinHelperProfileShortcutRow", @"DouyinHelperProfileGuideBanner", @"", @"DouyinHelperProfileTabWorks", @"DouyinHelperProfileTabDaily", @"DouyinHelperProfileTabFavorites", @"DouyinHelperProfileTabLikes", @"DouyinHelperProfileTabFootprint", @"DouyinHelperProfileTabReview"];
@@ -12676,13 +12648,7 @@ static void DHArmShareTick(NSString *trigger) {
             // drives both the right rail and the nickname stack).
             return DHSettingsNavCell(tableView, @"设置全局缩放", DHGlobalScaleDisplayText(), @"magnifyingglass");
         }
-        NSString *accentName = @"蓝色";
-        if ([DHAccentColorName() isEqualToString:@"green"]) accentName = @"绿色";
-        else if ([DHAccentColorName() isEqualToString:@"red"]) accentName = @"红色";
-        else if ([DHAccentColorName() isEqualToString:@"purple"]) accentName = @"紫色";
-        else if ([DHAccentColorName() isEqualToString:@"orange"]) accentName = @"橙色";
-        else if ([DHAccentColorName() isEqualToString:@"teal"]) accentName = @"青色";
-        return DHSettingsNavCell(tableView, @"点缀色", accentName, @"paintpalette");
+        return DHSettingsNavCell(tableView, @"主题", @"", @"circle.lefthalf.filled");
     } else if (indexPath.section == 7) {
         // v1.26: the four fullscreen switches are deleted (user
         // request) — duration is a 6-option picker row (row 6),
@@ -12702,20 +12668,6 @@ static void DHArmShareTick(NSString *trigger) {
         NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled()), @(DHShowPublishTimeEnabled()), @(DHShowPublishRegionEnabled())];
         NSInteger i = indexPath.row > 6 ? indexPath.row - 1 : indexPath.row;
         return DHSettingsSwitchCell(tableView, titles[i], details[i], @"wand.and.stars", [ons[i] boolValue], [tags[i] integerValue]);
-    } else if (indexPath.section == 8) {
-        // v1.15: watermark-free saves, all in this section.
-        NSArray *titles = @[@"图文保存全部图片", @"评论图片保存", @"评论表情保存", @"聊天表情保存", @"原生保存评论图片去水印", @"原生保存评论实况去水印", @"视频无音轨时补音"];
-        NSArray *details = @[@"手势“强行下载视频”时，图文存全部原图",
-                             @"评论长按菜单保存原图",
-                             @"评论长按菜单保存表情包",
-                             @"聊天长按菜单 / 表情预览页保存",
-                             @"评论图片走抖音原生保存时去掉水印",
-                             @"评论实况走抖音原生保存时去掉水印",
-                             @"保存的视频没有声音时，把原声混进去"];
-        NSArray *icons = @[@"photo.stack", @"photo", @"face.smiling", @"arrow.down.circle", @"photo", @"livephoto", @"music.note"];
-        NSArray *tags = @[@101, @102, @103, @104, @212, @213, @211];
-        NSArray *ons = @[@(DHSaveAlbumEnabled()), @(DHSaveCommentImageEnabled()), @(DHSaveCommentStickerEnabled()), @(DHSaveChatStickerEnabled()), @(DHCommentImageNoWatermarkEnabled()), @(DHCommentLiveNoWatermarkEnabled()), @(DHVideoAudioMixEnabled())];
-        return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], icons[indexPath.row], [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
     } else if (indexPath.section == 10) {
         if (indexPath.row == 0) {
             return DHSettingsSwitchCell(tableView, @"手势震动", @"执行已配置的手势动作时震动一次", @"waveform", DHGestureHapticsEnabled(), 105);
@@ -12740,6 +12692,9 @@ static void DHArmShareTick(NSString *trigger) {
             return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
         }
         // v1.28 (item 8): 视频全屏总开关，默认关（之前全屏是闪退嫌疑项，先让用户手动开）。
+        if (indexPath.row == 7) {
+            return DHSettingsSwitchCell(tableView, @"双指长按呼出设置", @"在首页两根手指同时长按，弹出本设置面板", @"hand.raised", DHTwoFingerSettingsEnabled(), 281);
+        }
         if (indexPath.row == 6) {
             return DHSettingsSwitchCell(tableView, @"视频全屏", @"视频铺满整屏、底栏透明；默认关闭。打开后滑动或切页生效，关闭立即还原，不用重启", @"rectangle.expand.vertical", DHFullscreenOn(), 278);
         }
@@ -12779,7 +12734,7 @@ static void DHArmShareTick(NSString *trigger) {
 - (void)dhPickDisplayModeWithTitle:(NSString *)title key:(NSString *)key refresh:(void (^)(void))refresh {
     DHShowModePicker(self, title, DHDisplayModeForKey(key), ^(NSInteger mode) {
         [DHDefaults() setObject:@(mode) forKey:key];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         [self.tableView reloadData];
     }, refresh);
 }
@@ -12793,25 +12748,8 @@ static void DHArmShareTick(NSString *trigger) {
         if ([values[i] isEqualToString:DHAppearanceTheme()]) label = [@"✓ " stringByAppendingString:label];
         [ac addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
             [DHDefaults() setObject:values[i] forKey:@"DouyinHelperAppearanceTheme"];
-            [DHDefaults() synchronize];
+            [DHDefaults() synchronize]; DHPrefCacheReset();
             DHApplyAppearanceTheme();
-            [self.tableView reloadData];
-        }]];
-    }
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)dhPickAccent {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"点缀色" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *values = @[@"blue", @"green", @"red", @"purple", @"orange", @"teal"];
-    NSArray *names = @[@"蓝色", @"绿色", @"红色", @"紫色", @"橙色", @"青色"];
-    for (NSInteger i = 0; i < 6; i++) {
-        NSString *label = names[i];
-        if ([values[i] isEqualToString:DHAccentColorName()]) label = [@"✓ " stringByAppendingString:label];
-        [ac addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            [DHDefaults() setObject:values[i] forKey:@"DouyinHelperAccentColor"];
-            [DHDefaults() synchronize];
             [self.tableView reloadData];
         }]];
     }
@@ -12852,7 +12790,7 @@ static void DHArmShareTick(NSString *trigger) {
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"清除（恢复默认）" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
         [DHDefaults() removeObjectForKey:@"DouyinHelperGlobalScale"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHGlobalScaleRefreshAll();
         [self.tableView reloadData];
     }]];
@@ -12866,7 +12804,7 @@ static void DHArmShareTick(NSString *trigger) {
         } else {
             [DHDefaults() removeObjectForKey:@"DouyinHelperGlobalScale"];
         }
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHGlobalScaleRefreshAll();
         [self.tableView reloadData];
     }]];
@@ -12878,7 +12816,7 @@ static void DHArmShareTick(NSString *trigger) {
     __weak typeof(self) weakSelf = self;
     [DHGlassOptionPanelViewController showFrom:self title:@"显示视频时长" options:options current:DHDurationStyle() onSelect:^(NSInteger index) {
         [DHDefaults() setInteger:index forKey:@"DouyinHelperShowVideoDurationStyle"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHProgressRefreshAll();
         DHDurationRefreshAll();
         [weakSelf.tableView reloadData];
@@ -12897,7 +12835,7 @@ static void DHArmShareTick(NSString *trigger) {
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"清除（恢复默认 40pt）" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
         [DHDefaults() removeObjectForKey:@"DouyinHelperSpeedEdgeWidth"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         [self.tableView reloadData];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
@@ -12910,7 +12848,7 @@ static void DHArmShareTick(NSString *trigger) {
         } else {
             [DHDefaults() removeObjectForKey:@"DouyinHelperSpeedEdgeWidth"];
         }
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         [self.tableView reloadData];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
@@ -12921,7 +12859,7 @@ static void DHArmShareTick(NSString *trigger) {
     UILabel *label = objc_getAssociatedObject(slider, &kDHPublishFontLabelKey);
     if (label) label.text = [NSString stringWithFormat:@"%.0f pt", v];
     [DHDefaults() setObject:@(v) forKey:@"DouyinHelperPublishTimeFontSize"];
-    [DHDefaults() synchronize];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
     DHRefreshPublishInfo();
     [self.tableView reloadData];
 }
@@ -12945,7 +12883,7 @@ static void DHArmShareTick(NSString *trigger) {
     [alert setValue:content forKey:@"contentViewController"];
     UIAlertAction *reset = [UIAlertAction actionWithTitle:@"恢复默认 12pt" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         [DHDefaults() removeObjectForKey:@"DouyinHelperPublishTimeFontSize"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHRefreshPublishInfo();
         [self.tableView reloadData];
     }];
@@ -12962,7 +12900,7 @@ static void DHArmShareTick(NSString *trigger) {
     __weak typeof(self) weakSelf = self;
     [DHGlassOptionPanelViewController showFrom:self title:@"发布时间显示方式" options:options current:current onSelect:^(NSInteger index) {
         [DHDefaults() setObject:values[index] forKey:@"DouyinHelperPublishTimeFormat"];
-        [DHDefaults() synchronize];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
         DHRefreshPublishInfo();
         [weakSelf.tableView reloadData];
     }];
@@ -12999,7 +12937,6 @@ static void DHArmShareTick(NSString *trigger) {
     } else if (indexPath.section == 6) {
         if (indexPath.row == 0) [self dhPickTheme];
         else if (indexPath.row == 2) [self dhPickGlobalScale];
-        else [self dhPickAccent];
     } else if (indexPath.section == 7) {
         if (indexPath.row == 6) [self dhPickDurationStyle];
         else if (indexPath.row == 9) [self dhPickPublishFormat];
@@ -13026,79 +12963,146 @@ static void DHArmShareTick(NSString *trigger) {
 
 @end
 
-// ---------- two-level settings (v1.17, item 3) ----------
-// The 12-section engine above stays as the content source. A group
-// page is a DHSettingsViewController whose section indices are
-// translated through its `sections` array, so every row keeps its
-// original switch tag, NSUserDefaults key and picker behaviour.
-
-// Hosts a subset of the engine's sections under one category title.
-@implementation DHSettingsGroupViewController
+// ---------- settings pages (v1.63) ----------
+// A list page shows engine rows regrouped under its own headers. The
+// index translation keeps every row's original switch tag, key and
+// picker behaviour, so nothing a user set changes.
+@implementation DHSettingsListViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = self.groupTitle ?: @"设置";
-    // Sub-pages use the nav back button, like the other sub-pages.
+    self.title = self.pageTitle ?: @"设置";
     self.navigationItem.rightBarButtonItem = nil;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return (NSInteger)self.sections.count;
+- (NSIndexPath *)dhRealPath:(NSIndexPath *)ip {
+    NSArray *pair = self.groups[ip.section][@"i"][ip.row];
+    return [NSIndexPath indexPathForRow:[pair[1] integerValue] inSection:[pair[0] integerValue]];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return (NSInteger)self.groups.count; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [super tableView:tableView numberOfRowsInSection:[self.sections[section] integerValue]];
+    return (NSInteger)[self.groups[section][@"i"] count];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return [super tableView:tableView titleForHeaderInSection:[self.sections[section] integerValue]];
+    NSString *t = self.groups[section][@"t"];
+    return t.length ? t : nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return [super tableView:tableView titleForFooterInSection:[self.sections[section] integerValue]];
+    NSString *f = self.groups[section][@"f"];
+    return f.length ? f : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSIndexPath *real = [NSIndexPath indexPathForRow:indexPath.row inSection:[self.sections[indexPath.section] integerValue]];
-    return [super tableView:tableView cellForRowAtIndexPath:real];
+    return [super tableView:tableView cellForRowAtIndexPath:[self dhRealPath:indexPath]];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSIndexPath *real = [NSIndexPath indexPathForRow:indexPath.row inSection:[self.sections[indexPath.section] integerValue]];
-    [super tableView:tableView didSelectRowAtIndexPath:real];
+    [super tableView:tableView didSelectRowAtIndexPath:[self dhRealPath:indexPath]];
 }
 @end
 
-// Category subtitles: how many switches in the category are on.
-static NSString *DHCategoryStatusVideo(void) {
-    NSInteger n = 0;
-    if (DHProgressAlwaysVisibleEnabled()) n++;
-    if (DHProgressPlayedOnlyEnabled()) n++;
-    if (DHBlockNowPlayingEnabled()) n++;
-    if (DHLongPressCopyNicknameEnabled()) n++;
-    if (DHLongPressCopyDescriptionEnabled()) n++;
-    if (DHCommentCopyWithoutNameEnabled()) n++;
-    if (DHShowDurationEnabled()) n++;
-    if (DHShowPublishTimeEnabled()) n++;
-    if (DHShowPublishRegionEnabled()) n++;
-    return n == 0 ? @"未开启" : [NSString stringWithFormat:@"已开启 %ld 项", (long)n];
+static NSArray *DHRows(NSInteger section, NSArray<NSNumber *> *rows) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSNumber *r in rows) [out addObject:@[@(section), r]];
+    return out;
 }
-static NSString *DHCategoryStatusMedia(void) {
-    NSInteger n = 0;
-    if (DHMediaSaveFeedVideoEnabled()) n++;
-    if (DHMediaSaveFeedCurrentImageEnabled()) n++;
-    if (DHMediaSaveFeedAllImagesEnabled()) n++;
-    if (DHMediaSaveFeedCoverEnabled()) n++;
-    if (DHMediaSaveFeedMusicEnabled()) n++;
-    if (DHSaveCommentImageEnabled()) n++;
-    if (DHSaveCommentStickerEnabled()) n++;
-    if (DHSaveChatStickerEnabled()) n++;
-    return n == 0 ? @"未开启" : [NSString stringWithFormat:@"已开启 %ld 项", (long)n];
+static NSArray *DHRowRange(NSInteger section, NSInteger count) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSInteger r = 0; r < count; r++) [out addObject:@[@(section), @(r)]];
+    return out;
 }
 
-static NSString *DHCategoryStatusPrivacy(void) {
-    NSInteger n = 0;
-    if (DHBlockProfileVisitEnabled()) n++;
-    if (DHBlockChatReadReceiptEnabled()) n++;
-    return n == 0 ? @"未开启" : [NSString stringWithFormat:@"已开启 %ld 项", (long)n];
+// Pages, by id. Engine sections: 2 分享, 3 消息, 4 主页, 5 底栏, 6 外观,
+// 7 视频增强, 9 四区手势, 10 工具, 11 界面精简, 12 隐私.
+static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
+    switch (page) {
+        case 0: return @[
+            @{@"t": @"进度条", @"f": @"时长显示在进度条旁，播放页立即生效。", @"i": DHRows(7, @[@0, @1, @6])},
+            @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2]]},
+            @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4])},
+        ];
+        case 1: return @[
+            @{@"t": @"发布信息", @"f": @"显示在视频左下角，播放页立即生效。", @"i": DHRows(7, @[@7, @8, @9, @10])},
+            @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
+        ];
+        case 2: return @[
+            @{@"t": @"双击 / 长按", @"f": @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。", @"i": DHRowRange(9, 8)},
+            @{@"t": @"反馈", @"f": @"执行已配置的手势动作时震动一次；默认动作不震动。", @"i": @[@[@10, @0]]},
+        ];
+        case 3: return @[
+            @{@"t": @"", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；分享面板功能行在子页里逐项开关。", @"i": DHRowRange(2, 2)},
+        ];
+        case 4: return @[
+            @{@"t": @"顶部", @"f": @"首次打开首页时自动记录全部频道。", @"i": @[@[@11, @0]]},
+            @{@"t": @"底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
+            @{@"t": @"侧栏", @"f": @"", @"i": @[@[@10, @1]]},
+        ];
+        case 5: return @[
+            @{@"t": @"", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
+        ];
+        case 6: return @[
+            @{@"t": @"列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
+        ];
+        case 7: return @[
+            @{@"t": @"自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": DHRowRange(4, 18)},
+            @{@"t": @"实验", @"f": @"", @"i": @[@[@10, @5]]},
+        ];
+        case 8: return @[
+            @{@"t": @"", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
+        ];
+        case 9: return @[
+            @{@"t": @"外观", @"f": @"全局缩放作用于右侧栏与昵称文案。", @"i": DHRows(6, @[@0, @2])},
+            @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和四区手势照常。", @"i": @[@[@10, @7]]},
+        ];
+        default: return @[
+            @{@"t": @"", @"f": @"诊断报告记录各功能的运行情况，出问题时复制给开发者。", @"i": DHRows(10, @[@2, @3])},
+        ];
+    }
 }
 
-// Main settings page: 8 category rows, each with icon + title +
-// status subtitle + disclosure arrow. All switches live in the
-// sub-pages; no key changes.
+static NSString *DHGestureConfiguredText(void) {
+    NSInteger n = 0;
+    for (NSInteger z = 1; z <= 4; z++) {
+        if (![DHGestureAction(z, NO) isEqualToString:@"default"]) n++;
+        if (![DHGestureAction(z, YES) isEqualToString:@"default"]) n++;
+    }
+    return n == 0 ? @"未配置" : [NSString stringWithFormat:@"已配置 %ld/8", (long)n];
+}
+
+// Main page: categories in four groups. Rows: @[title, icon, page id]
+// (page id >= 0 a list page, -1 comment settings, -2 media save, -3 about).
+static NSArray<NSDictionary *> *DHSettingsMainLayout(void) {
+    return @[
+        @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"信息显示与复制", @"text.alignleft", @1], @[@"四区手势", @"hand.tap", @2]]},
+        @{@"t": @"互动", @"r": @[@[@"评论", @"text.bubble", @-1], @[@"分享", @"square.and.arrow.up", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
+        @{@"t": @"界面精简", @"r": @[@[@"首页与底栏", @"rectangle.3.offgrid", @4], @[@"长按菜单", @"list.bullet.rectangle", @5], @[@"消息页", @"message", @6], @[@"个人主页", @"person.crop.circle", @7]]},
+        @{@"t": @"其他", @"r": @[@[@"隐私", @"eye.slash", @8], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
+    ];
+}
+static NSString *DHSettingsMainSubtitle(NSInteger page) {
+    switch (page) {
+        case -1: return DHCommentSettingsStatusText();
+        case 0: return @"进度条 · 全屏 · 倍速 · 底部条";
+        case 1: return @"发布时间 · 地区 · 长按复制";
+        case 2: return DHGestureConfiguredText();
+        case 3: return DHShareHideEnabled() ? @"隐藏建群并发送 · 已开启" : @"建群按钮 · 功能行";
+        case -2: return @"作品 · 评论 · 聊天表情";
+        case 4: {
+            NSInteger h = DHChannelHiddenCount();
+            return h > 0 ? [NSString stringWithFormat:@"已隐藏 %ld 个频道", (long)h] : @"顶部频道 · 底栏 · 侧栏";
+        }
+        case 5: return @"作品 · 评论长按菜单";
+        case 6: return @"列表顶部精简";
+        case 7: return @"顶栏 · 数据行 · 分页";
+        case 8: {
+            NSInteger n = (DHBlockProfileVisitEnabled() ? 1 : 0) + (DHBlockChatReadReceiptEnabled() ? 1 : 0);
+            return n ? [NSString stringWithFormat:@"已开启 %ld 项", (long)n] : @"访客 · 已读";
+        }
+        case 9: {
+            NSString *t = DHAppearanceTheme();
+            return [t isEqualToString:@"light"] ? @"浅色" : ([t isEqualToString:@"dark"] ? @"深色" : @"跟随系统");
+        }
+        case 10: return @"诊断报告 · 悬浮按钮";
+        default: return [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
+    }
+}
+
 @implementation DHSettingsMainViewController
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -13114,76 +13118,49 @@ static NSString *DHCategoryStatusPrivacy(void) {
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(dhDone)];
 }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];   // subtitles reflect changes made in sub-pages
+}
 - (void)dhDone {
-    if (self.navigationController) {
-        [self.navigationController popViewControllerAnimated:YES];
+    UINavigationController *nav = self.navigationController;
+    if (nav && nav.viewControllers.firstObject != self) {
+        [nav popViewControllerAnimated:YES];
     } else {
         [self dismissViewControllerAnimated:YES completion:nil];
     }
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 9; }
+- (NSArray *)dhRow:(NSIndexPath *)ip { return DHSettingsMainLayout()[ip.section][@"r"][ip.row]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return (NSInteger)DHSettingsMainLayout().count; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[DHSettingsMainLayout()[section][@"r"] count];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return DHSettingsMainLayout()[section][@"t"];
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section != (NSInteger)DHSettingsMainLayout().count - 1) return nil;
     return [NSString stringWithFormat:@"DouyinHelper v%@ · 适用于抖音 41.4.0", DH_PLUGIN_VERSION];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"隐私", @"关于插件"];
-    NSArray *icons = @[@"text.bubble", @"wand.and.stars", @"square.and.arrow.up", @"arrow.down.circle", @"rectangle.3.offgrid", @"paintpalette", @"hand.tap", @"eye.slash", @"info.circle"];
-    NSString *sub = @"";
-    switch (indexPath.row) {
-        case 0: sub = DHCommentSettingsStatusText(); break;
-        case 1: sub = DHCategoryStatusVideo(); break;
-        case 2: sub = DHShareHideEnabled() ? @"隐藏建群并发送 · 已开启" : @"未开启"; break;
-        case 3: sub = DHCategoryStatusMedia(); break;
-        case 4: {
-            NSInteger h = DHChannelHiddenCount();
-            sub = h > 0 ? [NSString stringWithFormat:@"已隐藏 %ld 个频道", (long)h] : @"逐项开关";
-            break;
-        }
-        case 5: {
-            NSString *t = DHAppearanceTheme();
-            NSString *tn = [t isEqualToString:@"light"] ? @"浅色" : ([t isEqualToString:@"dark"] ? @"深色" : @"跟随系统");
-            sub = tn;
-            break;
-        }
-        case 6: {
-            NSInteger n = 0;
-            for (NSInteger z = 1; z <= 4; z++) {
-                if (![DHGestureAction(z, NO) isEqualToString:@"default"]) n++;
-                if (![DHGestureAction(z, YES) isEqualToString:@"default"]) n++;
-            }
-            sub = n == 0 ? @"未配置" : [NSString stringWithFormat:@"已配置 %ld/8", (long)n];
-            break;
-        }
-        case 7: sub = DHCategoryStatusPrivacy(); break;
-        case 8: sub = @"v1.22"; break;
-    }
-    return DHSettingsNavCell(tableView, titles[indexPath.row], sub, icons[indexPath.row]);
+    NSArray *row = [self dhRow:indexPath];
+    return DHSettingsNavCell(tableView, row[0], DHSettingsMainSubtitle([row[2] integerValue]), row[1]);
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.row == 0) {
-        DHCommentSettingsViewController *sub = [[DHCommentSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:sub animated:YES];
-    } else if (indexPath.row == 1 || indexPath.row == 2 || indexPath.row == 4 || indexPath.row == 5 || indexPath.row == 6) {
-        DHSettingsGroupViewController *g = [[DHSettingsGroupViewController alloc] init];
-        if (indexPath.row == 1) { g.sections = @[@7]; g.groupTitle = @"视频与互动"; }
-        else if (indexPath.row == 2) { g.sections = @[@2]; g.groupTitle = @"分享与保存"; }
-        else if (indexPath.row == 4) { g.sections = @[@3, @4, @5, @11]; g.groupTitle = @"界面精简"; }
-        else if (indexPath.row == 5) { g.sections = @[@6, @10]; g.groupTitle = @"工具与外观"; }
-        else { g.sections = @[@9]; g.groupTitle = @"四区手势"; }
-        [self.navigationController pushViewController:g animated:YES];
-    } else if (indexPath.row == 3) {
-        DHMediaSaveSettingsViewController *sub = [[DHMediaSaveSettingsViewController alloc] init];
-        [self.navigationController pushViewController:sub animated:YES];
-    } else if (indexPath.row == 7) {
-        DHSettingsGroupViewController *g = [[DHSettingsGroupViewController alloc] init];
-        g.sections = @[@12]; g.groupTitle = @"隐私";
-        [self.navigationController pushViewController:g animated:YES];
-    } else {
-        DHAboutViewController *sub = [[DHAboutViewController alloc] init];
-        [self.navigationController pushViewController:sub animated:YES];
+    NSArray *row = [self dhRow:indexPath];
+    NSInteger page = [row[2] integerValue];
+    UIViewController *sub = nil;
+    if (page == -1) sub = [[DHCommentSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    else if (page == -2) sub = [[DHMediaSaveSettingsViewController alloc] init];
+    else if (page == -3) sub = [[DHAboutViewController alloc] init];
+    else {
+        DHSettingsListViewController *list = [[DHSettingsListViewController alloc] init];
+        list.groups = DHSettingsPage(page);
+        list.pageTitle = row[0];
+        sub = list;
     }
+    [self.navigationController pushViewController:sub animated:YES];
 }
 @end
 
@@ -13201,7 +13178,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return [NSString stringWithFormat:@"DouyinHelper v%@ · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。", DH_PLUGIN_VERSION];
+    return [NSString stringWithFormat:@"DouyinHelper v%@ · 在首页双指长按也能打开设置；诊断报告在设置页“诊断”里。", DH_PLUGIN_VERSION];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -13389,8 +13366,22 @@ static void DHRecordSettingsInfo(id settingsVC) {
 @interface DHSettingsRowCell : UITableViewCell
 @property (nonatomic, strong) UIView *dhContainer;
 @property (nonatomic, strong) UILabel *dhTitleLabel;
+@property (nonatomic, strong) UILabel *dhValueLabel;
+@property (nonatomic, strong) UIImageView *dhIcon;
 @property (nonatomic, strong) UIImageView *dhChevron;
+@property (nonatomic, assign) CGRect dhIconFrame;      // copied from the native row, container coords
+@property (nonatomic, assign) CGFloat dhTitleX;
+@property (nonatomic, assign) CGRect dhChevronFrame;
+@property (nonatomic, assign) BOOL dhAdopted;
 @end
+
+// v1.63: the row is now styled from the native row below it
+// ("账号与安全"): card colour, title font/colour, icon size/position
+// and chevron are read off that cell. Douyin's dark theme is not the
+// UIKit trait, so the v1.4 BGCardSolid/labelColor read resolved light
+// (black title on a navy card in dark mode). Before a native row has
+// been seen the row picks dark/light from the table background.
+static __weak UITableViewCell *dhNativeSettingsRow = nil;
 
 @implementation DHSettingsRowCell
 
@@ -13400,30 +13391,47 @@ static void DHRecordSettingsInfo(id settingsVC) {
         self.backgroundColor = [UIColor clearColor];
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         UIView *container = [[UIView alloc] init];
-        // BGCardSolid is a dynamic colour (light/dark each have one);
-        // take it from AWEUIColor at runtime, never hard-code RGB.
-        Class aweColorCls = NSClassFromString(@"AWEUIColor");
-        UIColor *cardColor = nil;
-        if (aweColorCls && [aweColorCls respondsToSelector:@selector(colorNamed:)]) {
-            @try { cardColor = [aweColorCls performSelector:@selector(colorNamed:) withObject:@"BGCardSolid"]; } @catch (NSException *e) { cardColor = nil; }
-        }
-        container.backgroundColor = [cardColor isKindOfClass:[UIColor class]] ? cardColor : [UIColor secondarySystemGroupedBackgroundColor];
-        container.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self.contentView addSubview:container];
         self.dhContainer = container;
+        UIImage *img = [UIImage systemImageNamed:@"puzzlepiece.extension"] ?: [UIImage systemImageNamed:@"slider.horizontal.3"];
+        UIImageView *icon = [[UIImageView alloc] initWithImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [container addSubview:icon];
+        self.dhIcon = icon;
         UILabel *title = [[UILabel alloc] init];
         title.text = @"DouyinHelper";
-        title.font = [UIFont systemFontOfSize:17];
-        title.textColor = [UIColor labelColor];
+        title.font = [UIFont systemFontOfSize:16];
         [container addSubview:title];
         self.dhTitleLabel = title;
+        UILabel *value = [[UILabel alloc] init];
+        value.font = [UIFont systemFontOfSize:14];
+        value.textAlignment = NSTextAlignmentRight;
+        [container addSubview:value];
+        self.dhValueLabel = value;
         UIImageView *chevron = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
-        chevron.tintColor = [UIColor tertiaryLabelColor];
         chevron.contentMode = UIViewContentModeScaleAspectFit;
         [container addSubview:chevron];
         self.dhChevron = chevron;
+        [self dhApplyFallbackColours];
     }
     return self;
+}
+
+- (void)dhApplyFallbackColours {
+    if (self.dhAdopted) return;
+    BOOL dark = self.superview ? DHViewSitsOnDark(self) : DHWindowIsDark();
+    self.dhContainer.backgroundColor = dark ? [UIColor colorWithWhite:0.15 alpha:1] : [UIColor whiteColor];
+    UIColor *text = dark ? [UIColor colorWithWhite:1 alpha:0.9] : [UIColor colorWithWhite:0.08 alpha:1];
+    self.dhTitleLabel.textColor = text;
+    self.dhIcon.tintColor = text;
+    UIColor *dim = dark ? [UIColor colorWithWhite:1 alpha:0.35] : [UIColor colorWithWhite:0 alpha:0.3];
+    self.dhValueLabel.textColor = dim;
+    self.dhChevron.tintColor = dim;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self dhApplyFallbackColours];
 }
 
 - (void)layoutSubviews {
@@ -13431,10 +13439,8 @@ static void DHRecordSettingsInfo(id settingsVC) {
     CGFloat w = self.contentView.bounds.size.width;
     CGFloat h = self.contentView.bounds.size.height;
     if (w <= 0 || h <= 0) return;
-    // 16pt side insets (right -16 confirmed in the report, left 16
-    // is the symmetric inference); container fills the row height.
     self.dhContainer.frame = CGRectMake(16, 0, w - 32, h);
-    // First row of the card: round only the top two corners, 10pt.
+    CGFloat cw = w - 32;
     UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:self.dhContainer.bounds
         byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
         cornerRadii:CGSizeMake(10, 10)];
@@ -13442,11 +13448,70 @@ static void DHRecordSettingsInfo(id settingsVC) {
     mask.frame = self.dhContainer.bounds;
     mask.path = path.CGPath;
     self.dhContainer.layer.mask = mask;
-    self.dhTitleLabel.frame = CGRectMake(16, 0, w - 32 - 16 - 32, h);
-    self.dhChevron.frame = CGRectMake(w - 32 - 16 - 12, (h - 18) / 2, 12, 18);
+    CGRect icon = self.dhIconFrame;
+    if (icon.size.width <= 0) icon = CGRectMake(16, (h - 22) / 2, 22, 22);
+    else icon.origin.y = (h - icon.size.height) / 2;
+    self.dhIcon.frame = icon;
+    CGRect chev = self.dhChevronFrame;
+    if (chev.size.width <= 0) chev = CGRectMake(cw - 16 - 8, (h - 14) / 2, 8, 14);
+    else chev.origin.y = (h - chev.size.height) / 2;
+    self.dhChevron.frame = chev;
+    CGFloat tx = self.dhTitleX > 0 ? self.dhTitleX : CGRectGetMaxX(icon) + 14;
+    CGFloat vw = 60;
+    self.dhValueLabel.frame = CGRectMake(CGRectGetMinX(chev) - 8 - vw, 0, vw, h);
+    self.dhTitleLabel.frame = CGRectMake(tx, 0, CGRectGetMinX(self.dhValueLabel.frame) - tx - 8, h);
 }
 
 @end
+
+static UILabel *DHFirstTextLabel(UIView *v, NSInteger depth) {
+    if (!v || depth > 4) return nil;
+    if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length && !v.hidden) return (UILabel *)v;
+    for (UIView *sub in v.subviews) {
+        UILabel *l = DHFirstTextLabel(sub, depth + 1);
+        if (l) return l;
+    }
+    return nil;
+}
+static void DHCollectImageViews(UIView *v, NSInteger depth, NSMutableArray<UIImageView *> *out) {
+    if (!v || depth > 4) return;
+    if ([v isKindOfClass:[UIImageView class]] && !v.hidden && ((UIImageView *)v).image && v.bounds.size.width > 4) [out addObject:(UIImageView *)v];
+    for (UIView *sub in v.subviews) DHCollectImageViews(sub, depth + 1, out);
+}
+
+static void DHSettingsRowAdoptNative(DHSettingsRowCell *cell, UITableViewCell *native) {
+    if (!cell || !native) return;
+    UIView *nc = DHValueForKeySafe(native, @"containerView");
+    if (![nc isKindOfClass:[UIView class]]) {
+        nc = nil;
+        for (UIView *sub in native.contentView.subviews) if (!nc || sub.bounds.size.width > nc.bounds.size.width) nc = sub;
+    }
+    if (!nc || nc.bounds.size.width <= 0) return;
+    UIColor *bg = DHOpaqueBgOf(nc);
+    UILabel *title = DHFirstTextLabel(nc, 0);
+    if (!bg || !title) return;
+    cell.dhContainer.backgroundColor = bg;
+    cell.dhTitleLabel.textColor = title.textColor;
+    cell.dhTitleLabel.font = title.font;
+    cell.dhIcon.tintColor = title.textColor;
+    cell.dhTitleX = [title convertRect:title.bounds toView:nc].origin.x;
+    NSMutableArray<UIImageView *> *imgs = [NSMutableArray array];
+    DHCollectImageViews(nc, 0, imgs);
+    CGFloat mid = nc.bounds.size.width / 2;
+    for (UIImageView *iv in imgs) {
+        CGRect f = [iv convertRect:iv.bounds toView:nc];
+        if (CGRectGetMidX(f) < mid) {
+            cell.dhIconFrame = f;
+        } else {
+            cell.dhChevronFrame = f;
+            cell.dhChevron.image = iv.image;
+            cell.dhChevron.tintColor = iv.tintColor;
+            cell.dhValueLabel.textColor = iv.tintColor;
+        }
+    }
+    cell.dhAdopted = YES;
+    [cell setNeedsLayout];
+}
 
 static UITableViewCell *DHMakeSettingsRowCell(UITableView *tableView) {
     DHSettingsRowCell *cell = (DHSettingsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"DHSettingsRow"];
@@ -13455,7 +13520,25 @@ static UITableViewCell *DHMakeSettingsRowCell(UITableView *tableView) {
                                         reuseIdentifier:@"DHSettingsRow"];
     }
     cell.dhTitleLabel.text = @"DouyinHelper";
+    cell.dhValueLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
+    if (dhNativeSettingsRow) DHSettingsRowAdoptNative(cell, dhNativeSettingsRow);
     return cell;
+}
+
+// Called once the native row below ours exists and is laid out.
+static void DHSettingsRowRestyleFrom(UITableView *tableView, UITableViewCell *native) {
+    if (!native) return;
+    dhNativeSettingsRow = native;
+    __weak UITableView *wt = tableView;
+    __weak UITableViewCell *wn = native;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UITableView *t = wt;
+        UITableViewCell *n = wn;
+        if (!t || !n) return;
+        [n layoutIfNeeded];
+        UITableViewCell *mine = [t cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+        if ([mine isKindOfClass:[DHSettingsRowCell class]]) DHSettingsRowAdoptNative((DHSettingsRowCell *)mine, n);
+    });
 }
 
 static void DHOpenSettingsFrom(id settingsVC) {
@@ -13472,6 +13555,96 @@ static void DHOpenSettingsFrom(id settingsVC) {
     UINavigationController *modalNav = [[UINavigationController alloc] initWithRootViewController:vc];
     UIViewController *top = DHTopViewController();
     [top presentViewController:modalNav animated:YES completion:nil];
+}
+
+// ---------- v1.63: two-finger long press opens settings (DYYY port) ----------
+// DYYY adds a 2-touch UILongPressGestureRecognizer to every window and
+// presents its settings as a page sheet. Here it is installed on the
+// key window when the feed appears, and only begins on the feed with
+// nothing presented over it. No conflict with the four-zone actions
+// or the long-press speed / menu (all single-finger):
+// - the recognizer fails 0.15s after a touch-down that is still one
+//   finger, so single-finger long presses are never delayed;
+// - Douyin's long presses are required to wait for it, so a real
+//   two-finger hold opens settings and never also triggers speed or
+//   the long-press menu.
+@interface DHTwoFingerPress : UILongPressGestureRecognizer
+@end
+@implementation DHTwoFingerPress
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    if (self.state != UIGestureRecognizerStatePossible) return;
+    if (self.numberOfTouches >= 2) return;
+    __weak DHTwoFingerPress *ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHTwoFingerPress *g = ws;
+        if (g && g.state == UIGestureRecognizerStatePossible && g.numberOfTouches < 2) g.state = UIGestureRecognizerStateFailed;
+    });
+}
+@end
+
+@interface DHTwoFingerHelper : NSObject <UIGestureRecognizerDelegate>
+@end
+static NSInteger dhTwoFingerOpenCount = 0;
+static void DHPresentSettingsSheet(void) {
+    UIViewController *top = DHTopViewController();
+    if (!top) return;
+    DHSettingsMainViewController *vc = [[DHSettingsMainViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    BOOL pad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    nav.modalPresentationStyle = pad ? UIModalPresentationFullScreen : UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        UISheetPresentationController *sheet = nav.sheetPresentationController;
+        if (sheet) {
+            sheet.prefersGrabberVisible = YES;
+            sheet.detents = @[[UISheetPresentationControllerDetent largeDetent]];
+        }
+    }
+    dhTwoFingerOpenCount++;
+    DHNoteLastAction(@"双指长按呼出设置");
+    [top presentViewController:nav animated:YES completion:nil];
+}
+@implementation DHTwoFingerHelper
+- (void)handle:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [fb impactOccurred];
+    DHPresentSettingsSheet();
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (!DHTwoFingerSettingsEnabled() || !dhBarFeedVisible) return NO;
+    UIWindow *win = (UIWindow *)g.view;
+    UIViewController *root = [win isKindOfClass:[UIWindow class]] ? win.rootViewController : nil;
+    UIViewController *top = DHTopViewController();
+    // a sheet, panel or page presented over the feed keeps its own gestures
+    if (!root || (top && top != root && top.presentingViewController)) return NO;
+    return YES;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return ![other isKindOfClass:[UILongPressGestureRecognizer class]];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    return [other isKindOfClass:[UILongPressGestureRecognizer class]] && ![other isKindOfClass:[DHTwoFingerPress class]];
+}
+@end
+
+static DHTwoFingerHelper *DHTwoFingerHelperShared(void) {
+    static DHTwoFingerHelper *h = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = [[DHTwoFingerHelper alloc] init]; });
+    return h;
+}
+static void DHTwoFingerInstallIfNeeded(void) {
+    if (!DHTwoFingerSettingsEnabled()) return;
+    UIWindow *win = DHKeyWindow();
+    if (!win) return;
+    for (UIGestureRecognizer *g in win.gestureRecognizers) if ([g isKindOfClass:[DHTwoFingerPress class]]) return;
+    DHTwoFingerPress *g = [[DHTwoFingerPress alloc] initWithTarget:DHTwoFingerHelperShared() action:@selector(handle:)];
+    g.numberOfTouchesRequired = 2;
+    g.minimumPressDuration = 0.5;
+    g.cancelsTouchesInView = YES;
+    g.delegate = DHTwoFingerHelperShared();
+    [win addGestureRecognizer:g];
 }
 
 // ================= hooks =================
@@ -14350,6 +14523,7 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
         if (indexPath.row == 1 && [cell respondsToSelector:@selector(setCornerType:)]) {
             @try { [(AWESettingsTableViewCell *)cell setCornerType:0]; } @catch (NSException *e) {}
         }
+        if (indexPath.row == 1) DHSettingsRowRestyleFrom(tableView, cell);
         return cell;
     }
     return %orig;
@@ -14414,6 +14588,7 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
         [clsName isEqualToString:@"AWEDPlayerViewController_Merge"]) {
         DHBarFeedVisibilityChanged(YES);
         DHBarSweepIfNeeded();
+        DHTwoFingerInstallIfNeeded();
     } else if ([clsName isEqualToString:@"AWESettingsTableViewController"] ||
         [clsName isEqualToString:@"AWEIMChatListViewController"] ||
         [clsName isEqualToString:@"AWEProfileBaseContainerViewController"] ||
@@ -15089,7 +15264,7 @@ static NSString *DHProfileCleanStatusReport(void) {
 
 %hook AWEUserProfileUGCContributionGuideEmptyCollectionViewCell
 + (double)viewHeight {
-    if ([DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) {
+    if (DHPrefBool(@"DouyinHelperProfileHideEmptyGuide")) {
         dhProfileEmptyGuideHiddenCount++;
         return 0;
     }
@@ -15099,7 +15274,7 @@ static NSString *DHProfileCleanStatusReport(void) {
     %orig;
     UIView *body = DHValueForKeySafe(self, @"bodyView");
     if (![body isKindOfClass:[UIView class]]) return;
-    if ([DHDefaults() boolForKey:@"DouyinHelperProfileHideEmptyGuide"]) body.hidden = YES;
+    if (DHPrefBool(@"DouyinHelperProfileHideEmptyGuide")) body.hidden = YES;
     else body.hidden = NO;
 }
 %end
@@ -15204,7 +15379,7 @@ static void DHProfileTabsHideRefresh(void) {
 // already enforces removal on next profile open, so the forced
 // refresh is unnecessary by default.
 static BOOL DHProfileTabsForceRefreshEnabled(void) {
-    return [DHDefaults() boolForKey:@"DouyinHelperProfileTabsForceRefresh"];
+    return DHPrefBool(@"DouyinHelperProfileTabsForceRefresh");
 }
 static void DHProfileTabsRefresh(void) {
 
@@ -16171,6 +16346,7 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // colour lands after every layout pass.
 static void DHBarClearRowNow(UIView *row) {
     if (!row || !row.window) return;
+    if (!DHRelatedBarTransparentEnabled() && !DHCollectionBarTransparentEnabled()) { DHBarRestoreIfNeeded(); return; }
     NSInteger kind = DHBarKindOfRow(row);
     if (kind == DHBarKindNone) return;
     if (!DHBarKindEnabled(kind)) { DHBarRestoreIfNeeded(); return; }
@@ -16229,6 +16405,10 @@ static void DHBarSweepFind(UIView *v, UIWindow *win, NSInteger depth, NSInteger 
     if (!v || depth > 40 || *visited >= 5000 || views.count >= 4) return;
     (*visited)++;
     if (v.hidden || v.alpha <= 0.01) return;
+    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) {
+        // prefetched neighbour cells sit outside the window; nothing to clear there
+        if (!CGRectIntersectsRect([v convertRect:v.bounds toView:win], win.bounds)) return;
+    }
     static Class anchorCls = nil, rowCls = nil;
     if (!anchorCls) anchorCls = NSClassFromString(@"AWEPlayInteractionSearchAnchorView");
     if (!rowCls) rowCls = NSClassFromString(@"AWEBaseElementView");
@@ -16318,7 +16498,6 @@ static void DHBarFeedVisibilityChanged(BOOL feedVisible) {
     DHNoteLastAction(@"启动 App");
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
-    DHLogHookClasses(@"load");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
         DHNoteLastAction(@"启动完成 2秒");
