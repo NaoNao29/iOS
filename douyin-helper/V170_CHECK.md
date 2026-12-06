@@ -57,3 +57,8 @@
 - 运行 #171（run 47685725756，commit 255b5ab7）3 个错误：1676 行 `static UIButton *dhSortPanelMask` 与 10502 行 `DHSortOutsideCatcher *` 赋值类型不兼容；16056 行两处按位或 `|` 接 BOOL 操作数（-Werror）。
 - 修法：1676 行声明改成 `static UIView *dhSortPanelMask = nil;`；16056 行两个 `|` 改成 `||`。版本号 `@"1.7-0"` / control 1.70.0 不动，不升版。
 - diff 核对：与用户上传的 Tweak-5f266d01.xm 相比只差这两行；logos 预处理 exit 0。
+
+## 构建修复（运行 #172 失败后，1 个错误只修这一行）
+- 运行 #172（run 47686049082，commit afa74314）1 个错误：16056 行 `'&&' within '||' [-Werror,-Wlogical-op-parentheses]`——上一轮把两个按位或 `|` 改成逻辑或 `||` 后，`&&` 出现在 `||` 表达式里，编译器要求加括号。
+- 修法：只改 16056 行，给 `dump.count < 8 && [cn containsString:@"LivePhoto"]` 加一对括号（`&&` 本来就比 `||` 先算，只是把隐含分组写明，逻辑不变）。版本号 `@"1.7-0"` / control 1.70.0 不动，不升版。
+- diff 核对：与远程 commit afa74314 的 Tweak.xm 相比只差这一行；logos 预处理 exit 0。
