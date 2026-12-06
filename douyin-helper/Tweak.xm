@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.6-8"
+#define DH_PLUGIN_VERSION @"1.6-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1492,7 +1492,9 @@ static NSString *dhCommentShowProbe = nil;
 // They live here now, with their only definition.
 static NSString *dhSortPanelProbe = nil;
 static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
-static NSString *dhShareLiveWMProbe = nil;   // v1.68 share 实况照片 watermark patch
+static NSString *dhShareLiveWMProbe = nil;
+static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
+static NSInteger dhShareLiveHits = 0;   // v1.68 share 实况照片 watermark patch
 static NSString *dhAwemeSourceProbe = nil;
 // v1.9: download resolve probe (awemeId/author/type/URL counts) and
 // the sticker-bubble companion-button probe.
@@ -2400,7 +2402,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhBarClearedTotal, (long)DHRelatedBarLiveClearedCount(), (long)dhRelatedBarRestoredCount];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
-    [r appendFormat:@"实况照片去水印: %@（%@）\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过"];
+    [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，setDataSource过滤调用 %ld 次、本次过滤掉 %ld 项、累计过滤 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuSetDataSourceCalls, (long)dhShareMenuSetDataSourceLastFiltered, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
@@ -2692,7 +2694,9 @@ static UIView *DHCardHost(UIView *card) {
     return [card isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)card).contentView : card;
 }
 // One card's background for the main page's category cards.
-static UIView *DHPanelCardBackgroundView(void) {
+static UIView *DHPanelCardBackgroundViewR(CGFloat radius);
+// v1.69: radius < 0 = style default; list rows pass 14 so they are not capsules.
+static UIView *DHPanelCardBackgroundViewR(CGFloat radius) {
     UIView *card = nil;
     if (DHPanelStyle() == 1) {
         UIVisualEffect *glass = DHLiquidGlassEffect();
@@ -2706,6 +2710,7 @@ static UIView *DHPanelCardBackgroundView(void) {
         card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
         card.layer.cornerRadius = 14;
     }
+    if (radius >= 0) card.layer.cornerRadius = radius;
     if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
     card.clipsToBounds = YES;
     card.tag = 4343;
@@ -2739,8 +2744,12 @@ static void DHGlassStyleNavBar(UINavigationController *nav) {
         scrolled.backgroundColor = [UIColor colorWithWhite:0 alpha:0.2];
         scrolled.titleTextAttributes = ap.titleTextAttributes;
         scrolled.largeTitleTextAttributes = ap.largeTitleTextAttributes;
-        nav.navigationBar.standardAppearance = scrolled;
-        nav.navigationBar.compactAppearance = scrolled;
+        // v1.69: in the floating card the bar never paints a block; a
+        // gradient-masked blur behind it (DHGlassNavController) fades the
+        // content out instead.
+        BOOL fl = DHSettingsIsFloating(nav);
+        nav.navigationBar.standardAppearance = fl ? ap : scrolled;
+        nav.navigationBar.compactAppearance = fl ? ap : scrolled;
         nav.navigationBar.scrollEdgeAppearance = ap;
     }
     nav.navigationBar.tintColor = [UIColor whiteColor];
@@ -10387,13 +10396,15 @@ static void DHSortButtonOpenState(BOOL open) {
     UIButton *btn = dhSortButton;
     if (open) {
         if (btn) { dhSortButtonTintBefore = btn.tintColor; btn.tintColor = DHIconTintColor(); }
-        [UIView animateWithDuration:0.12 animations:^{ c.transform = CGAffineTransformMakeScale(0.84, 0.84); } completion:^(__unused BOOL f) {
-            [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5 initialSpringVelocity:0.8 options:0 animations:^{ c.transform = CGAffineTransformIdentity; } completion:nil];
+        // v1.69: AllowUserInteraction - a UIView animation blocks touches on
+        // the view it moves until it ends, which froze the sort button.
+        [UIView animateWithDuration:0.1 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{ c.transform = CGAffineTransformMakeScale(0.86, 0.86); } completion:^(__unused BOOL f) {
+            [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.55 initialSpringVelocity:0.8 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{ c.transform = CGAffineTransformIdentity; } completion:nil];
         }];
     } else {
         if (btn && dhSortButtonTintBefore) btn.tintColor = dhSortButtonTintBefore;
         dhSortButtonTintBefore = nil;
-        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.6 initialSpringVelocity:0.5 options:0 animations:^{ c.transform = CGAffineTransformIdentity; } completion:nil];
+        if (c) c.transform = CGAffineTransformIdentity;
     }
 }
 
@@ -10414,10 +10425,14 @@ static void DHDismissSortPanel(void) {
     DHSortButtonOpenState(NO);
     [mask removeFromSuperview];
     if (!panel) return;
+    // v1.69: the closing panel takes no touches, and the glass is faded via
+    // its effect (alpha on a glass effect view stalls rendering).
+    panel.userInteractionEnabled = NO;
     CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
-    [UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-        panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.18, 0.18);
-        panel.alpha = 0;
+    UIVisualEffectView *ev = [panel isKindOfClass:[UIVisualEffectView class]] ? (UIVisualEffectView *)panel : nil;
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionAllowUserInteraction animations:^{
+        panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.2, 0.2);
+        if (ev) { ev.effect = nil; ev.contentView.alpha = 0; } else panel.alpha = 0;
     } completion:^(__unused BOOL f) { [panel removeFromSuperview]; }];
 }
 
@@ -10488,12 +10503,14 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     dhSortPanelView = panel;
 
     CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
-    panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.18, 0.18);
-    panel.alpha = 0;
+    panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.2, 0.2);
+    panel.effect = nil;
+    panel.contentView.alpha = 0;
     DHSortButtonOpenState(YES);
-    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.74 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut animations:^{
+    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
         panel.transform = CGAffineTransformIdentity;
-        panel.alpha = 1;
+        panel.effect = eff;
+        panel.contentView.alpha = 1;
     } completion:nil];
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
@@ -13556,6 +13573,7 @@ static void DHArmShareTick(NSString *trigger) {
 @interface DHSettingsViewController : UITableViewController
 @end
 static void DHHomeLeftSideRefresh(void);
+static void DHFullscreenEntryRefresh(void);   // v1.69
 
 // v1.63: the cell engine stays in DHSettingsViewController (every
 // row keeps its tag, key and picker). DHSettingsListViewController
@@ -13748,6 +13766,9 @@ static void DHHomeLeftSideRefresh(void);
         }
         if (indexPath.row == 5) {
             return DHSettingsModeCell(tableView, @"左上角侧栏按钮", @"首页左上角的三横线按钮", @"line.3.horizontal", DHDisplayModeForKey(@"DouyinHelperHomeLeftSideMode"));
+        }
+        if (indexPath.row == 6) {
+            return DHSettingsModeCell(tableView, @"全屏观看按钮", @"横屏视频中间的「全屏观看」", @"rectangle.landscape.rotate", DHDisplayModeForKey(@"DouyinHelperFullscreenEntryMode"));
         }
         return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
     } else if (indexPath.section == 12) {
@@ -14052,6 +14073,8 @@ static void DHHomeLeftSideRefresh(void);
             [self.navigationController pushViewController:sub animated:YES];
         } else if (indexPath.row == 5) {
             [self dhPickDisplayModeWithTitle:@"左上角侧栏按钮" key:@"DouyinHelperHomeLeftSideMode" refresh:^{ DHHomeLeftSideRefresh(); }];
+        } else if (indexPath.row == 6) {
+            [self dhPickDisplayModeWithTitle:@"全屏观看按钮" key:@"DouyinHelperFullscreenEntryMode" refresh:^{ DHFullscreenEntryRefresh(); }];
         }
     }
 }
@@ -14110,7 +14133,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         case 0: return @[
             @{@"t": @"进度条", @"f": @"时长显示在进度条旁，播放页立即生效。", @"i": DHRows(7, @[@0, @1, @6])},
             @{@"t": @"发布信息", @"f": @"显示在视频左下角，播放页立即生效。", @"i": DHRows(7, @[@7, @8, @9, @10])},
-            @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2]]},
+            @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。全屏观看按钮：隐藏只是看不见、点原位置照样进横屏；移除连按钮一起去掉。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2], @[@11, @6]]},
             @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
             @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4])},
         ];
@@ -14272,7 +14295,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     }
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 152)];
-    UIView *card = DHPanelCardBackgroundView();
+    UIView *card = DHPanelCardBackgroundViewR(18);
     card.tag = 0;
     card.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:card];
@@ -14333,7 +14356,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     search.tintColor = accent;
     search.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
     search.borderStyle = UITextBorderStyleNone;
-    search.layer.cornerRadius = 18;
+    search.layer.cornerRadius = 14;   // v1.69: match the rows
     search.layer.borderWidth = 0.5;
     search.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
     search.clipsToBounds = YES;
@@ -14376,7 +14399,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 
     // bottom quick entries
     UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 74)];
-    UIView *fcard = DHPanelCardBackgroundView();
+    UIView *fcard = DHPanelCardBackgroundViewR(16);
     fcard.tag = 0;
     fcard.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:fcard];
@@ -14463,9 +14486,13 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 - (BOOL)dhCards { return DHSettingsIsGlass(self); }
 - (NSArray<NSDictionary *> *)dhFlat {
     NSMutableArray *out = [NSMutableArray array];
+    // v1.69: in the floating card 外观 / 诊断 / 关于 live in the quick row.
+    BOOL floating = DHSettingsIsFloating(self);
     for (NSDictionary *g in DHSettingsMainLayout()) {
         BOOL first = YES;
         for (NSArray *r in g[@"r"]) {
+            NSInteger pg = [r[2] integerValue];
+            if (floating && (pg == 9 || pg == -10 || pg == -3)) continue;
             [out addObject:@{@"t": first ? g[@"t"] : @"", @"r": r}];
             first = NO;
         }
@@ -14530,7 +14557,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
             chev.tintColor = [UIColor colorWithWhite:1 alpha:0.4];
             cell.accessoryView = chev;
         }
-        cell.backgroundView = DHPanelCardBackgroundView();   // rebuilt so a theme switch takes effect
+        cell.backgroundView = DHPanelCardBackgroundViewR(14);   // rebuilt so a theme switch takes effect; v1.69 14pt corners
         cell.backgroundColor = [UIColor clearColor];
         cell.textLabel.text = row[0];
         // v1.68: compact, one style for every row - fixed icon box so all
@@ -15141,6 +15168,9 @@ static NSInteger dhTwoFingerOpenCount = 0;
 @end
 
 @interface DHGlassNavController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UIVisualEffectView *dhTopFade;
+@property (nonatomic, strong) CAGradientLayer *dhTopFadeMask;
+@property (nonatomic, strong) UIPanGestureRecognizer *dhBackPan;
 @property (nonatomic, strong) UIView *dhBackground;
 @property (nonatomic, strong) UIPercentDrivenInteractiveTransition *dhInteraction;
 @property (nonatomic, strong) id dhThemeToken;
@@ -15155,10 +15185,14 @@ static NSInteger dhTwoFingerOpenCount = 0;
     [self dhInstallBackground];
     DHGlassStyleNavBar(self);
     self.interactivePopGestureRecognizer.enabled = NO;
-    UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(dhEdgePan:)];
-    edge.edges = UIRectEdgeLeft;
+    // v1.69 (item 7): the floating card does not touch the screen edge, so
+    // a screen-edge pan only fired by luck. A plain pan that starts in the
+    // left part of the page and moves right drives the pop instead.
+    UIPanGestureRecognizer *edge = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dhEdgePan:)];
     edge.delegate = self;
+    edge.maximumNumberOfTouches = 1;
     [self.view addGestureRecognizer:edge];
+    self.dhBackPan = edge;
     __weak DHGlassNavController *ws = self;
     self.dhThemeToken = [[NSNotificationCenter defaultCenter] addObserverForName:kDHSettingsThemeNote object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
         [ws dhRestyle];
@@ -15206,10 +15240,51 @@ static NSInteger dhTwoFingerOpenCount = 0;
     return self.dhInteraction;
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    if (![g isKindOfClass:[UIScreenEdgePanGestureRecognizer class]] || g.view != self.view) return YES;
-    return self.viewControllers.count > 1 && !self.dhInteraction;
+    if (g != self.dhBackPan) return YES;
+    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator) return NO;
+    UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)g;
+    CGPoint start = [p locationInView:self.view];
+    CGPoint v = [p velocityInView:self.view];
+    CGFloat t = [p translationInView:self.view].x;
+    if (start.x - t > CGRectGetWidth(self.view.bounds) * 0.45) return NO;   // began in the left part
+    return v.x > 0 && fabs(v.x) > fabs(v.y) * 1.2;
 }
-- (void)dhEdgePan:(UIScreenEdgePanGestureRecognizer *)g {
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    // the page's own vertical scroll waits for a horizontal back swipe to fail
+    return g == self.dhBackPan && [other.view isKindOfClass:[UIScrollView class]];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self dhLayoutTopFade];
+}
+- (void)navigationController:(UINavigationController *)nc didShowViewController:(UIViewController *)vc animated:(BOOL)animated {
+    self.dhInteraction = nil;
+    [self dhLayoutTopFade];
+}
+- (void)dhLayoutTopFade {
+    BOOL want = DHSettingsIsFloating(self) && self.viewControllers.count > 1;
+    if (!want) { self.dhTopFade.hidden = YES; return; }
+    if (!self.dhTopFade) {
+        UIVisualEffectView *fade = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        fade.userInteractionEnabled = NO;
+        CAGradientLayer *m = [CAGradientLayer layer];
+        m.colors = @[(__bridge id)[UIColor blackColor].CGColor, (__bridge id)[UIColor colorWithWhite:0 alpha:0.85].CGColor, (__bridge id)[UIColor clearColor].CGColor];
+        m.locations = @[@0, @0.55, @1];
+        fade.layer.mask = m;
+        self.dhTopFade = fade;
+        self.dhTopFadeMask = m;
+    }
+    UIView *fade = self.dhTopFade;
+    [self.view insertSubview:fade belowSubview:self.navigationBar];
+    CGFloat h = CGRectGetMaxY(self.navigationBar.frame) + 26;
+    fade.frame = CGRectMake(0, 0, CGRectGetWidth(self.view.bounds), h);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.dhTopFadeMask.frame = fade.bounds;
+    [CATransaction commit];
+    fade.hidden = NO;
+}
+- (void)dhEdgePan:(UIPanGestureRecognizer *)g {
     CGFloat w = MAX(CGRectGetWidth(self.view.bounds), 1);
     CGFloat t = [g translationInView:self.view].x;
     CGFloat progress = MIN(MAX(t / w, 0), 1);
@@ -15223,7 +15298,7 @@ static NSInteger dhTwoFingerOpenCount = 0;
             break;
         case UIGestureRecognizerStateEnded: {
             CGFloat v = [g velocityInView:self.view].x;
-            if (progress > 0.35 || v > 600) [self.dhInteraction finishInteractiveTransition];
+            if (progress > 0.3 || v > 500) [self.dhInteraction finishInteractiveTransition];
             else [self.dhInteraction cancelInteractiveTransition];
             self.dhInteraction = nil;
             break;
@@ -15781,16 +15856,19 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 }
 %end
 
-// v1.68 (item 3, user): keep Douyin's own 实况照片 flow and only stop it
-// from stamping the watermark. Douyin builds each save from a
-// *MediaDownloadConfig* object (DYYY hooks the comment one,
-// AWECommentMediaDownloadConfigLivePhoto: needClientWaterMark /
-// needClientEndWaterMark / watermarkConfig). The feed share panel's
-// 实况照片 uses its own config class whose name is not known for 41.4,
-// so every LivePhoto config class in Douyin's image that implements one
-// of those watermark switches is patched at runtime: the BOOLs return
-// NO and the config returns nil while the switch is on. Comment configs
-// stay on their own switch (原生保存评论实况去水印).
+// v1.69 (item 4): the v1.68 config patch found nothing to strip - the
+// share panel's 实况照片 makes the Live Photo from the video's download
+// address, and that file already carries the watermark. Douyin's own flow
+// stays; only the moment it is used is intercepted:
+//  - a touch on the 实况照片 cell arms a 45 s window (the recogniser never
+//    recognises, so the native tap runs exactly as before);
+//  - while armed, AWEVideoModel's download address getters return the
+//    play address (the clean stream), and any client watermark switch on
+//    a LivePhoto / WaterMark config class returns NO / nil.
+static CFAbsoluteTime dhShareLiveArmedUntil = 0;
+static BOOL DHShareLiveArmed(void) {
+    return DHShareLivePhotoNoWatermarkEnabled() && CFAbsoluteTimeGetCurrent() < dhShareLiveArmedUntil;
+}
 static BOOL DHShareLiveIsCommentConfig(id obj) {
     static Class cc = Nil;
     static dispatch_once_t once;
@@ -15810,33 +15888,57 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
         if (!types || types[0] != '@') return;
         id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
         IMP imp = imp_implementationWithBlock(^id(id self_) {
-            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLivePhotoNoWatermarkEnabled();
-            return strip ? nil : fo(self_, sel);
+            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
+            if (strip) { dhShareLiveHits++; return nil; }
+            return fo(self_, sel);
         });
         method_setImplementation(own, imp);
     } else {
         if (!types || (types[0] != 'B' && types[0] != 'c')) return;
         BOOL (*fb)(id, SEL) = (BOOL (*)(id, SEL))orig;
         IMP imp = imp_implementationWithBlock(^BOOL(id self_) {
-            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLivePhotoNoWatermarkEnabled();
-            return strip ? NO : fb(self_, sel);
+            BOOL strip = DHShareLiveIsCommentConfig(self_) ? DHCommentLiveNoWatermarkEnabled() : DHShareLiveArmed();
+            if (strip) { dhShareLiveHits++; return NO; }
+            return fb(self_, sel);
         });
         method_setImplementation(own, imp);
     }
     [log addObject:[NSString stringWithFormat:@"%s.%@", class_getName(cls), NSStringFromSelector(sel)]];
 }
+// the download address -> play address while armed
+static void DHPatchVideoDownloadURL(Class cls, NSString *selName, NSMutableArray *log) {
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    const char *types = method_getTypeEncoding(m);
+    if (!types || types[0] != '@') return;
+    IMP orig = method_getImplementation(m);
+    id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
+    IMP imp = imp_implementationWithBlock(^id(id self_) {
+        id o = fo(self_, sel);
+        if (!DHShareLiveArmed()) return o;
+        for (NSString *k in @[@"playURL", @"h264URL", @"playAddr"]) {
+            id clean = DHValueForKeySafe(self_, k);
+            if (clean && clean != o) { dhShareLiveHits++; return clean; }
+        }
+        return o;
+    });
+    class_replaceMethod(cls, sel, imp, types);
+    [log addObject:[NSString stringWithFormat:@"%s.%@", class_getName(cls), selName]];
+}
 static void DHInstallShareLiveNoWatermark(void) {
     static BOOL done = NO;
     if (done) return;
     done = YES;
+    NSMutableArray *log = [NSMutableArray array];
+    Class vm = NSClassFromString(@"AWEVideoModel");
+    if (vm) for (NSString *sn in @[@"downloadURL", @"downloadAddr", @"downloadURLModel", @"watermarkDownloadURL"]) DHPatchVideoDownloadURL(vm, sn, log);
     NSMutableSet *images = [NSMutableSet set];
     Class anchor = NSClassFromString(@"AWECommentMediaDownloadConfigLivePhoto");
     if (anchor && class_getImageName(anchor)) [images addObject:@(class_getImageName(anchor))];
-    NSString *exe = [[NSBundle mainBundle] executablePath];
-    if (exe.length) [images addObject:exe];
-    NSArray *boolSels = @[@"needClientWaterMark", @"needClientEndWaterMark", @"needWaterMark", @"needWatermark", @"needServerWaterMark", @"shouldAddWaterMark", @"shouldAddWatermark", @"enableWaterMark"];
+    if (vm && class_getImageName(vm)) [images addObject:@(class_getImageName(vm))];
+    NSArray *boolSels = @[@"needClientWaterMark", @"needClientEndWaterMark", @"needWaterMark", @"needWatermark", @"needServerWaterMark", @"shouldAddWaterMark", @"shouldAddWatermark", @"enableWaterMark", @"needAddWaterMark", @"needEndWaterMark", @"isNeedWaterMark", @"enableClientWaterMark", @"shouldAddEndWatermark"];
     NSArray *objSels = @[@"watermarkConfig", @"waterMarkConfig"];
-    NSMutableArray *log = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
     for (NSString *img in images) {
         unsigned int count = 0;
@@ -15844,8 +15946,11 @@ static void DHInstallShareLiveNoWatermark(void) {
         if (!names) continue;
         for (unsigned int i = 0; i < count; i++) {
             const char *nm = names[i];
-            if (!strstr(nm, "LivePhoto") || !(strstr(nm, "DownloadConfig") || strstr(nm, "SaveConfig") || strstr(nm, "Watermark") || strstr(nm, "WaterMark"))) continue;
-            if (strstr(nm, "AWECommentMediaDownloadConfigLivePhoto")) continue;   // already hooked (%hook)
+            BOOL live = strstr(nm, "LivePhoto") != NULL;
+            BOOL wm = strstr(nm, "WaterMark") || strstr(nm, "Watermark");
+            if (!live && !wm) continue;
+            if (live && !wm && !(strstr(nm, "Config") || strstr(nm, "Download") || strstr(nm, "Save") || strstr(nm, "Export"))) continue;
+            if (strstr(nm, "AWECommentMediaDownloadConfigLivePhoto") || strstr(nm, "Invisible")) continue;
             NSString *key = @(nm);
             if ([seen containsObject:key]) continue;
             [seen addObject:key];
@@ -15856,13 +15961,52 @@ static void DHInstallShareLiveNoWatermark(void) {
         }
         free(names);
     }
-    dhShareLiveWMProbe = log.count ? [NSString stringWithFormat:@"已拦截 %lu 处：%@", (unsigned long)log.count, [log componentsJoinedByString:@"，"]] : @"没找到实况水印开关类";
+    dhShareLiveWMProbe = log.count ? [NSString stringWithFormat:@"已挂 %lu 处：%@", (unsigned long)log.count, [log componentsJoinedByString:@"，"]] : @"没找到可拦截的方法";
+}
+
+// touch-down arm, never recognises
+@interface DHShareLiveArmRecognizer : UIGestureRecognizer
+@end
+@implementation DHShareLiveArmRecognizer
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (DHShareLivePhotoNoWatermarkEnabled()) {
+        dhShareLiveArmedUntil = CFAbsoluteTimeGetCurrent() + 45;
+        dhShareLiveHits = 0;
+        dhShareLiveWMProbe2 = @"已点实况照片，拦截窗口 45 秒";
+    }
+    self.state = UIGestureRecognizerStateFailed;
+}
+@end
+static char kDHShareLiveArmKey;
+static void DHShareLiveArmInstall(UIViewController *panel) {
+    if (!DHShareLivePhotoNoWatermarkEnabled()) return;
+    UIView *root = panel.view;
+    if (!root) return;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+        if (![v isKindOfClass:[UILabel class]] || ![((UILabel *)v).text isEqualToString:@"实况照片"]) continue;
+        UIView *cell = v.superview;
+        for (UIView *up = v.superview; up && up != root; up = up.superview) {
+            if ([up isKindOfClass:[UICollectionViewCell class]] || [up isKindOfClass:[UITableViewCell class]] || [up isKindOfClass:[UIControl class]]) { cell = up; break; }
+        }
+        if (!cell || objc_getAssociatedObject(cell, &kDHShareLiveArmKey)) continue;
+        DHShareLiveArmRecognizer *g = [[DHShareLiveArmRecognizer alloc] initWithTarget:nil action:nil];
+        g.cancelsTouchesInView = NO;
+        g.delaysTouchesBegan = NO;
+        g.delaysTouchesEnded = NO;
+        [cell addGestureRecognizer:g];
+        objc_setAssociatedObject(cell, &kDHShareLiveArmKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 %hook AWESharePanelViewController
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
     DHInstallShareLiveNoWatermark();
+    @try { DHShareLiveArmInstall((UIViewController *)self); } @catch (NSException *e) {}
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
     DHArmShareTick(@"面板出现");
@@ -17388,6 +17532,50 @@ static void DHHomeLeftSideRefresh(void) {
     }
 }
 
+// v1.69 (item 8): 横屏视频中间的「全屏观看」. 隐藏 = an empty layer mask
+// (invisible, the tap still lands); 移除 = hidden and Douyin is told not
+// to show the entry at all.
+@interface AWELandscapeFeedEntryView : UIView @end
+static NSHashTable *dhFullscreenEntries = nil;
+static char kDHFullscreenEntryHostHidden;
+static void DHApplyFullscreenEntry(UIView *v) {
+    NSInteger mode = DHDisplayModeForKey(@"DouyinHelperFullscreenEntryMode");
+    if (mode == 1) {
+        if (![v.layer.mask.name isEqualToString:@"dhHide"]) { CALayer *m = [CALayer layer]; m.name = @"dhHide"; v.layer.mask = m; }
+    } else if ([v.layer.mask.name isEqualToString:@"dhHide"]) {
+        v.layer.mask = nil;
+    }
+    BOOL hostHidden = [objc_getAssociatedObject(v, &kDHFullscreenEntryHostHidden) boolValue];
+    BOOL want = hostHidden || mode == 2;
+    if (v.hidden != want) v.hidden = want;
+}
+%hook AWELandscapeFeedEntryView
+- (void)setHidden:(BOOL)hidden {
+    objc_setAssociatedObject(self, &kDHFullscreenEntryHostHidden, @(hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    %orig(hidden || DHDisplayModeForKey(@"DouyinHelperFullscreenEntryMode") == 2);
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (!self.window) return;
+    if (!dhFullscreenEntries) dhFullscreenEntries = [NSHashTable weakObjectsHashTable];
+    [dhFullscreenEntries addObject:self];
+    @try { DHApplyFullscreenEntry(self); } @catch (NSException *e) {}
+}
+- (void)layoutSubviews {
+    %orig;
+    @try { DHApplyFullscreenEntry(self); } @catch (NSException *e) {}
+}
+%end
+%hook AWEPlayInteractionLandscapeFeedController
+- (BOOL)enableShowEntryView {
+    if (DHDisplayModeForKey(@"DouyinHelperFullscreenEntryMode") == 2) return NO;
+    return %orig;
+}
+%end
+static void DHFullscreenEntryRefresh(void) {
+    for (UIView *v in dhFullscreenEntries.allObjects) { @try { DHApplyFullscreenEntry(v); } @catch (NSException *e) {} }
+}
+
 %hook AWELeftSideBarManager
 - (BOOL)canShowLeftSideBarWithPanGesture:(id)identification {
     if (DHBlockSideBarSwipeEnabled()) return NO;
@@ -18312,10 +18500,12 @@ static void DHBarClearSearchAnchorNow(UIView *v) {
     DHBarClearFromAnchor(v, DHBarKindRelated);
 }
 
+static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind);
 %hook AWEPlayInteractionSearchAnchorView
 - (void)layoutSubviews {
     %orig;
     @try { DHBarClearSearchAnchorNow((UIView *)(id)self); } @catch (NSException *e) { }
+    @try { DHPublishBarGapFromBar((UIView *)(id)self, DHBarKindRelated); } @catch (NSException *e) { }
 }
 - (void)didMoveToWindow {
     %orig;
@@ -18331,6 +18521,8 @@ static void DHBarClearSearchAnchorNow(UIView *v) {
 - (void)layoutSubviews {
     %orig;
     @try { DHBarClearRowNow((UIView *)(id)self); } @catch (NSException *e) { }
+    UIView *dhRow = (UIView *)(id)self;
+    if (dhRow.window) { @try { DHPublishBarGapFromBar(dhRow, DHBarKindOfRow(dhRow)); } @catch (NSException *e) { } }
 }
 - (void)didMoveToWindow {
     %orig;
@@ -18420,7 +18612,11 @@ static void DHBarSweepIfNeeded(void) {
 // moved down so the gap is 6pt. No bar, or a gap already small: our
 // offset is removed. Only our own translation is ever touched.
 static char kDHBarGapShiftKey;
-static void DHTightenPublishBarGap(UIView *label) {
+// v1.69: the bar usually lands after the publish line has laid out, so
+// the bar's own layout also triggers this (via the label kept on the
+// interaction controller), and the bar it found is used directly.
+static char kDHPublishLabelKey;
+static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) return;
     UIViewController *vc = DHCurrentPlayInteractionVC(label);
@@ -18428,8 +18624,9 @@ static void DHTightenPublishBarGap(UIView *label) {
     if (!root) return;
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
+    if (knownBar && knownBar.window == win && [knownBar isDescendantOfView:root]) [views addObject:knownBar];
     NSInteger visited = 0;
-    @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; }
+    if (!views.count) { @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
     // the block to move: label's ancestor just under the common ancestor
     NSHashTable *chain = [NSHashTable weakObjectsHashTable];
     for (UIView *u = label; u; u = u.superview) [chain addObject:u];
@@ -18458,26 +18655,42 @@ static void DHTightenPublishBarGap(UIView *label) {
     CGFloat shift = block.transform.ty;
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
     CGFloat gap = barTop - labelBottom;
-    CGFloat want = (gap > 10 && gap < 120) ? MIN(gap - 6, 48) : 0;
+    CGFloat want = (gap > 6 && gap < 140) ? MIN(gap - 2, 64) : 0;   // v1.69: tighter (bar row has its own padding)
     if (fabs(want - shift) < 0.5) return;
     block.transform = want > 0 ? CGAffineTransformMakeTranslation(0, want) : CGAffineTransformIdentity;
     objc_setAssociatedObject(block, &kDHBarGapShiftKey, want > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@）", gap, want, NSStringFromClass([block class])];
 }
-static void DHSchedulePublishBarGap(UIView *label) {
+static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
     static NSHashTable *pending = nil;
     if (!pending) pending = [NSHashTable weakObjectsHashTable];
+    UIViewController *vc = DHCurrentPlayInteractionVC(label);
+    if (vc) objc_setAssociatedObject(vc, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if ([pending containsObject:label]) return;
     [pending addObject:label];
     __weak UIView *wl = label;
+    __weak UIView *wb = bar;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *l = wl;
         if (!l) return;
         [pending removeObject:l];
-        @try { DHTightenPublishBarGap(l); } @catch (NSException *e) {}
+        @try { DHTightenPublishBarGap(l, wb); } @catch (NSException *e) {}
     });
+}
+static void DHSchedulePublishBarGap(UIView *label) {
+    DHSchedulePublishBarGapWithBar(label, nil);
+    // the bar can arrive a moment later; check again then
+    __weak UIView *wl = label;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (wl) DHSchedulePublishBarGapWithBar(wl, nil); });
+}
+static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind) {
+    if (!bar.window || kind == DHBarKindNone) return;
+    UIViewController *vc = DHCurrentPlayInteractionVC(bar);
+    if (!vc) return;
+    UIView *label = objc_getAssociatedObject(vc, &kDHPublishLabelKey);
+    if (label.window) DHSchedulePublishBarGapWithBar(label, bar);
 }
 
 // v1.62: 2s backup-sweep timer, running only while the feed is in the
