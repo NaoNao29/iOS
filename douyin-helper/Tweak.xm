@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.48"
+#define DH_PLUGIN_VERSION @"1.49"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1659,14 +1659,13 @@ static NSString *dhBarBehindSiblingsProbe = nil;
 // itself is clear (bg 0.00) and the v1.45 behind-sibling probe found
 // only bg=nil containers behind it — the grey tone must live one or
 // two levels down (a fade inside the progress/sticker containers)
-// or in the video's own bottom fade. Probe the descendants and
-// sample the real rendered pixel at the bar centre. The earlier
+// or in the video's own bottom fade. Probe the descendants (the
+// pixel sample was deleted in v1.49: renderInContext cannot capture
+// video frames). The earlier
 // "semi-transparent grey" instruction is VOID; DYYY has no
 // background-transparency trick to copy (it hides the bar / empties
 // the collection data instead).
 static NSString *dhBarDescendantGreyProbe = nil;
-static NSString *dhBarCenterPixelProbe = nil;
-static NSTimeInterval dhBarCenterPixelLastAt = 0;
 // v1.47: user root cause (2026-12-06 08:20) — the grey is not a
 // layer at all: Douyin shortens the player to make room for the
 // bottom tip bar, so behind the (already transparent) bar there is
@@ -2448,7 +2447,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（入窗有 frame %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n条中心像素: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（条可见 %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2466,7 +2465,6 @@ static NSString *DHDiagnosisReport(void) {
         dhBarHeightProbe ?: @"（未探查）",
         dhBarBehindSiblingsProbe ?: @"（未探查）",
         dhBarDescendantGreyProbe ?: @"（未探查）",
-        dhBarCenterPixelProbe ?: @"（未探查）",
         dhBarPlayerLayoutProbe ?: @"（未探查）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
@@ -15624,26 +15622,11 @@ static void DHBarBehindSiblingsProbe(UIView *bar, NSString *tag) {
     dhBarBehindSiblingsProbe = [out copy];
 }
 
-// v1.46: sample one rendered pixel from the window's layer tree at
-// point p (window coordinates). Returns NO when the window is gone.
-// NOTE: CALayer renderInContext cannot capture video frames — a
-// video pixel comes back black. The diagnostic records the raw
-// colours, so a black/black pair means "video not captured, cannot
-// compare", not "the bar is black".
-static BOOL DHBarSampleWindowPixel(UIWindow *win, CGPoint p, CGFloat *r, CGFloat *g, CGFloat *b, CGFloat *a) {
-    if (!win || !r || !g || !b || !a) return NO;
-    unsigned char px[4] = {0, 0, 0, 0};
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    if (!cs) return NO;
-    CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    if (!ctx) { CGColorSpaceRelease(cs); return NO; }
-    CGContextTranslateCTM(ctx, -p.x, -p.y);
-    [win.layer renderInContext:ctx];
-    CGContextRelease(ctx);
-    CGColorSpaceRelease(cs);
-    *r = px[0] / 255.0; *g = px[1] / 255.0; *b = px[2] / 255.0; *a = px[3] / 255.0;
-    return YES;
-}
+// v1.49: DHBarSampleWindowPixel deleted — CALayer renderInContext
+// cannot capture video frames, so the bar-centre / reference pair
+// always came back 0.00/0.00 and the brightness ratio was never
+// computable (v1.48 diagnostic). The frame probe below now answers
+// the underlying question by measuring the video picture itself.
 
 // v1.48: readiness gate — ALL validity checks BEFORE taking a throttle
 // slot (user root cause, 2026-12-06 08:48). v1.47 took the 2s slot in
@@ -15659,7 +15642,11 @@ static BOOL DHBarSampleWindowPixel(UIWindow *win, CGPoint p, CGFloat *r, CGFloat
 static BOOL DHBarReadyForProbe(UIView *bar) {
     if (!bar.window) return NO;
     CGRect f = [bar convertRect:bar.bounds toView:nil];
-    BOOL ok = CGRectGetWidth(f) > 0 && CGRectGetHeight(f) > 0 && !bar.hidden && bar.alpha > 0.01;
+    // v1.49: the bar must be actually VISIBLE on screen — v1.48
+    // counted a scrolled-away cell (bar y=-41190, screen 956 tall)
+    // as ready because it only checked window + size.
+    BOOL ok = CGRectGetWidth(f) > 0 && CGRectGetHeight(f) > 0 && !bar.hidden && bar.alpha > 0.01 &&
+        CGRectIntersectsRect(f, bar.window.bounds);
     if (ok) dhBarReadyCount++;
     return ok;
 }
@@ -15704,6 +15691,18 @@ static void DHBarFindPlayerWalk(UIView *v, NSInteger depth, NSInteger *nodes, UI
     }
 }
 
+// v1.49: video-picture accessors on TTPlayerView, verified against
+// the AwemeCore method table: videoAreaFrame {CGRect}16@0:8 (the
+// picture rect in the player's own coordinates) and getOsView
+// @16@0:8 (the OS render view). TTPlayerView2 has getOsView but
+// no videoAreaFrame — there the OS view frame is the picture
+// proxy. All calls are guarded by respondsToSelector.
+@class TTPlayerView;
+@interface TTPlayerView (DHVideoArea)
+- (CGRect)videoAreaFrame;
+- (UIView *)getOsView;
+@end
+
 // v1.47: three-frame probe — the user's root-cause hypothesis:
 // Douyin shortens the player to make room for the bottom tip bar,
 // so behind the (already transparent) bar there is only the cell /
@@ -15716,10 +15715,18 @@ static void DHBarFindPlayerWalk(UIView *v, NSInteger depth, NSInteger *nodes, UI
 // same coordinate space): player bottom == bar top means shortened
 // to make room for the bar; player bottom == bar bottom means the
 // player extends under the bar.
+// v1.49: only record when the bar is actually visible on screen
+// (v1.48 recorded a scrolled-away cell, bar y=-41190), and measure
+// the video PICTURE inside the player (videoAreaFrame / getOsView)
+// instead of the full-height container — the container bottom
+// cannot tell whether the picture was shortened.
 static void DHBarFrameProbe(UIView *bar, NSString *tag) {
     if (!bar || !bar.window) return;
     CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
     if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
+    // v1.49: only record when the bar is actually visible on screen
+    // (window frame intersects the window bounds).
+    if (!CGRectIntersectsRect(barWinF, bar.window.bounds)) return;
     UIView *player = nil;
     UIView *cell = nil;
     NSString *playerHow = nil;
@@ -15751,63 +15758,91 @@ static void DHBarFrameProbe(UIView *bar, NSString *tag) {
     NSString *cellDesc = @"（未找到 cell）";
     if (cell) {
         CGRect cf = [cell convertRect:cell.bounds toView:nil];
-        cellDesc = [NSString stringWithFormat:@"%@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf)];
+        // v1.49: which on-screen cell is this? position among the
+        // table's visible rows (the recorded frame must be the
+        // on-screen one, not a scrolled-away cell).
+        NSString *cellIndexDesc = @"";
+        UIView *cellView = cell;
+        if (![cellView isKindOfClass:[UITableViewCell class]] && [cellView.superview isKindOfClass:[UITableViewCell class]]) cellView = cellView.superview;
+        UITableView *table = nil;
+        for (UIView *anc = cellView; anc; anc = anc.superview) {
+            if ([anc isKindOfClass:[UITableView class]]) { table = (UITableView *)anc; break; }
+            if ([anc isKindOfClass:[UIWindow class]]) break;
+        }
+        if (table && [cellView isKindOfClass:[UITableViewCell class]]) {
+            NSIndexPath *ip = [table indexPathForCell:(UITableViewCell *)cellView];
+            NSArray *vis = [table indexPathsForVisibleRows] ?: @[];
+            NSInteger pos = ip ? (NSInteger)[vis indexOfObject:ip] : -1;
+            cellIndexDesc = [NSString stringWithFormat:@"屏幕内第%ld个cell（共%ld个可见，row %ld）", (long)(pos >= 0 ? pos + 1 : 0), (long)vis.count, (long)(ip ? (long)ip.row : -1)];
+        }
+        cellDesc = [NSString stringWithFormat:@"%@ %@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf), cellIndexDesc];
     }
     NSString *playerDesc = @"（未找到播放器视图）";
-    NSString *verdict = @"播放器被缩短：无法判断";
+    NSString *pictureDesc = @"";
+    NSString *verdict = @"画面被缩短：无法判断";
     if (player) {
         CGRect pf = [player convertRect:player.bounds toView:nil];
         playerDesc = [NSString stringWithFormat:@"%@ %@（%@）", NSStringFromClass([player class]), NSStringFromCGRect(pf), playerHow];
-        CGFloat playerBottom = CGRectGetMaxY(pf);
+        // v1.49: measure the VIDEO PICTURE inside the container, not
+        // the container itself. v1.48 showed the container is full
+        // height (TTPlayerView 440x956 = cell height) even when the
+        // picture is shortened, so container bottoms can never tell
+        // whether the picture was shortened. Both the raw
+        // videoAreaFrame and its window conversion are recorded, so
+        // the coordinate space can be checked from the report.
+        CGFloat pictureBottom = NAN;
+        if ([player respondsToSelector:@selector(videoAreaFrame)]) {
+            CGRect va = [(TTPlayerView *)player videoAreaFrame];
+            CGRect vaWin = [player convertRect:va toView:nil];
+            pictureDesc = [NSString stringWithFormat:@"画面=videoAreaFrame%@→窗口%@", NSStringFromCGRect(va), NSStringFromCGRect(vaWin)];
+            pictureBottom = CGRectGetMaxY(vaWin);
+        }
+        if (isnan(pictureBottom) && [player respondsToSelector:@selector(getOsView)]) {
+            UIView *osView = [(TTPlayerView *)player getOsView];
+            if (osView) {
+                CGRect osWin = [osView convertRect:osView.bounds toView:nil];
+                pictureDesc = [NSString stringWithFormat:@"画面=getOsView %@ %@", NSStringFromClass([osView class]), NSStringFromCGRect(osWin)];
+                pictureBottom = CGRectGetMaxY(osWin);
+            }
+        }
+        if (isnan(pictureBottom)) {
+            // No video accessor on this player class — list its direct
+            // subviews (class + frame) so the next version can pick one.
+            NSMutableString *subs = [NSMutableString stringWithString:@"（无画面接口，子视图："];
+            NSInteger n = 0;
+            for (UIView *sub in player.subviews) {
+                if (n >= 8) break;
+                [subs appendFormat:@"%@%@ ", NSStringFromClass([sub class]), NSStringFromCGRect(sub.frame)];
+                n++;
+            }
+            [subs appendString:@"）"];
+            pictureDesc = [subs copy];
+        }
         CGFloat barTop = CGRectGetMinY(barWinF);
         CGFloat barBottom = CGRectGetMaxY(barWinF);
-        if (fabs(playerBottom - barTop) <= 2.0) {
-            verdict = [NSString stringWithFormat:@"播放器被缩短：是（播放器底边 %.1f ≈ 条顶边 %.1f，差 %+.1fpt）", playerBottom, barTop, playerBottom - barTop];
-        } else if (fabs(playerBottom - barBottom) <= 2.0) {
-            verdict = [NSString stringWithFormat:@"播放器被缩短：否（播放器底边 %.1f ≈ 条底边 %.1f，铺满到条下，差 %+.1fpt）", playerBottom, barBottom, playerBottom - barBottom];
+        if (!isnan(pictureBottom)) {
+            if (fabs(pictureBottom - barTop) <= 2.0) {
+                verdict = [NSString stringWithFormat:@"画面被缩短：是（画面底边 %.1f ≈ 条顶边 %.1f，差 %+.1fpt）", pictureBottom, barTop, pictureBottom - barTop];
+            } else if (fabs(pictureBottom - barBottom) <= 2.0) {
+                verdict = [NSString stringWithFormat:@"画面被缩短：否（画面底边 %.1f ≈ 条底边 %.1f，铺满到条下，差 %+.1fpt）", pictureBottom, barBottom, pictureBottom - barBottom];
+            } else {
+                verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（画面底边 %.1f，条顶边 %.1f，条底边 %.1f）", pictureBottom, barTop, barBottom];
+            }
         } else {
-            verdict = [NSString stringWithFormat:@"播放器被缩短：无法判断（播放器底边 %.1f，条顶边 %.1f，条底边 %.1f）", playerBottom, barTop, barBottom];
+            verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（无画面接口；条顶边 %.1f，条底边 %.1f）", barTop, barBottom];
         }
     } else if (bigFallback) {
         CGRect bf = [bigFallback convertRect:bigFallback.bounds toView:nil];
         playerDesc = [NSString stringWithFormat:@"（未找到播放器视图；cell 子树最大候选 %@ %@，只作参考，不作结论）", NSStringFromClass([bigFallback class]), NSStringFromCGRect(bf)];
     }
-    dhBarFrameProbe = [NSString stringWithFormat:@"【%@】条=%@ 播放器=%@ cell=%@ %@", tag, NSStringFromCGRect(barWinF), playerDesc, cellDesc, verdict];
+    dhBarFrameProbe = [NSString stringWithFormat:@"【%@】条=%@ 播放器=%@ %@ cell=%@ %@", tag, NSStringFromCGRect(barWinF), playerDesc, pictureDesc, cellDesc, verdict];
 }
 
-// v1.46: sample the actually rendered pixel at the bar centre and a
-// reference point just above the bar (still in the video area).
-// The brightness ratio says whether the bar adds any darkening of
-// its own. Throttled to once per 2s — renderInContext walks the
-// whole window layer tree.
-static void DHBarCenterPixelProbe(UIView *bar, NSString *tag) {
-    // v1.48: readiness FIRST, throttle LAST (same starvation bug as
-    // the frame probe — didMoveToWindow ran with bounds still 0,
-    // took the slot, then returned; the following layoutSubviews
-    // was throttled away).
-    if (!DHBarReadyForProbe(bar)) return;
-    if (!DHBarProbeThrottleOK(&dhBarCenterPixelLastAt)) return;
-    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    UIWindow *win = bar.window;
-    CGPoint c = CGPointMake(CGRectGetMidX(barWinF), CGRectGetMidY(barWinF));
-    CGPoint ref = CGPointMake(c.x, c.y - CGRectGetHeight(barWinF) - 24);
-    if (ref.y < 0) ref = CGPointMake(c.x, c.y + CGRectGetHeight(barWinF) + 24);
-    CGFloat r1 = 0, g1 = 0, b1 = 0, a1 = 0, r2 = 0, g2 = 0, b2 = 0, a2 = 0;
-    BOOL ok1 = DHBarSampleWindowPixel(win, c, &r1, &g1, &b1, &a1);
-    BOOL ok2 = DHBarSampleWindowPixel(win, ref, &r2, &g2, &b2, &a2);
-    if (!ok1 && !ok2) return;
-    CGFloat lum1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
-    CGFloat lum2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
-    NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"【%@】条中心=%.2f,%.2f,%.2f,%.2f 参考点=%.2f,%.2f,%.2f,%.2f ", tag, r1, g1, b1, a1, r2, g2, b2, a2];
-    if (lum2 > 0.02) {
-        CGFloat ratio = lum1 / lum2;
-        [s appendFormat:@"亮度比=%.2f %@", ratio, (ratio > 0.9 && ratio < 1.1) ? @"（条没加深/减淡，基本全透明）" : (lum1 < lum2 ? @"（条处比视频上方暗，有深色层）" : @"（条处比视频上方亮）")];
-    } else {
-        [s appendString:@"亮度比=—（参考点近黑，视频未捕获，无法比对）"];
-    }
-    dhBarCenterPixelProbe = [s copy];
-}
+// v1.49: DHBarCenterPixelProbe deleted (see DHBarSampleWindowPixel
+// note above) — both sampled points came back black in v1.48, so
+// the probe only ever reported "无法比对". No in-process pixel
+// sampling can capture the video picture; the frame probe measures
+// the picture rect instead.
 
 // v1.46: recurse into one container's descendants (depth<=2) and
 // record any grey/dark layer overlapping the bar rect. v1.47:
@@ -15909,7 +15944,8 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
     // are diagnostic only (shared 2s throttle) and never clear —
     // the grey is the container base showing through where the
     // player was shortened, not a layer. Only the bar itself is
-    // still cleared (above). The v1.46 pixel sample stays.
+    // still cleared (above). The v1.46 pixel sample was deleted in
+    // v1.49 (renderInContext cannot capture video frames).
     // v1.48: readiness FIRST, throttle LAST (user root cause,
     // 2026-12-06 08:48) — the old order let configureUI (pre-window)
     // eat the 2s slot and starve every later in-window call.
@@ -15926,7 +15962,6 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
             *chainOut = DHBarFullChainProbe(bar, tag);
         }
     }
-    DHBarCenterPixelProbe(bar, tag);
     if (found.length) {
         if ([tag isEqualToString:@"相关搜索"]) dhRelatedSearchGreyProbe = [found copy];
         else if ([tag isEqualToString:@"相关搜索·普通"]) dhNormalSearchGreyProbe = [found copy];
