@@ -1283,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.45"
+#define DH_PLUGIN_VERSION @"1.46"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1663,6 +1663,19 @@ static NSTimeInterval dhHostLastClearAt = 0;
 // grey band-shaped ones.
 static NSString *dhBarBehindSiblingsProbe = nil;
 static NSInteger dhBarBehindSiblingsClearedCount = 0;
+// v1.46: user wants FULL transparency ("我要的是全透明"). The bar
+// itself is clear (bg 0.00) and the v1.45 behind-sibling probe found
+// only bg=nil containers behind it — the grey tone must live one or
+// two levels down (a fade inside the progress/sticker containers)
+// or in the video's own bottom fade. Probe the descendants and
+// sample the real rendered pixel at the bar centre. The earlier
+// "semi-transparent grey" instruction is VOID; DYYY has no
+// background-transparency trick to copy (it hides the bar / empties
+// the collection data instead).
+static NSString *dhBarDescendantGreyProbe = nil;
+static NSInteger dhBarDescendantGreyClearedCount = 0;
+static NSString *dhBarCenterPixelProbe = nil;
+static NSTimeInterval dhBarCenterPixelLastAt = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -2426,7 +2439,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n条全窗扫描: 扫过 %ld 次（广告条见过 %ld 个，普通条见过 %ld 个，合集条见过 %ld 个）；宿主元素见过 %ld 次，tip 类：%@\n条后同级: %@（清灰层 %ld 次）\n排序按钮外观: %@\n",
+    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n条全窗扫描: 扫过 %ld 次（广告条见过 %ld 个，普通条见过 %ld 个，合集条见过 %ld 个）；宿主元素见过 %ld 次，tip 类：%@\n条后同级: %@（清灰层 %ld 次）\n同级子孙灰层: %@（清灰层 %ld 次）\n条中心像素: %@\n排序按钮外观: %@\n",
         (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
         dhRelatedSearchGreyProbe ?: @"（未找到）",
         dhRelatedSearchChainProbe ?: @"（未探查）",
@@ -2440,6 +2453,8 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhBarScanCount, (long)dhBarScanAdCount, (long)dhBarScanNormalCount, (long)dhBarScanTipCount, (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
         dhBarBehindSiblingsProbe ?: @"（未探查）", (long)dhBarBehindSiblingsClearedCount,
+        dhBarDescendantGreyProbe ?: @"（未探查）", (long)dhBarDescendantGreyClearedCount,
+        dhBarCenterPixelProbe ?: @"（未探查）",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -15624,6 +15639,172 @@ static NSInteger DHBarBehindSiblingsProbeAndClear(UIView *bar, NSString *tag, NS
     return cleared;
 }
 
+// v1.46: sample one rendered pixel from the window's layer tree at
+// point p (window coordinates). Returns NO when the window is gone.
+// NOTE: CALayer renderInContext cannot capture video frames — a
+// video pixel comes back black. The diagnostic records the raw
+// colours, so a black/black pair means "video not captured, cannot
+// compare", not "the bar is black".
+static BOOL DHBarSampleWindowPixel(UIWindow *win, CGPoint p, CGFloat *r, CGFloat *g, CGFloat *b, CGFloat *a) {
+    if (!win || !r || !g || !b || !a) return NO;
+    unsigned char px[4] = {0, 0, 0, 0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NO;
+    CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) { CGColorSpaceRelease(cs); return NO; }
+    CGContextTranslateCTM(ctx, -p.x, -p.y);
+    [win.layer renderInContext:ctx];
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    *r = px[0] / 255.0; *g = px[1] / 255.0; *b = px[2] / 255.0; *a = px[3] / 255.0;
+    return YES;
+}
+
+// v1.46: sample the actually rendered pixel at the bar centre and a
+// reference point just above the bar (still in the video area).
+// The brightness ratio says whether the bar adds any darkening of
+// its own. Throttled to once per 2s — renderInContext walks the
+// whole window layer tree.
+static void DHBarCenterPixelProbe(UIView *bar, NSString *tag) {
+    if (!bar || !bar.window) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - dhBarCenterPixelLastAt < 2.0) return;
+    dhBarCenterPixelLastAt = now;
+    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
+    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
+    UIWindow *win = bar.window;
+    CGPoint c = CGPointMake(CGRectGetMidX(barWinF), CGRectGetMidY(barWinF));
+    CGPoint ref = CGPointMake(c.x, c.y - CGRectGetHeight(barWinF) - 24);
+    if (ref.y < 0) ref = CGPointMake(c.x, c.y + CGRectGetHeight(barWinF) + 24);
+    CGFloat r1 = 0, g1 = 0, b1 = 0, a1 = 0, r2 = 0, g2 = 0, b2 = 0, a2 = 0;
+    BOOL ok1 = DHBarSampleWindowPixel(win, c, &r1, &g1, &b1, &a1);
+    BOOL ok2 = DHBarSampleWindowPixel(win, ref, &r2, &g2, &b2, &a2);
+    if (!ok1 && !ok2) return;
+    CGFloat lum1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+    CGFloat lum2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"【%@】条中心=%.2f,%.2f,%.2f,%.2f 参考点=%.2f,%.2f,%.2f,%.2f ", tag, r1, g1, b1, a1, r2, g2, b2, a2];
+    if (lum2 > 0.02) {
+        CGFloat ratio = lum1 / lum2;
+        [s appendFormat:@"亮度比=%.2f %@", ratio, (ratio > 0.9 && ratio < 1.1) ? @"（条没加深/减淡，基本全透明）" : (lum1 < lum2 ? @"（条处比视频上方暗，有深色层）" : @"（条处比视频上方亮）")];
+    } else {
+        [s appendString:@"亮度比=—（参考点近黑，视频未捕获，无法比对）"];
+    }
+    dhBarCenterPixelProbe = [s copy];
+}
+
+// v1.46: recurse into one container's descendants (depth<=2) and
+// record any grey/dark layer overlapping the bar rect. Clear ONLY a
+// band-shaped one (height <= bar height + 80); large grey layers are
+// suspects ("未清·太大"). Inside a Player/Progress/TTPlayer subtree
+// probe only, never clear — that is the video / progress bar itself.
+// Never text/controls, never a full-cell cover image.
+static void DHBarDescendantGreyWalk(UIView *v, UIView *bar, CGRect barWinF, NSInteger depth, BOOL protect, NSMutableString *out, NSInteger *recorded, NSInteger *cleared, NSMutableString *found) {
+    if (!v || depth > 2 || !out || !recorded || !cleared || !found) return;
+    for (UIView *sub in v.subviews) {
+        NSString *cn = NSStringFromClass([sub class]);
+        BOOL subProtect = protect ||
+            [cn rangeOfString:@"Player"].location != NSNotFound ||
+            [cn rangeOfString:@"Progress"].location != NSNotFound ||
+            [cn rangeOfString:@"TTPlayer"].location != NSNotFound;
+        BOOL isText = [sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIButton class]] ||
+            [sub isKindOfClass:[UIControl class]];
+        CGRect f = [sub convertRect:sub.bounds toView:nil];
+        BOOL overlaps = CGRectIntersectsRect(f, barWinF);
+        if (!overlaps || isText) {
+            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded, cleared, found);
+            continue;
+        }
+        BOOL grey = DHColorIsGreyish(sub.backgroundColor);
+        CGColorRef lbg = sub.layer.backgroundColor;
+        BOOL layerGrey = lbg && DHColorIsGreyish([UIColor colorWithCGColor:lbg]);
+        BOOL gradGrey = NO;
+        Class gradCls = DHGradientLayerClass();
+        for (CALayer *sl in sub.layer.sublayers) {
+            if (gradCls && [sl isKindOfClass:gradCls] && DHGradientLayerIsGrey(sl)) { gradGrey = YES; break; }
+        }
+        BOOL hasImage = [sub isKindOfClass:[UIImageView class]] && ((UIImageView *)sub).image;
+        if (!grey && !layerGrey && !gradGrey && !hasImage) {
+            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded, cleared, found);
+            continue;
+        }
+        if (*recorded < 8) {
+            [out appendFormat:@"子孙%ld:%@ %@ bg=%@ ", (long)depth, cn, NSStringFromCGRect(f), DHGreyColorDesc(sub.backgroundColor)];
+            if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
+            if (gradGrey) [out appendString:@"灰渐变 "];
+            if (hasImage) [out appendString:@"图=有 "];
+            if (subProtect) [out appendString:@"（视频/进度内，只记不清） "];
+            (*recorded)++;
+        }
+        if (subProtect) {
+            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded, cleared, found);
+            continue;
+        }
+        CGFloat h = CGRectGetHeight(f);
+        CGFloat barH = CGRectGetHeight(barWinF);
+        if ([sub isKindOfClass:[UIImageView class]]) {
+            if (h <= barH + 80 && hasImage) {
+                ((UIImageView *)sub).image = nil;
+                (*cleared)++;
+                [found appendFormat:@"子孙:%@ 背景图已清 ", cn];
+                if (*recorded < 12) [out appendString:@"图已清 "];
+            } else {
+                [out appendString:@"未清·太大 "];
+            }
+            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded, cleared, found);
+            continue;
+        }
+        if (h > barH + 80) {
+            [out appendString:@"未清·太大 "];
+        } else {
+            NSInteger before = *cleared;
+            *cleared += DHBarClearOneView(sub, found, @"子孙");
+            if (*cleared > before && *recorded < 12) [out appendString:@"已清 "];
+        }
+        DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded, cleared, found);
+    }
+}
+
+// v1.46: descendants of the overlapping BEHIND-bar siblings. The
+// v1.45 probe found only bg=nil containers behind the bar; the grey
+// tone must live one or two levels down (a fade inside the progress
+// / sticker containers) or in the video's own bottom fade. Record
+// the grey descendants; clear only a band-shaped one overlapping
+// the bar rect, never video/progress itself.
+static NSInteger DHBarDescendantGreyProbeAndClear(UIView *bar, NSString *tag, NSMutableString *found) {
+    if (!bar || !bar.window || !found) return 0;
+    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
+    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return 0;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
+    NSInteger cleared = 0;
+    NSInteger recorded = 0;
+    NSInteger seen = 0;
+    UIView *child = bar.superview;
+    UIView *parent = child ? child.superview : nil;
+    for (NSInteger level = 2; parent && level <= 12; level++, child = parent, parent = parent.superview) {
+        NSInteger childIdx = [parent.subviews indexOfObject:child];
+        if (childIdx == NSNotFound) continue;
+        for (UIView *sib in parent.subviews) {
+            if (sib == child) continue;
+            CGRect sibWinF = [sib convertRect:sib.bounds toView:nil];
+            if (!CGRectIntersectsRect(sibWinF, barWinF)) continue;
+            BOOL behind = [parent.subviews indexOfObject:sib] < childIdx;
+            if (!behind) continue;
+            seen++;
+            DHBarDescendantGreyWalk(sib, bar, barWinF, 0, NO, out, &recorded, &cleared, found);
+        }
+        if ([parent isKindOfClass:[UIWindow class]]) break;
+    }
+    [out appendFormat:@"（重叠后同级 %ld 个，记灰层 %ld 个）", (long)seen, (long)recorded];
+    if (out.length > 4000) {
+        out = [NSMutableString stringWithString:[[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"]];
+    }
+    dhBarDescendantGreyProbe = [out copy];
+    dhBarDescendantGreyClearedCount += cleared;
+    return cleared;
+}
+
 // Full clear for one bar: itself, subtree, grey siblings, and
 // bar-shaped ancestors along the WHOLE chain (the old walk broke
 // out at height>90 and never looked above). Returns layers cleared;
@@ -15652,6 +15833,14 @@ static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut)
     // — the grey sits on a layer behind the bar in one of the
     // containers above it.
     cleared += DHBarBehindSiblingsProbeAndClear(bar, tag, found);
+    // v1.46: descendants of the overlapping behind-bar siblings +
+    // a real rendered pixel sample at the bar centre. The user wants
+    // FULL transparency ("我要的是全透明"); the earlier
+    // semi-transparent-grey direction is VOID. DYYY has no
+    // background-transparency trick to copy (it hides the bar /
+    // empties the collection data instead).
+    cleared += DHBarDescendantGreyProbeAndClear(bar, tag, found);
+    DHBarCenterPixelProbe(bar, tag);
     // Ancestors: whole chain, only bar-shaped ones cleared.
     CGFloat barH = CGRectGetHeight(bar.bounds);
     CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
