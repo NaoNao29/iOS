@@ -1282,7 +1282,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.50"
+#define DH_PLUGIN_VERSION @"1.49"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -14272,17 +14272,9 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     UIView *rootView = DHTopViewController().view;
     if (!rootView) rootView = DHKeyWindow();
     if (rootView) {
-        UIGestureRecognizer *speedGr = nil;
-        for (NSString *k in @[@"longPressFastSpeedGesture", @"realGesture"]) {
-            id g = DHValueForKeySafe(self, k);
-            if ([g isKindOfClass:[UIGestureRecognizer class]] && [(UIGestureRecognizer *)g view]) { speedGr = g; break; }
-        }
-        UIView *gv = speedGr.view;
-        CGPoint sp = gv ? [speedGr locationInView:gv] : arg1;
-        CGSize ss = gv ? gv.bounds.size : rootView.bounds.size;
-        dhSpeedRectProbe = [NSString stringWithFormat:@"arg1=(%.0f,%.0f) 真实=(%.0f,%.0f) 宽%.0f", arg1.x, arg1.y, sp.x, sp.y, ss.width];
-        if (DHPointInSpeedEdgeStrip(sp, ss)) {
+        if (DHPointInSpeedEdgeStrip(arg1, rootView.bounds.size)) {
             dhSpeedEdgeTriggeredCount++;
+            dhSpeedRectProbe = [NSString stringWithFormat:@"长按 (%.0f,%.0f) 在边缘倍速条内（宽%.0fpt）→ 原生倍速", arg1.x, arg1.y, DHSpeedEdgeWidth()];
             DHRecordGestureEvent(@"长按 边缘倍速条内 → 原生倍速");
             %orig;
             return;
@@ -14312,8 +14304,10 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
     // and forwarded a mismatched argument to %orig.
 
     @try {
-        UIView *v = [gesture isKindOfClass:[UIGestureRecognizer class]] ? gesture.view : nil;
-        if (v && !DHPointInSpeedEdgeStrip([gesture locationInView:v], v.bounds.size)) return;
+        UIView *rootView = DHTopViewController().view;
+        if (!rootView) rootView = DHKeyWindow();
+        CGPoint p = (rootView && [gesture isKindOfClass:[UIGestureRecognizer class]]) ? [gesture locationInView:rootView] : CGPointZero;
+        if (rootView && !DHPointInSpeedEdgeStrip(p, rootView.bounds.size)) return;
     } @catch (NSException *e) { return; }
     %orig;
 }
