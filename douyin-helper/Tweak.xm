@@ -1283,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.55"
+#define DH_PLUGIN_VERSION @"1.56"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1595,6 +1595,8 @@ static NSInteger dhRelatedBarAdCleared = 0;
 static NSInteger dhRelatedBarCollectionCleared = 0;
 static NSInteger dhRelatedBarRestoredCount = 0;
 static NSInteger dhRelatedBarSkippedControlsLastPass = 0;
+// v1.56: grey-rewrite intercept counter (mechanism proof).
+static NSInteger dhRelatedBarGreyRewriteBlocked = 0;
 static NSMutableArray<NSString *> *dhRelatedBarClearedSampleClasses = nil;
 static __weak UIView *dhRelatedBarLastAdBar = nil;
 static __weak UIView *dhRelatedBarLastCollectionBar = nil;
@@ -2365,7 +2367,7 @@ static NSString *DHDiagnosisReport(void) {
     }
     [r appendFormat:@"排序面板: %@\n", dhSortPanelProbe ?: @"（未打开过）"];
     [r appendString:@"\n【相关搜索/合集背景透明】\n"];
-    [r appendFormat:@"开关: %@\n广告条: 见过 %ld 条，已清 %ld 个视图\n合集条: 见过 %ld 条，已清 %ld 个视图（只清颜色，不清背景图）\n合集条（标题非合集）: 见过 %ld 个（只计数，不清色）\n当前仍清着: %ld 个视图\n已恢复: %ld 个视图\n跳过 UIControl（最近一次）: %ld 个\n已清视图样本: %@\n条钩子最后触发: %@\n",
+    [r appendFormat:@"开关: %@\n广告条: 见过 %ld 条，已清 %ld 个视图\n合集条: 见过 %ld 条，已清 %ld 个视图（只清颜色，不清背景图）\n合集条（标题非合集）: 见过 %ld 个（只计数，不清色）\n当前仍清着: %ld 个视图\n已恢复: %ld 个视图\n跳过 UIControl（最近一次）: %ld 个\n已清视图样本: %@\n条钩子最后触发: %@\n灰色重写已拦: %ld 次\n",
         DHRelatedBarTransparentEnabled() ? @"开" : @"关",
         (long)dhRelatedBarAdSeen, (long)dhRelatedBarAdCleared,
         (long)dhRelatedBarCollectionSeen, (long)dhRelatedBarCollectionCleared,
@@ -2374,7 +2376,8 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhRelatedBarRestoredCount,
         (long)dhRelatedBarSkippedControlsLastPass,
         dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）",
-        dhBarHookLastTriggerProbe ?: @"（未触发过）"];
+        dhBarHookLastTriggerProbe ?: @"（未触发过）",
+        (long)dhRelatedBarGreyRewriteBlocked];
     [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n宿主最近 tip：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n高层覆盖扫描: %@\n底部容器探查: %@\n",
         (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
@@ -16062,6 +16065,10 @@ static void DHBarHookNoteTrigger(BOOL isCollection, UIView *bar) {
         dhRelatedBarAdLastTrigger ?: @"（未触发）", dhRelatedBarCollectionLastTrigger ?: @"（未触发）"];
 }
 
+// v1.56: forward declaration — the narrowed grey test is defined
+// below the bar hooks (v1.55); the setBackgroundColor: guards use it.
+static BOOL DHBarColorIsGreyish(UIColor *c);
+
 // Two triggers per bar (layoutSubviews + didMoveToWindow, both
 // UIView-inherited v16@0:8 — the same methods the v1.39–v1.50 code
 // hooked on these classes and ran on-device). Switch ON: walk the
@@ -16095,6 +16102,27 @@ static void DHBarHookNoteTrigger(BOOL isCollection, UIView *bar) {
     } else if (gDYRelatedBarEverApplied) {
         dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
     }
+}
+- (void)setBackgroundColor:(UIColor *)color {
+    // v1.56: late-write guard — the bar hooks only run at layout /
+    // didMoveToWindow, so a grey written after the bar is already in
+    // the window (related-search data arriving late) was never
+    // cleared. Intercept grey writes while the switch is on and run
+    // them through the shared clear path, so the switch-off restore
+    // still works. clearColor itself is never intercepted (the grey
+    // test rejects alpha <= 0.01, so no loop); non-grey colours pass
+    // through untouched. The incoming grey is stored as the original
+    // first, so restoring after switch-off gives the grey back.
+    UIView *bar = (UIView *)(id)self;
+    if (DHRelatedBarTransparentEnabled() && color && DHBarColorIsGreyish(color)) {
+        dhRelatedBarGreyRewriteBlocked++;
+        if (!objc_getAssociatedObject(bar, &kDHRelatedBarOrigColorKey)) {
+            objc_setAssociatedObject(bar, &kDHRelatedBarOrigColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        DYRelatedBarClearBackground(bar);
+        return;
+    }
+    %orig;
 }
 %end
 
@@ -16140,6 +16168,25 @@ static void DHBarHookNoteTrigger(BOOL isCollection, UIView *bar) {
     } else if (gDYRelatedBarEverApplied) {
         dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
     }
+}
+- (void)setBackgroundColor:(UIColor *)color {
+    // v1.56: same late-write guard as the ad bar; only when the
+    // title says 合集. Title nil at write time cannot be classified,
+    // so it is left alone (pass through).
+    UIView *bar = (UIView *)(id)self;
+    if (DHRelatedBarTransparentEnabled() && color && DHBarColorIsGreyish(color)) {
+        id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
+        NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
+        if (title && [title rangeOfString:@"合集"].location != NSNotFound) {
+            dhRelatedBarGreyRewriteBlocked++;
+            if (!objc_getAssociatedObject(bar, &kDHRelatedBarOrigColorKey)) {
+                objc_setAssociatedObject(bar, &kDHRelatedBarOrigColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            DYRelatedBarClearBackground(bar);
+            return;
+        }
+    }
+    %orig;
 }
 %end
 
