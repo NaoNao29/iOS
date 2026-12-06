@@ -15787,7 +15787,7 @@ static void DHBarDescendantGreyWalk(UIView *v, UIView *bar, CGRect barWinF, NSIn
 static void DHBarDescendantGreyProbe(UIView *bar, NSString *tag) {
     if (!bar || !bar.window) return;
     CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return 0;
+    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
     NSMutableString *out = [NSMutableString string];
     [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
     NSInteger recorded = 0;
