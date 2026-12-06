@@ -1283,7 +1283,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.56"
+#define DH_PLUGIN_VERSION @"1.57"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1533,6 +1533,8 @@ static NSInteger dhDurationLiftCount = 0;
 static NSString *dhDurationInlineProbe = nil;
 static NSInteger dhShareMenuGenerateCalls = 0;
 static NSInteger dhShareMenuFilteredOut = 0;
+static NSInteger dhShareMenuSetDataSourceCalls = 0;
+static NSInteger dhShareMenuSetDataSourceLastFiltered = 0;
 static NSInteger dhShareMenuViewSeen = 0;
 static NSInteger dhShareMenuViewHidden = 0;
 static NSString *dhShareMenuProbe = nil;
@@ -2388,7 +2390,7 @@ static NSString *DHDiagnosisReport(void) {
         dhBarOverlayProbe ?: @"（未探查）",
         dhBarBottomContainerProbe ?: @"（未探查）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
-    [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
+    [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，setDataSource过滤调用 %ld 次、本次过滤掉 %ld 项、累计过滤 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuSetDataSourceCalls, (long)dhShareMenuSetDataSourceLastFiltered, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
         DHBottomBarHidden(@"homepage_mall") ? @"是" : @"否",
@@ -7413,10 +7415,9 @@ static NSArray *DHShareMenuFilterDataSource(NSArray *dataSource) {
 // v1.18 (item 10): view-level fallback for the main video
 // share panel (AWESharePanelViewController). The data-source
 // filter above only fires when Douyin routes the panel
-// through generateCutomShareFunctionDataSource...; the main
-// panel's rows can be built (or rebuilt) elsewhere, so hide
-// by exact title match at the view level too. Reused cells
-// are restored on every pass (only views we hid are
+// through setDataSource:; the main panel's rows can be built
+// (or rebuilt) elsewhere, so hide by exact title match at the
+// view level too. Reused cells are restored on every pass (only views we hid are
 // un-hidden), and scans are throttled to 0.3s.
 static char kDHShareRowHiddenKey;
 static void DHShareMenuHideRowsInView(UIView *root) {
@@ -13799,7 +13800,7 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
     DHArmShareTick(@"面板出现");
-    dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（generate过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass(object_getClass(self)), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
+    dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass(object_getClass(self)), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
 }
 - (void)viewDidLayoutSubviews {
@@ -14416,23 +14417,34 @@ static char kDHHiddenByUsKey;
 
 
 // ---------- DYKiller 1: share-panel slimming ----------
-// 41.4.0 builds the function rows in
-// generateCutomShareFunctionDataSourceWithshareContext:... (the
-// setDataSource: entry DYKiller used on 41.3.0 does not exist on
-// this class in 41.4.0). Filter the generated rows by the catalog
-// switches; the filter also records newly seen items.
+// v1.57: the old hook declared
+// generateCutomShareFunctionDataSourceWithshareContext:... as
+// returning NSArray *, but the 41.4.0 binary says it returns void
+// (v40@0:8@16@24@32) — the "filtered" array was discarded by the
+// caller and %orig read a garbage return value. The data actually
+// enters the manager through setDataSource: (v24@0:8@16, verified
+// against the binary; DYKiller hooked it on 41.3.0 — the old
+// comment claiming it does not exist on 41.4.0 was wrong). Filter
+// there; the filter also records newly seen items, so the catalog
+// learns new entries (e.g. 分享链接) and they show up in settings.
 %hook AWESharePanelFunctionsDataManager
-- (NSArray *)generateCutomShareFunctionDataSourceWithshareContext:(id)shareContext CustomConfiguration:(id)configuration shareView:(id)shareView {
+// Count-only probe with the correct void signature, to confirm
+// whether 41.4.0 routes through generate... at all.
+- (void)generateCutomShareFunctionDataSourceWithshareContext:(id)shareContext CustomConfiguration:(id)configuration shareView:(id)shareView {
     dhShareMenuGenerateCalls++;
-    NSArray *ds = %orig(shareContext, configuration, shareView);
+    %orig(shareContext, configuration, shareView);
+}
+- (void)setDataSource:(NSArray *)dataSource {
+    dhShareMenuSetDataSourceCalls++;
     NSUInteger before = 0;
-    for (id row in ds) before += [row isKindOfClass:[NSArray class]] ? [(NSArray *)row count] : 1;
-    NSArray *filtered = DHShareMenuFilterDataSource(ds);
+    for (id row in dataSource) before += [row isKindOfClass:[NSArray class]] ? [(NSArray *)row count] : 1;
+    NSArray *filtered = DHShareMenuFilterDataSource(dataSource);
     NSUInteger after = 0;
     for (id row in filtered) after += [row isKindOfClass:[NSArray class]] ? [(NSArray *)row count] : 1;
+    dhShareMenuSetDataSourceLastFiltered = (NSInteger)(before - after);
     dhShareMenuFilteredOut += (NSInteger)(before - after);
-    dhShareMenuProbe = [NSString stringWithFormat:@"generate调用 %ld 次，目录 %lu 项，本次过滤掉 %lu 项（累计 %ld）", (long)dhShareMenuGenerateCalls, (unsigned long)DHShareMenuCatalog().count, (unsigned long)(before - after), (long)dhShareMenuFilteredOut];
-    return filtered;
+    dhShareMenuProbe = [NSString stringWithFormat:@"setDataSource过滤调用 %ld 次，目录 %lu 项，本次过滤掉 %lu 项（累计 %ld）", (long)dhShareMenuSetDataSourceCalls, (unsigned long)DHShareMenuCatalog().count, (unsigned long)(before - after), (long)dhShareMenuFilteredOut];
+    %orig(filtered);
 }
 %end
 
