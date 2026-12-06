@@ -909,6 +909,8 @@ static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
 static NSString *DHDiagnosisReport(void);
 static void DHInstallDiagButton(void);
 static void DHShowDiagnosis(void);
+// v1.52: related-search/collection bar background transparency.
+static NSInteger DHRelatedBarLiveClearedCount(void);
 // v1.19 forward declarations (defined later, called from earlier code).
 static void DHDiagButtonRefresh(void);
 static NSUInteger DHAnimatedImageFrameCount(UIImage *image);
@@ -1275,7 +1277,7 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.51"
+#define DH_PLUGIN_VERSION @"1.52"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1578,6 +1580,18 @@ static NSTimeInterval dhBlackBlockOpenStartedAt = 0;
 static NSString *dhBlackBlockFirstHideDesc = nil;
 static BOOL dhBlackBlockFirstHideRecordedThisOpen = NO;
 static NSInteger dhBlackBlockFlashCount = 0;
+// v1.52: related-search/collection bar background transparency
+// (user doc "4. 背景透明的实现"). Counters only — the walk
+// itself lives near DHGreyColorDesc; the hooks live before %ctor.
+static NSInteger dhRelatedBarAdSeen = 0;
+static NSInteger dhRelatedBarCollectionSeen = 0;
+static NSInteger dhRelatedBarAdCleared = 0;
+static NSInteger dhRelatedBarCollectionCleared = 0;
+static NSInteger dhRelatedBarRestoredCount = 0;
+static NSInteger dhRelatedBarSkippedControlsLastPass = 0;
+static NSMutableArray<NSString *> *dhRelatedBarClearedSampleClasses = nil;
+static __weak UIView *dhRelatedBarLastAdBar = nil;
+static __weak UIView *dhRelatedBarLastCollectionBar = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -1684,6 +1698,15 @@ static BOOL DHCommentSortEnabled(void) {
 static BOOL DHShareHideEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperHideCreateGroup"] == nil) return YES;
     return [DHDefaults() boolForKey:@"DouyinHelperHideCreateGroup"];
+}
+
+// v1.52: related-search/collection bar background transparency,
+// default ON (trial build — the user wants to see the effect
+// immediately; turning it off restores the original colours
+// through the layoutSubviews restore path).
+static BOOL DHRelatedBarTransparentEnabled(void) {
+    if ([DHDefaults() objectForKey:@"DouyinHelperRelatedBarTransparent"] == nil) return YES;
+    return [DHDefaults() boolForKey:@"DouyinHelperRelatedBarTransparent"];
 }
 
 // v1.5: new save switches (all default on) + gesture haptics (default on).
@@ -2308,6 +2331,15 @@ static NSString *DHDiagnosisReport(void) {
         for (NSString *line in dhDownloadProbeLines) [r appendFormat:@"%@\n", line];
     }
     [r appendFormat:@"排序面板: %@\n", dhSortPanelProbe ?: @"（未打开过）"];
+    [r appendString:@"\n【相关搜索/合集背景透明】\n"];
+    [r appendFormat:@"开关: %@\n广告条: 见过 %ld 条，已清 %ld 个视图\n合集条: 见过 %ld 条，已清 %ld 个视图（只清颜色，不清背景图）\n当前仍清着: %ld 个视图\n已恢复: %ld 个视图\n跳过 UIControl（最近一次）: %ld 个\n已清视图样本: %@\n",
+        DHRelatedBarTransparentEnabled() ? @"开" : @"关",
+        (long)dhRelatedBarAdSeen, (long)dhRelatedBarAdCleared,
+        (long)dhRelatedBarCollectionSeen, (long)dhRelatedBarCollectionCleared,
+        (long)DHRelatedBarLiveClearedCount(),
+        (long)dhRelatedBarRestoredCount,
+        (long)dhRelatedBarSkippedControlsLastPass,
+        dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
@@ -6817,6 +6849,8 @@ static void DHApplyCurrentSort(void) {
         // v1.21: profile-tab forced refresh kill-switch, default OFF.
         case 277: key = @"DouyinHelperProfileTabsForceRefresh"; break;
         case 278: key = @"DouyinHelperFullscreenEnabled"; break;
+        // v1.52: related-search/collection bar background transparency.
+        case 279: key = @"DouyinHelperRelatedBarTransparent"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -9598,6 +9632,110 @@ static void DHApplySortButtonAppearance(UIView *container, UIButton *btn, NSStri
     }
 }
 
+// ---------- v1.52: related-search / collection bar background ----------
+// Transparency, per the user's doc ("4. 背景透明的实现") — subtree
+// walk + backdrop test + clear/restore, nothing else. The v1.39–v1.50
+// probe set (ancestor chain, three-frame, height, behind-sibling,
+// pixel probes, DHBar*) stays deleted.
+// A view counts as "background" (DYRelatedBarViewIsBackdrop) when its
+// backgroundColor is visible (alpha > 0.01) AND one of:
+//   - it has subviews (a container);
+//   - it is a text view with an attributedText (e.g. a label capsule);
+//   - it is a blank view covering some visible sibling's centre point.
+// Small content blocks that cover nothing (e.g. separator dots) fail
+// all three and are left alone. UIControl subtrees are skipped
+// entirely (the collection bar's "下一集" DUXButton keeps its capsule
+// colour and text). Only backgroundColor is ever touched — images
+// (e.g. the collection bar's _backgroundImageView) are never cleared,
+// so if the grey turns out to be an image, this clears 0 views and
+// the diagnostic says so honestly.
+static char kDHRelatedBarOrigColorKey;
+static NSHashTable<UIView *> *gDYRelatedBarClearedViews = nil;
+static BOOL gDYRelatedBarEverApplied = NO;
+
+static BOOL DYRelatedBarViewIsBackdrop(UIView *v) {
+    if (!v) return NO;
+    UIColor *c = v.backgroundColor;
+    if (!c || CGColorGetAlpha(c.CGColor) <= 0.01) return NO;
+    if (v.subviews.count > 0) return YES;
+    id at = DHValueForKeySafe(v, @"attributedText");
+    if ([at isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)at length] > 0) return YES;
+    UIView *sup = v.superview;
+    UIWindow *w = v.window;
+    if (!sup || !w) return NO;
+    CGRect vf = [v convertRect:v.bounds toView:nil];
+    for (UIView *sib in sup.subviews) {
+        if (sib == v || sib.hidden || sib.alpha <= 0.01) continue;
+        CGPoint centre = [sib convertPoint:CGPointMake(CGRectGetMidX(sib.bounds), CGRectGetMidY(sib.bounds)) toView:nil];
+        if (CGRectContainsPoint(vf, centre)) return YES;
+    }
+    return NO;
+}
+
+static void DYRelatedBarClearBackground(UIView *v) {
+    if (!v) return;
+    if (!objc_getAssociatedObject(v, &kDHRelatedBarOrigColorKey)) {
+        UIColor *orig = v.backgroundColor;
+        objc_setAssociatedObject(v, &kDHRelatedBarOrigColorKey, orig ?: (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    v.backgroundColor = [UIColor clearColor];
+    if (!gDYRelatedBarClearedViews) gDYRelatedBarClearedViews = [NSHashTable weakObjectsHashTable];
+    [gDYRelatedBarClearedViews addObject:v];
+    gDYRelatedBarEverApplied = YES;
+}
+
+static NSInteger DYRelatedBarRestoreAll(void) {
+    NSInteger n = 0;
+    if (gDYRelatedBarClearedViews) {
+        for (UIView *v in [gDYRelatedBarClearedViews allObjects]) {
+            if (!v) continue;
+            UIColor *cur = v.backgroundColor;
+            if (cur && CGColorEqualToColor(cur.CGColor, [UIColor clearColor].CGColor)) {
+                id saved = objc_getAssociatedObject(v, &kDHRelatedBarOrigColorKey);
+                v.backgroundColor = ([saved isKindOfClass:[NSNull class]] || !saved) ? nil : (UIColor *)saved;
+                n++;
+            }
+            objc_setAssociatedObject(v, &kDHRelatedBarOrigColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [gDYRelatedBarClearedViews removeAllObjects];
+    }
+    gDYRelatedBarEverApplied = NO;
+    return n;
+}
+
+static NSInteger DHRelatedBarLiveClearedCount(void) {
+    return gDYRelatedBarClearedViews ? (NSInteger)[gDYRelatedBarClearedViews count] : 0;
+}
+
+static void DHRelatedBarClearOne(UIView *v, BOOL isCollection) {
+    if (!v) return;
+    BOOL firstClear = (objc_getAssociatedObject(v, &kDHRelatedBarOrigColorKey) == nil);
+    DYRelatedBarClearBackground(v);
+    if (!firstClear) return;
+    if (isCollection) dhRelatedBarCollectionCleared++; else dhRelatedBarAdCleared++;
+    NSString *cn = NSStringFromClass([v class]);
+    if (!dhRelatedBarClearedSampleClasses) dhRelatedBarClearedSampleClasses = [NSMutableArray array];
+    if (![dhRelatedBarClearedSampleClasses containsObject:cn] && dhRelatedBarClearedSampleClasses.count < 5) {
+        [dhRelatedBarClearedSampleClasses addObject:cn];
+    }
+}
+
+static void DHRelatedBarClearSubtree(UIView *v, BOOL isCollection, NSInteger depth) {
+    if (!v || depth > 4) return;
+    if ([v isKindOfClass:[UIControl class]]) {
+        dhRelatedBarSkippedControlsLastPass++;
+        return;
+    }
+    if (DYRelatedBarViewIsBackdrop(v)) DHRelatedBarClearOne(v, isCollection);
+    for (UIView *sub in [v.subviews copy]) DHRelatedBarClearSubtree(sub, isCollection, depth + 1);
+}
+
+static void DHRelatedBarApplyClear(UIView *bar, BOOL isCollection) {
+    if (!bar) return;
+    dhRelatedBarSkippedControlsLastPass = 0;
+    DHRelatedBarClearSubtree(bar, isCollection, 0);
+}
+
 // v1.18 (item 9): the sort button container re-tints itself
 // when the system switches light/dark (traitCollectionDidChange
 // fires on the container because it inherits the panel's
@@ -12334,6 +12472,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 8) return 7;
     if (section == 9) return 8;
     if (section == 10) return 7;
+    if (section == 11) return 4;
     if (section == 12) return 2;
     return 3;
 }
@@ -12365,9 +12504,9 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.51 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return [NSString stringWithFormat:@"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v%@ · 评论排序 · 分享去建群 · 四区手势 · 无水印保存", DH_PLUGIN_VERSION];
     if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。";
-    return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
+    return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。相关搜索/合集背景透明：去掉底部条的灰底，关掉后恢复原色。";
 }
 
 - (NSString *)zoneLabel:(NSInteger)row {
@@ -12514,6 +12653,9 @@ static void DHArmShareTick(NSString *trigger) {
         }
         if (indexPath.row == 1) {
             return DHSettingsNavCell(tableView, @"作品长按菜单", @"逐项开关", @"hand.tap");
+        }
+        if (indexPath.row == 3) {
+            return DHSettingsSwitchCell(tableView, @"相关搜索/合集背景透明", @"底部相关搜索、合集条去掉灰底、变全透明；默认开，关掉恢复原色", @"rectangle", DHRelatedBarTransparentEnabled(), 279);
         }
         return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
     } else if (indexPath.section == 12) {
@@ -12773,7 +12915,7 @@ static void DHArmShareTick(NSString *trigger) {
         } else if (indexPath.row == 1) {
             DHWorkMenuSettingsViewController *sub = [[DHWorkMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
             [self.navigationController pushViewController:sub animated:YES];
-        } else {
+        } else if (indexPath.row == 2) {
             DHCommentMenuSettingsViewController *sub = [[DHCommentMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
             [self.navigationController pushViewController:sub animated:YES];
         }
@@ -12880,7 +13022,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 9; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.51 · 适用于抖音 41.4.0";
+    return [NSString stringWithFormat:@"DouyinHelper v%@ · 适用于抖音 41.4.0", DH_PLUGIN_VERSION];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"隐私", @"关于插件"];
@@ -12957,7 +13099,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.51 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。";
+    return [NSString stringWithFormat:@"DouyinHelper v%@ · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。", DH_PLUGIN_VERSION];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -12965,7 +13107,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHAboutCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = @"v1.51"; }
+    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION]; }
     else if (indexPath.row == 1) { cell.textLabel.text = @"目标抖音"; cell.detailTextLabel.text = @"41.4.0"; }
     else { cell.textLabel.text = @"源码"; cell.detailTextLabel.text = @"NaoNao29/iOS"; }
     return cell;
@@ -15837,6 +15979,74 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // the data-layer patch set is gone; only the receipt send is
 // blocked now (see the pigeon hooks above).
 
+
+// v1.52: related-search / collection bar background transparency.
+// Two triggers per bar (layoutSubviews + didMoveToWindow, both
+// UIView-inherited v16@0:8 — the same methods the v1.39–v1.50 code
+// hooked on these classes and ran on-device). Switch ON: walk the
+// subtree and clear backdrop colours. Switch OFF: if anything was
+// ever cleared, run the restore path (per the doc, layoutSubviews
+// still executes the restore path after the switch is turned off),
+// then the ever-applied flag resets. The collection bar is only
+// cleared when its title says 合集 (AWEFeedBottomBarTipView is the
+// generic tip class); seen-counts only count distinct 合集 instances.
+%hook AWEFeedBottomBarRelatedSearchTipView
+- (void)layoutSubviews {
+    %orig;
+    UIView *bar = (UIView *)(id)self;
+    if (!bar.window) return;
+    if (DHRelatedBarTransparentEnabled()) {
+        if (bar != dhRelatedBarLastAdBar) { dhRelatedBarLastAdBar = bar; dhRelatedBarAdSeen++; }
+        DHRelatedBarApplyClear(bar, NO);
+    } else if (gDYRelatedBarEverApplied) {
+        dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
+    }
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *bar = (UIView *)(id)self;
+    if (!bar.window) return;
+    if (DHRelatedBarTransparentEnabled()) {
+        if (bar != dhRelatedBarLastAdBar) { dhRelatedBarLastAdBar = bar; dhRelatedBarAdSeen++; }
+        DHRelatedBarApplyClear(bar, NO);
+    } else if (gDYRelatedBarEverApplied) {
+        dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
+    }
+}
+%end
+
+%hook AWEFeedBottomBarTipView
+- (void)layoutSubviews {
+    %orig;
+    UIView *bar = (UIView *)(id)self;
+    if (!bar.window) return;
+    if (DHRelatedBarTransparentEnabled()) {
+        id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
+        NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
+        if (title && [title rangeOfString:@"合集"].location != NSNotFound) {
+            if (bar != dhRelatedBarLastCollectionBar) { dhRelatedBarLastCollectionBar = bar; dhRelatedBarCollectionSeen++; }
+            DHRelatedBarApplyClear(bar, YES);
+        }
+    } else if (gDYRelatedBarEverApplied) {
+        dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
+    }
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *bar = (UIView *)(id)self;
+    if (!bar.window) return;
+    if (DHRelatedBarTransparentEnabled()) {
+        id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
+        NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
+        if (title && [title rangeOfString:@"合集"].location != NSNotFound) {
+            if (bar != dhRelatedBarLastCollectionBar) { dhRelatedBarLastCollectionBar = bar; dhRelatedBarCollectionSeen++; }
+            DHRelatedBarApplyClear(bar, YES);
+        }
+    } else if (gDYRelatedBarEverApplied) {
+        dhRelatedBarRestoredCount += DYRelatedBarRestoreAll();
+    }
+}
+%end
 
 %ctor {
     %init;
