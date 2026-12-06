@@ -343,9 +343,7 @@
 // stable partition (image/live first, rest kept); pins keep their
 // positions, replies move with the main comment. New sub-page
 // DHCommentSettingsViewController mirrors Fig 2: 启用评论排序, 评论正文
-// 默认展开, 发布样式, 自定义蓝色符号 (AI《》/私信【】/链接{}/播放<>/对话
-// 「」/纯蓝色 — local display rendering only; DY778's publish-side
-// wire format is NOT in its open-source repo, see V116_CHECK.md).
+// 默认展开.
 // DY778's repo was re-cloned in full and searched end-to-end AGAIN for
 // this version (keywords + hit counts in V116_CHECK.md): the released
 // TG build has the feature, the GitHub repo does not — implemented from
@@ -379,7 +377,7 @@
 // Diagnosis records the candidate tag + tried count per save.
 // (6) All new v1.16 features are gesture-triggerable: the action
 // picker gains 全屏显示/显示视频时长/发布时间与地区/切换评论排序/
-// 评论排序开关/正文展开开关/变身小丑开关/顶部频道开关/底栏开关;
+// 评论排序开关/正文展开开关/顶部频道开关/底栏开关;
 // toggles flip the switch and toast the result.
 // Share-hide code untouched (user confirmed working in v1.9).
 // v1.15 changes (from the user's 2026-12-04 19:12 request — 4 items):
@@ -393,10 +391,7 @@
 // (2) Settings page rebuilt DY778-style: 11 grouped sections +
 // nav sub-pages (share-menu slimming), switch/choice/mode rows,
 // theme + accent, all switches in NSUserDefaults.
-// (3) DY778 comment settings (like/dislike confirm) copied;
-// appearance (theme + accent structure) copied; clown mode is
-// our own design (DY778/DYYY have no clown feature, no count
-// limit exists anywhere to remove).
+// (3) DY778 appearance (theme + accent structure) copied.
 // (4) DYKiller copied: share-panel slimming, message list-top,
 // profile slimming, sidebar-swipe block, bottom-bar removal,
 // feature enhancements (progress / Dynamic Island / long-press
@@ -1031,7 +1026,6 @@ static NSString *DHUTIForImageFormat(NSString *format);
 static void DHAnimatedFrameCountsForData(NSData *data, NSUInteger *imageIOCountOut, NSUInteger *yyCountOut, NSUInteger *heicCountOut);
 static void DHClearNowPlayingIfBlocked(void);
 static NSHashTable *DHNowPlayingManagers(void);
-static UIImage *DHClownImage(void);
 static NSString *DHMusicURLForAweme(id aweme);
 static BOOL DHVideoFileHasAudio(NSString *path);
 static NSString *DHVideoFileCodecName(NSString *path);
@@ -1082,7 +1076,6 @@ static BOOL DHShowDurationEnabled(void);
 static BOOL DHShowPublishTimeEnabled(void);
 static BOOL DHShowPublishRegionEnabled(void);
 static BOOL DHCommentExpandEnabled(void);
-static BOOL DHBlueSymbolEnabled(NSInteger idx);
 static NSString *DHCommentSettingsStatusText(void);
 static void DHCommentModelDidSetExpanded(id model, BOOL expanded);
 // v1.14 forward declarations.
@@ -1282,19 +1275,11 @@ static id DHValueForAwemeModel(id obj);
 static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
-#define DH_PLUGIN_VERSION @"1.49"
+#define DH_PLUGIN_VERSION @"1.51"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
 static NSString *const kDHSortModeVoice = @"voice";
-// v1.16 (DY778 评论设置): blue-symbol marker pairs, index-aligned with
-// DHBlueSymbolNames. Index 5 ("纯蓝色") has no markers: when it is
-// on, a comment carrying any enabled marker renders fully blue.
-static NSArray<NSArray<NSString *> *> *DHBlueSymbolMarkers(void) {
-    static NSArray *m = nil;
-    if (!m) m = @[@[@"《", @"》"], @[@"【", @"】"], @[@"{", @"}"], @[@"<", @">"], @[@"「", @"」"], @[@"", @""]];
-    return m;
-}
 
 // ---------- state ----------
 static NSArray *dhOriginalSections = nil;
@@ -1500,12 +1485,10 @@ static NSString *dhAwemeSourceProbe = nil;
 // the sticker-bubble companion-button probe.
 static NSString *dhDownloadResolveProbe = nil;
 static NSString *dhStickerBubbleProbe = nil;
-// v1.16: comment text features (DY778 正文展开 + 蓝字).
+// v1.16: comment text features (DY778 正文展开).
 static NSMutableSet<NSString *> *dhManualCollapsedCommentIDs = nil;
 static NSMutableSet<NSString *> *dhExpandedCommentIDs = nil;
 static BOOL dhSettingExpandFromPlugin = NO;
-static NSInteger dhBlueColoredCount = 0;
-static NSString *dhCommentSettingsProbe = nil;
 // v1.17: item-3 probes + fullscreen cache.
 static NSString *dhTopChannelProbe = nil;
 static NSString *dhPublishInfoProbe = nil;
@@ -1595,95 +1578,6 @@ static NSTimeInterval dhBlackBlockOpenStartedAt = 0;
 static NSString *dhBlackBlockFirstHideDesc = nil;
 static BOOL dhBlackBlockFirstHideRecordedThisOpen = NO;
 static NSInteger dhBlackBlockFlashCount = 0;
-// v1.39 (item 4): feed bottom "相关搜索" bar made transparent.
-static NSInteger dhRelatedSearchTransparentCount = 0;
-// v1.41 (item 1): grey-layer probe — the v1.39 clear missed because
-// the grey is not the tip view's own background (41.4.0 dump: the
-// class has no background subview ivar).
-static NSString *dhRelatedSearchGreyProbe = nil;
-static NSInteger dhRelatedSearchGreyClearedCount = 0;
-// v1.42 (item 2): v1.41 diagnostic — walk ran 123 times, cleared 0,
-// probe "(未找到)". The grey is NOT in subtree depth<=2, NOT in
-// ancestors<=4, or NOT a view backgroundColor / blur effect. Record
-// the FULL ancestor chain of each bar (class, frame, bg RGBA,
-// layer bg RGBA, blur?, gradient?) plus subtree + siblings, and
-// clear through the mechanisms the old walk never touched.
-static NSString *dhRelatedSearchChainProbe = nil;
-static NSString *dhCollectionGreyProbe = nil;
-static NSString *dhCollectionChainProbe = nil;
-static NSInteger dhCollectionTransparentCount = 0;
-static NSInteger dhCollectionGreyClearedCount = 0;
-// v1.43: the normal-video related-search bar is a DIFFERENT class —
-// AWEFeedRelatedSearchTipView (41.4.0 dump: _imageView / _tipsLabel /
-// _arrowView, reloadWithModel:, layoutSubviews; no bgColor). The
-// hooked ad bar (AWEFeedBottomBarRelatedSearchTipView, with
-// AWEAdSearchBottomBarTapGestureRecognizer) is the ad-page host —
-// that is why ads went transparent and normal videos stayed grey.
-// Count ad and normal bars separately, and count grey bg re-sets
-// (setBackgroundColor: guard) per class, so the next diagnostic
-// shows whether a clear is later written back.
-static NSInteger dhNormalSearchTransparentCount = 0;
-static NSInteger dhNormalSearchGreyClearedCount = 0;
-static NSInteger dhNormalSearchResetCount = 0;
-static NSString *dhNormalSearchGreyProbe = nil;
-static NSString *dhNormalSearchChainProbe = nil;
-static NSInteger dhRelatedSearchResetCount = 0;
-static NSInteger dhCollectionSeenCount = 0;
-static NSInteger dhCollectionResetCount = 0;
-// v1.44: v1.43 diagnostic — normal bar applied 0, collection seen 0,
-// ad bar reset 8 but cleared 0, chain frames all {{0,0},{0,0}} with
-// no ancestors (probe ran pre-layout, superview nil). Prove at
-// runtime whether the classes/methods exist (install probe), learn
-// which concrete class the host element mounts (host hook), and
-// scan the live window for bar instances so the chain is only
-// recorded once the bar is on screen with a real frame.
-static NSString *dhBarInstallProbe = nil;
-static NSInteger dhHostElementSeenCount = 0;
-static NSInteger dhHostAdCount = 0;
-static NSInteger dhHostNormalCount = 0;
-static NSInteger dhHostOtherCount = 0;
-static NSString *dhHostTipClassProbe = nil;
-static __weak UIView *dhHostLastTip = nil;
-static NSTimeInterval dhHostLastClearAt = 0;
-// v1.45: v1.44 diagnostic — host element mounted the ad class 77/77,
-// live-window scan found 0 bars of any class, the ad bar itself is
-// transparent (bg 0.00, cleared 8, reset intercepted 23) yet the user
-// still sees grey. The chain probe only lists siblings at the bar's
-// own parent level (none) — never the siblings of the containers
-// above it (AWEElementStackView's siblings inside the 440x873
-// container, etc.). Probe the siblings BEHIND the bar at every
-// ancestor level, overlapping the bar's window rect, and clear the
-// grey band-shaped ones.
-static NSString *dhBarBehindSiblingsProbe = nil;
-// v1.46: user wants FULL transparency ("我要的是全透明"). The bar
-// itself is clear (bg 0.00) and the v1.45 behind-sibling probe found
-// only bg=nil containers behind it — the grey tone must live one or
-// two levels down (a fade inside the progress/sticker containers)
-// or in the video's own bottom fade. Probe the descendants (the
-// pixel sample was deleted in v1.49: renderInContext cannot capture
-// video frames). The earlier
-// "semi-transparent grey" instruction is VOID; DYYY has no
-// background-transparency trick to copy (it hides the bar / empties
-// the collection data instead).
-static NSString *dhBarDescendantGreyProbe = nil;
-// v1.47: user root cause (2026-12-06 08:20) — the grey is not a
-// layer at all: Douyin shortens the player to make room for the
-// bottom tip bar, so behind the (already transparent) bar there is
-// only the cell/container base colour. v1.39-v1.45 kept hunting a
-// grey layer that does not exist. This version only PROBES: the
-// three frames (bar / player view / cell), the height + call stack
-// of applyFeedBottomBarHeight:, then the player is extended under
-// the bar in a later version once the probe names the controller.
-// The sibling/descendant passes no longer clear anything; only the
-// bar's own bgColor / setBackgroundColor: guard still clears.
-static NSString *dhBarFrameProbe = nil;
-static NSString *dhBarHeightProbe = nil;
-static NSTimeInterval dhBarProbeLastAt = 0;
-static NSTimeInterval dhBarHeightProbeLastAt = 0;
-// v1.48: readiness counter + player-layout probe (see DHBarReadyForProbe).
-static NSInteger dhBarReadyCount = 0;
-static NSString *dhBarPlayerLayoutProbe = nil;
-static NSTimeInterval dhBarPlayerLayoutLastAt = 0;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
 static NSInteger dhProgressAlwaysCalls = 0;
 static NSInteger dhProgressAlwaysEffective = 0;
@@ -1705,7 +1599,6 @@ static NSInteger dhCommentCopyStrippedCount = 0;
 // v1.19 (item 3): comment-panel aweme verification.
 // v1.19 (item 6): DYYY-style sticker save + comment audio save.
 static NSString *dhStickerSaveEntryProbe = nil;
-static NSInteger dhCommentAudioSavedCount = 0;
 // v1.19 (item 7): DYKiller fullscreen port counters (the v1.17/v1.18
 // window-walk "renail" is deleted — diagnosis showed 0 adjustments).
 // v1.19 (item 8): long-press speed edge strips.
@@ -1751,7 +1644,6 @@ static __weak id dhMediaFeedCellVC = nil;
 static __weak UIView *dhTargetStickerView = nil;
 static id dhLastStickerComment = nil;
 static NSInteger dhCurrentImageIndexSeen = -1;
-static NSInteger dhPreviewSaveCount = 0;
 // v1.6: sort panel.
 static __weak UIView *dhSortButtonContainer = nil;
 static CGRect dhSortAnchorFrame = CGRectZero;
@@ -1774,9 +1666,6 @@ static BOOL dhApplyingSort;
 // identity and needed the v1.14 disjoint-list guard as a patch; the
 // aweme id is now the primary key and the guard stays only as a net.
 static NSString *dhSortSessionAwemeId;
-// v1.15: clown mode (DY778 has no clown feature — designed here).
-static BOOL dhClownOn;
-static NSUInteger dhClownReplaceCount;
 static __weak id dhInteractor = nil;
 static BOOL dhMuted = NO;
 static char kDHShareFramesKey;
@@ -1824,20 +1713,6 @@ static BOOL DHGestureHapticsEnabled(void) {
 }
 
 // ---------- v1.15 defaults ----------
-// DY778 comment settings (B1/B2): like/dislike confirm, default OFF
-// (DY778's own default). Clown is our own design (DY778 has none).
-static BOOL DHCommentLikeConfirmEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentLikeConfirm"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentLikeConfirm"];
-}
-static BOOL DHCommentDislikeConfirmEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperCommentDislikeConfirm"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperCommentDislikeConfirm"];
-}
-static BOOL DHClownEnabled(void) {
-    if ([DHDefaults() objectForKey:@"DouyinHelperClownEnabled"] == nil) return NO;
-    return [DHDefaults() boolForKey:@"DouyinHelperClownEnabled"];
-}
 // DY778 appearance (D1/D2): theme system/light/dark + accent colour.
 // Defaults stay DouyinHelper blue — DY778's #55CDB9 is its own brand.
 static NSString *DHAppearanceTheme(void) {
@@ -1892,30 +1767,11 @@ static BOOL DHCommentLiveNoWatermarkEnabled(void) {
     return [DHDefaults() boolForKey:@"DouyinHelperCommentLiveNoWatermark"];
 }
 // ---------- v1.16 defaults (DY778 comment settings + DYKiller item 3) ----------
-// DY778's own defaults: sort OFF, expand OFF, blue symbols OFF, publish
-// style default text. DYKiller item-3 switches: all default OFF.
+// DY778's own defaults: sort OFF, expand OFF. DYKiller item-3
+// switches: all default OFF.
 static BOOL DHCommentExpandEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperCommentExpandEnabled"] == nil) return NO;
     return [DHDefaults() boolForKey:@"DouyinHelperCommentExpandEnabled"];
-}
-static BOOL DHBlueSymbolEnabled(NSInteger idx) {
-    if (idx < 0 || idx > 5) return NO;
-    NSString *key = [NSString stringWithFormat:@"DouyinHelperBlueSymbol%ld", (long)idx];
-    if ([DHDefaults() objectForKey:key] == nil) return NO;
-    return [DHDefaults() boolForKey:key];
-}
-static NSString *DHPublishStyle(void) {
-    NSString *s = [DHDefaults() stringForKey:@"DouyinHelperCommentPublishStyle"];
-    return s.length ? s : @"default";
-}
-static NSString *DHPublishStyleDisplayName(NSString *style) {
-    if ([style isEqualToString:@"ai"]) return @"AI 蓝字《》";
-    if ([style isEqualToString:@"dm"]) return @"私信蓝字【】";
-    if ([style isEqualToString:@"link"]) return @"链接蓝字{}";
-    if ([style isEqualToString:@"play"]) return @"播放蓝字<>";
-    if ([style isEqualToString:@"chat"]) return @"对话蓝字「」";
-    if ([style isEqualToString:@"pure"]) return @"纯蓝色";
-    return @"默认文字";
 }
 // ---------- v1.18 defaults (options for copied features) ----------
 // Duration style (DYKiller DKProgressTimeStyle): 0 off, 1 inline
@@ -2119,17 +1975,14 @@ static BOOL DHMediaSaveHapticEnabled(void) {
     if ([DHDefaults() objectForKey:@"DouyinHelperMediaSaveHaptic"] == nil) return YES;
     return [DHDefaults() boolForKey:@"DouyinHelperMediaSaveHaptic"];
 }
-// v1.16 (DY778 Fig 2 status line): "已开启·评论排序、正文展开与蓝字" etc.
+// v1.16 (DY778 Fig 2 status line): "已开启·评论排序、正文展开" etc.
 static NSString *DHCommentSettingsStatusText(void) {
     BOOL sortOn = DHCommentSortEnabled();
     BOOL expandOn = DHCommentExpandEnabled();
-    BOOL blueOn = NO;
-    for (NSInteger i = 0; i < 6; i++) if (DHBlueSymbolEnabled(i)) { blueOn = YES; break; }
-    if (!sortOn && !expandOn && !blueOn) return @"未开启";
+    if (!sortOn && !expandOn) return @"未开启";
     NSMutableArray *parts = [NSMutableArray array];
     if (sortOn) [parts addObject:@"评论排序"];
     if (expandOn) [parts addObject:@"正文展开"];
-    if (blueOn) [parts addObject:@"蓝字"];
     return [@"已开启·" stringByAppendingString:[parts componentsJoinedByString:@"、"]];
 }
 // 3-mode display values (DYKiller DKDisplayMode): 0 show / 1 hide / 2 remove.
@@ -2184,7 +2037,7 @@ static NSArray<NSString *> *DHAllActions(void) {
              @"next", @"prev", @"speed", @"mute", @"copylink", @"author", @"download", @"saveimage",
              // v1.16 (item 6): every new v1.16 feature is gesture-triggerable.
              @"duration", @"publishinfo", @"sortcycle",
-             @"sorttoggle", @"expandtoggle", @"clowntoggle", @"topchannel", @"bottombar"];
+             @"sorttoggle", @"expandtoggle", @"topchannel", @"bottombar"];
 }
 
 static NSString *DHActionDisplayName(NSString *action) {
@@ -2200,7 +2053,7 @@ static NSString *DHActionDisplayName(NSString *action) {
             @"duration": @"显示视频时长（开关）",
             @"publishinfo": @"发布时间与地区（开关）", @"sortcycle": @"切换评论排序",
             @"sorttoggle": @"评论排序（开关）", @"expandtoggle": @"正文展开（开关）",
-            @"clowntoggle": @"变身小丑（开关）", @"topchannel": @"顶部频道（开关）",
+            @"topchannel": @"顶部频道（开关）",
             @"bottombar": @"底栏项目（开关）"
         };
     }
@@ -2378,12 +2231,9 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentModelsRead, dhCommentDiggAllZero ? @"是" : @"否",
         dhCommentProbe ?: @"（未探查）"];
     [r appendFormat:@"写回: %@\n", dhSortWriteProbe ?: @"（未写回过）"];
-    [r appendFormat:@"正文展开: %@（已展开 %ld 条，手动收起 %ld 条）\n发布样式: %@\n蓝字状态: %@（已上色 %ld 次）\n",
+    [r appendFormat:@"正文展开: %@（已展开 %ld 条，手动收起 %ld 条）\n",
         DHCommentExpandEnabled() ? @"开" : @"关",
-        (long)dhExpandedCommentIDs.count, (long)dhManualCollapsedCommentIDs.count,
-        DHPublishStyleDisplayName(DHPublishStyle()),
-        DHCommentSettingsStatusText(),
-        (long)dhBlueColoredCount];
+        (long)dhExpandedCommentIDs.count, (long)dhManualCollapsedCommentIDs.count];
     [r appendString:@"\n【分享】\n"];
     [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n找到目标对: %@\n找到的按钮数: %ld\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n联系人VC出现: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n手势打开分享: %@\n",
         DHShareHideEnabled() ? @"开" : @"关",
@@ -2447,25 +2297,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCurrentImageIndexSeen];
     [r appendFormat:@"GIF保存: preferGIF请求 %ld 次，原样入库 %ld 次，不带GIF重下 %ld 次，重建GIF %ld 次，帧数误判(ImageIO报1帧但YY/HEIF报多帧) %ld 次，表情包静态候选已丢 %ld 个\n",
         (long)dhGIFPreferGIFRequests, (long)dhGIFDirectCount, (long)dhGIFRetryCount, (long)dhGIFRebuiltCount, (long)dhGIFMisjudgedFrames, (long)dhGIFStickerStaticDropped];
-    [r appendFormat:@"相关搜索背景透明: 广告条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n相关搜索祖先链: %@\n相关搜索背景透明: 普通条 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；灰层：%@\n普通条祖先链: %@\n合集条背景透明: 已应用 %ld 次（清灰层 %ld 次，重设 %ld 次）；见过 %ld 条；灰层：%@\n合集条祖先链: %@\n条安装探查: %@\n宿主元素见过 %ld 次，tip 类：%@\n条三 frame: %@（条可见 %ld 次）\n条高度探查: %@\n条后同级: %@\n同级子孙灰层: %@\n播放器布局探查: %@\n排序按钮外观: %@\n",
-        (long)dhRelatedSearchTransparentCount, (long)dhRelatedSearchGreyClearedCount, (long)dhRelatedSearchResetCount,
-        dhRelatedSearchGreyProbe ?: @"（未找到）",
-        dhRelatedSearchChainProbe ?: @"（未探查）",
-        (long)dhNormalSearchTransparentCount, (long)dhNormalSearchGreyClearedCount, (long)dhNormalSearchResetCount,
-        dhNormalSearchGreyProbe ?: @"（未找到）",
-        dhNormalSearchChainProbe ?: @"（未探查）",
-        (long)dhCollectionTransparentCount, (long)dhCollectionGreyClearedCount, (long)dhCollectionResetCount, (long)dhCollectionSeenCount,
-        dhCollectionGreyProbe ?: @"（未找到）",
-        dhCollectionChainProbe ?: @"（未见过合集条）",
-        dhBarInstallProbe ?: @"（未探查）",
-        (long)dhHostElementSeenCount,
-        dhHostTipClassProbe ?: @"（未见过）",
-        dhBarFrameProbe ?: @"（未探查）",
-        (long)dhBarReadyCount,
-        dhBarHeightProbe ?: @"（未探查）",
-        dhBarBehindSiblingsProbe ?: @"（未探查）",
-        dhBarDescendantGreyProbe ?: @"（未探查）",
-        dhBarPlayerLayoutProbe ?: @"（未探查）",
+    [r appendFormat:@"排序按钮外观: %@\n",
         dhSortButtonAppearanceProbe ?: @"（未应用过）"];
     [r appendFormat:@"下载解析: %@\n下载分支: %@\n气泡按钮: %@\n",
         dhDownloadResolveProbe ?: @"（未解析过）",
@@ -2477,7 +2309,6 @@ static NSString *DHDiagnosisReport(void) {
     }
     [r appendFormat:@"排序面板: %@\n", dhSortPanelProbe ?: @"（未打开过）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
-    [r appendFormat:@"变身小丑: %@（已替换 %lu 次）\n", dhClownOn ? @"开" : @"关", (unsigned long)dhClownReplaceCount];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
         DHBottomBarHidden(@"homepage_familiar") ? @"是" : @"否",
@@ -4865,7 +4696,6 @@ static void DHDownloadAndShareCommentAudio(NSString *audioContent, NSString *use
         [[NSFileManager defaultManager] moveItemAtPath:location.path toPath:targetPath error:&moveError];
         if (moveError) { dispatch_async(dispatch_get_main_queue(), ^{ DHShowToast(@"文件保存失败"); }); return; }
         dispatch_async(dispatch_get_main_queue(), ^{
-            dhCommentAudioSavedCount++;
             NSURL *fileURL = [NSURL fileURLWithPath:targetPath];
             UIViewController *topVC = DHTopViewController();
             if (!topVC) { DHShowToast(@"无法显示分享界面"); return; }
@@ -5190,7 +5020,6 @@ static void DHSaveCurrentPreviewImage(void) {
         NSString *vCls = ([vArr isKindOfClass:[NSArray class]] && vArr.count) ? NSStringFromClass([vArr[0] class]) : @"(空)";
         dhLivePhotoProbe = [NSString stringWithFormat:@"预览实况 videoUrl[0]类=%@ 图片=%@ 视频=%@", vCls, DHURLHostHint(imgURL), DHURLHostHint(vidURL)];
         DHDownloadLivePhoto(imgURL, vidURL, @"预览实况");
-        dhPreviewSaveCount++;
         return;
     }
     if (!imgURL.length) {
@@ -5198,7 +5027,6 @@ static void DHSaveCurrentPreviewImage(void) {
         return;
     }
     DHDownloadURLStringToPhotos(imgURL, NO, @"预览图片");
-    dhPreviewSaveCount++;
 }
 
 // v1.38: animated HEIF (image sequences) use major brands msf1 /
@@ -6507,7 +6335,7 @@ static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     return [result copy];
 }
 
-// v1.16 (DY778 正文显示/蓝字): per-model text features, applied to
+// v1.16 (DY778 正文显示): per-model text features, applied to
 // the models that are about to be written back. Runs on every apply;
 // first-sight tracking inside keeps it idempotent.
 static NSString *DHCommentIDString(id model) {
@@ -6517,51 +6345,6 @@ static NSString *DHCommentIDString(id model) {
     return nil;
 }
 
-static void DHColorizeBlueSymbolsInModel(id model) {
-    if (!model) return;
-    BOOL anyOn = NO;
-    for (NSInteger i = 0; i < 6; i++) if (DHBlueSymbolEnabled(i)) { anyOn = YES; break; }
-    if (!anyOn) return;
-    id dc = DHValueForKeySafe(model, @"displayContent");
-    if (![dc isKindOfClass:[NSAttributedString class]]) return;
-    NSMutableAttributedString *mut = [(NSAttributedString *)dc mutableCopy];
-    NSString *plain = mut.string;
-    if (!plain.length) return;
-    UIColor *blue = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0];
-    NSInteger colored = 0;
-    // "纯蓝色" on: the whole comment renders blue, not just the spans.
-    if (DHBlueSymbolEnabled(5)) {
-        [mut addAttribute:NSForegroundColorAttributeName value:blue range:NSMakeRange(0, plain.length)];
-        colored++;
-    } else {
-        for (NSInteger i = 0; i < 5; i++) {
-            if (!DHBlueSymbolEnabled(i)) continue;
-            NSArray *pair = DHBlueSymbolMarkers()[(NSUInteger)i];
-            NSString *open = pair[0], *close = pair[1];
-            NSUInteger searchFrom = 0;
-            while (searchFrom < plain.length) {
-                NSRange o = [plain rangeOfString:open options:0 range:NSMakeRange(searchFrom, plain.length - searchFrom)];
-                if (o.location == NSNotFound) break;
-                NSRange c = [plain rangeOfString:close options:0 range:NSMakeRange(NSMaxRange(o), plain.length - NSMaxRange(o))];
-                if (c.location == NSNotFound) break;
-                NSRange inner = NSMakeRange(NSMaxRange(o), c.location - NSMaxRange(o));
-                if (inner.length > 0) {
-                    [mut addAttribute:NSForegroundColorAttributeName value:blue range:inner];
-                    colored++;
-                }
-                searchFrom = NSMaxRange(c);
-            }
-        }
-    }
-    if (colored > 0) {
-        @try { [model setValue:mut forKey:@"displayContent"]; } @catch (NSException *e) {}
-        id pre = DHValueForKeySafe(model, @"preProcessedAttributedString");
-        if ([pre isKindOfClass:[NSAttributedString class]]) {
-            @try { [model setValue:mut forKey:@"preProcessedAttributedString"]; } @catch (NSException *e) {}
-        }
-        dhBlueColoredCount += colored;
-    }
-}
 
 static void DHApplyCommentTextFeaturesForModel(id model) {
     if (!model) return;
@@ -6581,7 +6364,6 @@ static void DHApplyCommentTextFeaturesForModel(id model) {
         if (!dhExpandedCommentIDs) dhExpandedCommentIDs = [NSMutableSet set];
         [dhExpandedCommentIDs addObject:cid];
     }
-    DHColorizeBlueSymbolsInModel(model);
 }
 
 static BOOL DHIsCommentViewModel(id vm) {
@@ -6862,10 +6644,10 @@ static void DHApplySortToViewModel(id vm) {
         return;
     }
     DHUpdateCommentProbe(dhOriginalSections);
-    // v1.16 (DY778 正文显示/蓝字): expand + colorize the models that
-    // are about to be written back. Runs on every apply (sort on or
-    // off — expand/blue are independent of the sort switch); the
-    // first-sight tracking inside keeps it idempotent.
+    // v1.16 (DY778 正文显示): expand the models that are about to be
+    // written back. Runs on every apply (sort on or off — expand is
+    // independent of the sort switch); the first-sight tracking
+    // inside keeps it idempotent.
     for (id svm in dhOriginalSections) {
         id sm = DHCommentModelFromSectionVM(svm);
         if (sm) DHApplyCommentTextFeaturesForModel(sm);
@@ -7003,9 +6785,6 @@ static void DHApplyCurrentSort(void) {
         case 103: key = @"DouyinHelperSaveCommentStickerEnabled"; break;
         case 104: key = @"DouyinHelperSaveChatStickerEnabled"; break;
         case 105: key = @"DouyinHelperGestureHapticsEnabled"; break;
-        case 201: key = @"DouyinHelperClownEnabled"; break;
-        case 202: key = @"DouyinHelperCommentLikeConfirm"; break;
-        case 203: key = @"DouyinHelperCommentDislikeConfirm"; break;
         case 204: key = @"DouyinHelperProgressAlwaysVisible"; break;
         case 205: key = @"DouyinHelperProgressPlayedOnly"; break;
         case 206: key = @"DouyinHelperBlockNowPlaying"; break;
@@ -7022,12 +6801,6 @@ static void DHApplyCurrentSort(void) {
         case 229: key = @"DouyinHelperShowPublishRegion"; break;
         case 240: key = @"DouyinHelperCommentSortEnabled"; break;
         case 241: key = @"DouyinHelperCommentExpandEnabled"; break;
-        case 242: key = @"DouyinHelperBlueSymbol0"; break;
-        case 243: key = @"DouyinHelperBlueSymbol1"; break;
-        case 244: key = @"DouyinHelperBlueSymbol2"; break;
-        case 245: key = @"DouyinHelperBlueSymbol3"; break;
-        case 246: key = @"DouyinHelperBlueSymbol4"; break;
-        case 247: key = @"DouyinHelperBlueSymbol5"; break;
         // v1.17 (item 7): media-save switches from DYKiller 0.7.4.
         case 260: key = @"DouyinHelperMediaSaveFeedVideo"; break;
         case 261: key = @"DouyinHelperMediaSaveFeedCurrentImage"; break;
@@ -7052,8 +6825,7 @@ static void DHApplyCurrentSort(void) {
     // v1.21: record the last changed setting for crash tracing.
     dhLastChangedSetting = [key copy];
     DHNoteLastAction([NSString stringWithFormat:@"改设置 %@=%@", key, sender.isOn ? @"开" : @"关"]);
-    if (sender.tag == 201) dhClownOn = sender.isOn;
-    else if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
+    if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
     else if (sender.tag == 225) DHProfileCleanRefreshAll();
     else if (sender.tag == 228 || sender.tag == 229) DHRefreshPublishInfo();
@@ -7080,10 +6852,10 @@ static DHSortHelper *DHSortHelperShared(void) {
 // ============================================================
 // v1.15 — DY778 + DYKiller ported helpers.
 // Sources (full clones, see V115_CHECK.md for the evidence
-// table): DY778 has NO comment-sort code and NO clown feature
-// and NO save code — those parts are DouyinHelper's own logic
-// or designed here; DYKiller is the source for the slimming /
-// bottom-bar / enhancement / media-save items below.
+// table): DY778 has NO comment-sort code and NO save code —
+// those parts are DouyinHelper's own logic or designed here;
+// DYKiller is the source for the slimming / bottom-bar /
+// enhancement / media-save items below.
 // ============================================================
 static char kDHFadeOrigKey;
 static char kDHCopyInstalledKey;
@@ -7266,22 +7038,6 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
 }
 @end
 
-// ---------- Clown mode (our own design — DY778/DYYY have none) ----------
-// Renders the 🤡 emoji into a cached image; the UIImageView
-// -setImage: hook swaps comment-list avatars for it while on.
-// No count limit exists anywhere (there was nothing to remove).
-static UIImage *DHClownImage(void) {
-    static UIImage *cached = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        CGSize size = CGSizeMake(64, 64);
-        UIGraphicsBeginImageContextWithOptions(size, NO, 0);
-        [@"🤡" drawInRect:CGRectMake(0, 0, 64, 64) withAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:52]}];
-        cached = UIGraphicsGetImageFromCurrentImageContext();
-        UIGraphicsEndImageContext();
-    });
-    return cached;
-}
 
 // ---------- DYKiller 7a: video candidate priority ----------
 // bitrateModels (resolution desc, then bitrate desc, bytevc2
@@ -8025,9 +7781,8 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 
 // ---------- v1.16 (item 1): DY778 "评论设置" sub-page (Fig 2) ----------
 // Layout mirrors the screenshot: 评论排序 group (enable switch +
-// mode row + footnote), 正文显示 group (expand switch + footnote),
-// 评论文字样式 group (publish-style row), 自定义蓝色符号 group
-// (6 switches). Switch tags 240-247 are handled by
+// mode row + footnote), 正文显示 group (expand switch + footnote).
+// Switch tags 240-241 are handled by
 // DHSortHelper.saveSwitchChanged:.
 @interface DHCommentSettingsViewController : UITableViewController
 @end
@@ -8038,27 +7793,18 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     self.title = @"评论设置";
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
-    if (section == 1) return 1;
-    if (section == 2) return 1;
-    if (section == 3) return 6;
-    return 2;
+    return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"评论排序";
-    if (section == 1) return @"正文显示";
-    if (section == 2) return @"评论文字样式";
-    if (section == 3) return @"自定义蓝色符号";
-    return @"操作确认";
+    return @"正文显示";
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞数高的、图片分类、表情分类、语音分类或抖音默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片/表情/语音分类把对应评论排在前面，其余评论保留原顺序；置顶与特殊内容保留位置，回复随主评论移动。";
-    if (section == 1) return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。";
-    if (section == 2) return @"用于新发布的文字评论和回复。默认保持客户端文字样式，也可用自定义符号标记蓝色文字。";
-    if (section == 3) return @"发布评论时，符号内的文字按所选样式渲染为蓝色（本机显示）。";
-    return @"点赞/点踩前先弹确认。";
+    return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) {
@@ -8067,27 +7813,12 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     if (indexPath.section == 0) {
         return DHSettingsNavCell(tableView, @"当前排序", DHSortModeDisplayName(DHSortMode()), @"line.3.horizontal.decrease.circle");
     }
-    if (indexPath.section == 1) {
-        return DHSettingsSwitchCell(tableView, @"评论正文默认展开", @"长评论自动展开，保留原生展开与收起操作", @"text.alignleft", DHCommentExpandEnabled(), 241);
-    }
-    if (indexPath.section == 2) {
-        return DHSettingsNavCell(tableView, @"发布样式", DHPublishStyleDisplayName(DHPublishStyle()), @"textformat");
-    }
-    if (indexPath.section == 4) {
-        // v1.17 (item 3): moved from the old main page section 1.
-        if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"点赞前确认", @"评论点赞前先弹确认框", @"hand.thumbsup", DHCommentLikeConfirmEnabled(), 202);
-        return DHSettingsSwitchCell(tableView, @"点踩前确认", @"评论点踩前先弹确认框", @"hand.thumbsdown", DHCommentDislikeConfirmEnabled(), 203);
-    }
-    NSArray *titles = @[@"AI 蓝字", @"私信蓝字", @"链接蓝字", @"播放蓝字", @"对话蓝字", @"纯蓝色"];
-    NSArray *details = @[@"《文字》·AI 气泡标识", @"【文字】·纸飞机标识", @"{文字}·链条标识", @"<文字>·播放标识", @"「文字」·双对话气泡标识", @"全部蓝字用纯蓝色"];
-    return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], @"paintbrush", DHBlueSymbolEnabled(indexPath.row), 242 + indexPath.row);
+    return DHSettingsSwitchCell(tableView, @"评论正文默认展开", @"长评论自动展开，保留原生展开与收起操作", @"text.alignleft", DHCommentExpandEnabled(), 241);
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0 && indexPath.row == 1) {
         [self dhPickSortMode];
-    } else if (indexPath.section == 2) {
-        [self dhPickPublishStyle];
     }
 }
 - (void)dhPickSortMode {
@@ -8101,23 +7832,6 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 DHApplyCurrentSort();
             });
-            [self.tableView reloadData];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-- (void)dhPickPublishStyle {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"发布样式" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *values = @[@"default", @"ai", @"dm", @"link", @"play", @"chat", @"pure"];
-    for (NSString *value in values) {
-        NSString *title = DHPublishStyleDisplayName(value);
-        if ([value isEqualToString:DHPublishStyle()]) title = [@"✓ " stringByAppendingString:title];
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            [DHDefaults() setObject:value forKey:@"DouyinHelperCommentPublishStyle"];
-            [DHDefaults() synchronize];
             [self.tableView reloadData];
         }]];
     }
@@ -9382,14 +9096,6 @@ static BOOL DHToggleExpand(void) {
     DHShowToast(on ? @"正文展开已开启" : @"正文展开已关闭");
     return YES;
 }
-static BOOL DHToggleClown(void) {
-    BOOL on = !DHClownEnabled();
-    [DHDefaults() setBool:on forKey:@"DouyinHelperClownEnabled"];
-    [DHDefaults() synchronize];
-    dhClownOn = on;
-    DHShowToast(on ? @"变身小丑已开启" : @"变身小丑已关闭");
-    return YES;
-}
 static BOOL DHToggleTopChannels(void) {
     BOOL anyHidden = DHChannelHiddenCount() > 0;
     DHSetAllTopChannelsHidden(!anyHidden);
@@ -9833,20 +9539,6 @@ static NSString *DHGreyColorDesc(UIColor *c) {
     CGFloat r = 0, g = 0, b = 0, a = 0;
     if (![c getRed:&r green:&g blue:&b alpha:&a]) return @"?";
     return [NSString stringWithFormat:@"%.2f,%.2f,%.2f,%.2f", r, g, b, a];
-}
-static BOOL DHColorIsGreyish(UIColor *c) {
-    if (!c) return NO;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![c getRed:&r green:&g blue:&b alpha:&a]) return NO;
-    if (a < 0.05) return NO;
-    // v1.47: only a TRUE grey counts — channels close together AND
-    // not near-black. The old "dark" clause (any channel < 0.4)
-    // treated the black cell/container base (#161823, 0.06 table)
-    // as grey and cleared it transparent, which can only make other
-    // black areas or flicker. Black is not grey: never clear it.
-    CGFloat mn = fmin(r, fmin(g, b));
-    CGFloat mx = fmax(r, fmax(g, b));
-    return mn >= 0.10 && (mx - mn) < 0.12;
 }
 
 // v1.40: dark mode only — the v1.38 disc was a SystemMaterialDark
@@ -12130,7 +11822,6 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
     if ([action isEqualToString:@"sortcycle"]) { DHCycleSortMode(); return YES; }
     if ([action isEqualToString:@"sorttoggle"]) { DHToggleSort(); return YES; }
     if ([action isEqualToString:@"expandtoggle"]) { DHToggleExpand(); return YES; }
-    if ([action isEqualToString:@"clowntoggle"]) { DHToggleClown(); return YES; }
     if ([action isEqualToString:@"bottombar"]) { DHToggleBottomBar(); return YES; }
     return NO;
 }
@@ -12633,7 +12324,7 @@ static void DHArmShareTick(NSString *trigger) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
-    if (section == 1) return 2;
+    if (section == 1) return 0;
     if (section == 2) return 2;
     if (section == 3) return 3;
     if (section == 4) return 18;
@@ -12642,14 +12333,14 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return 11;
     if (section == 8) return 7;
     if (section == 9) return 8;
-    if (section == 10) return 8;
+    if (section == 10) return 7;
     if (section == 12) return 2;
     return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"评论设置";
-    if (section == 1) return @"操作确认";
+    if (section == 1) return nil;
     if (section == 2) return @"分享";
     if (section == 3) return @"消息精简";
     if (section == 4) return @"个人主页精简";
@@ -12664,8 +12355,8 @@ static void DHArmShareTick(NSString *trigger) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"排序、展开与蓝字都在子页里；状态会显示在行尾。";
-    if (section == 1) return @"点赞/点踩前先弹确认。";
+    if (section == 0) return @"排序、展开都在子页里；状态会显示在行尾。";
+    if (section == 1) return nil;
     if (section == 2) return @"多选联系人时，底部只留“分别发送”，并拉宽到整行；分享面板功能行的精简在子页里逐项开关。";
     if (section == 3) return @"隐藏保留占位、只看不见；移除连占位一起去掉。";
     if (section == 4) return @"只对自己的个人主页生效；改动后返回主页即生效。";
@@ -12674,7 +12365,7 @@ static void DHArmShareTick(NSString *trigger) {
     if (section == 7) return @"进度条与复制类增强；时长与发布时间在播放页立即生效。";
     if (section == 8) return @"图文用手势“强行下载视频”保存全部原图、“保存当前图片”只存当前这张；评论图片/表情/语音在长按菜单里保存；聊天表情在预览页按钮或长按菜单里保存。原生保存评论图片/实况时去掉水印；视频无音轨时自动把原声混进去。";
     if (section == 9) return @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。";
-    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.28 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
+    if (section == 10) return @"命中已配置的手势动作并执行时震动一次；默认动作不震动。左滑展开左侧栏在开启后完全屏蔽。DouyinHelper v1.51 · 评论排序 · 分享去建群 · 四区手势 · 无水印保存";
     if (section == 12) return @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。";
     return @"顶部频道与长按菜单的精简都在子页里逐项开关；首次打开对应页面时自动记录全部项目。";
 }
@@ -12699,11 +12390,6 @@ static void DHArmShareTick(NSString *trigger) {
         // v1.16 (DY778 Fig 1): single nav row into the comment-settings
         // sub-page, with a "已开启·…/未开启" status subtitle.
         return DHSettingsNavCell(tableView, @"评论设置", DHCommentSettingsStatusText(), @"text.bubble");
-    } else if (indexPath.section == 1) {
-        // v1.15: DY778 comment settings (like/dislike confirm).
-        // Clown moved to section 10 (工具与外观), like DY778 Fig 1.
-        if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"点赞前确认", @"评论点赞前先弹确认框", @"hand.thumbsup", DHCommentLikeConfirmEnabled(), 202);
-        return DHSettingsSwitchCell(tableView, @"点踩前确认", @"评论点踩前先弹确认框", @"hand.thumbsdown", DHCommentDislikeConfirmEnabled(), 203);
     } else if (indexPath.section == 2) {
         if (indexPath.row == 0) {
             cell.textLabel.text = @"隐藏“建群并发送”";
@@ -12793,34 +12479,30 @@ static void DHArmShareTick(NSString *trigger) {
         NSArray *ons = @[@(DHSaveAlbumEnabled()), @(DHSaveCommentImageEnabled()), @(DHSaveCommentStickerEnabled()), @(DHSaveChatStickerEnabled()), @(DHCommentImageNoWatermarkEnabled()), @(DHCommentLiveNoWatermarkEnabled()), @(DHVideoAudioMixEnabled())];
         return DHSettingsSwitchCell(tableView, titles[indexPath.row], details[indexPath.row], icons[indexPath.row], [ons[indexPath.row] boolValue], [tags[indexPath.row] integerValue]);
     } else if (indexPath.section == 10) {
-        // v1.16: DY778 Fig 1 "工具与外观" — clown lives here now.
         if (indexPath.row == 0) {
-            return DHSettingsSwitchCell(tableView, @"变身小丑", @"评论区头像换成小丑，没有次数限制", @"face.smiling", DHClownEnabled(), 201);
-        }
-        if (indexPath.row == 1) {
             return DHSettingsSwitchCell(tableView, @"手势震动", @"执行已配置的手势动作时震动一次", @"waveform", DHGestureHapticsEnabled(), 105);
         }
-        if (indexPath.row == 2) {
+        if (indexPath.row == 1) {
             return DHSettingsSwitchCell(tableView, @"屏蔽左滑展开左侧栏", @"禁止左滑手势展开左侧栏", @"sidebar.left", DHBlockSideBarSwipeEnabled(), 210);
         }
         // v1.19 (item 5): the report row opens the same diagnosis
         // the floating button shows; (item 8) the edge-width row.
-        if (indexPath.row == 3) {
+        if (indexPath.row == 2) {
             return DHSettingsNavCell(tableView, @"诊断报告", @"查看 / 复制诊断报告", @"stethoscope");
         }
-        if (indexPath.row == 4) {
+        if (indexPath.row == 3) {
             return DHSettingsSwitchCell(tableView, @"显示诊断悬浮按钮", @"打开后屏幕上显示“诊”悬浮按钮，默认不显示", @"plus.circle", DHShowDiagButtonEnabled(), 275);
         }
-        if (indexPath.row == 5) {
+        if (indexPath.row == 4) {
             return DHSettingsNavCell(tableView, @"长按倍速边缘宽度", DHSpeedEdgeWidthDisplayText(), @"slider.horizontal.3");
         }
         // v1.20 (crash fix): table-stretch kill-switch, default OFF.
         // v1.21: profile-tab forced refresh kill-switch, default OFF.
-        if (indexPath.row == 6) {
+        if (indexPath.row == 5) {
             return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
         }
         // v1.28 (item 8): 视频全屏总开关，默认关（之前全屏是闪退嫌疑项，先让用户手动开）。
-        if (indexPath.row == 7) {
+        if (indexPath.row == 6) {
             return DHSettingsSwitchCell(tableView, @"视频全屏", @"视频铺满整屏、底栏透明；默认关闭。打开后滑动或切页生效，关闭立即还原，不用重启", @"rectangle.expand.vertical", DHFullscreenOn(), 278);
         }
     } else if (indexPath.section == 11) {
@@ -13082,8 +12764,8 @@ static void DHArmShareTick(NSString *trigger) {
         [self dhPickGestureForZone:(indexPath.row / 2 + 1) isLongPress:(indexPath.row % 2) == 1];
     } else if (indexPath.section == 10) {
         // v1.19 (item 5): report row; (item 8) edge-width picker.
-        if (indexPath.row == 3) DHShowDiagnosis();
-        else if (indexPath.row == 5) [self dhPickSpeedEdgeWidth];
+        if (indexPath.row == 2) DHShowDiagnosis();
+        else if (indexPath.row == 4) [self dhPickSpeedEdgeWidth];
     } else if (indexPath.section == 11) {
         if (indexPath.row == 0) {
             DHChannelSettingsViewController *sub = [[DHChannelSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
@@ -13198,7 +12880,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 9; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.22 · 适用于抖音 41.4.0";
+    return @"DouyinHelper v1.51 · 适用于抖音 41.4.0";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *titles = @[@"评论设置", @"视频与互动", @"分享与保存", @"媒体保存", @"界面精简", @"工具与外观", @"四区手势", @"隐私", @"关于插件"];
@@ -13217,7 +12899,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
         case 5: {
             NSString *t = DHAppearanceTheme();
             NSString *tn = [t isEqualToString:@"light"] ? @"浅色" : ([t isEqualToString:@"dark"] ? @"深色" : @"跟随系统");
-            sub = [NSString stringWithFormat:@"%@ · 小丑%@", tn, DHClownEnabled() ? @"开" : @"关"];
+            sub = tn;
             break;
         }
         case 6: {
@@ -13275,7 +12957,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"DouyinHelper v1.22 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。";
+    return @"DouyinHelper v1.51 · 评论排序、媒体保存、四区手势等功能都在设置页里；诊断在设置页“工具与外观”里点“诊断报告”查看。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -13283,7 +12965,7 @@ static NSString *DHCategoryStatusPrivacy(void) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHAboutCell"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
-    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = @"v1.18"; }
+    if (indexPath.row == 0) { cell.textLabel.text = @"版本"; cell.detailTextLabel.text = @"v1.51"; }
     else if (indexPath.row == 1) { cell.textLabel.text = @"目标抖音"; cell.detailTextLabel.text = @"41.4.0"; }
     else { cell.textLabel.text = @"源码"; cell.detailTextLabel.text = @"NaoNao29/iOS"; }
     return cell;
@@ -14515,119 +14197,8 @@ static BOOL DHPointInSpeedEdgeStrip(CGPoint point, CGSize size) {
 @end
 @interface AWEElementStackView : UIStackView
 @end
-// v1.6 precedent again: the three Swift like/dislike components
-// are only forward-declared by Logos, so the confirm handlers'
-// re-entrant calls ([weakSelf likeButtonTapped] etc.) do not
-// compile without these declarations.
-@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI24CommentCellLikeComponent : NSObject
-- (void)likeButtonTapped;
-@end
-@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellOldLikeComponent : NSObject
-- (void)singleTapAction;
-@end
-@interface _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellDislikeComponent : NSObject
-- (void)disLikeButtonTapped;
-@end
-
 static char kDHHiddenByUsKey;
-static BOOL dhLikeConfirmBypass = NO;
-static BOOL dhOldLikeConfirmBypass = NO;
-static BOOL dhDislikeConfirmBypass = NO;
 
-// DY778 B1/B2 helper: read the liked state off the component's
-// comment model (context commentModel/data ivar, userDigged /
-// isLiked). Unreadable state just means a generic confirm title.
-static BOOL DHCommentComponentLiked(id component) {
-    id model = DHValueForKeySafe(component, @"commentModel");
-    if (!model) model = DHIvarValue(component, "commentModel");
-    if (!model) model = DHValueForKeySafe(component, @"data");
-    if (!model) return NO;
-    id v = DHValueForKeySafe(model, @"userDigged");
-    if ([v respondsToSelector:@selector(boolValue)]) return [v boolValue];
-    v = DHValueForKeySafe(model, @"isLiked");
-    if ([v respondsToSelector:@selector(boolValue)]) return [v boolValue];
-    return NO;
-}
-
-// ---------- DY778 comment settings: like / dislike confirm ----------
-%hook _TtCV28AWECommentPanelListSwiftImpl6NEWAPI24CommentCellLikeComponent
-- (void)likeButtonTapped {
-    if (DHCommentLikeConfirmEnabled() && !dhLikeConfirmBypass) {
-        BOOL liked = DHCommentComponentLiked(self);
-        __weak typeof(self) weakSelf = self;
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"确认操作" message:(liked ? @"取消点赞这条评论？" : @"点赞这条评论？") preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [ac addAction:[UIAlertAction actionWithTitle:liked ? @"取消点赞" : @"点赞" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            dhLikeConfirmBypass = YES;
-            [weakSelf likeButtonTapped];
-            dhLikeConfirmBypass = NO;
-        }]];
-        [DHTopViewController() presentViewController:ac animated:YES completion:nil];
-        return;
-    }
-    %orig;
-}
-%end
-
-%hook _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellOldLikeComponent
-- (void)singleTapAction {
-    if (DHCommentLikeConfirmEnabled() && !dhOldLikeConfirmBypass) {
-        BOOL liked = DHCommentComponentLiked(self);
-        __weak typeof(self) weakSelf = self;
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"确认操作" message:(liked ? @"取消点赞这条评论？" : @"点赞这条评论？") preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [ac addAction:[UIAlertAction actionWithTitle:liked ? @"取消点赞" : @"点赞" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            dhOldLikeConfirmBypass = YES;
-            [weakSelf singleTapAction];
-            dhOldLikeConfirmBypass = NO;
-        }]];
-        [DHTopViewController() presentViewController:ac animated:YES completion:nil];
-        return;
-    }
-    %orig;
-}
-%end
-
-%hook _TtCV28AWECommentPanelListSwiftImpl6NEWAPI27CommentCellDislikeComponent
-- (void)disLikeButtonTapped {
-    if (DHCommentDislikeConfirmEnabled() && !dhDislikeConfirmBypass) {
-        __weak typeof(self) weakSelf = self;
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"确认操作" message:@"点踩这条评论？" preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"点踩" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
-            dhDislikeConfirmBypass = YES;
-            [weakSelf disLikeButtonTapped];
-            dhDislikeConfirmBypass = NO;
-        }]];
-        [DHTopViewController() presentViewController:ac animated:YES completion:nil];
-        return;
-    }
-    %orig;
-}
-%end
-
-// ---------- Clown mode (our own design — DY778/DYYY have none) ----------
-// Comment-list avatars (24-60pt image views inside the comment
-// panel) are swapped for the rendered clown image. Two cheap
-// static gates keep this off the hot path when clown mode is off
-// or the comment panel is not open. No count limit exists.
-%hook UIImageView
-- (void)setImage:(UIImage *)image {
-    if (dhClownOn && dhCommentPanelVisible && image && image != DHClownImage()) {
-        CGSize s = self.bounds.size;
-        if (s.width >= 24 && s.width <= 60 && s.height >= 24 && s.height <= 60) {
-            id vc = DHInteractionVCFromObject(self);
-            NSString *vcName = vc ? NSStringFromClass([vc class]) : @"";
-            if ([vcName containsString:@"CommentViewController"] || vc == dhCommentListVC) {
-                dhClownReplaceCount++;
-                %orig(DHClownImage());
-                return;
-            }
-        }
-    }
-    %orig;
-}
-%end
 
 // ---------- DYKiller 1: share-panel slimming ----------
 // 41.4.0 builds the function rows in
@@ -15382,932 +14953,6 @@ static void DHProfileTabsRefresh(void) {
 }
 %end
 
-// v1.42 (item 2): the feed bottom "相关搜索 · xxx" bar carries a
-// grey background — make it transparent, keep the text + arrow.
-// v1.41 diagnostic: the walk ran 123 times, cleared 0 layers,
-// probe "(未找到)". The grey is NOT in subtree depth<=2, NOT in
-// ancestors<=4, or NOT a view backgroundColor / blur effect at
-// all. Stop deepening the same walk: record the FULL ancestor
-// chain of the bar (every level: class, frame, backgroundColor
-// RGBA, layer.backgroundColor RGBA, blur?, gradient?) plus the
-// bar's own subtree (incl. UIImageViews — a background image view
-// was skipped by the old walk) and its siblings, and clear through
-// the mechanisms the old walk never touched: layer.backgroundColor,
-// CAGradientLayer sublayers, bar-shaped background image views,
-// grey siblings. The diagnostic prints the chain so the next round
-// can target the exact layer. Always on, no switch.
-// One node of the chain: class, frame, view bg, layer bg, blur,
-// gradient sublayer colours, image presence. CAGradientLayer is
-// resolved by name (no new import): the class lives in QuartzCore
-// and is only ever touched through NSClassFromString/valueForKey.
-static Class DHGradientLayerClass(void) {
-    static Class cls;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cls = NSClassFromString(@"CAGradientLayer"); });
-    return cls;
-}
-
-static void DHBarNodeDesc(UIView *v, NSString *tag, NSMutableString *out) {
-    if (!v) return;
-    [out appendFormat:@"%@:%@ %@ bg=%@ ", tag, NSStringFromClass([v class]),
-        NSStringFromCGRect(v.frame), DHGreyColorDesc(v.backgroundColor)];
-    CGColorRef lbg = v.layer.backgroundColor;
-    if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
-    if ([v isKindOfClass:[UIVisualEffectView class]]) {
-        UIVisualEffectView *fx = (UIVisualEffectView *)v;
-        [out appendFormat:@"blur=%@ ", fx.effect ? NSStringFromClass([fx.effect class]) : @"nil"];
-    }
-    Class gradCls = DHGradientLayerClass();
-    for (CALayer *sub in v.layer.sublayers) {
-        if (gradCls && [sub isKindOfClass:gradCls]) {
-            NSMutableString *cols = [NSMutableString string];
-            NSArray *colors = nil;
-            @try { colors = [sub valueForKey:@"colors"]; } @catch (NSException *e) {}
-            for (id cg in colors) {
-                if (cg && CFGetTypeID((__bridge CFTypeRef)cg) == CGColorGetTypeID()) {
-                    [cols appendFormat:@"%@ ", DHGreyColorDesc([UIColor colorWithCGColor:(CGColorRef)cg])];
-                }
-            }
-            [out appendFormat:@"渐变[%@] ", cols];
-            break;
-        }
-    }
-    if ([v isKindOfClass:[UIImageView class]]) {
-        [out appendFormat:@"图=%@ ", ((UIImageView *)v).image ? @"有" : @"无"];
-    }
-    [out appendString:@"\n"];
-}
-
-static void DHBarSubtreeProbe(UIView *v, NSInteger depth, NSMutableString *out) {
-    if (!v || depth > 3) return;
-    for (UIView *sub in v.subviews) {
-        DHBarNodeDesc(sub, [NSString stringWithFormat:@"子%ld", (long)depth], out);
-        DHBarSubtreeProbe(sub, depth + 1, out);
-    }
-}
-
-// Full chain for one bar: itself, own subtree, siblings, every
-// ancestor to the window. Bounded — the diagnostic must stay
-// readable.
-static NSString *DHBarFullChainProbe(UIView *bar, NSString *tag) {
-    if (!bar) return nil;
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"【%@】\n", tag];
-    DHBarNodeDesc(bar, @"本条", out);
-    DHBarSubtreeProbe(bar, 0, out);
-    UIView *parent = bar.superview;
-    if (parent) {
-        for (UIView *sib in parent.subviews) {
-            if (sib == bar) continue;
-            DHBarNodeDesc(sib, @"同级", out);
-        }
-    }
-    UIView *anc = bar.superview;
-    for (NSInteger level = 1; anc; level++, anc = anc.superview) {
-        DHBarNodeDesc(anc, [NSString stringWithFormat:@"上%ld", (long)level], out);
-        if ([anc isKindOfClass:[UIWindow class]]) break;
-        if (level >= 12) { [out appendString:@"…（祖先链已截断）\n"]; break; }
-    }
-    if (out.length > 4000) {
-        return [[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"];
-    }
-    return out;
-}
-
-// Is this gradient layer painted grey/dark?
-static BOOL DHGradientLayerIsGrey(CALayer *layer) {
-    Class gradCls = DHGradientLayerClass();
-    if (!gradCls || ![layer isKindOfClass:gradCls]) return NO;
-    NSArray *colors = nil;
-    @try { colors = [layer valueForKey:@"colors"]; } @catch (NSException *e) { return NO; }
-    if (!colors.count) return NO;
-    for (id cg in colors) {
-        if (!cg || CFGetTypeID((__bridge CFTypeRef)cg) != CGColorGetTypeID()) return NO;
-        if (!DHColorIsGreyish([UIColor colorWithCGColor:(CGColorRef)cg])) return NO;
-    }
-    return YES;
-}
-
-// Hide grey gradient sublayers of one view; returns how many hid.
-static NSInteger DHBarHideGreyGradients(UIView *v, NSMutableString *found, NSString *where) {
-    NSInteger n = 0;
-    for (CALayer *sub in v.layer.sublayers) {
-        if (!sub.hidden && DHGradientLayerIsGrey(sub)) {
-            [found appendFormat:@"%@:%@ 渐变已藏 ", where, NSStringFromClass([v class])];
-            sub.hidden = YES;
-            n++;
-        }
-    }
-    return n;
-}
-
-// Clear one view's grey through every mechanism: view bg, layer bg,
-// blur effect, grey gradients. Returns how many layers cleared.
-static NSInteger DHBarClearOneView(UIView *v, NSMutableString *found, NSString *where) {
-    NSInteger n = 0;
-    UIColor *bg = v.backgroundColor;
-    if (bg && DHColorIsGreyish(bg)) {
-        [found appendFormat:@"%@:%@ bg=%@ ", where, NSStringFromClass([v class]), DHGreyColorDesc(bg)];
-        v.backgroundColor = [UIColor clearColor];
-        n++;
-    }
-    CGColorRef lbg = v.layer.backgroundColor;
-    if (lbg) {
-        UIColor *lc = [UIColor colorWithCGColor:lbg];
-        if (DHColorIsGreyish(lc)) {
-            [found appendFormat:@"%@:%@ layerBg=%@ ", where, NSStringFromClass([v class]), DHGreyColorDesc(lc)];
-            v.layer.backgroundColor = [UIColor clearColor].CGColor;
-            n++;
-        }
-    }
-    if ([v isKindOfClass:[UIVisualEffectView class]]) {
-        UIVisualEffectView *fx = (UIVisualEffectView *)v;
-        if (fx.effect) {
-            [found appendFormat:@"%@:UIVisualEffectView ", where];
-            fx.effect = nil;
-            n++;
-        }
-    }
-    n += DHBarHideGreyGradients(v, found, where);
-    return n;
-}
-
-// Subtree clear (depth<=3): grey views, plus a bar-shaped
-// background image view covering the bar (the old walk skipped
-// UIImageView entirely, so a background picture was invisible).
-static void DHBarClearSubtree(UIView *v, UIView *bar, NSInteger depth, NSMutableString *found, NSInteger *count) {
-    if (!v || depth > 3) return;
-    for (UIView *sub in v.subviews) {
-        if ([sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIButton class]] ||
-            [sub isKindOfClass:[UIControl class]]) {
-            DHBarClearSubtree(sub, bar, depth + 1, found, count);
-            continue;
-        }
-        if ([sub isKindOfClass:[UIImageView class]]) {
-            UIImageView *iv = (UIImageView *)sub;
-            CGRect f = [sub convertRect:sub.bounds toView:bar];
-            BOOL barHasFrame = CGRectGetWidth(bar.bounds) > 100 && CGRectGetHeight(bar.bounds) > 10;
-            BOOL covers = barHasFrame && iv.image && CGRectGetWidth(f) >= CGRectGetWidth(bar.bounds) - 2 &&
-                CGRectGetHeight(f) >= CGRectGetHeight(bar.bounds) - 12;
-            if (covers) {
-                [found appendFormat:@"子视图:%@ 背景图已清 ", NSStringFromClass([sub class])];
-                iv.image = nil;
-                (*count)++;
-            }
-            DHBarClearSubtree(sub, bar, depth + 1, found, count);
-            continue;
-        }
-        *count += DHBarClearOneView(sub, found, @"子视图");
-        DHBarClearSubtree(sub, bar, depth + 1, found, count);
-    }
-}
-
-// v1.45: siblings BEHIND the bar at every ancestor level. The v1.44
-// chain probe only listed siblings of the bar inside its own parent
-// (AWEBaseElementView — none), never the siblings of the containers
-// above it. Walk the chain from level 2 up (level 1 is already
-// covered by DHBarClearGrey's own sibling pass): for each ancestor,
-// list its other children that overlap the bar's window rect,
-// record class / window frame / bg / layer bg / gradient / blur /
-// image, and clear the grey ones that sit BEHIND the bar — but only
-// band-shaped ones (height <= bar height + 80), never the video
-// itself (Player/Progress classes), never text/controls, and never
-// a full-cell cover/poster image. A large overlapping grey layer is
-// recorded as a suspect ("未清·太大") for the next round instead of
-// being cleared blindly — it may be the video's bottom fade.
-// v1.47: probe only — the sibling pass no longer clears anything.
-static void DHBarBehindSiblingsProbe(UIView *bar, NSString *tag) {
-    if (!bar || !bar.window) return;
-    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
-    NSInteger seen = 0;
-    NSInteger recorded = 0;
-    UIView *child = bar.superview;
-    UIView *parent = child ? child.superview : nil;
-    Class gradCls = DHGradientLayerClass();
-    for (NSInteger level = 2; parent && level <= 12; level++, child = parent, parent = parent.superview) {
-        NSInteger childIdx = [parent.subviews indexOfObject:child];
-        if (childIdx == NSNotFound) continue;
-        for (UIView *sib in parent.subviews) {
-            if (sib == child) continue;
-            CGRect sibWinF = [sib convertRect:sib.bounds toView:nil];
-            if (!CGRectIntersectsRect(sibWinF, barWinF)) continue;
-            seen++;
-            BOOL behind = [parent.subviews indexOfObject:sib] < childIdx;
-            NSString *cn = NSStringFromClass([sib class]);
-            if (recorded < 12) {
-                [out appendFormat:@"%@上%ld:%@ %@ bg=%@ ", behind ? @"后" : @"前", (long)level, cn, NSStringFromCGRect(sibWinF), DHGreyColorDesc(sib.backgroundColor)];
-                CGColorRef lbg = sib.layer.backgroundColor;
-                if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
-                for (CALayer *sub in sib.layer.sublayers) {
-                    if (gradCls && [sub isKindOfClass:gradCls]) { [out appendString:@"渐变 "]; break; }
-                }
-                if ([sib isKindOfClass:[UIVisualEffectView class]]) [out appendString:@"毛玻璃 "];
-                if ([sib isKindOfClass:[UIImageView class]]) [out appendFormat:@"图=%@ ", ((UIImageView *)sib).image ? @"有" : @"无"];
-                recorded++;
-            }
-            // v1.47: probe only — record, never clear. The grey is
-            // the container base showing through where the player
-            // was shortened; clearing a near full-screen container
-            // only turns it black.
-        }
-        if ([parent isKindOfClass:[UIWindow class]]) break;
-    }
-    [out appendFormat:@"（重叠同级 %ld 个）", (long)seen];
-    if (out.length > 4000) {
-        out = [NSMutableString stringWithString:[[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"]];
-    }
-    dhBarBehindSiblingsProbe = [out copy];
-}
-
-// v1.49: DHBarSampleWindowPixel deleted — CALayer renderInContext
-// cannot capture video frames, so the bar-centre / reference pair
-// always came back 0.00/0.00 and the brightness ratio was never
-// computable (v1.48 diagnostic). The frame probe below now answers
-// the underlying question by measuring the video picture itself.
-
-// v1.48: readiness gate — ALL validity checks BEFORE taking a throttle
-// slot (user root cause, 2026-12-06 08:48). v1.47 took the 2s slot in
-// DHBarClearGrey first, then the sub-probes found no window and
-// returned; the real in-window calls all landed in the same 2s and
-// were throttled away, so every bar stayed "未探查". The bar appears
-// as configureUI (not yet in a window) -> didMoveToWindow ->
-// layoutSubviews, only milliseconds apart — configureUI grabbed the
-// slot first. dhBarReadyCount counts how many times a bar was
-// actually ready (in a window with a real frame): if the next report
-// is still unprobed but this count is 0, the bar class never got on
-// screen and the grey bar seen is some other view.
-static BOOL DHBarReadyForProbe(UIView *bar) {
-    if (!bar.window) return NO;
-    CGRect f = [bar convertRect:bar.bounds toView:nil];
-    // v1.49: the bar must be actually VISIBLE on screen — v1.48
-    // counted a scrolled-away cell (bar y=-41190, screen 956 tall)
-    // as ready because it only checked window + size.
-    BOOL ok = CGRectGetWidth(f) > 0 && CGRectGetHeight(f) > 0 && !bar.hidden && bar.alpha > 0.01 &&
-        CGRectIntersectsRect(f, bar.window.bounds);
-    if (ok) dhBarReadyCount++;
-    return ok;
-}
-
-// v1.47: shared 2s throttle for the expensive bar probes (chain /
-// siblings / descendants / frames). layoutSubviews can fire every
-// scroll frame; without this the probes walk the whole tree each
-// time. One timestamp slot per probe site.
-static BOOL DHBarProbeThrottleOK(NSTimeInterval *lastAt) {
-    if (!lastAt) return NO;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - *lastAt < 2.0) return NO;
-    *lastAt = now;
-    return YES;
-}
-
-// v1.48: find the player view for the three-frame probe.
-// (1) ancestor walk (v1.47): first ancestor whose class name contains
-//     Player or VideoView.
-// (2) if not found: search the cell's subtree (DFS depth<=6, node cap
-//     400) for the largest view whose class name contains Player or
-//     VideoView (e.g. TTPlayerView). The player is a SIBLING subtree,
-//     not an ancestor of the bar — the v1.44 chain has no Player-named
-//     ancestor, so the ancestor-only walk can never find it.
-// (3) if still not found: record the largest big view in the cell
-//     subtree (frame width>=400, height>=700) as a diagnostic
-//     candidate only — never use it for the verdict (it is usually
-//     the cell container, not the player).
-static void DHBarFindPlayerWalk(UIView *v, NSInteger depth, NSInteger *nodes, UIView **bestName, CGFloat *bestNameArea, UIView **bestBig, CGFloat *bestBigArea) {
-    if (!v || depth > 6 || !nodes || *nodes >= 400) return;
-    (*nodes)++;
-    NSString *cn = NSStringFromClass([v class]);
-    BOOL nameHit = ([cn rangeOfString:@"Player"].location != NSNotFound ||
-                    [cn rangeOfString:@"VideoView"].location != NSNotFound);
-    CGFloat w = CGRectGetWidth(v.frame), h = CGRectGetHeight(v.frame);
-    CGFloat area = w * h;
-    if (nameHit && area > *bestNameArea) { *bestName = v; *bestNameArea = area; }
-    if (depth >= 1 && w >= 400 && h >= 700 && area > *bestBigArea) { *bestBig = v; *bestBigArea = area; }
-    for (UIView *sub in v.subviews) {
-        DHBarFindPlayerWalk(sub, depth + 1, nodes, bestName, bestNameArea, bestBig, bestBigArea);
-        if (*nodes >= 400) return;
-    }
-}
-
-// v1.49: video-picture accessors on TTPlayerView, verified against
-// the AwemeCore method table: videoAreaFrame {CGRect}16@0:8 (the
-// picture rect in the player's own coordinates) and getOsView
-// @16@0:8 (the OS render view). TTPlayerView2 has getOsView but
-// no videoAreaFrame — there the OS view frame is the picture
-// proxy. All calls are guarded by respondsToSelector.
-@interface TTPlayerView : UIView
-- (CGRect)videoAreaFrame;
-- (UIView *)getOsView;
-@end
-
-// v1.47: three-frame probe — the user's root-cause hypothesis:
-// Douyin shortens the player to make room for the bottom tip bar,
-// so behind the (already transparent) bar there is only the cell /
-// container base colour, not a grey layer. Record in window
-// coordinates: (1) the bar, (2) the player view, (3) the cell.
-// v1.48: the verdict no longer compares against the cell bottom —
-// the 956-tall cell includes the 83pt tab-bar zone below the video
-// area, so "cell bottom - bar height" is off by 83pt. Instead compare
-// the player bottom against the BAR's own edges (scroll-invariant,
-// same coordinate space): player bottom == bar top means shortened
-// to make room for the bar; player bottom == bar bottom means the
-// player extends under the bar.
-// v1.49: only record when the bar is actually visible on screen
-// (v1.48 recorded a scrolled-away cell, bar y=-41190), and measure
-// the video PICTURE inside the player (videoAreaFrame / getOsView)
-// instead of the full-height container — the container bottom
-// cannot tell whether the picture was shortened.
-static void DHBarFrameProbe(UIView *bar, NSString *tag) {
-    if (!bar || !bar.window) return;
-    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
-    // v1.49: only record when the bar is actually visible on screen
-    // (window frame intersects the window bounds).
-    if (!CGRectIntersectsRect(barWinF, bar.window.bounds)) return;
-    UIView *player = nil;
-    UIView *cell = nil;
-    NSString *playerHow = nil;
-    for (UIView *anc = bar.superview; anc; anc = anc.superview) {
-        NSString *cn = NSStringFromClass([anc class]);
-        if (!player && ([cn rangeOfString:@"Player"].location != NSNotFound ||
-                        [cn rangeOfString:@"VideoView"].location != NSNotFound)) {
-            player = anc;
-            playerHow = @"祖先";
-        }
-        if (!cell && [cn rangeOfString:@"Cell"].location != NSNotFound) {
-            cell = anc;
-        }
-        if (player && cell) break;
-        if ([anc isKindOfClass:[UIWindow class]]) break;
-    }
-    UIView *bigFallback = nil;
-    if (!player && cell) {
-        UIView *bestName = nil; CGFloat bestNameArea = 0;
-        UIView *bestBig = nil; CGFloat bestBigArea = 0;
-        NSInteger nodes = 0;
-        for (UIView *sub in cell.subviews) {
-            DHBarFindPlayerWalk(sub, 1, &nodes, &bestName, &bestNameArea, &bestBig, &bestBigArea);
-            if (nodes >= 400) break;
-        }
-        if (bestName) { player = bestName; playerHow = @"cell子树·类名"; }
-        bigFallback = bestBig;
-    }
-    NSString *cellDesc = @"（未找到 cell）";
-    if (cell) {
-        CGRect cf = [cell convertRect:cell.bounds toView:nil];
-        // v1.49: which on-screen cell is this? position among the
-        // table's visible rows (the recorded frame must be the
-        // on-screen one, not a scrolled-away cell).
-        NSString *cellIndexDesc = @"";
-        UIView *cellView = cell;
-        if (![cellView isKindOfClass:[UITableViewCell class]] && [cellView.superview isKindOfClass:[UITableViewCell class]]) cellView = cellView.superview;
-        UITableView *table = nil;
-        for (UIView *anc = cellView; anc; anc = anc.superview) {
-            if ([anc isKindOfClass:[UITableView class]]) { table = (UITableView *)anc; break; }
-            if ([anc isKindOfClass:[UIWindow class]]) break;
-        }
-        if (table && [cellView isKindOfClass:[UITableViewCell class]]) {
-            NSIndexPath *ip = [table indexPathForCell:(UITableViewCell *)cellView];
-            NSArray *vis = [table indexPathsForVisibleRows] ?: @[];
-            NSInteger pos = ip ? (NSInteger)[vis indexOfObject:ip] : -1;
-            cellIndexDesc = [NSString stringWithFormat:@"屏幕内第%ld个cell（共%ld个可见，row %ld）", (long)(pos >= 0 ? pos + 1 : 0), (long)vis.count, (long)(ip ? (long)ip.row : -1)];
-        }
-        cellDesc = [NSString stringWithFormat:@"%@ %@ %@", NSStringFromClass([cell class]), NSStringFromCGRect(cf), cellIndexDesc];
-    }
-    NSString *playerDesc = @"（未找到播放器视图）";
-    NSString *pictureDesc = @"";
-    NSString *verdict = @"画面被缩短：无法判断";
-    if (player) {
-        CGRect pf = [player convertRect:player.bounds toView:nil];
-        playerDesc = [NSString stringWithFormat:@"%@ %@（%@）", NSStringFromClass([player class]), NSStringFromCGRect(pf), playerHow];
-        // v1.49: measure the VIDEO PICTURE inside the container, not
-        // the container itself. v1.48 showed the container is full
-        // height (TTPlayerView 440x956 = cell height) even when the
-        // picture is shortened, so container bottoms can never tell
-        // whether the picture was shortened. Both the raw
-        // videoAreaFrame and its window conversion are recorded, so
-        // the coordinate space can be checked from the report.
-        CGFloat pictureBottom = NAN;
-        if ([player respondsToSelector:@selector(videoAreaFrame)]) {
-            CGRect va = [(TTPlayerView *)player videoAreaFrame];
-            CGRect vaWin = [player convertRect:va toView:nil];
-            pictureDesc = [NSString stringWithFormat:@"画面=videoAreaFrame%@→窗口%@", NSStringFromCGRect(va), NSStringFromCGRect(vaWin)];
-            pictureBottom = CGRectGetMaxY(vaWin);
-        }
-        if (isnan(pictureBottom) && [player respondsToSelector:@selector(getOsView)]) {
-            UIView *osView = [(TTPlayerView *)player getOsView];
-            if (osView) {
-                CGRect osWin = [osView convertRect:osView.bounds toView:nil];
-                pictureDesc = [NSString stringWithFormat:@"画面=getOsView %@ %@", NSStringFromClass([osView class]), NSStringFromCGRect(osWin)];
-                pictureBottom = CGRectGetMaxY(osWin);
-            }
-        }
-        if (isnan(pictureBottom)) {
-            // No video accessor on this player class — list its direct
-            // subviews (class + frame) so the next version can pick one.
-            NSMutableString *subs = [NSMutableString stringWithString:@"（无画面接口，子视图："];
-            NSInteger n = 0;
-            for (UIView *sub in player.subviews) {
-                if (n >= 8) break;
-                [subs appendFormat:@"%@%@ ", NSStringFromClass([sub class]), NSStringFromCGRect(sub.frame)];
-                n++;
-            }
-            [subs appendString:@"）"];
-            pictureDesc = [subs copy];
-        }
-        CGFloat barTop = CGRectGetMinY(barWinF);
-        CGFloat barBottom = CGRectGetMaxY(barWinF);
-        if (!isnan(pictureBottom)) {
-            if (fabs(pictureBottom - barTop) <= 2.0) {
-                verdict = [NSString stringWithFormat:@"画面被缩短：是（画面底边 %.1f ≈ 条顶边 %.1f，差 %+.1fpt）", pictureBottom, barTop, pictureBottom - barTop];
-            } else if (fabs(pictureBottom - barBottom) <= 2.0) {
-                verdict = [NSString stringWithFormat:@"画面被缩短：否（画面底边 %.1f ≈ 条底边 %.1f，铺满到条下，差 %+.1fpt）", pictureBottom, barBottom, pictureBottom - barBottom];
-            } else {
-                verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（画面底边 %.1f，条顶边 %.1f，条底边 %.1f）", pictureBottom, barTop, barBottom];
-            }
-        } else {
-            verdict = [NSString stringWithFormat:@"画面被缩短：无法判断（无画面接口；条顶边 %.1f，条底边 %.1f）", barTop, barBottom];
-        }
-    } else if (bigFallback) {
-        CGRect bf = [bigFallback convertRect:bigFallback.bounds toView:nil];
-        playerDesc = [NSString stringWithFormat:@"（未找到播放器视图；cell 子树最大候选 %@ %@，只作参考，不作结论）", NSStringFromClass([bigFallback class]), NSStringFromCGRect(bf)];
-    }
-    dhBarFrameProbe = [NSString stringWithFormat:@"【%@】条=%@ 播放器=%@ %@ cell=%@ %@", tag, NSStringFromCGRect(barWinF), playerDesc, pictureDesc, cellDesc, verdict];
-}
-
-// v1.49: DHBarCenterPixelProbe deleted (see DHBarSampleWindowPixel
-// note above) — both sampled points came back black in v1.48, so
-// the probe only ever reported "无法比对". No in-process pixel
-// sampling can capture the video picture; the frame probe measures
-// the picture rect instead.
-
-// v1.46: recurse into one container's descendants (depth<=2) and
-// record any grey/dark layer overlapping the bar rect. v1.47:
-// probe only, never clear — the grey is the container base, not
-// a layer. Inside a Player/Progress/TTPlayer subtree probe only
-// — that is the video / progress bar itself. Never text/controls,
-// never a full-cell cover image.
-static void DHBarDescendantGreyWalk(UIView *v, UIView *bar, CGRect barWinF, NSInteger depth, BOOL protect, NSMutableString *out, NSInteger *recorded) {
-    if (!v || depth > 2 || !out || !recorded) return;
-    for (UIView *sub in v.subviews) {
-        NSString *cn = NSStringFromClass([sub class]);
-        BOOL subProtect = protect ||
-            [cn rangeOfString:@"Player"].location != NSNotFound ||
-            [cn rangeOfString:@"Progress"].location != NSNotFound ||
-            [cn rangeOfString:@"TTPlayer"].location != NSNotFound;
-        BOOL isText = [sub isKindOfClass:[UILabel class]] || [sub isKindOfClass:[UIButton class]] ||
-            [sub isKindOfClass:[UIControl class]];
-        CGRect f = [sub convertRect:sub.bounds toView:nil];
-        BOOL overlaps = CGRectIntersectsRect(f, barWinF);
-        if (!overlaps || isText) {
-            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded);
-            continue;
-        }
-        BOOL grey = DHColorIsGreyish(sub.backgroundColor);
-        CGColorRef lbg = sub.layer.backgroundColor;
-        BOOL layerGrey = lbg && DHColorIsGreyish([UIColor colorWithCGColor:lbg]);
-        BOOL gradGrey = NO;
-        Class gradCls = DHGradientLayerClass();
-        for (CALayer *sl in sub.layer.sublayers) {
-            if (gradCls && [sl isKindOfClass:gradCls] && DHGradientLayerIsGrey(sl)) { gradGrey = YES; break; }
-        }
-        BOOL hasImage = [sub isKindOfClass:[UIImageView class]] && ((UIImageView *)sub).image;
-        if (!grey && !layerGrey && !gradGrey && !hasImage) {
-            DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded);
-            continue;
-        }
-        if (*recorded < 8) {
-            [out appendFormat:@"子孙%ld:%@ %@ bg=%@ ", (long)depth, cn, NSStringFromCGRect(f), DHGreyColorDesc(sub.backgroundColor)];
-            if (lbg) [out appendFormat:@"layerBg=%@ ", DHGreyColorDesc([UIColor colorWithCGColor:lbg])];
-            if (gradGrey) [out appendString:@"灰渐变 "];
-            if (hasImage) [out appendString:@"图=有 "];
-            if (subProtect) [out appendString:@"（视频/进度内，只记不清） "];
-            (*recorded)++;
-        }
-        // v1.47: probe only — record, never clear.
-        DHBarDescendantGreyWalk(sub, bar, barWinF, depth + 1, subProtect, out, recorded);
-    }
-}
-
-// v1.46: descendants of the overlapping BEHIND-bar siblings. The
-// v1.45 probe found only bg=nil containers behind the bar; the grey
-// tone must live one or two levels down (a fade inside the progress
-// / sticker containers) or in the video's own bottom fade. Record
-// the grey descendants. v1.47: probe only, never clear.
-static void DHBarDescendantGreyProbe(UIView *bar, NSString *tag) {
-    if (!bar || !bar.window) return;
-    CGRect barWinF = [bar convertRect:bar.bounds toView:nil];
-    if (CGRectGetWidth(barWinF) <= 0 || CGRectGetHeight(barWinF) <= 0) return;
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"【%@】条rect=%@ ", tag, NSStringFromCGRect(barWinF)];
-    NSInteger recorded = 0;
-    NSInteger seen = 0;
-    UIView *child = bar.superview;
-    UIView *parent = child ? child.superview : nil;
-    for (NSInteger level = 2; parent && level <= 12; level++, child = parent, parent = parent.superview) {
-        NSInteger childIdx = [parent.subviews indexOfObject:child];
-        if (childIdx == NSNotFound) continue;
-        for (UIView *sib in parent.subviews) {
-            if (sib == child) continue;
-            CGRect sibWinF = [sib convertRect:sib.bounds toView:nil];
-            if (!CGRectIntersectsRect(sibWinF, barWinF)) continue;
-            BOOL behind = [parent.subviews indexOfObject:sib] < childIdx;
-            if (!behind) continue;
-            seen++;
-            DHBarDescendantGreyWalk(sib, bar, barWinF, 0, NO, out, &recorded);
-        }
-        if ([parent isKindOfClass:[UIWindow class]]) break;
-    }
-    [out appendFormat:@"（重叠后同级 %ld 个，记灰层 %ld 个）", (long)seen, (long)recorded];
-    if (out.length > 4000) {
-        out = [NSMutableString stringWithString:[[out substringToIndex:4000] stringByAppendingString:@"…（已截断）"]];
-    }
-    dhBarDescendantGreyProbe = [out copy];
-}
-
-// Clear for one bar: itself + its own subtree only. The sibling /
-// descendant / chain / frame passes are diagnostic probes (v1.47),
-// not clears — the grey is the container base showing through
-// where the player was shortened, not a layer to clear. Returns
-// layers cleared on the bar itself; *chainOut receives the full
-// chain probe for the diagnostic.
-static NSInteger DHBarClearGrey(UIView *bar, NSString *tag, NSString **chainOut) {
-    if (!bar) return 0;
-    NSMutableString *found = [NSMutableString string];
-    NSInteger cleared = 0;
-    cleared += DHBarClearOneView(bar, found, @"本条");
-    DHBarClearSubtree(bar, bar, 0, found, &cleared);
-    // v1.47: the sibling / descendant / chain / frame probes below
-    // are diagnostic only (shared 2s throttle) and never clear —
-    // the grey is the container base showing through where the
-    // player was shortened, not a layer. Only the bar itself is
-    // still cleared (above). The v1.46 pixel sample was deleted in
-    // v1.49 (renderInContext cannot capture video frames).
-    // v1.48: readiness FIRST, throttle LAST (user root cause,
-    // 2026-12-06 08:48) — the old order let configureUI (pre-window)
-    // eat the 2s slot and starve every later in-window call.
-    if (DHBarReadyForProbe(bar) && DHBarProbeThrottleOK(&dhBarProbeLastAt)) {
-        DHBarBehindSiblingsProbe(bar, tag);
-        DHBarDescendantGreyProbe(bar, tag);
-        DHBarFrameProbe(bar, tag);
-        // v1.44: only record the chain once the bar is on screen
-        // with a real frame — the v1.43 chain was all {{0,0},{0,0}}
-        // with no ancestors because the probe ran pre-layout
-        // (superview nil). Leave *chainOut untouched otherwise, so
-        // a good chain is kept.
-        if (chainOut && bar.window && CGRectGetWidth(bar.bounds) > 0 && CGRectGetHeight(bar.bounds) > 0) {
-            *chainOut = DHBarFullChainProbe(bar, tag);
-        }
-    }
-    if (found.length) {
-        if ([tag isEqualToString:@"相关搜索"]) dhRelatedSearchGreyProbe = [found copy];
-        else if ([tag isEqualToString:@"相关搜索·普通"]) dhNormalSearchGreyProbe = [found copy];
-        else dhCollectionGreyProbe = [found copy];
-    }
-    return cleared;
-}
-
-// v1.43: setBackgroundColor: guard shared by the three bottom bars.
-// If Douyin writes a grey bg, force clear. A write over a previous
-// clear (current bg already transparent) counts as a re-set, so the
-// diagnostic can tell "cleared then written back" apart from "never
-// cleared". Returns YES when the write was intercepted.
-static BOOL DHBarGuardGreySet(UIView *v, UIColor *color, NSInteger *resetCount) {
-    if (!color || !DHColorIsGreyish(color)) return NO;
-    UIColor *cur = v.backgroundColor;
-    if (cur && CGColorGetAlpha(cur.CGColor) < 0.05 && resetCount) (*resetCount)++;
-    return YES;
-}
-
-// v1.44: runtime install probe — proves at %ctor (and on every scan)
-// whether each bar class and each hooked selector exists in this
-// build, so a 0 in the diagnostic can be told apart as "hook
-// installed, bar never appeared" vs "class/method missing, hook
-// never installed". NOTE: layoutSubviews / didMoveToWindow /
-// setBackgroundColor: are UIView methods, so they read "有" whenever
-// the class exists — the class-specific selectors are the
-// informative ones.
-static BOOL DHBarMethodExists(Class cls, SEL sel) {
-    if (!cls || !sel) return NO;
-    return class_getInstanceMethod(cls, sel) != NULL;
-}
-
-static NSString *DHBarInstallProbeString(void) {
-    NSMutableString *s = [NSMutableString string];
-    Class adCls = NSClassFromString(@"AWEFeedBottomBarRelatedSearchTipView");
-    Class normalCls = NSClassFromString(@"AWEFeedRelatedSearchTipView");
-    Class tipCls = NSClassFromString(@"AWEFeedBottomBarTipView");
-    Class hostCls = NSClassFromString(@"AWEPlayInteractionNewRelatedSearchElement");
-    [s appendFormat:@"广告条类=%@ configureUI=%@ didMoveToWindow=%@ 高度=%@ | ",
-        adCls ? @"有" : @"无",
-        DHBarMethodExists(adCls, @selector(configureUI)) ? @"有" : @"无",
-        DHBarMethodExists(adCls, @selector(didMoveToWindow)) ? @"有" : @"无",
-        DHBarMethodExists(adCls, @selector(applyFeedBottomBarHeight:)) ? @"有" : @"无"];
-    [s appendFormat:@"普通条类=%@ reload=%@ layout=%@ | ",
-        normalCls ? @"有" : @"无",
-        DHBarMethodExists(normalCls, @selector(reloadWithModel:)) ? @"有" : @"无",
-        DHBarMethodExists(normalCls, @selector(layoutSubviews)) ? @"有" : @"无"];
-    [s appendFormat:@"合集条类=%@ configSubViews=%@ configWithModel=%@ layout=%@ | ",
-        tipCls ? @"有" : @"无",
-        DHBarMethodExists(tipCls, @selector(configSubViews)) ? @"有" : @"无",
-        DHBarMethodExists(tipCls, @selector(configWithModel:indexPath:isClickToEnter:)) ? @"有" : @"无",
-        DHBarMethodExists(tipCls, @selector(layoutSubviews)) ? @"有" : @"无"];
-    [s appendFormat:@"宿主元素类=%@ updateTip=%@ layout=%@ didDisplay=%@",
-        hostCls ? @"有" : @"无",
-        DHBarMethodExists(hostCls, @selector(updateRelatedSearchTipView)) ? @"有" : @"无",
-        DHBarMethodExists(hostCls, @selector(layoutElementView)) ? @"有" : @"无",
-        DHBarMethodExists(hostCls, @selector(viewController_didDisplay)) ? @"有" : @"无"];
-    return s;
-}
-
-// v1.48: player-layout deep dive — who sets the player to ~833 high.
-// Three probe points, one shared output string (source-tagged) and one
-// shared 2s throttle slot: TTPlayerView / TTPlayerView2 layoutSubviews
-// (both verified v16@0:8 on the class) and AWEElementStackView
-// layoutSubviews (merged into its existing hook below — a second
-// layoutSubviews hook on the same class would be a duplicate symbol).
-// Probe-only: record the laid-out frame + the first 8 stack frames,
-// never change anything.
-static void DHBarRecordPlayerLayout(NSString *source, CGRect frame) {
-    if (!DHBarProbeThrottleOK(&dhBarPlayerLayoutLastAt)) return;
-    NSArray *stack = [NSThread callStackSymbols];
-    NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"【%@】frame=%@ 调用栈:\n", source, NSStringFromCGRect(frame)];
-    NSInteger n = 0;
-    for (NSString *f in stack) {
-        if (n >= 8) break;
-        [s appendFormat:@"%@\n", f];
-        n++;
-    }
-    dhBarPlayerLayoutProbe = [s copy];
-}
-
-%hook TTPlayerView
-- (void)layoutSubviews {
-    %orig;
-    UIView *v = (UIView *)(id)self;
-    if (v.window) {
-        CGRect wf = [v convertRect:v.bounds toView:nil];
-        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 800 && CGRectGetHeight(wf) <= 880) {
-            DHBarRecordPlayerLayout(@"TTPlayerView.layoutSubviews", wf);
-        }
-    }
-}
-%end
-
-%hook TTPlayerView2
-- (void)layoutSubviews {
-    %orig;
-    UIView *v = (UIView *)(id)self;
-    if (v.window) {
-        CGRect wf = [v convertRect:v.bounds toView:nil];
-        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 800 && CGRectGetHeight(wf) <= 880) {
-            DHBarRecordPlayerLayout(@"TTPlayerView2.layoutSubviews", wf);
-        }
-    }
-}
-%end
-
-%hook AWEFeedBottomBarRelatedSearchTipView
-- (UIColor *)bgColor {
-    return [UIColor clearColor];
-}
-- (void)setBackgroundColor:(UIColor *)color {
-    // v1.43: re-set guard — if Douyin writes the grey back after a
-    // clear, force clear and count it.
-    if (DHBarGuardGreySet((UIView *)(id)self, color, &dhRelatedSearchResetCount)) {
-        %orig([UIColor clearColor]);
-        return;
-    }
-    %orig(color);
-}
-- (void)configureUI {
-    %orig;
-    // v1.32 lesson: self is a forward-declared class here — cast
-    // to id before any message send, or the build fails with
-    // "receiver type ... is a forward declaration".
-    if ([(id)self isKindOfClass:[UIView class]]) {
-        NSString *chain = nil;
-        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        if (chain) dhRelatedSearchChainProbe = chain;
-        dhRelatedSearchTransparentCount++;
-    }
-}
-- (void)didMoveToWindow {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) {
-        NSString *chain = nil;
-        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        if (chain) dhRelatedSearchChainProbe = chain;
-        dhRelatedSearchTransparentCount++;
-    }
-}
-- (void)applyFeedBottomBarHeight:(CGFloat)height {
-    // v1.47: probe only — record the height and the call stack that
-    // delivers it, so the diagnostic shows which controller takes
-    // this height and shortens the player. Never change height here
-    // (the bar's own layout uses it; passing 0 would squash or hide
-    // the bar). Binary-verified signature: v24@0:8d16 (CGFloat).
-    if (DHBarProbeThrottleOK(&dhBarHeightProbeLastAt)) {
-        NSArray *stack = [NSThread callStackSymbols];
-        NSMutableString *s = [NSMutableString string];
-        [s appendFormat:@"height=%.1f 调用栈:\n", (double)height];
-        NSInteger n = 0;
-        for (NSString *frame in stack) {
-            if (n >= 8) break;
-            [s appendFormat:@"%@\n", frame];
-            n++;
-        }
-        dhBarHeightProbe = [s copy];
-    }
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]]) {
-        NSString *chain = nil;
-        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        if (chain) dhRelatedSearchChainProbe = chain;
-        dhRelatedSearchTransparentCount++;
-    }
-}
-- (void)layoutSubviews {
-    %orig;
-    // v1.44: post-layout pass — the chain probe only records once
-    // the bar is in a window with a real frame (see DHBarClearGrey).
-    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window && CGRectGetWidth(((UIView *)(id)self).bounds) > 0) {
-        NSString *chain = nil;
-        dhRelatedSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索", &chain);
-        if (chain) dhRelatedSearchChainProbe = chain;
-        dhRelatedSearchTransparentCount++;
-    }
-}
-%end
-
-// v1.43: the NORMAL-video related-search bar — AWEFeedRelatedSearchTipView
-// (41.4.0 dump: _imageView / _tipsLabel / _arrowView, reloadWithModel:,
-// layoutSubviews; no bgColor method, so the v1.39–v1.42 hooks on the ad
-// class never touched it — that is why ads went transparent and normal
-// videos stayed grey). Hook its data-load point (reloadWithModel:) and
-// its layout pass, plus the setBackgroundColor: guard. Same clear as
-// the ad bar; counters kept separate so the diagnostic shows ad vs
-// normal side by side. Always on, no switch.
-%hook AWEFeedRelatedSearchTipView
-- (void)reloadWithModel:(id)model {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]]) {
-        NSString *chain = nil;
-        dhNormalSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索·普通", &chain);
-        if (chain) dhNormalSearchChainProbe = chain;
-        dhNormalSearchTransparentCount++;
-    }
-}
-- (void)layoutSubviews {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]]) {
-        NSString *chain = nil;
-        dhNormalSearchGreyClearedCount += DHBarClearGrey((UIView *)(id)self, @"相关搜索·普通", &chain);
-        if (chain) dhNormalSearchChainProbe = chain;
-        dhNormalSearchTransparentCount++;
-    }
-}
-- (void)setBackgroundColor:(UIColor *)color {
-    if (DHBarGuardGreySet((UIView *)(id)self, color, &dhNormalSearchResetCount)) {
-        %orig([UIColor clearColor]);
-        return;
-    }
-    %orig(color);
-}
-%end
-
-// v1.42 (item 2): the "合集 · xxx" bar is a different bar from the
-// related-search one — most likely the generic AWEFeedBottomBarTipView
-// (41.4.0 dump: titleLabel + rightButton "下一集" + leftImageView +
-// backgroundImageView — the grey band may be that background image
-// view, which the old walk skipped as UIImageView). Only bars whose
-// title contains "合集" are touched; other tip views are left alone.
-// Same chain probe + clear as the related-search bar.
-static void DHCollectionBarMaybe(UIView *bar) {
-    if (!bar) return;
-    // v1.43: the v1.42 diagnostic never saw a collection bar — the
-    // title is only set in configWithModel:, AFTER configSubViews /
-    // didMoveToWindow, so the old title gate returned before any probe
-    // ran. Always record the chain (the diagnostic needs it even
-    // before the title lands); only CLEAR once the title says 合集.
-    dhCollectionSeenCount++;
-    // v1.44: only record the chain once on screen — the v1.43
-    // unconditional probe recorded a {{0,0},{0,0}} chain with no
-    // ancestors (pre-layout, superview nil).
-    // v1.47: chain probe throttled to 2s (it used to run on every
-    // configSubViews / configWithModel / layoutSubviews /
-    // didMoveToWindow).
-    if (bar.window && CGRectGetWidth(bar.bounds) > 0 && CGRectGetHeight(bar.bounds) > 0 &&
-        DHBarProbeThrottleOK(&dhBarProbeLastAt)) {
-        dhCollectionChainProbe = DHBarFullChainProbe(bar, @"合集");
-    }
-    id titleLabel = DHValueForKeySafe((id)bar, @"titleLabel");
-    NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
-    if (!title || [title rangeOfString:@"合集"].location == NSNotFound) return;
-    NSString *chain = nil;
-    dhCollectionGreyClearedCount += DHBarClearGrey(bar, @"合集", &chain);
-    if (chain) dhCollectionChainProbe = chain;
-    dhCollectionTransparentCount++;
-}
-
-%hook AWEFeedBottomBarTipView
-- (void)configSubViews {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]]) DHCollectionBarMaybe((UIView *)(id)self);
-}
-- (void)configWithModel:(id)model indexPath:(NSIndexPath *)indexPath isClickToEnter:(BOOL)isClickToEnter {
-    %orig;
-    // v1.43: the title ("合集 · xxx") is only set here — the old hooks
-    // ran before the title existed, so the gate never passed and the
-    // v1.42 diagnostic never saw a collection bar.
-    if ([(id)self isKindOfClass:[UIView class]]) DHCollectionBarMaybe((UIView *)(id)self);
-}
-- (void)layoutSubviews {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]]) DHCollectionBarMaybe((UIView *)(id)self);
-}
-- (void)didMoveToWindow {
-    %orig;
-    if ([(id)self isKindOfClass:[UIView class]] && ((UIView *)(id)self).window) DHCollectionBarMaybe((UIView *)(id)self);
-}
-- (void)setBackgroundColor:(UIColor *)color {
-    // v1.43: re-set guard, only for bars already titled 合集 — other
-    // tip bars are left alone.
-    if (color && DHColorIsGreyish(color)) {
-        id titleLabel = DHValueForKeySafe((id)self, @"titleLabel");
-        NSString *title = [titleLabel isKindOfClass:[UILabel class]] ? ((UILabel *)titleLabel).text : nil;
-        if (title && [title rangeOfString:@"合集"].location != NSNotFound &&
-            DHBarGuardGreySet((UIView *)(id)self, color, &dhCollectionResetCount)) {
-            %orig([UIColor clearColor]);
-            return;
-        }
-    }
-    %orig(color);
-}
-%end
-
-// v1.47: live-window scan DELETED (user doc item 1) — depth<=8 /
-// 2000 nodes never reaches the bar (window->bar is far deeper
-// than 8 levels), so it always found 0 bars; the host-element
-// hook already covers mounted tips.
-
-// v1.44: the host element mounts the tip view — hook it to learn
-// which concrete class normal videos actually use (ad class,
-// normal class, or something else entirely), and clear the mounted
-// tip view regardless of which class it is. Binary-verified:
-// updateRelatedSearchTipView / layoutElementView /
-// viewController_didDisplay all exist (v16@0:8);
-// _relatedSearchTipView is UIView<AWEFeedCommerceBottomTipProtocol>.
-// Clear is throttled: a new tip instance, or >2s since the last
-// clear (layoutElementView can fire often); the scan above is the
-// backstop for grey written back later.
-static void DHBarHostElementSeen(id element) {
-    if (!element) return;
-    dhHostElementSeenCount++;
-    id tip = DHValueForKeySafe(element, @"relatedSearchTipView");
-    if (![tip isKindOfClass:[UIView class]]) return;
-    UIView *tipView = (UIView *)tip;
-    NSString *cn = NSStringFromClass([tipView class]);
-    if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) dhHostAdCount++;
-    else if ([cn isEqualToString:@"AWEFeedRelatedSearchTipView"]) dhHostNormalCount++;
-    else dhHostOtherCount++;
-    dhHostTipClassProbe = [NSString stringWithFormat:@"最近=%@（广告条 %ld / 普通条 %ld / 其他 %ld）", cn, (long)dhHostAdCount, (long)dhHostNormalCount, (long)dhHostOtherCount];
-    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (tipView != dhHostLastTip || now - dhHostLastClearAt > 2.0) {
-        dhHostLastTip = tipView;
-        dhHostLastClearAt = now;
-        NSString *chain = nil;
-        if ([cn isEqualToString:@"AWEFeedBottomBarRelatedSearchTipView"]) {
-            dhRelatedSearchGreyClearedCount += DHBarClearGrey(tipView, @"相关搜索", &chain);
-            if (chain) dhRelatedSearchChainProbe = chain;
-            dhRelatedSearchTransparentCount++;
-        } else {
-            // Normal class, or an unknown concrete class — clear it
-            // anyway and record the chain under the normal line.
-            dhNormalSearchGreyClearedCount += DHBarClearGrey(tipView, @"相关搜索·普通", &chain);
-            if (chain) dhNormalSearchChainProbe = chain;
-            dhNormalSearchTransparentCount++;
-        }
-    }
-}
-
-%hook AWEPlayInteractionNewRelatedSearchElement
-- (void)updateRelatedSearchTipView {
-    %orig;
-    DHBarHostElementSeen((id)self);
-}
-- (void)layoutElementView {
-    %orig;
-    DHBarHostElementSeen((id)self);
-}
-- (void)viewController_didDisplay {
-    %orig;
-    DHBarHostElementSeen((id)self);
-}
-%end
 
 // ---------- DYKiller 4: block left-swipe sidebar ----------
 %hook AWELeftSideBarManager
@@ -16596,15 +15241,6 @@ static void DHGlobalScaleRefreshAll(void) {
     %orig;
     DHInfoLongPressCopyApplyStack(self);
     DHGlobalScaleApplyStack(self);
-    // v1.48: player-layout deep dive — record the layout pass when
-    // this stack is the bar's container (440x40 at y>800). Probe-only.
-    UIView *sv = (UIView *)(id)self;
-    if (sv.window) {
-        CGRect wf = [sv convertRect:sv.bounds toView:nil];
-        if (CGRectGetWidth(wf) > 400 && CGRectGetHeight(wf) >= 30 && CGRectGetHeight(wf) <= 50 && CGRectGetMinY(wf) > 800) {
-            DHBarRecordPlayerLayout(@"AWEElementStackView.layoutSubviews", wf);
-        }
-    }
 }
 - (NSArray<__kindof UIView *> *)arrangedSubviews {
     // DYYY applies the left-stack scale here too (layoutSubviews
@@ -17207,14 +15843,9 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     dhStartupTime = [[NSDate date] timeIntervalSince1970];
     NSLog(@"[DouyinHelper] loaded v%@", DH_PLUGIN_VERSION);
     DHNoteLastAction(@"启动 App");
-    // v1.15: restore persisted clown/appearance state at load.
-    dhClownOn = DHClownEnabled();
     DHApplyAppearanceTheme();
     DHClearNowPlayingIfBlocked();
     DHLogHookClasses(@"load");
-    // v1.44: record whether the bar classes / hooked selectors exist
-    // in this build.
-    dhBarInstallProbe = DHBarInstallProbeString();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHInstallDiagButton();
         DHNoteLastAction(@"启动完成 2秒");
