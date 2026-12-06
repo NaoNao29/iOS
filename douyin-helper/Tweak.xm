@@ -1622,6 +1622,7 @@ static NSString *dhBarBandScanLastSource = nil;
 static NSInteger dhRelatedBarNonCollectionSeen = 0;
 static __weak UIView *dhRelatedBarLastNonCollectionBar = nil;
 static NSString *dhBarOverlayProbe = nil;
+static NSString *dhBarBottomContainerProbe = nil;
 static BOOL dhBarFeedVisible = NO;
 static NSTimer *dhBarTickTimer = nil;
 // v1.28 (item 5): 功能增强 per-item counters (diagnostic block).
@@ -2374,14 +2375,15 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhRelatedBarSkippedControlsLastPass,
         dhRelatedBarClearedSampleClasses.count ? [dhRelatedBarClearedSampleClasses componentsJoinedByString:@" / "] : @"（未清过）",
         dhBarHookLastTriggerProbe ?: @"（未触发过）"];
-    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n宿主最近 tip：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n高层覆盖扫描: %@\n",
+    [r appendFormat:@"宿主元素见过 %ld 次，tip 类：%@\n宿主最近 tip：%@\n条位置扫描: %@\n条穿透链: %@\n渐变深查: %@\n高层覆盖扫描: %@\n底部容器探查: %@\n",
         (long)dhHostElementSeenCount,
         dhHostTipClassProbe ?: @"（未见过）",
         dhHostTipDetailProbe ?: @"（未见过）",
         dhBarBandScanProbe ?: @"（未扫描）",
         dhBarHitChainProbe ?: @"（未探查）",
         dhBarGradientDeepProbe ?: @"（未探查）",
-        dhBarOverlayProbe ?: @"（未探查）"];
+        dhBarOverlayProbe ?: @"（未探查）",
+        dhBarBottomContainerProbe ?: @"（未探查）"];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"分享精简目录: %lu 项（generate调用 %ld 次，过滤掉 %ld 项，视图层见过标题 %ld 个、隐藏 %ld 行）\n探查: %@\n分享面板打开: %@\n", (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuGenerateCalls, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewSeen, (long)dhShareMenuViewHidden, dhShareMenuProbe ?: @"（未扫描过）", dhSharePanelOpenProbe ?: @"（未打开过）"];
     [r appendFormat:@"底栏隐藏: 朋友=%@ 商城=%@ 消息=%@ 我=%@ 拍摄=%@\n",
@@ -16521,6 +16523,126 @@ static NSString *DHBarOverlayProbe(UIWindow *win, CGRect band) {
     return [NSString stringWithFormat:@"相交 %ld 个（记 %ld 个，已扫 %ld 个视图），发灰 %ld 个，不可交互有底色 %ld 个：%@", (long)total, (long)lines.count, (long)visited, (long)greyCount, (long)nonInteractiveCount, joined];
 }
 
+// v1.55: bottom-container probe (record-only) — user's doc section 3
+// ("怎么判断'这是底部容器'"). The classifier DYRelatedBarIsBottomStack
+// walks up the responder chain (max 40) to find
+// AWEPlayInteractionViewController, takes its bottomContainerView
+// and checks whether it is the same object (== stack); the result
+// is cached in the container's associated object DYRelatedBarStackKind,
+// holding the controller weak because the container may outlive the
+// controller (a raw pointer would dangle). That keeps
+// leftContainerView / rightContainerView from being mistaken for
+// the bottom container. The probe records, for the current bar:
+// whether the interaction VC was found, whether its
+// bottomContainerView is an ancestor of the bar, the container's
+// class/frame/bg/alpha, the container's direct subviews' bg (looking
+// for a grey bg view that is NOT in the bar's subtree — a sibling
+// layer the v1.52 clear, which only walks the bar's subtree, cannot
+// reach), and left/right containers as controls. Nothing is cleared
+// here — if the grey is confirmed in the container, the next version
+// clears it per doc section 4.
+static char kDYRelatedBarStackKindKey;
+
+@interface DYRelatedBarStackKindBox : NSObject
+@property (nonatomic, weak) UIViewController *controller;
+@property (nonatomic, assign) BOOL isBottom;
+@end
+@implementation DYRelatedBarStackKindBox
+@end
+
+static UIViewController *DHBarInteractionVCFromView(UIView *start) {
+    Class cls = NSClassFromString(@"AWEPlayInteractionViewController");
+    UIResponder *r = start;
+    for (NSInteger i = 0; i < 40 && r; i++) {
+        if (cls && [r isKindOfClass:cls]) return (UIViewController *)r;
+        r = r.nextResponder;
+    }
+    return nil;
+}
+
+static BOOL DYRelatedBarIsBottomStack(UIView *stack) {
+    if (!stack) return NO;
+    DYRelatedBarStackKindBox *box = objc_getAssociatedObject(stack, &kDYRelatedBarStackKindKey);
+    if (box && box.controller) return box.isBottom;
+    UIViewController *vc = DHBarInteractionVCFromView(stack);
+    BOOL isBottom = NO;
+    if (vc) {
+        id bottom = DHValueForKeySafe(vc, @"bottomContainerView");
+        isBottom = [bottom isKindOfClass:[UIView class]] && (UIView *)bottom == stack;
+    }
+    DYRelatedBarStackKindBox *nb = [DYRelatedBarStackKindBox new];
+    nb.controller = vc;
+    nb.isBottom = isBottom;
+    objc_setAssociatedObject(stack, &kDYRelatedBarStackKindKey, nb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return isBottom;
+}
+
+static NSString *DHBarContainerControlLine(NSString *name, id c) {
+    if (![c isKindOfClass:[UIView class]]) return [NSString stringWithFormat:@"%@=未找到/非视图", name];
+    UIView *v = (UIView *)c;
+    CGRect f;
+    @try { f = [v convertRect:v.bounds toView:v.window]; } @catch (NSException *e) { f = CGRectZero; }
+    return [NSString stringWithFormat:@"%@=%@ {{%.0f,%.0f},{%.0f,%.0f}} bg=%@ a=%.2f 分类器=%@",
+        name, NSStringFromClass([v class]), f.origin.x, f.origin.y, f.size.width, f.size.height,
+        DHGreyColorDesc(v.backgroundColor), v.alpha, DYRelatedBarIsBottomStack(v) ? @"是底部" : @"非底部"];
+}
+
+static NSString *DHBarBottomContainerProbe(void) {
+    UIView *bar = dhRelatedBarLastAdBar;
+    UIViewController *vc = nil;
+    NSString *vcSource = nil;
+    if (bar && bar.window) {
+        vc = DHBarInteractionVCFromView(bar);
+        vcSource = @"响应链（从条）";
+    }
+    if (!vc) {
+        vc = DHFindViewControllerNamed(@"AWEPlayInteractionViewController");
+        vcSource = @"按类名查找";
+    }
+    if (!vc) return @"交互控制器未找到（条未见过，按类名也未找到）";
+    id bottom = DHValueForKeySafe(vc, @"bottomContainerView");
+    id left = DHValueForKeySafe(vc, @"leftContainerView");
+    id right = DHValueForKeySafe(vc, @"rightContainerView");
+    NSMutableArray<NSString *> *bits = [NSMutableArray array];
+    [bits addObject:[NSString stringWithFormat:@"控制器=%@（%@）", NSStringFromClass([vc class]), vcSource]];
+    if (![bottom isKindOfClass:[UIView class]]) {
+        [bits addObject:@"bottomContainerView 未找到/非视图"];
+    } else {
+        UIView *bc = (UIView *)bottom;
+        BOOL isAncestor = NO;
+        if (bar) {
+            for (UIView *p = bar; p; p = p.superview) { if (p == bc) { isAncestor = YES; break; } }
+        }
+        CGRect bf;
+        @try { bf = [bc convertRect:bc.bounds toView:bc.window]; } @catch (NSException *e) { bf = CGRectZero; }
+        [bits addObject:[NSString stringWithFormat:@"底部容器=%@ {{%.0f,%.0f},{%.0f,%.0f}} bg=%@ a=%.2f 是条的祖先=%@ 分类器=%@",
+            NSStringFromClass([bc class]), bf.origin.x, bf.origin.y, bf.size.width, bf.size.height,
+            DHGreyColorDesc(bc.backgroundColor), bc.alpha,
+            bar ? (isAncestor ? @"是" : @"否") : @"（条未见过）",
+            DYRelatedBarIsBottomStack(bc) ? @"是底部" : @"非底部"]];
+        NSMutableArray<NSString *> *subs = [NSMutableArray array];
+        NSInteger greySubs = 0;
+        for (UIView *sub in bc.subviews) {
+            if (subs.count >= 5) break;
+            BOOL containsBar = bar ? [bar isDescendantOfView:sub] : NO;
+            BOOL grey = DHBarColorIsGreyish(sub.backgroundColor);
+            if (grey) greySubs++;
+            CGRect sf;
+            @try { sf = [sub convertRect:sub.bounds toView:bc.window]; } @catch (NSException *e) { sf = CGRectZero; }
+            [subs addObject:[NSString stringWithFormat:@"%@ {{%.0f,%.0f},{%.0f,%.0f}} bg=%@%@%@",
+                NSStringFromClass([sub class]), sf.origin.x, sf.origin.y, sf.size.width, sf.size.height,
+                DHGreyColorDesc(sub.backgroundColor),
+                grey ? @" [发灰]" : @"", (sub == bar || containsBar) ? @" [含条]" : @""]];
+        }
+        [bits addObject:[NSString stringWithFormat:@"容器子视图（%ld 个，发灰 %ld 个）：%@", (long)bc.subviews.count, (long)greySubs, subs.count ? [subs componentsJoinedByString:@"；"] : @"（无）"]];
+    }
+    [bits addObject:DHBarContainerControlLine(@"左容器", left)];
+    [bits addObject:DHBarContainerControlLine(@"右容器", right)];
+    NSString *out = [bits componentsJoinedByString:@"；"];
+    if (out.length > 1200) out = [[out substringToIndex:1200] stringByAppendingString:@"…"];
+    return out;
+}
+
 static void DHBarBandScanRun(BOOL fromTick) {
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
     dhBarBandScanLastAt = now;
@@ -16544,6 +16666,8 @@ static void DHBarBandScanRun(BOOL fromTick) {
     @try { dhBarGradientDeepProbe = DHBarGradientDeepProbe(win, band); } @catch (NSException *e) { dhBarGradientDeepProbe = @"（探查异常）"; }
     // v1.55: high-layer overlay scan (record-only).
     @try { dhBarOverlayProbe = DHBarOverlayProbe(win, band); } @catch (NSException *e) { dhBarOverlayProbe = @"（探查异常）"; }
+    // v1.55: bottom-container probe (record-only).
+    @try { dhBarBottomContainerProbe = DHBarBottomContainerProbe(); } @catch (NSException *e) { dhBarBottomContainerProbe = @"（探查异常）"; }
     NSString *gradDesc = grads.count ? [grads componentsJoinedByString:@"；"] : @"未找到";
     if (gradDesc.length > 800) gradDesc = [[gradDesc substringToIndex:800] stringByAppendingString:@"…"];
     if (!cands.count) {
