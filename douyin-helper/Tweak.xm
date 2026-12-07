@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-5"
+#define DH_PLUGIN_VERSION @"1.7-6"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -14360,6 +14360,78 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     return out;
 }
 
+// v1.7-6 (item 5): the signed-in user's nickname + avatar for the panel
+// header. Probed from account services, else cached from the user's
+// own profile page the last time it was opened.
+static NSString *DHUserAvatarURL(id user) {
+    for (NSString *k in @[@"avatarMedium", @"avatarThumb", @"avatarLarger", @"avatar168x168", @"avatar300x300"]) {
+        id m = DHValueForKeySafe(user, k);
+        id l = DHValueForKeySafe(m, @"URLList") ?: DHValueForKeySafe(m, @"urlList");
+        if ([l isKindOfClass:[NSArray class]] && [l count] && [[l firstObject] isKindOfClass:[NSString class]]) return [l firstObject];
+    }
+    return nil;
+}
+static void DHCacheMeUser(id user) {
+    if (!user) return;
+    NSString *nick = DHValueForKeySafe(user, @"nickname");
+    NSString *av = DHUserAvatarURL(user);
+    if ([nick isKindOfClass:[NSString class]] && nick.length) [DHDefaults() setObject:nick forKey:@"DouyinHelperMeNick"];
+    if (av.length) [DHDefaults() setObject:av forKey:@"DouyinHelperMeAvatar"];
+}
+static id DHProbeCurrentUser(void) {
+    NSArray *classes = @[@"AWEUserService", @"TTAccount", @"TTAccountManager", @"AWEAccountManager", @"IESAccountManager", @"AWEUserManager"];
+    NSArray *shared = @[@"sharedInstance", @"defaultService", @"sharedService", @"sharedManager", @"shared"];
+    NSArray *getters = @[@"currentUser", @"currentUserModel", @"curUser", @"user", @"userModel"];
+    for (NSString *cn in classes) {
+        Class c = NSClassFromString(cn);
+        if (!c) continue;
+        @try {
+            for (NSString *g in getters) {
+                SEL sg = NSSelectorFromString(g);
+                if ([c respondsToSelector:sg]) { id u = ((id (*)(id, SEL))objc_msgSend)(c, sg); if (DHValueForKeySafe(u, @"nickname")) return u; }
+            }
+            for (NSString *sn in shared) {
+                SEL ss = NSSelectorFromString(sn);
+                if (![c respondsToSelector:ss]) continue;
+                id inst = ((id (*)(id, SEL))objc_msgSend)(c, ss);
+                for (NSString *g in getters) {
+                    SEL sg = NSSelectorFromString(g);
+                    if ([inst respondsToSelector:sg]) { id u = ((id (*)(id, SEL))objc_msgSend)(inst, sg); if (DHValueForKeySafe(u, @"nickname")) return u; }
+                }
+            }
+        } @catch (NSException *e) {}
+    }
+    return nil;
+}
+static void DHRelayoutTree(UIView *v, int depth) {
+    if (!v || depth > 4) return;
+    [v setNeedsLayout];
+    for (UIView *s in v.subviews) DHRelayoutTree(s, depth + 1);
+}
+static void DHRelayoutVisibleCells(UITableView *tv) {
+    for (UITableViewCell *c in tv.visibleCells) { DHRelayoutTree(c, 0); [c layoutIfNeeded]; }
+}
+// v1.7-6 (items 3/4): soft blur band whose edge fades out (no hard line)
+static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
+    UIVisualEffectView *fade = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    fade.userInteractionEnabled = NO;
+    fade.alpha = strength;
+    CAGradientLayer *m = [CAGradientLayer layer];
+    NSMutableArray *cols = [NSMutableArray array];
+    NSMutableArray *locs = [NSMutableArray array];
+    for (int i = 0; i <= 10; i++) {   // smoothstep falloff
+        CGFloat t = i / 10.0;
+        CGFloat a = 1 - t * t * (3 - 2 * t);
+        [cols addObject:(__bridge id)[UIColor colorWithWhite:0 alpha:a].CGColor];
+        [locs addObject:@(t)];
+    }
+    m.colors = cols; m.locations = locs;
+    m.startPoint = CGPointMake(0.5, fromTop ? 0 : 1);
+    m.endPoint = CGPointMake(0.5, fromTop ? 1 : 0);
+    fade.layer.mask = m;
+    return fade;
+}
+
 @implementation DHSettingsMainViewController
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -14382,6 +14454,7 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self dhPinChrome];
     UIView *h = self.tableView.tableHeaderView;
     if (h && fabs(CGRectGetWidth(h.frame) - CGRectGetWidth(self.tableView.bounds)) > 0.5) {
         CGRect f = h.frame; f.size.width = CGRectGetWidth(self.tableView.bounds); h.frame = f;
@@ -14428,11 +14501,30 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     [badge addSubview:mono];
 
     UILabel *name = [[UILabel alloc] init];
-    name.text = @"DouyinHelper";
+    id meUser = DHProbeCurrentUser();
+    if (meUser) DHCacheMeUser(meUser);
+    NSString *meNick = [DHDefaults() stringForKey:@"DouyinHelperMeNick"];
+    NSString *meAvatar = [DHDefaults() stringForKey:@"DouyinHelperMeAvatar"];
+    name.text = meNick.length ? meNick : @"DouYinHelper";
+    name.lineBreakMode = NSLineBreakByTruncatingTail;
+    if (meAvatar.length) {
+        UIImageView *avatar = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+        avatar.contentMode = UIViewContentModeScaleAspectFill;
+        avatar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [badge addSubview:avatar];
+        __weak UIImageView *wa = avatar;
+        __weak UILabel *wm = mono;
+        NSURL *au = [NSURL URLWithString:meAvatar];
+        if (au) [[[NSURLSession sharedSession] dataTaskWithURL:au completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            UIImage *img = d ? [UIImage imageWithData:d] : nil;
+            if (!img) return;
+            dispatch_async(dispatch_get_main_queue(), ^{ wa.image = img; wm.hidden = YES; });
+        }] resume];
+    }
     name.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
     name.textColor = [UIColor whiteColor];
     UILabel *ver = [[UILabel alloc] init];
-    ver.text = [NSString stringWithFormat:@"抖音助手 · v%@", DH_PLUGIN_VERSION];
+    ver.text = [NSString stringWithFormat:@"DouYinHelper v%@", DH_PLUGIN_VERSION];
     ver.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     ver.textColor = [UIColor colorWithWhite:1 alpha:0.7];
     UILabel *stat = [[UILabel alloc] init];
@@ -14518,7 +14610,10 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
         [search.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-14],
         [search.heightAnchor constraintEqualToConstant:36],
     ]];
-    self.tableView.tableHeaderView = header;
+    // v1.7-6 (item 3): header stays fixed at the top (not a table header)
+    for (NSNumber *t in @[@9301, @9302, @9303, @9304]) [[self.tableView viewWithTag:t.integerValue] removeFromSuperview];
+    self.tableView.tableHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 0.01)];
+    header.tag = 9301;
 
     // bottom quick entries
     UIView *footer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 74)];
@@ -14564,7 +14659,20 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
         [row.leadingAnchor constraintEqualToAnchor:fcard.leadingAnchor],
         [row.trailingAnchor constraintEqualToAnchor:fcard.trailingAnchor],
     ]];
-    self.tableView.tableFooterView = footer;
+    footer.tag = 9302;
+    UIVisualEffectView *hb = DHSoftFadeBand(YES, 1);
+    hb.tag = 9303;
+    UIVisualEffectView *fb = DHSoftFadeBand(NO, 1);
+    fb.tag = 9304;
+    for (UIView *v in @[hb, fb, header, footer]) [self.tableView addSubview:v];
+    self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 0.01)];
+    UIEdgeInsets ins = self.tableView.contentInset;
+    if (fabs(ins.top - 152) > 0.5 || fabs(ins.bottom - 74) > 0.5) {
+        self.tableView.contentInset = UIEdgeInsetsMake(152, ins.left, 74, ins.right);
+        self.tableView.scrollIndicatorInsets = self.tableView.contentInset;
+        self.tableView.contentOffset = CGPointMake(0, -self.tableView.adjustedContentInset.top);
+    }
+    [self dhPinChrome];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     // v1.68: inset-grouped cards follow the table's layout margins (20pt);
     // pin them to 14pt so every block in the card shares one edge.
@@ -14573,6 +14681,41 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     self.tableView.cellLayoutMarginsFollowReadableWidth = NO;
     self.tableView.layoutMargins = UIEdgeInsetsMake(0, 14, 0, 14);
     if (@available(iOS 11.0, *)) self.tableView.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(0, 14, 0, 14);
+}
+- (void)dhPinChrome {
+    UITableView *tv = self.tableView;
+    UIView *h = [tv viewWithTag:9301], *f = [tv viewWithTag:9302];
+    if (!h || !f) return;
+    CGFloat W = CGRectGetWidth(tv.bounds);
+    CGPoint off = tv.contentOffset;
+    UIEdgeInsets adj = tv.adjustedContentInset;
+    h.frame = CGRectMake(0, off.y + adj.top - 152, W, 152);
+    f.frame = CGRectMake(0, off.y + CGRectGetHeight(tv.bounds) - adj.bottom, W, 74);
+    UIView *hb = [tv viewWithTag:9303], *fb = [tv viewWithTag:9304];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    hb.frame = CGRectMake(0, CGRectGetMinY(h.frame) - 20, W, 152 + 20 + 22);
+    fb.frame = CGRectMake(0, CGRectGetMinY(f.frame) - 22, W, 74 + 22 + 20);
+    hb.layer.mask.frame = CGRectMake(0, 0, W, CGRectGetHeight(hb.frame));
+    fb.layer.mask.frame = CGRectMake(0, 0, W, CGRectGetHeight(fb.frame));
+    [CATransaction commit];
+    for (UIView *v in @[hb ?: h, fb ?: f, h, f]) [tv bringSubviewToFront:v];
+}
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (sv == self.tableView) [self dhPinChrome];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // v1.7-6 (item 1): rows only took their 14pt glass shape after a
+    // scroll; lay them out again once they are on screen
+    UITableView *tv = self.tableView;
+    DHRelayoutVisibleCells(tv);
+    __weak UITableView *wtv = tv;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (wtv) DHRelayoutVisibleCells(wtv); });
+}
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    __weak UITableViewCell *wc = cell;
+    dispatch_async(dispatch_get_main_queue(), ^{ UITableViewCell *c = wc; if (c) { DHRelayoutTree(c, 0); [c layoutIfNeeded]; } });
 }
 - (void)dhQuickEntry:(UIButton *)b {
     NSInteger i = b.tag - 9100;
@@ -15401,18 +15544,15 @@ static NSInteger dhTwoFingerOpenCount = 0;
     BOOL want = DHSettingsIsFloating(self) && self.viewControllers.count > 1;
     if (!want) { self.dhTopFade.hidden = YES; return; }
     if (!self.dhTopFade) {
-        UIVisualEffectView *fade = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        fade.userInteractionEnabled = NO;
-        CAGradientLayer *m = [CAGradientLayer layer];
-        m.colors = @[(__bridge id)[UIColor blackColor].CGColor, (__bridge id)[UIColor colorWithWhite:0 alpha:0.85].CGColor, (__bridge id)[UIColor clearColor].CGColor];
-        m.locations = @[@0, @0.55, @1];
-        fade.layer.mask = m;
+        // v1.7-6 (item 4): lighter, long smooth falloff instead of a hard edge
+        UIVisualEffectView *fade = DHSoftFadeBand(YES, 0.7);
+        CAGradientLayer *m = (CAGradientLayer *)fade.layer.mask;
         self.dhTopFade = fade;
         self.dhTopFadeMask = m;
     }
     UIView *fade = self.dhTopFade;
     [self.view insertSubview:fade belowSubview:self.navigationBar];
-    CGFloat h = CGRectGetMaxY(self.navigationBar.frame) + 26;
+    CGFloat h = CGRectGetMaxY(self.navigationBar.frame) + 48;
     fade.frame = CGRectMake(0, 0, CGRectGetWidth(self.view.bounds), h);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -17407,6 +17547,10 @@ static NSString *DHProfileCleanStatusReport(void) {
     // section (they share it in 41.4.0); hide mode is handled at
     // the cell level instead.
     BOOL mine = DHProfileIsCurrentUser(DHValueForKeySafe(self, @"context"));
+    if (mine) {   // v1.7-6: remember own nickname / avatar for the panel header
+        id ctx = DHValueForKeySafe(self, @"context");
+        DHCacheMeUser(DHValueForKeySafe(ctx, @"user") ?: DHValueForKeySafe(ctx, @"userModel") ?: DHValueForKeySafe(ctx, @"currentUser"));
+    }
     if (!mine) { dhProfileSectionProbe = @"非自己主页，不过滤"; return arr; }
     BOOL removeData = DHProfileModeForKey(@"DouyinHelperProfileDataRow") == 2;
     BOOL removeEdit = DHProfileModeForKey(@"DouyinHelperProfileEditProfile") == 2;
@@ -18903,6 +19047,26 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
         if (CGRectGetMinY(f) > labelBottom0 + 200) continue;   // far below: not this row
         if (CGRectGetMaxX(f) < CGRectGetMinX(labelF) || CGRectGetMinX(f) > CGRectGetMaxX(labelF) + 40) continue;
         if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); }
+    }
+    // v1.7-6 (item 2): still nothing — look for the 相关搜索/合集 text
+    // itself anywhere in the window, just below the caption
+    if (!bar) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
+        NSInteger seen = 0;
+        while (stack.count && seen < 6000) {
+            UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
+            if (v.hidden || v.alpha < 0.01) continue;
+            NSString *t = nil;
+            if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string;
+            else if ([v respondsToSelector:@selector(attributedText)]) { @try { id at = [v valueForKey:@"attributedText"]; if ([at isKindOfClass:[NSAttributedString class]]) t = [at string]; } @catch (NSException *e) {} }
+            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v]) {
+                CGRect f = [v convertRect:v.bounds toView:win];
+                if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop)) { bar = v; barTop = CGRectGetMinY(f); }
+                continue;
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+        if (bar) views = [NSMutableArray arrayWithObject:bar];
     }
     // the block to move: the highest ancestor of the label that does not
     // contain the bar and is no taller than the left info area
