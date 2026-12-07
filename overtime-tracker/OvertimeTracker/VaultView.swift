@@ -5,9 +5,10 @@ import SwiftUI
 // 左边是分类大标题（固定在那里，一列竖着排，点一个就选中，底下 + 新增分类）；
 // 右边是这个分类下面一条条的记录，竖着往下排，可以一直往下加，底下 + 新增一条。
 // 新增的默认从上往下排（新的在下面）；两边都有「排序」按钮，
-// 点开后长按一条就能拖动换位置（长按 0.3 秒震一下拿起来，
-// 手指移到哪一行就换到哪，换一个位置震一下）。
-// 新建、新增分类、编辑三个面板都是居中的液态玻璃卡片，不是抽屉。
+// 点开后直接拖把柄（≡）换位置，不用长按，被拖的那行跟着手指走，
+// 换一个位置震一下。
+// 新建、新增分类、编辑三个面板都是居中的液态玻璃卡片，不是抽屉；
+// 面板高度固定，输不输入都不会伸缩，键盘挡住时面板整体上移。
 
 struct VaultView: View {
     @EnvironmentObject private var vault: VaultStore
@@ -32,6 +33,7 @@ struct VaultView: View {
     @State private var draggingCategoryY: CGFloat? = nil
     @State private var entryFrames: [String: CGRect] = [:]
     @State private var categoryFrames: [String: CGRect] = [:]
+    @State private var keyboardHeight: CGFloat = 0
 
     private var selectedKind: VaultKind? {
         switch kindFilter {
@@ -83,6 +85,19 @@ struct VaultView: View {
                 .background(reordering.wrappedValue ? Color.blue : Color.blue.opacity(0.12), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    // 面板高度按屏幕算（固定值），输不输入都不会变
+    private var screenHeight: CGFloat { UIScreen.main.bounds.height }
+    private var editorCardHeight: CGFloat { min(screenHeight * 0.6, 580) }
+    private var newCategoryCardHeight: CGFloat { min(screenHeight * 0.42, 400) }
+
+    // 键盘挡住面板时，面板往上挪多少（挪到刚好不被挡住，顶上留 8pt）
+    private func keyboardShift(cardHeight: CGFloat) -> CGFloat {
+        guard keyboardHeight > 0 else { return 0 }
+        let margin = (screenHeight - cardHeight) / 2
+        let needed = keyboardHeight - margin - 30
+        return max(0, min(needed, margin - 8))
     }
 
     var body: some View {
@@ -202,11 +217,22 @@ struct VaultView: View {
                             } else {
                                 ForEach(Array(entryItems.enumerated()), id: \.element.id) { index, item in
                                     ZStack {
-                                        VaultRow(item: item, showTag: isSearching, reordering: reorderEntries, lifted: draggingEntryID == item.id) {
-                                            editorItem = item
-                                            editorPreset = nil
-                                            showEditor = true
-                                        }
+                                        VaultRow(
+                                            item: item,
+                                            showTag: isSearching,
+                                            reordering: reorderEntries,
+                                            lifted: draggingEntryID == item.id,
+                                            onTap: {
+                                                editorItem = item
+                                                editorPreset = nil
+                                                showEditor = true
+                                            },
+                                            onHandleDrag: { value in handleEntryDrag(item: item, value: value) },
+                                            onHandleDragEnd: {
+                                                draggingEntryID = nil
+                                                draggingEntryY = nil
+                                            }
+                                        )
                                         .offset(y: entryDragOffset(item: item))
                                     }
                                     .background(
@@ -217,9 +243,6 @@ struct VaultView: View {
                                             )
                                         }
                                     )
-                                    .applyIf(reorderEntries) {
-                                        $0.highPriorityGesture(entryReorderGesture(item: item))
-                                    }
                                     if index < entryItems.count - 1 {
                                         Divider()
                                             .padding(.leading, 16)
@@ -251,6 +274,14 @@ struct VaultView: View {
             .padding(20)
         }
         .onChange(of: searchText) { _, _ in reorderEntries = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                keyboardHeight = frame.height
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardHeight = 0
+        }
         // 新建、新增分类、编辑：居中的液态玻璃卡片，点外面空白处关掉
         .overlay {
             GeometryReader { proxy in
@@ -260,12 +291,19 @@ struct VaultView: View {
                             .ignoresSafeArea()
                             .onTapGesture { showEditor = false }
                             .gesture(DragGesture().onChanged { _ in }) // 挡住卡片后面的页面滚动
-                        VaultEditorView(item: editorItem, presetTag: editorPreset?.tag, presetKind: editorPreset?.kind, onClose: { showEditor = false })
-                            .frame(width: proxy.size.width - 40, height: min(proxy.size.height * 0.78, 760))
-                            .clipShape(RoundedRectangle(cornerRadius: 24))
-                            .liquidGlass(cornerRadius: 24)
-                            .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
-                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                        VaultEditorView(
+                            item: editorItem,
+                            presetTag: editorPreset?.tag,
+                            presetKind: editorPreset?.kind,
+                            onSaved: { selectedTag = $0 },
+                            onClose: { showEditor = false }
+                        )
+                        .frame(width: proxy.size.width - 40, height: editorCardHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 24))
+                        .liquidGlass(cornerRadius: 24)
+                        .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
+                        .offset(y: -keyboardShift(cardHeight: editorCardHeight))
+                        .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
                     if showNewCategory {
                         Color.black.opacity(0.35)
@@ -273,16 +311,18 @@ struct VaultView: View {
                             .onTapGesture { showNewCategory = false }
                             .gesture(DragGesture().onChanged { _ in }) // 挡住卡片后面的页面滚动
                         NewCategoryView(onSaved: { name in selectedTag = name }, onClose: { showNewCategory = false })
-                            .frame(width: proxy.size.width - 40, height: min(proxy.size.height * 0.55, 470))
+                            .frame(width: proxy.size.width - 40, height: newCategoryCardHeight)
                             .clipShape(RoundedRectangle(cornerRadius: 24))
                             .liquidGlass(cornerRadius: 24)
                             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
+                            .offset(y: -keyboardShift(cardHeight: newCategoryCardHeight))
                             .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showEditor)
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showNewCategory)
+                .animation(.easeOut(duration: 0.25), value: keyboardHeight)
             }
         }
         .alert("删除这个分类？", isPresented: $showDeleteCategoryConfirm) {
@@ -313,7 +353,9 @@ struct VaultView: View {
         }
     }
 
-    // 左边的一个分类
+    // 左边的一个分类：整个卡片随便点哪里都能切换，
+    // 随便按哪里长按都能出菜单（之前只有文字那块有反应，
+    // 是因为卡片底是透明的，只有文字算可点区域，加了 contentShape 才整块都算）
     private func categoryButton(_ section: VaultSection) -> some View {
         let selected = selectedSection?.tag == section.tag
         let lifted = draggingCategoryTag == section.tag
@@ -334,10 +376,14 @@ struct VaultView: View {
                     if reorderCategories {
                         Image(systemName: "line.3.horizontal")
                             .foregroundColor(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(categoryHandleGesture(tag: section.tag))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
+                .contentShape(Rectangle())
                 .liquidGlassTint(selected ? .blue : .clear, cornerRadius: 14)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
@@ -349,6 +395,7 @@ struct VaultView: View {
             .buttonStyle(.plain)
             .offset(y: categoryDragOffset(tag: section.tag))
         }
+        .contentShape(Rectangle())
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -370,38 +417,21 @@ struct VaultView: View {
                 }
             }
         }
-        .applyIf(reorderCategories) {
-            $0.highPriorityGesture(categoryReorderGesture(tag: section.tag))
-        }
     }
 
-    // MARK: - 长按拖动排序（手动实现）
+    // MARK: - 排序：直接拖把柄，不用长按
     //
-    // 之前用系统 onDrag / onDrop 做分类排序，长按拖了没效果；
-    // 改成自己拿手势：长按 0.3 秒震一下拿起来，手指移到哪一行
+    // 之前是长按 0.3 秒再拖，分类那边拖了还没效果；
+    // 现在排序模式里直接抓着把柄（≡）拖就行，手指移到哪一行
     // 就换到哪，换一个位置震一下。两边共用同一套做法。
 
-    private func entryReorderGesture(item: VaultItem) -> some Gesture {
-        let longPress = LongPressGesture(minimumDuration: 0.3)
-        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultEntries"))
-        return longPress.sequenced(before: drag)
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    draggingEntryID = item.id
-                    haptic(.medium)
-                case .second(true, let dragValue):
-                    guard let dragValue = dragValue, draggingEntryID == item.id else { return }
-                    draggingEntryY = dragValue.location.y
-                    moveEntryDrag(item: item, toY: dragValue.location.y)
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                draggingEntryID = nil
-                draggingEntryY = nil
-            }
+    private func handleEntryDrag(item: VaultItem, value: DragGesture.Value) {
+        if draggingEntryID == nil {
+            draggingEntryID = item.id
+            haptic(.medium)
+        }
+        draggingEntryY = value.location.y
+        moveEntryDrag(item: item, toY: value.location.y)
     }
 
     private func moveEntryDrag(item: VaultItem, toY y: CGFloat) {
@@ -428,22 +458,15 @@ struct VaultView: View {
         return min(max(raw, top - frame.minY), bottom - frame.maxY)
     }
 
-    private func categoryReorderGesture(tag: String) -> some Gesture {
-        let longPress = LongPressGesture(minimumDuration: 0.3)
-        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultCategories"))
-        return longPress.sequenced(before: drag)
+    private func categoryHandleGesture(tag: String) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultCategories"))
             .onChanged { value in
-                switch value {
-                case .first(true):
+                if draggingCategoryTag == nil {
                     draggingCategoryTag = tag
                     haptic(.medium)
-                case .second(true, let dragValue):
-                    guard let dragValue = dragValue, draggingCategoryTag == tag else { return }
-                    draggingCategoryY = dragValue.location.y
-                    moveCategoryDrag(tag: tag, toY: dragValue.location.y)
-                default:
-                    break
                 }
+                draggingCategoryY = value.location.y
+                moveCategoryDrag(tag: tag, toY: value.location.y)
             }
             .onEnded { _ in
                 draggingCategoryTag = nil
@@ -522,6 +545,8 @@ private struct VaultRow: View {
     let reordering: Bool
     let lifted: Bool
     let onTap: () -> Void
+    var onHandleDrag: ((DragGesture.Value) -> Void)? = nil
+    var onHandleDragEnd: (() -> Void)? = nil
 
     var body: some View {
         Button(action: {
@@ -567,10 +592,17 @@ private struct VaultRow: View {
 
                 Spacer(minLength: 0)
                 if reordering {
+                    // 排序模式：直接抓着把柄拖，不用长按
                     Image(systemName: "line.3.horizontal")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
-                        .padding(.top, 4)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultEntries"))
+                                .onChanged { value in onHandleDrag?(value) }
+                                .onEnded { _ in onHandleDragEnd?() }
+                        )
                 } else {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -613,26 +645,36 @@ private struct NewCategoryView: View {
         return !trimmed.isEmpty && !vault.categories.contains(where: { $0.name == trimmed })
     }
 
+    private func saveCategory() {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        vault.addCategory(name: trimmed, kind: kind)
+        onSaved(trimmed)
+        onClose()
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // 卡片顶栏：关闭在左，标题居中，键盘起来时右边出「完成」
-            HStack {
-                Button("关闭", action: onClose)
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule()
-                Spacer()
+            // 卡片顶栏：关闭在左，标题居中，右上角「完成」就是确定（建好分类）
+            ZStack {
                 Text("新增分类")
                     .font(.headline)
-                Spacer()
-                Button("完成") { nameFocused = false }
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule()
-                    .opacity(nameFocused ? 1 : 0)
-                    .disabled(!nameFocused)
+                HStack {
+                    Button("关闭", action: onClose)
+                        .font(.headline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                        .buttonStyle(.plain)
+                    Spacer()
+                    Button("完成", action: saveCategory)
+                        .font(.headline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                        .foregroundColor(canSave ? .blue : .secondary)
+                        .buttonStyle(.plain)
+                        .disabled(!canSave)
+                }
             }
 
             ScrollView {
@@ -650,7 +692,9 @@ private struct NewCategoryView: View {
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($nameFocused)
                             .submitLabel(.done)
-                            .onSubmit { nameFocused = false }
+                            .onSubmit {
+                                if canSave { saveCategory() } else { nameFocused = false }
+                            }
                         if !vault.tags.isEmpty {
                             FlowChips(tags: vault.tags) { t in name = t }
                         }
@@ -661,23 +705,6 @@ private struct NewCategoryView: View {
                     Text("建好分类，右边的记录就可以一条条往这个分类下面加了。")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
-
-                    Button(action: {
-                        let trimmed = name.trimmingCharacters(in: .whitespaces)
-                        vault.addCategory(name: trimmed, kind: kind)
-                        onSaved(trimmed)
-                        onClose()
-                    }) {
-                        Text("建好分类")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(canSave ? Color.blue : Color.gray.opacity(0.5))
-                            .foregroundColor(.white)
-                            .cornerRadius(16)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSave)
                 }
             }
         }
@@ -698,6 +725,7 @@ private struct VaultEditorView: View {
     let item: VaultItem?
     let presetTag: String?
     let presetKind: VaultKind?
+    var onSaved: ((String) -> Void)? = nil
     var onClose: () -> Void
 
     @State private var kind: VaultKind
@@ -709,13 +737,14 @@ private struct VaultEditorView: View {
     @State private var showPassword: Bool = false
     @State private var copiedField: String? = nil
     @State private var moveOrCopy: Int = 0 // 0 移动，1 复制
-    @State private var copyFeedback: String? = nil
+    @State private var showDeleteConfirm: Bool = false
     @FocusState private var focusedField: VaultFocus?
 
-    init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil, onClose: @escaping () -> Void) {
+    init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil, onSaved: ((String) -> Void)? = nil, onClose: @escaping () -> Void) {
         self.item = item
         self.presetTag = presetTag
         self.presetKind = presetKind
+        self.onSaved = onSaved
         self.onClose = onClose
         _kind = State(initialValue: item?.kind ?? presetKind ?? .account)
         _tag = State(initialValue: item?.tag ?? presetTag ?? "")
@@ -732,23 +761,25 @@ private struct VaultEditorView: View {
         return !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    // 除了当前标签以外的其他分类：移动 / 复制的目标
-    private var otherTags: [String] {
-        vault.tags.filter { $0 != tag }
-    }
-
     private func save() {
-        let newItem = VaultItem(
-            id: item?.id ?? UUID(),
-            kind: kind,
-            tag: tag.trimmingCharacters(in: .whitespaces),
-            account: account,
-            password: password,
-            content: content,
-            note: note,
-            createdAt: item?.createdAt ?? Date()
-        )
-        if item == nil { vault.add(newItem) } else { vault.update(newItem) }
+        let trimmedTag = tag.trimmingCharacters(in: .whitespaces)
+        if let original = item, moveOrCopy == 1, trimmedTag != original.tag {
+            // 复制：原记录不动，新建一条到新标签
+            vault.add(VaultItem(kind: kind, tag: trimmedTag, account: account, password: password, content: content, note: note))
+        } else {
+            let newItem = VaultItem(
+                id: item?.id ?? UUID(),
+                kind: kind,
+                tag: trimmedTag,
+                account: account,
+                password: password,
+                content: content,
+                note: note,
+                createdAt: item?.createdAt ?? Date()
+            )
+            if item == nil { vault.add(newItem) } else { vault.update(newItem) }
+        }
+        onSaved?(trimmedTag)
         onClose()
     }
 
@@ -773,24 +804,39 @@ private struct VaultEditorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // 卡片顶栏：关闭在左，标题居中，键盘起来时右边出「完成」
-            HStack {
-                Button("关闭", action: onClose)
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule()
-                Spacer()
+            // 卡片顶栏：关闭在左，标题居中，右上角「完成」就是确定（代替保存），
+            // 删除也在右上角，删除在最右，完成在删除左边
+            ZStack {
                 Text(item == nil ? "新建" : "编辑")
                     .font(.headline)
-                Spacer()
-                Button("完成") { focusedField = nil }
-                    .font(.headline)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .liquidGlassCapsule()
-                    .opacity(focusedField == nil ? 0 : 1)
-                    .disabled(focusedField == nil)
+                HStack {
+                    Button("关闭", action: onClose)
+                        .font(.headline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                        .buttonStyle(.plain)
+                    Spacer()
+                    Button("完成", action: save)
+                        .font(.headline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                        .foregroundColor(canSave ? .blue : .secondary)
+                        .buttonStyle(.plain)
+                        .disabled(!canSave)
+                    if item != nil {
+                        Button(action: { showDeleteConfirm = true }) {
+                            Image(systemName: "trash")
+                                .font(.headline)
+                                .foregroundColor(.red)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .liquidGlassCapsule()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             ScrollView {
@@ -813,56 +859,53 @@ private struct VaultEditorView: View {
                             selection: $kind
                         )
 
-                        // 标签卡（紧凑版）：编辑已有记录时，这里就是「移动 / 复制到其他分类」
+                        // 标签卡（一行分两半）：左半选现有的标签分类，
+                        // 右半自己输入，没有就新建；下面那排 chips 和提示去掉了，
+                        // 卡片就矮了
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text("标签")
                                     .font(.headline)
                                 Spacer()
-                                GlassSegmented(options: [(0, "移动"), (1, "复制")], selection: $moveOrCopy)
-                                    .frame(width: 130)
-                            }
-                            TextField("标签，如：微信", text: $tag)
-                                .padding(8)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                                .focused($focusedField, equals: .tag)
-                                .submitLabel(.done)
-                                .onSubmit { focusedField = nil }
-                            if !otherTags.isEmpty {
-                                FlowChips(tags: otherTags, onTap: { t in
-                                    if moveOrCopy == 0 {
-                                        tag = t
-                                        if let cat = vault.categories.first(where: { $0.name == t }) {
-                                            kind = cat.kind
-                                        }
-                                    } else {
-                                        let copyItem = VaultItem(
-                                            kind: kind,
-                                            tag: t,
-                                            account: account,
-                                            password: password,
-                                            content: content,
-                                            note: note
-                                        )
-                                        vault.add(copyItem)
-                                        let feedback = "已复制到「\(t)」"
-                                        copyFeedback = feedback
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                            if copyFeedback == feedback { copyFeedback = nil }
-                                        }
-                                    }
-                                }, onAddTag: {
-                                    focusedField = .tag
-                                })
-                                if let feedback = copyFeedback {
-                                    Text(feedback)
-                                        .font(.caption)
-                                        .foregroundColor(.green)
+                                if item != nil {
+                                    GlassSegmented(options: [(0, "移动"), (1, "复制")], selection: $moveOrCopy)
+                                        .frame(width: 130)
                                 }
                             }
-                            Text("长按标签可改名、删除。")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            HStack(spacing: 8) {
+                                if !vault.tags.isEmpty {
+                                    Menu {
+                                        ForEach(vault.tags, id: \.self) { t in
+                                            Button(t) {
+                                                tag = t
+                                                if let cat = vault.categories.first(where: { $0.name == t }) {
+                                                    kind = cat.kind
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(tag.isEmpty ? "选已有标签" : tag)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Image(systemName: "chevron.up.chevron.down")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(8)
+                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                TextField("输入新标签", text: $tag)
+                                    .padding(8)
+                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                    .focused($focusedField, equals: .tag)
+                                    .submitLabel(.done)
+                                    .onSubmit { focusedField = nil }
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
                         .padding(10)
                         .liquidGlass(cornerRadius: 18)
@@ -887,18 +930,9 @@ private struct VaultEditorView: View {
                                 Text("密码")
                                     .font(.headline)
                                     .frame(width: 44, alignment: .leading)
-                                Group {
-                                    if showPassword {
-                                        TextField("密码", text: $password)
-                                    } else {
-                                        SecureField("密码", text: $password)
-                                    }
-                                }
-                                .padding(10)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                                .focused($focusedField, equals: .password)
-                                .submitLabel(.done)
-                                .onSubmit { focusedField = nil }
+                                PasswordField(text: $password, isSecure: !showPassword, onReturn: { focusedField = nil })
+                                    .padding(10)
+                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                                 Button(action: { showPassword.toggle() }) {
                                     Image(systemName: showPassword ? "eye.slash" : "eye")
                                         .foregroundColor(.secondary)
@@ -941,36 +975,83 @@ private struct VaultEditorView: View {
                     }
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
-
-                    Button(action: save) {
-                        Text(item == nil ? "保存" : "保存修改")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(canSave ? Color.blue : Color.gray.opacity(0.5))
-                            .foregroundColor(.white)
-                            .cornerRadius(16)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSave)
-
-                    if let item = item {
-                        Button(role: .destructive) {
-                            vault.remove(item)
-                            onClose()
-                        } label: {
-                            Label("删除这条", systemImage: "trash")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .liquidGlass(cornerRadius: 14)
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
             }
         }
         .padding(20)
+        .alert("删除这条记录？", isPresented: $showDeleteConfirm) {
+            Button("删除", role: .destructive) {
+                if let item = item { vault.remove(item) }
+                onClose()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删了就找不回来了。")
+        }
+    }
+}
+
+// MARK: - 密码框：用 UITextField 包一层
+//
+// 之前用 SwiftUI 的 SecureField / TextField 来回换，点眼睛时
+// 整个输入框被换掉，又丢焦点又跳高度；现在只换 isSecureTextEntry，
+// 同一个框、同一个焦点、高度不动。
+
+private struct PasswordField: UIViewRepresentable {
+    @Binding var text: String
+    var isSecure: Bool
+    var onReturn: () -> Void
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.placeholder = "密码"
+        field.isSecureTextEntry = isSecure
+        field.font = UIFont.preferredFont(forTextStyle: .body)
+        field.textColor = .label
+        field.tintColor = .systemBlue
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.textContentType = .password
+        field.returnKeyType = .done
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        if uiView.text != text { uiView.text = text }
+        if uiView.isSecureTextEntry != isSecure {
+            // 切换可见性：先记下焦点，改完再恢复，文字重设一遍才会刷新显示
+            let wasFirstResponder = uiView.isFirstResponder
+            uiView.isSecureTextEntry = isSecure
+            uiView.text = ""
+            uiView.text = text
+            if wasFirstResponder { uiView.becomeFirstResponder() }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onReturn: onReturn)
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var text: Binding<String>
+        var onReturn: () -> Void
+
+        init(text: Binding<String>, onReturn: @escaping () -> Void) {
+            self.text = text
+            self.onReturn = onReturn
+        }
+
+        @objc func textChanged(_ sender: UITextField) {
+            text.wrappedValue = sender.text ?? ""
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            onReturn()
+            textField.resignFirstResponder()
+            return true
+        }
     }
 }
 
