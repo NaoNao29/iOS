@@ -886,6 +886,7 @@ static UIWindow *DHKeyWindow(void);
 static UIViewController *DHTopViewController(void);
 static void DHShowToast(NSString *text);
 static id DHValueForKeySafe(id obj, NSString *key);
+static char kDHBarGapTyKey;   // v1.7-8: extra ty the publish-gap fix adds on top of the global scale
 static id DHIvarValue(id obj, const char *ivarName);
 static UIViewController *DHFindViewControllerNamed(NSString *className);
 static void DHApplySortToViewModel(id vm);
@@ -1288,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-7"
+#define DH_PLUGIN_VERSION @"1.7-8"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -14695,8 +14696,9 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     for (UIView *v in @[hb, fb, header, footer]) [self.tableView addSubview:v];
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 0.01)];
     UIEdgeInsets ins = self.tableView.contentInset;
-    if (fabs(ins.top - 152) > 0.5 || fabs(ins.bottom - 74) > 0.5) {
-        self.tableView.contentInset = UIEdgeInsetsMake(152, ins.left, 74, ins.right);
+    // v1.7-8 (item 5): rows start 6pt higher, right under the search field
+    if (fabs(ins.top - 146) > 0.5 || fabs(ins.bottom - 74) > 0.5) {
+        self.tableView.contentInset = UIEdgeInsetsMake(146, ins.left, 74, ins.right);
         self.tableView.scrollIndicatorInsets = self.tableView.contentInset;
         self.tableView.contentOffset = CGPointMake(0, -self.tableView.adjustedContentInset.top);
     }
@@ -14717,7 +14719,7 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     CGFloat W = CGRectGetWidth(tv.bounds);
     CGPoint off = tv.contentOffset;
     UIEdgeInsets adj = tv.adjustedContentInset;
-    h.frame = CGRectMake(0, off.y + adj.top - 152, W, 152);
+    h.frame = CGRectMake(0, off.y + adj.top - 146, W, 152);
     f.frame = CGRectMake(0, off.y + CGRectGetHeight(tv.bounds) - adj.bottom, W, 74);
     UIView *hb = [tv viewWithTag:9303], *fb = [tv viewWithTag:9304];
     [CATransaction begin];
@@ -15001,6 +15003,28 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     tv.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     tv.text = DHDiagnosisReport();
     [self.view addSubview:tv];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // v1.7-8 (item 2): the bar turned white once scrolled (system light
+    // standardAppearance over a dark page); same opaque page colour always
+    UINavigationController *nav = self.navigationController;
+    if (!nav) return;
+    if (@available(iOS 13.0, *)) {
+        nav.overrideUserInterfaceStyle = self.traitCollection.userInterfaceStyle;
+        UIColor *bgc = [self.view.backgroundColor resolvedColorWithTraitCollection:self.traitCollection] ?: [UIColor blackColor];
+        UIColor *fg = [[UIColor labelColor] resolvedColorWithTraitCollection:self.traitCollection];
+        UINavigationBarAppearance *ap = [[UINavigationBarAppearance alloc] init];
+        [ap configureWithOpaqueBackground];
+        ap.backgroundColor = bgc;
+        ap.shadowColor = [UIColor clearColor];
+        ap.titleTextAttributes = @{NSForegroundColorAttributeName: fg};
+        nav.navigationBar.standardAppearance = ap;
+        nav.navigationBar.scrollEdgeAppearance = ap;
+        nav.navigationBar.compactAppearance = ap;
+        nav.navigationBar.tintColor = fg;
+    }
 }
 
 - (void)dhDone {
@@ -15573,7 +15597,7 @@ static NSInteger dhTwoFingerOpenCount = 0;
     if (!want) { self.dhTopFade.hidden = YES; return; }
     if (!self.dhTopFade) {
         // v1.7-6 (item 4): lighter, long smooth falloff instead of a hard edge
-        UIVisualEffectView *fade = DHSoftFadeBand(YES, 0.7);
+        UIVisualEffectView *fade = DHSoftFadeBand(YES, 1);   // v1.7-8: blur 100% at the top → 0%
         CAGradientLayer *m = (CAGradientLayer *)fade.layer.mask;
         self.dhTopFade = fade;
         self.dhTopFadeMask = m;
@@ -15587,6 +15611,14 @@ static NSInteger dhTwoFingerOpenCount = 0;
     self.dhTopFadeMask.frame = fade.bounds;
     [CATransaction commit];
     fade.hidden = NO;
+    // v1.7-8 (item 1): iOS 26 draws its own scroll-edge band under the
+    // bar with a hard bottom edge; hide it so only our soft fade remains
+    UIViewController *top = self.topViewController;
+    UIScrollView *sv = [top isKindOfClass:[UITableViewController class]] ? ((UITableViewController *)top).tableView : ([top.view isKindOfClass:[UIScrollView class]] ? (UIScrollView *)top.view : nil);
+    if (!sv) for (UIView *v in top.view.subviews) if ([v isKindOfClass:[UIScrollView class]]) { sv = (UIScrollView *)v; break; }
+    if ([sv respondsToSelector:NSSelectorFromString(@"topEdgeEffect")]) {
+        @try { [[sv valueForKey:@"topEdgeEffect"] setValue:@YES forKey:@"hidden"]; } @catch (NSException *e) {}
+    }
 }
 - (void)dhEdgePan:(UIPanGestureRecognizer *)g {
     CGFloat w = MAX(CGRectGetWidth(self.view.bounds), 1);
@@ -15602,7 +15634,11 @@ static NSInteger dhTwoFingerOpenCount = 0;
             break;
         case UIGestureRecognizerStateEnded: {
             CGFloat v = [g velocityInView:self.view].x;
-            if (progress > 0.3 || v > 500) [self.dhInteraction finishInteractiveTransition];
+            if (progress > 0.3 || v > 500) {
+                [self.dhInteraction finishInteractiveTransition];
+                UIImpactFeedbackGenerator *hap = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];   // v1.7-8 (item 4)
+                [hap impactOccurred];
+            }
             else [self.dhInteraction cancelInteractiveTransition];
             self.dhInteraction = nil;
             break;
@@ -18252,6 +18288,7 @@ static void DHGlobalScaleApplyStack(UIView *stack) {
         t = CGAffineTransformTranslate(t, tx / scale, ty / scale);
     }
     if (lift > 0) t = CGAffineTransformTranslate(t, 0, -lift / scale);
+    t.ty += [objc_getAssociatedObject(stack, &kDHBarGapTyKey) doubleValue];   // v1.7-8
     if (!CGAffineTransformEqualToTransform(stack.transform, t)) {
         stack.transform = t;
         dhGlobalScaleAppliedCount++;
@@ -19121,25 +19158,30 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     }
     // undo our shift on any earlier block of this row
     UIView *prev = objc_getAssociatedObject(label, &kDHBarGapShiftKey);
-    if (prev && prev != block && [objc_getAssociatedObject(prev, &kDHBarGapShiftKey) boolValue]) {
-        prev.transform = CGAffineTransformIdentity;
-        objc_setAssociatedObject(prev, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (prev && prev != block) {
+        CGFloat old = [objc_getAssociatedObject(prev, &kDHBarGapTyKey) doubleValue];
+        if (old != 0) { CGAffineTransform pt = prev.transform; pt.ty -= old; prev.transform = pt; }
+        objc_setAssociatedObject(prev, &kDHBarGapTyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!block || !bar) {
         if (prev) objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
-    if (!CGAffineTransformIsIdentity(block.transform) && ![objc_getAssociatedObject(block, &kDHBarGapShiftKey) boolValue]) { dhBarGapProbe = [NSString stringWithFormat:@"%@ 正被抖音位移，跳过", NSStringFromClass([block class])]; return; }
-    CGFloat shift = block.transform.ty;
+    // v1.7-8: the block can already carry a transform (our own ×0.95
+    // global scale on AWEElementStackView). Add our shift on top of it
+    // instead of skipping; the scale code keeps the extra (kDHBarGapTyKey).
+    CGFloat shift = [objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue];
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
     CGFloat gap = barTop - labelBottom;
-    CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt   // v1.69: tighter (bar row has its own padding)
+    CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt
     if (fabs(want - shift) < 0.5) { dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@，已是目标）", gap, want, NSStringFromClass([block class])]; return; }
-    block.transform = want > 0 ? CGAffineTransformMakeTranslation(0, want) : CGAffineTransformIdentity;
-    objc_setAssociatedObject(block, &kDHBarGapShiftKey, want > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGAffineTransform nt = block.transform;
+    nt.ty += want - shift;
+    block.transform = nt;
+    objc_setAssociatedObject(block, &kDHBarGapTyKey, want > 0 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@）", gap, want, NSStringFromClass([block class])];
+    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@）", gap, want, NSStringFromClass([block class]), nt.a != 1 ? @"，叠在缩放上" : @""];
 }
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
