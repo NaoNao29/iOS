@@ -8,8 +8,9 @@ import SwiftUI
 // 点开后直接拖把柄（≡）换位置，不用长按，被拖的那行跟着手指走，
 // 换一个位置震一下。
 // 新建、新增分类、编辑三个面板都是居中的液态玻璃卡片，不是抽屉；
-// 面板贴着内容走（多高就多高，底下不留一大块空玻璃），
-// 最高不超过屏幕的 58% / 560，内容再长就上下滑；
+// 面板就是内容本身那么大（顶栏 + 表单 + 边距），底下不留一点空玻璃；
+// 表单不包 ScrollView、也不量高度，卡片自己贴着内容长；
+// 文案输入框最多 200 高，字多了它自己在里面滑，不会把卡片撑大；
 // 键盘弹出来时系统会把卡片往上顶（安全区变小，卡片在剩下的地方居中），
 // 所以不用再手动往上挪——之前手动挪和系统顶重叠了，面板顶才会被顶出屏幕。
 
@@ -491,12 +492,6 @@ private struct VaultRowFramesKey: PreferenceKey {
 }
 
 // 卡片内容有多高：面板贴着内容走，量一下表单实际高度
-private struct CardContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
 
 // MARK: - 液态玻璃分段选择：全部 / 账号 / 文案、账号标签 / 文案标签、移动 / 复制
 
@@ -624,13 +619,8 @@ private struct NewCategoryView: View {
 
     @State private var name: String = ""
     @State private var kind: VaultKind = .account
-    @State private var formHeight: CGFloat = 10000
     @FocusState private var nameFocused: Bool
 
-    // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
-    // 内容再长就上下滑，不留一大块空玻璃
-    private var maxCardHeight: CGFloat { min(UIScreen.main.bounds.height * 0.58, 560) }
-    private var maxScrollHeight: CGFloat { maxCardHeight - 96 }
 
     private var canSave: Bool {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -669,43 +659,34 @@ private struct NewCategoryView: View {
                 }
             }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    GlassSegmented(
-                        options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
-                        selection: $kind
-                    )
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("分类名字")
-                            .font(.headline)
-                        TextField("分类，如：微信", text: $name)
-                            .padding(10)
-                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            .focused($nameFocused)
-                            .submitLabel(.done)
-                            .onSubmit {
-                                if canSave { saveCategory() } else { nameFocused = false }
-                            }
-                        if !vault.tags.isEmpty {
-                            FlowChips(tags: vault.tags) { t in name = t }
-                        }
-                    }
-                    .padding(12)
-                    .liquidGlass(cornerRadius: 18)
-
-                    Text("建好分类，右边的记录就可以一条条往这个分类下面加了。")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: CardContentHeightKey.self, value: proxy.size.height)
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                GlassSegmented(
+                    options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                    selection: $kind
                 )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("分类名字")
+                        .font(.headline)
+                    TextField("分类，如：微信", text: $name)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .focused($nameFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            if canSave { saveCategory() } else { nameFocused = false }
+                        }
+                    if !vault.tags.isEmpty {
+                        FlowChips(tags: vault.tags) { t in name = t }
+                    }
+                }
+                .padding(12)
+                .liquidGlass(cornerRadius: 18)
+
+                Text("建好分类，右边的记录就可以一条条往这个分类下面加了。")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
             }
-            .frame(height: min(formHeight, maxScrollHeight))
-            .onPreferenceChange(CardContentHeightKey.self) { formHeight = $0 }
         }
         .padding(20)
         .onAppear { nameFocused = true }
@@ -737,13 +718,8 @@ private struct VaultEditorView: View {
     @State private var copiedField: String? = nil
     @State private var moveOrCopy: Int = 0 // 0 移动，1 复制
     @State private var showDeleteConfirm: Bool = false
-    @State private var formHeight: CGFloat = 10000
     @FocusState private var focusedField: VaultFocus?
 
-    // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
-    // 内容再长就上下滑，不留一大块空玻璃
-    private var maxCardHeight: CGFloat { min(UIScreen.main.bounds.height * 0.58, 560) }
-    private var maxScrollHeight: CGFloat { maxCardHeight - 96 }
 
     init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil, onSaved: ((String) -> Void)? = nil, onClose: @escaping () -> Void) {
         self.item = item
@@ -844,151 +820,142 @@ private struct VaultEditorView: View {
                 }
             }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let presetTag = presetTag {
-                        // 从某个分类里新增：分类和类型都定好了，不用再选
+            VStack(alignment: .leading, spacing: 16) {
+                if let presetTag = presetTag {
+                    // 从某个分类里新增：分类和类型都定好了，不用再选
+                    HStack {
+                        Text("分类")
+                            .font(.headline)
+                        Spacer()
+                        Text(presetTag)
+                            .font(.headline)
+                    }
+                    .padding(12)
+                    .liquidGlass(cornerRadius: 18)
+                } else {
+                    // 账号标签 / 文案标签
+                    GlassSegmented(
+                        options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                        selection: $kind
+                    )
+
+                    // 标签卡（一行分两半）：左半选现有的标签分类，
+                    // 右半自己输入，没有就新建；下面那排 chips 和提示去掉了，
+                    // 卡片就矮了
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("分类")
+                            Text("标签")
                                 .font(.headline)
                             Spacer()
-                            Text(presetTag)
-                                .font(.headline)
-                        }
-                        .padding(12)
-                        .liquidGlass(cornerRadius: 18)
-                    } else {
-                        // 账号标签 / 文案标签
-                        GlassSegmented(
-                            options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
-                            selection: $kind
-                        )
-
-                        // 标签卡（一行分两半）：左半选现有的标签分类，
-                        // 右半自己输入，没有就新建；下面那排 chips 和提示去掉了，
-                        // 卡片就矮了
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("标签")
-                                    .font(.headline)
-                                Spacer()
-                                if item != nil {
-                                    GlassSegmented(options: [(0, "移动"), (1, "复制")], selection: $moveOrCopy)
-                                        .frame(width: 130)
-                                }
+                            if item != nil {
+                                GlassSegmented(options: [(0, "移动"), (1, "复制")], selection: $moveOrCopy)
+                                    .frame(width: 130)
                             }
-                            HStack(spacing: 8) {
-                                if !vault.tags.isEmpty {
-                                    Menu {
-                                        ForEach(vault.tags, id: \.self) { t in
-                                            Button(t) {
-                                                tag = t
-                                                if let cat = vault.categories.first(where: { $0.name == t }) {
-                                                    kind = cat.kind
-                                                }
+                        }
+                        HStack(spacing: 8) {
+                            if !vault.tags.isEmpty {
+                                Menu {
+                                    ForEach(vault.tags, id: \.self) { t in
+                                        Button(t) {
+                                            tag = t
+                                            if let cat = vault.categories.first(where: { $0.name == t }) {
+                                                kind = cat.kind
                                             }
                                         }
-                                    } label: {
-                                        HStack {
-                                            Text(tag.isEmpty ? "选已有标签" : tag)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Image(systemName: "chevron.up.chevron.down")
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                        .padding(8)
-                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(tag.isEmpty ? "选已有标签" : tag)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
                                     }
                                     .frame(maxWidth: .infinity)
-                                }
-                                TextField("输入新标签", text: $tag)
                                     .padding(8)
                                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                                    .focused($focusedField, equals: .tag)
-                                    .submitLabel(.done)
-                                    .onSubmit { focusedField = nil }
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .padding(10)
-                        .liquidGlass(cornerRadius: 18)
-                    }
-
-                    if kind == .account {
-                        // 账号类：账号一行，密码一行
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Text("账号")
-                                    .font(.headline)
-                                    .frame(width: 44, alignment: .leading)
-                                TextField("账号", text: $account)
-                                    .padding(10)
-                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                                    .focused($focusedField, equals: .account)
-                                    .submitLabel(.done)
-                                    .onSubmit { focusedField = nil }
-                                copyButton(account, field: "account")
-                            }
-                            HStack(spacing: 8) {
-                                Text("密码")
-                                    .font(.headline)
-                                    .frame(width: 44, alignment: .leading)
-                                PasswordField(text: $password, isSecure: !showPassword, onReturn: { focusedField = nil })
-                                    .padding(10)
-                                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                                Button(action: { showPassword.toggle() }) {
-                                    Image(systemName: showPassword ? "eye.slash" : "eye")
-                                        .foregroundColor(.secondary)
                                 }
-                                .buttonStyle(.plain)
-                                copyButton(password, field: "password")
+                                .frame(maxWidth: .infinity)
                             }
+                            TextField("输入新标签", text: $tag)
+                                .padding(8)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                .focused($focusedField, equals: .tag)
+                                .submitLabel(.done)
+                                .onSubmit { focusedField = nil }
+                                .frame(maxWidth: .infinity)
                         }
-                        .padding(12)
-                        .liquidGlass(cornerRadius: 18)
-                    } else {
-                        // 文案类：整段内容
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("文案")
-                                    .font(.headline)
-                                Spacer()
-                                copyButton(content, field: "content")
-                            }
-                            TextEditor(text: $content)
-                                .scrollContentBackground(.hidden)
-                                .frame(minHeight: 120)
-                                .padding(6)
-                                .focused($focusedField, equals: .content)
-                        }
-                        .padding(12)
-                        .liquidGlass(cornerRadius: 18)
                     }
+                    .padding(10)
+                    .liquidGlass(cornerRadius: 18)
+                }
 
-                    // 备注（可选）：填了，列表里就显示它
+                if kind == .account {
+                    // 账号类：账号一行，密码一行
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text("账号")
+                                .font(.headline)
+                                .frame(width: 44, alignment: .leading)
+                            TextField("账号", text: $account)
+                                .padding(10)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                .focused($focusedField, equals: .account)
+                                .submitLabel(.done)
+                                .onSubmit { focusedField = nil }
+                            copyButton(account, field: "account")
+                        }
+                        HStack(spacing: 8) {
+                            Text("密码")
+                                .font(.headline)
+                                .frame(width: 44, alignment: .leading)
+                            PasswordField(text: $password, isSecure: !showPassword, onReturn: { focusedField = nil })
+                                .padding(10)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            Button(action: { showPassword.toggle() }) {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            copyButton(password, field: "password")
+                        }
+                    }
+                    .padding(12)
+                    .liquidGlass(cornerRadius: 18)
+                } else {
+                    // 文案类：整段内容
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("备注（可选）")
-                            .font(.headline)
-                        TextField("备注，填了列表里就显示它", text: $note)
-                            .padding(10)
-                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            .focused($focusedField, equals: .note)
-                            .submitLabel(.done)
-                            .onSubmit { focusedField = nil }
+                        HStack {
+                            Text("文案")
+                                .font(.headline)
+                            Spacer()
+                            copyButton(content, field: "content")
+                        }
+                        TextEditor(text: $content)
+                            .scrollContentBackground(.hidden)
+                            .frame(minHeight: 120, maxHeight: 200)
+                            .padding(6)
+                            .focused($focusedField, equals: .content)
                     }
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
                 }
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: CardContentHeightKey.self, value: proxy.size.height)
-                    }
-                )
+
+                // 备注（可选）：填了，列表里就显示它
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("备注（可选）")
+                        .font(.headline)
+                    TextField("备注，填了列表里就显示它", text: $note)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .focused($focusedField, equals: .note)
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
+                }
+                .padding(12)
+                .liquidGlass(cornerRadius: 18)
             }
-            .frame(height: min(formHeight, maxScrollHeight))
-            .onPreferenceChange(CardContentHeightKey.self) { formHeight = $0 }
         }
         .padding(20)
         .alert("删除这条记录？", isPresented: $showDeleteConfirm) {
