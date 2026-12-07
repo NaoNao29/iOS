@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-6"
+#define DH_PLUGIN_VERSION @"1.7-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -14371,12 +14371,31 @@ static NSString *DHUserAvatarURL(id user) {
     }
     return nil;
 }
+// v1.7-7: avatar bytes kept on disk so the panel shows it instantly
+static NSString *DHMeAvatarFile(void) {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    return [dir stringByAppendingPathComponent:@"DouyinHelperMeAvatar.img"];
+}
+static void DHPrefetchMeAvatar(NSString *url, void (^done)(UIImage *img)) {
+    NSURL *u = url.length ? [NSURL URLWithString:url] : nil;
+    if (!u) return;
+    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        UIImage *img = d.length ? [UIImage imageWithData:d] : nil;
+        if (!img) return;
+        [d writeToFile:DHMeAvatarFile() atomically:YES];
+        [DHDefaults() setObject:url forKey:@"DouyinHelperMeAvatarSaved"];
+        if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(img); });
+    }] resume];
+}
 static void DHCacheMeUser(id user) {
     if (!user) return;
     NSString *nick = DHValueForKeySafe(user, @"nickname");
     NSString *av = DHUserAvatarURL(user);
     if ([nick isKindOfClass:[NSString class]] && nick.length) [DHDefaults() setObject:nick forKey:@"DouyinHelperMeNick"];
-    if (av.length) [DHDefaults() setObject:av forKey:@"DouyinHelperMeAvatar"];
+    if (av.length) {
+        [DHDefaults() setObject:av forKey:@"DouyinHelperMeAvatar"];
+        if (![[DHDefaults() stringForKey:@"DouyinHelperMeAvatarSaved"] isEqualToString:av]) DHPrefetchMeAvatar(av, nil);
+    }
 }
 static id DHProbeCurrentUser(void) {
     NSArray *classes = @[@"AWEUserService", @"TTAccount", @"TTAccountManager", @"AWEAccountManager", @"IESAccountManager", @"AWEUserManager"];
@@ -14508,18 +14527,27 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     name.text = meNick.length ? meNick : @"DouYinHelper";
     name.lineBreakMode = NSLineBreakByTruncatingTail;
     if (meAvatar.length) {
-        UIImageView *avatar = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+        // v1.7-7: pinned to the 44pt badge (autoresizing from a zero-size
+        // badge had doubled it to 88pt, so it looked zoomed in)
+        UIImageView *avatar = [[UIImageView alloc] init];
+        avatar.translatesAutoresizingMaskIntoConstraints = NO;
         avatar.contentMode = UIViewContentModeScaleAspectFill;
-        avatar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        avatar.clipsToBounds = YES;
         [badge addSubview:avatar];
-        __weak UIImageView *wa = avatar;
-        __weak UILabel *wm = mono;
-        NSURL *au = [NSURL URLWithString:meAvatar];
-        if (au) [[[NSURLSession sharedSession] dataTaskWithURL:au completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-            UIImage *img = d ? [UIImage imageWithData:d] : nil;
-            if (!img) return;
-            dispatch_async(dispatch_get_main_queue(), ^{ wa.image = img; wm.hidden = YES; });
-        }] resume];
+        [NSLayoutConstraint activateConstraints:@[
+            [avatar.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor],
+            [avatar.trailingAnchor constraintEqualToAnchor:badge.trailingAnchor],
+            [avatar.topAnchor constraintEqualToAnchor:badge.topAnchor],
+            [avatar.bottomAnchor constraintEqualToAnchor:badge.bottomAnchor],
+        ]];
+        NSData *cached = [NSData dataWithContentsOfFile:DHMeAvatarFile()];
+        UIImage *cimg = cached.length ? [UIImage imageWithData:cached] : nil;
+        if (cimg) { avatar.image = cimg; mono.hidden = YES; }
+        if (!cimg || ![[DHDefaults() stringForKey:@"DouyinHelperMeAvatarSaved"] isEqualToString:meAvatar]) {
+            __weak UIImageView *wa = avatar;
+            __weak UILabel *wm = mono;
+            DHPrefetchMeAvatar(meAvatar, ^(UIImage *img) { wa.image = img; wm.hidden = YES; });
+        }
     }
     name.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
     name.textColor = [UIColor whiteColor];
@@ -19039,26 +19067,36 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     CGFloat labelBottom0 = CGRectGetMaxY(labelF);
     UIView *bar = nil;
     CGFloat barTop = 0;
+    NSMutableArray *why = [NSMutableArray array];   // v1.7-7 diag
     for (UIView *v0 in views) {
         UIView *v = DHBarTextView(v0, 0) ?: v0;
-        if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) continue;
         CGRect f = [v convertRect:v.bounds toView:win];
-        if (CGRectGetMinY(f) < labelBottom0 - 80) continue;   // not the bar under this line
-        if (CGRectGetMinY(f) > labelBottom0 + 200) continue;   // far below: not this row
-        if (CGRectGetMaxX(f) < CGRectGetMinX(labelF) || CGRectGetMinX(f) > CGRectGetMaxX(labelF) + 40) continue;
+        NSString *tag = [NSString stringWithFormat:@"%@ y%.0f-%.0f x%.0f-%.0f", NSStringFromClass([v class]), CGRectGetMinY(f), CGRectGetMaxY(f), CGRectGetMinX(f), CGRectGetMaxX(f)];
+        if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) { [why addObject:[tag stringByAppendingString:@" 含发布行"]]; continue; }
+        // a tall container: use its bottom-most text line instead
+        if (CGRectGetHeight(f) > 80 && CGRectGetMaxY(f) > labelBottom0) {
+            UIView *t = DHBarTextView(v, 0);
+            if (t && t != v) { v = t; f = [v convertRect:v.bounds toView:win]; }
+        }
+        if (CGRectGetMinY(f) < labelBottom0 - 80) { [why addObject:[tag stringByAppendingString:@" 偏上"]]; continue; }
+        if (CGRectGetMinY(f) > labelBottom0 + 200) { [why addObject:[tag stringByAppendingString:@" 偏下"]]; continue; }
+        if (CGRectGetMaxX(f) < CGRectGetMinX(labelF) || CGRectGetMinX(f) > CGRectGetMaxX(labelF) + 40) { [why addObject:[tag stringByAppendingString:@" 横向不重叠"]]; continue; }
         if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); }
     }
     // v1.7-6 (item 2): still nothing — look for the 相关搜索/合集 text
     // itself anywhere in the window, just below the caption
     if (!bar) {
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
-        NSInteger seen = 0;
+        NSMutableArray<UIView *> *stack = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) if (!w.hidden) [stack addObject:w];
+        NSInteger seen = 0, textHits = 0;
         while (stack.count && seen < 6000) {
             UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
             if (v.hidden || v.alpha < 0.01) continue;
             NSString *t = nil;
             if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string;
             else if ([v respondsToSelector:@selector(attributedText)]) { @try { id at = [v valueForKey:@"attributedText"]; if ([at isKindOfClass:[NSAttributedString class]]) t = [at string]; } @catch (NSException *e) {} }
+            else if ([v respondsToSelector:@selector(text)]) { @try { id tx = [v valueForKey:@"text"]; if ([tx isKindOfClass:[NSString class]]) t = tx; } @catch (NSException *e) {} }
+            if ([t containsString:@"相关搜索"]) textHits++;
             if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v]) {
                 CGRect f = [v convertRect:v.bounds toView:win];
                 if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop)) { bar = v; barTop = CGRectGetMinY(f); }
@@ -19066,6 +19104,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
             }
             [stack addObjectsFromArray:v.subviews];
         }
+        [why addObject:[NSString stringWithFormat:@"全窗文字扫 %ld 个视图，含“相关搜索” %ld 个", (long)seen, (long)textHits]];
         if (bar) views = [NSMutableArray arrayWithObject:bar];
     }
     // the block to move: the highest ancestor of the label that does not
@@ -19088,7 +19127,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     }
     if (!block || !bar) {
         if (prev) objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方"];
+        dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
     if (!CGAffineTransformIsIdentity(block.transform) && ![objc_getAssociatedObject(block, &kDHBarGapShiftKey) boolValue]) { dhBarGapProbe = [NSString stringWithFormat:@"%@ 正被抖音位移，跳过", NSStringFromClass([block class])]; return; }
