@@ -1,19 +1,24 @@
 import SwiftUI
 
 // MARK: - 第三页：账号 / 备忘录
-// 布局照着用户画的那张草图：左边是标签，右边是记录文本，
-// 中间一道竖线隔开，一行是一条记录。
-// 左边标签分两种：账号标签 / 文案标签，标签名字随便写；
-// 账号标签的右边分两行：账号一行、密码一行（密码打点）；
-// 右边有备注就显示备注，没备注就直接显示记录本身。
+// 分成左右两边竖列排：
+// 右边是分类大标题（固定在那里，一列竖着排，点一个就选中，底下 + 新增分类）；
+// 左边是这个分类下面一条条的记录（1、2、3、4、5……竖着往下排，
+// 可以一直往下加，底下 + 新增一条）。
+// 不是一条一条往下加的列表，是分类管记录。
 
 struct VaultView: View {
     @EnvironmentObject private var vault: VaultStore
     @State private var kindFilter: Int = 0 // 0 全部，1 账号，2 文案
     @State private var showSearch: Bool = false
     @State private var searchText: String = ""
+    @State private var selectedTag: String? = nil
     @State private var editorItem: VaultItem? = nil
+    @State private var editorPreset: (tag: String, kind: VaultKind)? = nil
     @State private var showEditor: Bool = false
+    @State private var showNewCategory: Bool = false
+    @State private var categoryToDelete: String? = nil
+    @State private var showDeleteCategoryConfirm: Bool = false
 
     private var selectedKind: VaultKind? {
         switch kindFilter {
@@ -23,19 +28,46 @@ struct VaultView: View {
         }
     }
 
-    private var visibleItems: [VaultItem] {
-        vault.filtered(kind: selectedKind, query: searchText)
+    private var visibleSections: [VaultSection] {
+        vault.sections.filter { selectedKind == nil || $0.kind == selectedKind }
+    }
+
+    private var selectedSection: VaultSection? {
+        if let tag = selectedTag, let s = visibleSections.first(where: { $0.tag == tag }) { return s }
+        return visibleSections.first
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    // 搜索时：所有分类里的记录一起搜；平时：只看选中的分类
+    private var leftItems: [VaultItem] {
+        if isSearching {
+            return vault.filtered(kind: selectedKind, query: searchText)
+        }
+        return selectedSection?.items ?? []
+    }
+
+    private func addEntry() {
+        if let section = selectedSection {
+            editorItem = nil
+            editorPreset = (section.tag, section.kind)
+            showEditor = true
+        } else {
+            showNewCategory = true
+        }
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // 顶栏：标题 + 搜索按钮 + 新建按钮
+                // 顶栏：标题 + 搜索按钮
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("账号备忘录")
                             .font(.title2.weight(.bold))
-                        Text("左边是标签，右边是记录")
+                        Text("右边是分类，左边是这个分类的记录")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
@@ -51,17 +83,6 @@ struct VaultView: View {
                             .frame(width: 38, height: 38)
                             .foregroundColor(showSearch ? .white : .primary)
                             .liquidGlassTint(showSearch ? .blue : .clear, cornerRadius: 19)
-                    }
-                    .buttonStyle(.plain)
-                    Button(action: {
-                        editorItem = nil
-                        showEditor = true
-                    }) {
-                        Image(systemName: "plus")
-                            .font(.headline.weight(.bold))
-                            .frame(width: 38, height: 38)
-                            .foregroundColor(.white)
-                            .liquidGlassTint(.green, cornerRadius: 19)
                     }
                     .buttonStyle(.plain)
                 }
@@ -94,44 +115,103 @@ struct VaultView: View {
                 }
                 .pickerStyle(.segmented)
 
-                // 备忘录表格
-                if visibleItems.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "note.text")
-                            .font(.largeTitle)
-                            .foregroundColor(.secondary)
-                        Text(vault.items.isEmpty ? "还没有记录，点右上角 + 新建一条" : "没有找到匹配的记录")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 40)
-                    .liquidGlass(cornerRadius: 18)
-                } else {
+                // 左右两边
+                HStack(alignment: .top, spacing: 12) {
+                    // 左边：记录，一条条竖着往下排，带序号
                     VStack(spacing: 0) {
-                        ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                            VaultRow(item: item) {
-                                editorItem = item
-                                showEditor = true
+                        if leftItems.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "note.text")
+                                    .font(.largeTitle)
+                                    .foregroundColor(.secondary)
+                                Text(vault.sections.isEmpty
+                                     ? "还没有分类，先在右边建一个"
+                                     : isSearching ? "没有找到匹配的记录" : "这个分类下面还没有记录，点下面的 + 加一条")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
                             }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    vault.remove(item)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 32)
+                        } else {
+                            ForEach(Array(leftItems.enumerated()), id: \.element.id) { index, item in
+                                VaultRow(number: index + 1, item: item, showTag: isSearching) {
+                                    editorItem = item
+                                    editorPreset = nil
+                                    showEditor = true
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        vault.remove(item)
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                                if index < leftItems.count - 1 {
+                                    Divider()
+                                        .padding(.leading, 16)
                                 }
                             }
-                            if index < visibleItems.count - 1 {
-                                Divider()
-                                    .padding(.leading, 16)
-                            }
                         }
+                        Divider()
+                        Button(action: addEntry) {
+                            Label("新增一条", systemImage: "plus")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.blue)
                     }
                     .padding(.vertical, 4)
                     .liquidGlass(cornerRadius: 18)
+
+                    // 右边：分类大标题，固定在那里
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(visibleSections) { section in
+                            Button(action: { selectedTag = section.tag }) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(section.tag)
+                                        .font(.title3.weight(.bold))
+                                        .lineLimit(2)
+                                    Text("\(section.kind.rawValue) · \(section.items.count) 条")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(
+                                    selectedSection?.tag == section.tag
+                                        ? Color.blue.opacity(0.16)
+                                        : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 14)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(selectedSection?.tag == section.tag ? Color.blue : Color.clear, lineWidth: 1.5)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("删除「\(section.tag)」", role: .destructive) {
+                                    categoryToDelete = section.tag
+                                    showDeleteCategoryConfirm = true
+                                }
+                            }
+                        }
+                        Button(action: { showNewCategory = true }) {
+                            Label("新增分类", systemImage: "plus")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .liquidGlass(cornerRadius: 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(width: 128)
                 }
 
-                Text("密码只存在这台手机上，列表里永远打点；点开一条才能看、才能复制。")
+                Text("密码只存在这台手机上，列表里永远打点；点开一条才能看、才能复制。长按右边的分类可以删掉它（下面的记录一起删）。")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
@@ -139,36 +219,51 @@ struct VaultView: View {
             .padding(20)
         }
         .sheet(isPresented: $showEditor) {
-            VaultEditorView(item: editorItem)
+            VaultEditorView(item: editorItem, presetTag: editorPreset?.tag, presetKind: editorPreset?.kind)
+        }
+        .sheet(isPresented: $showNewCategory) {
+            NewCategoryView(onSaved: { name in selectedTag = name })
+        }
+        .alert("删除这个分类？", isPresented: $showDeleteCategoryConfirm) {
+            Button("分类和记录一起删", role: .destructive) {
+                if let tag = categoryToDelete {
+                    vault.removeCategory(tag: tag)
+                    if selectedTag == tag { selectedTag = nil }
+                    categoryToDelete = nil
+                }
+            }
+            Button("取消", role: .cancel) { categoryToDelete = nil }
+        } message: {
+            if let tag = categoryToDelete {
+                Text("「\(tag)」下面所有的记录都会被删掉，删了就找不回来了。")
+            }
         }
     }
 }
 
-// MARK: - 表格里的一行：左边标签，竖线，右边记录
+// MARK: - 左边的一行记录：前面带序号
 
 private struct VaultRow: View {
+    let number: Int
     let item: VaultItem
+    let showTag: Bool
     let onTap: () -> Void
 
     var body: some View {
         Button(action: onTap) {
-            HStack(alignment: .top, spacing: 0) {
-                // 左边：标签 + 类型
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.tag.isEmpty ? "未命名" : item.tag)
-                        .font(.headline)
-                        .lineLimit(2)
-                    Text(item.kind.rawValue)
-                        .font(.caption)
-                        .foregroundColor(item.kind == .account ? .blue : .green)
-                }
-                .frame(width: 88, alignment: .leading)
-                .padding(.trailing, 12)
+            HStack(alignment: .top, spacing: 10) {
+                Text("\(number)")
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 22, alignment: .center)
+                    .padding(.top, 1)
 
-                Divider()
-
-                // 右边：有备注显示备注，没备注显示记录本身
                 VStack(alignment: .leading, spacing: 4) {
+                    if showTag {
+                        Text(item.tag)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.blue)
+                    }
                     if item.hasNote {
                         Text(item.note)
                             .font(.subheadline)
@@ -199,7 +294,6 @@ private struct VaultRow: View {
                             .lineLimit(3)
                     }
                 }
-                .padding(.leading, 12)
 
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
@@ -223,6 +317,87 @@ private struct VaultRow: View {
     }
 }
 
+// MARK: - 新建一个分类：名字 + 账号 / 文案
+
+private struct NewCategoryView: View {
+    @EnvironmentObject private var vault: VaultStore
+    @Environment(\.dismiss) private var dismiss
+
+    var onSaved: (String) -> Void
+
+    @State private var name: String = ""
+    @State private var kind: VaultKind = .account
+    @FocusState private var nameFocused: Bool
+
+    private var canSave: Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty && !vault.categories.contains(where: { $0.name == trimmed })
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Picker("类型", selection: $kind) {
+                        ForEach(VaultKind.allCases, id: \.self) { k in
+                            Text("\(k.rawValue)标签").tag(k)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("分类名字")
+                            .font(.headline)
+                        TextField("分类，如：微信", text: $name)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .focused($nameFocused)
+                        if !vault.tags.isEmpty {
+                            FlowChips(tags: vault.tags) { t in name = t }
+                        }
+                    }
+                    .padding(12)
+                    .liquidGlass(cornerRadius: 18)
+
+                    Text("建好分类，左边的记录就可以一条条往这个分类下面加了。")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+
+                    Button(action: {
+                        let trimmed = name.trimmingCharacters(in: .whitespaces)
+                        vault.addCategory(name: trimmed, kind: kind)
+                        onSaved(trimmed)
+                        dismiss()
+                    }) {
+                        Text("建好分类")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(canSave ? Color.blue : Color.gray.opacity(0.5))
+                            .foregroundColor(.white)
+                            .cornerRadius(16)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSave)
+                }
+                .padding(20)
+            }
+            .navigationTitle("新增分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { nameFocused = false }
+                }
+            }
+            .onAppear { nameFocused = true }
+        }
+    }
+}
+
 // MARK: - 新建 / 编辑一条
 
 private enum VaultFocus: Hashable {
@@ -234,6 +409,8 @@ private struct VaultEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     let item: VaultItem?
+    let presetTag: String?
+    let presetKind: VaultKind?
 
     @State private var kind: VaultKind
     @State private var tag: String
@@ -245,10 +422,12 @@ private struct VaultEditorView: View {
     @State private var copiedField: String? = nil
     @FocusState private var focusedField: VaultFocus?
 
-    init(item: VaultItem?) {
+    init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil) {
         self.item = item
-        _kind = State(initialValue: item?.kind ?? .account)
-        _tag = State(initialValue: item?.tag ?? "")
+        self.presetTag = presetTag
+        self.presetKind = presetKind
+        _kind = State(initialValue: item?.kind ?? presetKind ?? .account)
+        _tag = State(initialValue: item?.tag ?? presetTag ?? "")
         _account = State(initialValue: item?.account ?? "")
         _password = State(initialValue: item?.password ?? "")
         _content = State(initialValue: item?.content ?? "")
@@ -300,28 +479,41 @@ private struct VaultEditorView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // 账号标签 / 文案标签
-                    Picker("类型", selection: $kind) {
-                        ForEach(VaultKind.allCases, id: \.self) { k in
-                            Text("\(k.rawValue)标签").tag(k)
+                    if let presetTag = presetTag {
+                        // 从某个分类里新增：分类和类型都定好了，不用再选
+                        HStack {
+                            Text("分类")
+                                .font(.headline)
+                            Spacer()
+                            Text(presetTag)
+                                .font(.headline)
                         }
-                    }
-                    .pickerStyle(.segmented)
+                        .padding(12)
+                        .liquidGlass(cornerRadius: 18)
+                    } else {
+                        // 账号标签 / 文案标签
+                        Picker("类型", selection: $kind) {
+                            ForEach(VaultKind.allCases, id: \.self) { k in
+                                Text("\(k.rawValue)标签").tag(k)
+                            }
+                        }
+                        .pickerStyle(.segmented)
 
-                    // 标签：随便写，用过的点一下就能填上
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("标签")
-                            .font(.headline)
-                        TextField("标签，如：微信", text: $tag)
-                            .padding(10)
-                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            .focused($focusedField, equals: .tag)
-                        if !vault.tags.isEmpty {
-                            FlowChips(tags: vault.tags) { t in tag = t }
+                        // 标签：随便写，用过的点一下就能填上
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("标签")
+                                .font(.headline)
+                            TextField("标签，如：微信", text: $tag)
+                                .padding(10)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                                .focused($focusedField, equals: .tag)
+                            if !vault.tags.isEmpty {
+                                FlowChips(tags: vault.tags) { t in tag = t }
+                            }
                         }
+                        .padding(12)
+                        .liquidGlass(cornerRadius: 18)
                     }
-                    .padding(12)
-                    .liquidGlass(cornerRadius: 18)
 
                     if kind == .account {
                         // 账号类：账号一行，密码一行
@@ -379,7 +571,7 @@ private struct VaultEditorView: View {
                         .liquidGlass(cornerRadius: 18)
                     }
 
-                    // 备注（可选）：填了，列表右边就显示它
+                    // 备注（可选）：填了，列表里就显示它
                     VStack(alignment: .leading, spacing: 8) {
                         Text("备注（可选）")
                             .font(.headline)
