@@ -135,7 +135,7 @@ struct VaultView: View {
                             .padding(.vertical, 32)
                         } else {
                             ForEach(Array(leftItems.enumerated()), id: \.element.id) { index, item in
-                                VaultRow(number: index + 1, item: item, showTag: isSearching) {
+                                VaultRow(item: item, showTag: isSearching) {
                                     editorItem = item
                                     editorPreset = nil
                                     showEditor = true
@@ -241,10 +241,9 @@ struct VaultView: View {
     }
 }
 
-// MARK: - 左边的一行记录：前面带序号
+// MARK: - 左边的一行记录
 
 private struct VaultRow: View {
-    let number: Int
     let item: VaultItem
     let showTag: Bool
     let onTap: () -> Void
@@ -252,12 +251,6 @@ private struct VaultRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 10) {
-                Text("\(number)")
-                    .font(.headline.weight(.bold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 22, alignment: .center)
-                    .padding(.top, 1)
-
                 VStack(alignment: .leading, spacing: 4) {
                     if showTag {
                         Text(item.tag)
