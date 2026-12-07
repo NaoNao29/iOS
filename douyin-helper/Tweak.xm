@@ -1289,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-8"
+#define DH_PLUGIN_VERSION @"1.7-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19080,11 +19080,60 @@ static UIView *DHBarTextView(UIView *v, int depth) {
     for (UIView *s in v.subviews) { UIView *r = DHBarTextView(s, depth + 1); if (r) return r; }
     return nil;
 }
+// v1.7-9: label and bar must belong to the same video. The full-screen
+// feed cell is the unit; prefetched neighbour cells (diag: 发布行 y-2024)
+// used to overwrite the visible video's label and pair with its bar.
+static char kDHBarGapRightKey;
+static UIView *DHGapCellOf(UIView *v) {
+    UIWindow *w = v.window;
+    CGFloat minH = (w ? w.bounds.size.height : UIScreen.mainScreen.bounds.size.height) * 0.6;
+    for (UIView *u = v.superview; u; u = u.superview) {
+        if (([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]]) && u.bounds.size.height >= minH) return u;
+    }
+    return nil;
+}
+static BOOL DHGapOnScreen(UIView *v) {
+    UIWindow *w = v.window;
+    if (!w || v.hidden) return NO;
+    CGRect f = [v convertRect:v.bounds toView:w];
+    return CGRectGetMidY(f) > 0 && CGRectGetMidY(f) < w.bounds.size.height && CGRectGetMidX(f) > 0 && CGRectGetMidX(f) < w.bounds.size.width;
+}
+// the right-hand button column (avatar / like / comment / share): moves
+// down with the caption block
+static UIView *DHGapRightColumn(UIView *root, UIWindow *win, UIView *block) {
+    if (!root) return nil;
+    static Class stackCls = nil;
+    if (!stackCls) stackCls = NSClassFromString(@"AWEElementStackView");
+    if (!stackCls) return nil;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
+    NSInteger seen = 0;
+    while (q.count && seen < 4000) {
+        UIView *v = q.firstObject; [q removeObjectAtIndex:0]; seen++;
+        if (v.hidden || v.alpha < 0.01) continue;
+        if (v != block && [v isKindOfClass:stackCls] && ![v isDescendantOfView:block] && ![block isDescendantOfView:v]) {
+            CGRect f = [v convertRect:v.bounds toView:win];
+            if (CGRectGetMinX(f) > win.bounds.size.width * 0.6 && f.size.height > 120) return v;
+        }
+        [q addObjectsFromArray:v.subviews];
+    }
+    return nil;
+}
+static void DHGapSetExtra(UIView *v, CGFloat want) {
+    if (!v) return;
+    CGFloat cur = [objc_getAssociatedObject(v, &kDHBarGapTyKey) doubleValue];
+    if (fabs(want - cur) < 1.0) return;
+    CGAffineTransform t = v.transform;
+    t.ty += want - cur;
+    v.transform = t;
+    objc_setAssociatedObject(v, &kDHBarGapTyKey, want > 0 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
+    if (!DHGapOnScreen(label)) return;   // v1.7-9: prefetched neighbour, leave it alone
+    UIView *gapCell = DHGapCellOf(label);
     UIViewController *vc = DHCurrentPlayInteractionVC(label);
-    UIView *root = [vc isKindOfClass:[UIViewController class]] ? vc.view : nil;
+    UIView *root = gapCell ?: ([vc isKindOfClass:[UIViewController class]] ? vc.view : nil);
     if (!root) {   // v1.7-0: climb to the feed cell instead of giving up
         for (UIView *u = label.superview; u; u = u.superview) {
             root = u;
@@ -19094,7 +19143,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     if (!root) { dhBarGapProbe = @"找不到播放页"; return; }
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
-    if (knownBar && knownBar.window == win && !knownBar.hidden) [views addObject:knownBar];
+    if (knownBar && knownBar.window == win && !knownBar.hidden && (!gapCell || [knownBar isDescendantOfView:gapCell])) [views addObject:knownBar];
     NSInteger visited = 0;
     if (!views.count) { @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
     // v1.7-1: the bar is often not inside the play VC's view / cell
@@ -19110,6 +19159,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
         CGRect f = [v convertRect:v.bounds toView:win];
         NSString *tag = [NSString stringWithFormat:@"%@ y%.0f-%.0f x%.0f-%.0f", NSStringFromClass([v class]), CGRectGetMinY(f), CGRectGetMaxY(f), CGRectGetMinX(f), CGRectGetMaxX(f)];
         if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) { [why addObject:[tag stringByAppendingString:@" 含发布行"]]; continue; }
+        if (gapCell && ![v isDescendantOfView:gapCell]) { [why addObject:[tag stringByAppendingString:@" 不在同一视频"]]; continue; }
         // a tall container: use its bottom-most text line instead
         if (CGRectGetHeight(f) > 80 && CGRectGetMaxY(f) > labelBottom0) {
             UIView *t = DHBarTextView(v, 0);
@@ -19134,7 +19184,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
             else if ([v respondsToSelector:@selector(attributedText)]) { @try { id at = [v valueForKey:@"attributedText"]; if ([at isKindOfClass:[NSAttributedString class]]) t = [at string]; } @catch (NSException *e) {} }
             else if ([v respondsToSelector:@selector(text)]) { @try { id tx = [v valueForKey:@"text"]; if ([tx isKindOfClass:[NSString class]]) t = tx; } @catch (NSException *e) {} }
             if ([t containsString:@"相关搜索"]) textHits++;
-            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v]) {
+            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v] && (!gapCell || [v isDescendantOfView:gapCell])) {
                 CGRect f = [v convertRect:v.bounds toView:win];
                 if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop)) { bar = v; barTop = CGRectGetMinY(f); }
                 continue;
@@ -19156,39 +19206,44 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
             block = u;
         }
     }
-    // undo our shift on any earlier block of this row
+    // undo our shift on any earlier block / right column of this row
     UIView *prev = objc_getAssociatedObject(label, &kDHBarGapShiftKey);
-    if (prev && prev != block) {
-        CGFloat old = [objc_getAssociatedObject(prev, &kDHBarGapTyKey) doubleValue];
-        if (old != 0) { CGAffineTransform pt = prev.transform; pt.ty -= old; prev.transform = pt; }
-        objc_setAssociatedObject(prev, &kDHBarGapTyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    if (prev && prev != block) DHGapSetExtra(prev, 0);
+    UIView *right = block ? DHGapRightColumn(gapCell ?: root, win, block) : nil;
+    UIView *prevRight = objc_getAssociatedObject(label, &kDHBarGapRightKey);
+    if (prevRight && prevRight != right) DHGapSetExtra(prevRight, 0);
     if (!block || !bar) {
-        if (prev) objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        DHGapSetExtra(prevRight, 0);
+        objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
     // v1.7-8: the block can already carry a transform (our own ×0.95
-    // global scale on AWEElementStackView). Add our shift on top of it
-    // instead of skipping; the scale code keeps the extra (kDHBarGapTyKey).
+    // global scale on AWEElementStackView); our shift rides on top of it
+    // and the scale code keeps it (kDHBarGapTyKey).
     CGFloat shift = [objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue];
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
     CGFloat gap = barTop - labelBottom;
     CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt
-    if (fabs(want - shift) < 0.5) { dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@，已是目标）", gap, want, NSStringFromClass([block class])]; return; }
-    CGAffineTransform nt = block.transform;
-    nt.ty += want - shift;
-    block.transform = nt;
-    objc_setAssociatedObject(block, &kDHBarGapTyKey, want > 0 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    want = round(want);   // v1.7-9: whole points, no back-and-forth on sub-point jitter
+    DHGapSetExtra(block, want);
+    DHGapSetExtra(right, want);   // v1.7-9 (item 1): right column follows
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@）", gap, want, NSStringFromClass([block class]), nt.a != 1 ? @"，叠在缩放上" : @""];
+    objc_setAssociatedObject(label, &kDHBarGapRightKey, want > 0 ? right : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@）", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class])];
 }
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
     static NSHashTable *pending = nil;
     if (!pending) pending = [NSHashTable weakObjectsHashTable];
-    UIViewController *vc = DHCurrentPlayInteractionVC(label);
-    if (vc) objc_setAssociatedObject(vc, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // v1.7-9: remember the label on its own feed cell, not on "the current
+    // play VC" (a prefetched cell's label used to overwrite the visible one)
+    UIView *cell = DHGapCellOf(label);
+    UIViewController *vc = cell ? nil : DHCurrentPlayInteractionVC(label);
+    if (cell) objc_setAssociatedObject(cell, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    else if (vc) objc_setAssociatedObject(vc, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!DHGapOnScreen(label)) return;
     if ([pending containsObject:label]) return;
     [pending addObject:label];
     __weak UIView *wl = label;
@@ -19208,9 +19263,10 @@ static void DHSchedulePublishBarGap(UIView *label) {
 }
 static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind) {
     if (!bar.window || kind == DHBarKindNone) return;
-    UIViewController *vc = DHCurrentPlayInteractionVC(bar);
-    if (!vc) return;
-    UIView *label = objc_getAssociatedObject(vc, &kDHPublishLabelKey);
+    UIView *cell = DHGapCellOf(bar);
+    UIViewController *vc = cell ? nil : DHCurrentPlayInteractionVC(bar);
+    if (!cell && !vc) return;
+    UIView *label = objc_getAssociatedObject(cell ?: (id)vc, &kDHPublishLabelKey);
     if (label.window) DHSchedulePublishBarGapWithBar(label, bar);
 }
 
