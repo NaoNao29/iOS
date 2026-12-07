@@ -8,7 +8,10 @@ import SwiftUI
 // 点开后直接拖把柄（≡）换位置，不用长按，被拖的那行跟着手指走，
 // 换一个位置震一下。
 // 新建、新增分类、编辑三个面板都是居中的液态玻璃卡片，不是抽屉；
-// 面板高度固定，输不输入都不会伸缩，键盘挡住时面板整体上移。
+// 面板贴着内容走（多高就多高，底下不留一大块空玻璃），
+// 最高不超过屏幕的 58% / 560，内容再长就上下滑；
+// 键盘弹出来时系统会把卡片往上顶（安全区变小，卡片在剩下的地方居中），
+// 所以不用再手动往上挪——之前手动挪和系统顶重叠了，面板顶才会被顶出屏幕。
 
 struct VaultView: View {
     @EnvironmentObject private var vault: VaultStore
@@ -33,7 +36,6 @@ struct VaultView: View {
     @State private var draggingCategoryY: CGFloat? = nil
     @State private var entryFrames: [String: CGRect] = [:]
     @State private var categoryFrames: [String: CGRect] = [:]
-    @State private var keyboardHeight: CGFloat = 0
 
     private var selectedKind: VaultKind? {
         switch kindFilter {
@@ -85,19 +87,6 @@ struct VaultView: View {
                 .background(reordering.wrappedValue ? Color.blue : Color.blue.opacity(0.12), in: Capsule())
         }
         .buttonStyle(.plain)
-    }
-
-    // 面板高度按屏幕算（固定值），输不输入都不会变
-    private var screenHeight: CGFloat { UIScreen.main.bounds.height }
-    private var editorCardHeight: CGFloat { min(screenHeight * 0.6, 580) }
-    private var newCategoryCardHeight: CGFloat { min(screenHeight * 0.42, 400) }
-
-    // 键盘挡住面板时，面板往上挪多少（挪到刚好不被挡住，顶上留 8pt）
-    private func keyboardShift(cardHeight: CGFloat) -> CGFloat {
-        guard keyboardHeight > 0 else { return 0 }
-        let margin = (screenHeight - cardHeight) / 2
-        let needed = keyboardHeight - margin - 30
-        return max(0, min(needed, margin - 8))
     }
 
     var body: some View {
@@ -274,14 +263,6 @@ struct VaultView: View {
             .padding(20)
         }
         .onChange(of: searchText) { _, _ in reorderEntries = false }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-            if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
-                keyboardHeight = frame.height
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardHeight = 0
-        }
         // 新建、新增分类、编辑：居中的液态玻璃卡片，点外面空白处关掉
         .overlay {
             GeometryReader { proxy in
@@ -298,11 +279,10 @@ struct VaultView: View {
                             onSaved: { selectedTag = $0 },
                             onClose: { showEditor = false }
                         )
-                        .frame(width: proxy.size.width - 40, height: editorCardHeight)
+                        .frame(width: proxy.size.width - 40)
                         .clipShape(RoundedRectangle(cornerRadius: 24))
                         .liquidGlass(cornerRadius: 24)
                         .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
-                        .offset(y: -keyboardShift(cardHeight: editorCardHeight))
                         .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
                     if showNewCategory {
@@ -311,18 +291,16 @@ struct VaultView: View {
                             .onTapGesture { showNewCategory = false }
                             .gesture(DragGesture().onChanged { _ in }) // 挡住卡片后面的页面滚动
                         NewCategoryView(onSaved: { name in selectedTag = name }, onClose: { showNewCategory = false })
-                            .frame(width: proxy.size.width - 40, height: newCategoryCardHeight)
+                            .frame(width: proxy.size.width - 40)
                             .clipShape(RoundedRectangle(cornerRadius: 24))
                             .liquidGlass(cornerRadius: 24)
                             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
-                            .offset(y: -keyboardShift(cardHeight: newCategoryCardHeight))
                             .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showEditor)
                 .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showNewCategory)
-                .animation(.easeOut(duration: 0.25), value: keyboardHeight)
             }
         }
         .alert("删除这个分类？", isPresented: $showDeleteCategoryConfirm) {
@@ -512,6 +490,14 @@ private struct VaultRowFramesKey: PreferenceKey {
     }
 }
 
+// 卡片内容有多高：面板贴着内容走，量一下表单实际高度
+private struct CardContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 // MARK: - 液态玻璃分段选择：全部 / 账号 / 文案、账号标签 / 文案标签、移动 / 复制
 
 private struct GlassSegmented<T: Hashable>: View {
@@ -638,7 +624,13 @@ private struct NewCategoryView: View {
 
     @State private var name: String = ""
     @State private var kind: VaultKind = .account
+    @State private var formHeight: CGFloat = 0
     @FocusState private var nameFocused: Bool
+
+    // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
+    // 内容再长就上下滑，不留一大块空玻璃
+    private var maxCardHeight: CGFloat { min(UIScreen.main.bounds.height * 0.58, 560) }
+    private var maxScrollHeight: CGFloat { maxCardHeight - 96 }
 
     private var canSave: Bool {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
@@ -706,7 +698,14 @@ private struct NewCategoryView: View {
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: CardContentHeightKey.self, value: proxy.size.height)
+                    }
+                )
             }
+            .frame(height: min(formHeight, maxScrollHeight))
+            .onPreferenceChange(CardContentHeightKey.self) { formHeight = $0 }
         }
         .padding(20)
         .onAppear { nameFocused = true }
@@ -738,7 +737,13 @@ private struct VaultEditorView: View {
     @State private var copiedField: String? = nil
     @State private var moveOrCopy: Int = 0 // 0 移动，1 复制
     @State private var showDeleteConfirm: Bool = false
+    @State private var formHeight: CGFloat = 0
     @FocusState private var focusedField: VaultFocus?
+
+    // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
+    // 内容再长就上下滑，不留一大块空玻璃
+    private var maxCardHeight: CGFloat { min(UIScreen.main.bounds.height * 0.58, 560) }
+    private var maxScrollHeight: CGFloat { maxCardHeight - 96 }
 
     init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil, onSaved: ((String) -> Void)? = nil, onClose: @escaping () -> Void) {
         self.item = item
@@ -953,6 +958,7 @@ private struct VaultEditorView: View {
                                 copyButton(content, field: "content")
                             }
                             TextEditor(text: $content)
+                                .scrollContentBackground(.hidden)
                                 .frame(minHeight: 120)
                                 .padding(6)
                                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
@@ -976,7 +982,14 @@ private struct VaultEditorView: View {
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
                 }
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: CardContentHeightKey.self, value: proxy.size.height)
+                    }
+                )
             }
+            .frame(height: min(formHeight, maxScrollHeight))
+            .onPreferenceChange(CardContentHeightKey.self) { formHeight = $0 }
         }
         .padding(20)
         .alert("删除这条记录？", isPresented: $showDeleteConfirm) {
