@@ -624,7 +624,7 @@ private struct NewCategoryView: View {
 
     @State private var name: String = ""
     @State private var kind: VaultKind = .account
-    @State private var formHeight: CGFloat = 0
+    @State private var formHeight: CGFloat = 10000
     @FocusState private var nameFocused: Bool
 
     // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
@@ -737,7 +737,7 @@ private struct VaultEditorView: View {
     @State private var copiedField: String? = nil
     @State private var moveOrCopy: Int = 0 // 0 移动，1 复制
     @State private var showDeleteConfirm: Bool = false
-    @State private var formHeight: CGFloat = 0
+    @State private var formHeight: CGFloat = 10000
     @FocusState private var focusedField: VaultFocus?
 
     // 卡片贴着内容走（多高就多高），最高不超过屏幕的 58% / 560，
@@ -961,7 +961,6 @@ private struct VaultEditorView: View {
                                 .scrollContentBackground(.hidden)
                                 .frame(minHeight: 120)
                                 .padding(6)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                                 .focused($focusedField, equals: .content)
                         }
                         .padding(12)
