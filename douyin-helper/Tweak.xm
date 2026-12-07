@@ -1289,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-9"
+#define DH_PLUGIN_VERSION @"1.7-10"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1493,6 +1493,8 @@ static NSString *dhCommentShowProbe = nil;
 // They live here now, with their only definition.
 static NSString *dhSortPanelProbe = nil;
 static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
+static NSString *dhBarGapProbeRelated = nil;   // v1.7-10: last 相关搜索 result
+static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhShareLiveWMProbe = nil;
 static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
 static NSInteger dhShareLiveHits = 0;
@@ -2414,6 +2416,7 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhBarClearedTotal, (long)DHRelatedBarLiveClearedCount(), (long)dhRelatedBarRestoredCount];
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
+    [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -19127,6 +19130,26 @@ static void DHGapSetExtra(UIView *v, CGFloat want) {
     v.transform = t;
     objc_setAssociatedObject(v, &kDHBarGapTyKey, want > 0 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+// v1.7-10: 相关搜索 draws its text without a UILabel (window text scan
+// found 0), so the row's frame top (a transparent band above the text)
+// was used and the gap read too small. Use the top of its visible leaf
+// content (icon / text) instead.
+static CGFloat DHBarContentTop(UIView *bar, UIWindow *win, int depth) {
+    CGFloat best = CGFLOAT_MAX;
+    if (!bar || depth > 8) return best;
+    CGRect bf = [bar convertRect:bar.bounds toView:win];
+    for (UIView *s in bar.subviews) {
+        if (s.hidden || s.alpha < 0.01) continue;
+        CGRect f = [s convertRect:s.bounds toView:win];
+        if (f.size.width < 2 || f.size.height < 2) continue;
+        // a full-size background layer is not content
+        if (fabs(f.size.width - bf.size.width) < 2 && fabs(f.size.height - bf.size.height) < 2 && s.subviews.count == 0) continue;
+        CGFloat t = s.subviews.count ? DHBarContentTop(s, win, depth + 1) : CGRectGetMinY(f);
+        if (t == CGFLOAT_MAX && s.subviews.count) t = CGRectGetMinY(f);
+        if (t < best) best = t;
+    }
+    return best;
+}
 static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -19157,6 +19180,10 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     for (UIView *v0 in views) {
         UIView *v = DHBarTextView(v0, 0) ?: v0;
         CGRect f = [v convertRect:v.bounds toView:win];
+        if (v == v0) {   // v1.7-10: no text label inside, use its content top
+            CGFloat ct = DHBarContentTop(v0, win, 0);
+            if (ct != CGFLOAT_MAX && ct > CGRectGetMinY(f) && ct < CGRectGetMaxY(f)) { f.size.height = CGRectGetMaxY(f) - ct; f.origin.y = ct; }
+        }
         NSString *tag = [NSString stringWithFormat:@"%@ y%.0f-%.0f x%.0f-%.0f", NSStringFromClass([v class]), CGRectGetMinY(f), CGRectGetMaxY(f), CGRectGetMinX(f), CGRectGetMaxX(f)];
         if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) { [why addObject:[tag stringByAppendingString:@" 含发布行"]]; continue; }
         if (gapCell && ![v isDescendantOfView:gapCell]) { [why addObject:[tag stringByAppendingString:@" 不在同一视频"]]; continue; }
@@ -19231,7 +19258,21 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     DHGapSetExtra(right, want);   // v1.7-9 (item 1): right column follows
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapRightKey, want > 0 ? right : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@）", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class])];
+    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@ 顶y%.0f）", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class]), barTop];
+    {
+        static Class anchorCls2 = nil, rowCls2 = nil;
+        if (!anchorCls2) anchorCls2 = NSClassFromString(@"AWEPlayInteractionSearchAnchorView");
+        if (!rowCls2) rowCls2 = NSClassFromString(@"AWEBaseElementView");
+        NSInteger kind = DHBarKindNone;
+        for (UIView *u = bar; u && kind == DHBarKindNone; u = u.superview) {
+            if (anchorCls2 && [u isKindOfClass:anchorCls2]) kind = DHBarKindRelated;
+            else if (rowCls2 && [u isKindOfClass:rowCls2]) kind = DHBarKindOfRow(u);
+            else { NSString *t = DHBarTextOf(u); if ([t containsString:@"相关搜索"]) kind = DHBarKindRelated; else if ([t hasPrefix:@"合集"]) kind = DHBarKindCollection; }
+            if (u == gapCell) break;
+        }
+        if (kind == DHBarKindRelated) dhBarGapProbeRelated = dhBarGapProbe;
+        else if (kind == DHBarKindCollection) dhBarGapProbeCollection = dhBarGapProbe;
+    }
 }
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
