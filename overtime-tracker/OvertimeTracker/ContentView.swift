@@ -271,6 +271,16 @@ struct ContentView: View {
                     Label("明细", systemImage: "list.bullet")
                 }
                 .tag(1)
+
+                // 第三页：账号 / 备忘录
+                ZStack {
+                    backgroundLayers
+                    VaultView()
+                }
+                .tabItem {
+                    Label("备忘", systemImage: "note.text")
+                }
+                .tag(2)
             }
             .background(Color.clear)
             .sensoryFeedback(.success, trigger: savedTrigger)
