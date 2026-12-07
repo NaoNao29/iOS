@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-4"
+#define DH_PLUGIN_VERSION @"1.7-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2100,8 +2100,9 @@ static NSString *DHSortMode(void) {
     // default). v1.16-v1.17 DY778 modes (replies/time/imagelive) map
     // to default; the stored value is left alone until the user
     // picks again.
-    if ([m isEqualToString:@"replies"] || [m isEqualToString:@"time"] ||
-        [m isEqualToString:@"imagelive"]) return kDHSortModeDefault;
+    // v1.7-5: "time" is a real mode again (v1.68 menu item); it was still
+    // mapped to default here, so picking it did nothing.
+    if ([m isEqualToString:@"replies"] || [m isEqualToString:@"imagelive"]) return kDHSortModeDefault;
     return m;
 }
 
@@ -6788,6 +6789,15 @@ static BOOL DHCommentIsPin(id model) {
 // - likes: diggCount desc. - image/emoji/voice: stable partition,
 //   matching comments first in original order, then the rest in
 //   original order. - default: original order.
+// v1.7-5: diag showed "diggCount 全 0" on some lists; read the other
+// spellings the Swift model uses too.
+static long long DHCommentNumber(id m, NSArray<NSString *> *keys) {
+    for (NSString *k in keys) {
+        id v = DHValueForKeySafe(m, k);
+        if ([v respondsToSelector:@selector(longLongValue)] && [v longLongValue] != 0) return [v longLongValue];
+    }
+    return 0;
+}
 static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     NSMutableArray *commentVMs = [NSMutableArray array];
     for (id vm in original) {
@@ -6802,15 +6812,17 @@ static NSArray *DHReorderedSections(NSArray *original, NSString *mode) {
     NSArray *ordered = sortable;
     if ([mode isEqualToString:kDHSortModeLikes]) {
         ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-            long long da = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"diggCount") longLongValue];
-            long long db = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"diggCount") longLongValue];
+            NSArray *dk = @[@"diggCount", @"digg_count", @"likeCount", @"likedCount"];
+            long long da = DHCommentNumber(DHCommentModelFromSectionVM(a), dk);
+            long long db = DHCommentNumber(DHCommentModelFromSectionVM(b), dk);
             if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
             return NSOrderedSame;
         }];
     } else if ([mode isEqualToString:kDHSortModeTime]) {
         ordered = [sortable sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
-            long long ta = [DHValueForKeySafe(DHCommentModelFromSectionVM(a), @"createTime") longLongValue];
-            long long tb = [DHValueForKeySafe(DHCommentModelFromSectionVM(b), @"createTime") longLongValue];
+            NSArray *tk = @[@"createTime", @"create_time", @"createdAt"];
+            long long ta = DHCommentNumber(DHCommentModelFromSectionVM(a), tk);
+            long long tb = DHCommentNumber(DHCommentModelFromSectionVM(b), tk);
             if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
             return NSOrderedSame;
         }];
@@ -15361,7 +15373,21 @@ static NSInteger dhTwoFingerOpenCount = 0;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
     // the page's own vertical scroll waits for a horizontal back swipe to fail
+    // (v1.7-5: see shouldReceiveTouch below for switches / sliders)
     return g == self.dhBackPan && [other.view isKindOfClass:[UIScrollView class]];
+}
+// v1.7-5: grouped rows (cells with switches) kept the swipe. Run beside
+// any non-scroll recogniser; a touch that starts on a switch or slider
+// stays theirs.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return g == self.dhBackPan && ![other.view isKindOfClass:[UIScrollView class]];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if (g != self.dhBackPan) return YES;
+    for (UIView *u = touch.view; u && u != self.view; u = u.superview) {
+        if ([u isKindOfClass:[UISwitch class]] || [u isKindOfClass:[UISlider class]]) return NO;
+    }
+    return YES;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -16141,6 +16167,43 @@ static void DHInstallShareLiveNoWatermark(void) {
     dhShareLiveWMProbe = log.count ? [NSString stringWithFormat:@"已挂 %lu 处：%@", (unsigned long)log.count, [log componentsJoinedByString:@"，"]] : @"没找到可拦截的方法";
 }
 
+// v1.7-5: the author turned saving off (保存至相册 grey), so Douyin
+// toasts 此类型视频暂不支持下载. The plugin then downloads the video and
+// cover itself and saves them as a Live Photo (once per tap).
+static BOOL dhShareLiveFallbackDone = NO;
+static void DHShareLiveFallback(void) {
+    if (dhShareLiveFallbackDone) return;
+    dhShareLiveFallbackDone = YES;
+    id aweme = DHCurrentAwemeFromSource(nil, nil);
+    id video = DHValueForKeySafe(aweme, @"video");
+    NSArray *vids = DHSelectVideoCandidates(video);
+    NSArray *urls = nil;
+    for (NSString *k in @[@"originCover", @"coverURL", @"cover"]) {
+        id c = DHValueForKeySafe(video, k);
+        id l = DHValueForKeySafe(c, @"URLList") ?: DHValueForKeySafe(c, @"originURLList");
+        if ([l isKindOfClass:[NSArray class]] && [l count]) { urls = l; break; }
+    }
+    NSArray *imgs = urls ? DHSelectImageCandidates(urls, nil) : nil;
+    dhShareLiveWMProbe2 = [NSString stringWithFormat:@"作者禁存，插件接管：视频候选 %lu 个，封面候选 %lu 个", (unsigned long)vids.count, (unsigned long)imgs.count];
+    if (!vids.count || !imgs.count) { DHShowToast(@"作者禁止保存，插件也没取到地址"); return; }
+    DHShowToast(@"作者禁止保存，改用插件保存实况");
+    DHDownloadLivePhotoCandidates(imgs, vids, @"分享·实况照片（作者禁存）");
+}
+// catch Douyin's "not downloadable" toast while 实况照片 is armed
+static void DHShareLiveInstallToastWatch(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UILabel class], @selector(setText:));
+        if (!m) return;
+        void (*orig)(id, SEL, NSString *) = (void (*)(id, SEL, NSString *))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(id self_, NSString *text) {
+            orig(self_, @selector(setText:), text);
+            if (text.length && DHShareLiveArmed() && [text containsString:@"暂不支持下载"]) {
+                dispatch_async(dispatch_get_main_queue(), ^{ DHShareLiveFallback(); });
+            }
+        }));
+    });
+}
 // touch-down arm, never recognises
 @interface DHShareLiveArmRecognizer : UIGestureRecognizer
 @end
@@ -16152,6 +16215,8 @@ static void DHInstallShareLiveNoWatermark(void) {
         [dhShareLiveHitMap removeAllObjects];
         [dhShareLiveURLLog removeAllObjects];
         dhShareLiveWMProbe2 = @"已点实况照片，拦截窗口 45 秒";
+        dhShareLiveFallbackDone = NO;
+        DHShareLiveInstallToastWatch();
     }
     self.state = UIGestureRecognizerStateFailed;
 }
