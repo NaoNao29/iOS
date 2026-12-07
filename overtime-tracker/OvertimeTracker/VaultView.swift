@@ -798,14 +798,6 @@ private struct VaultEditorView: View {
                         .liquidGlassCapsule()
                         .buttonStyle(.plain)
                     Spacer()
-                    Button("完成", action: save)
-                        .font(.headline)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule()
-                        .foregroundColor(canSave ? .blue : .secondary)
-                        .buttonStyle(.plain)
-                        .disabled(!canSave)
                     if item != nil {
                         Button(action: { showDeleteConfirm = true }) {
                             Image(systemName: "trash")
@@ -817,6 +809,14 @@ private struct VaultEditorView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    Button("完成", action: save)
+                        .font(.headline)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                        .foregroundColor(canSave ? .blue : .secondary)
+                        .buttonStyle(.plain)
+                        .disabled(!canSave)
                 }
             }
 
@@ -911,6 +911,7 @@ private struct VaultEditorView: View {
                                 .font(.headline)
                                 .frame(width: 44, alignment: .leading)
                             PasswordField(text: $password, isSecure: !showPassword, onReturn: { focusedField = nil })
+                                .frame(height: 24)
                                 .padding(10)
                                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             Button(action: { showPassword.toggle() }) {
