@@ -1288,7 +1288,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-3"
+#define DH_PLUGIN_VERSION @"1.7-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2737,6 +2737,10 @@ static void DHSetFixedCorners(UIView *v, CGFloat radius) {
 // far outside the clip), so only its straight middle shows: a rounded
 // rectangle. The radius is re-applied on every layout in case the cell
 // resets it.
+// v1.7-4: the capsule came from the table cell itself (iOS 26 rounds each
+// inset row by its height), not the card. The card cell keeps 14pt.
+@interface DHFixedCornerCell : UITableViewCell
+@end
 @interface DHFixedCornerClipView : UIView
 @property (nonatomic, assign) CGFloat dhRadius;
 @property (nonatomic, weak) UIView *dhGlass;
@@ -2748,6 +2752,17 @@ static void DHSetFixedCorners(UIView *v, CGFloat radius) {
     CGFloat extra = sz.width + 40;
     self.dhGlass.frame = CGRectMake(-1, -extra, sz.width + 2, sz.height + extra * 2);
     DHSetFixedCorners(self, MIN(self.dhRadius, sz.height / 2));
+}
+@end
+@implementation DHFixedCornerCell
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat r = MIN(14, self.bounds.size.height / 2);
+    DHSetFixedCorners(self, r);
+    if (@available(iOS 13.0, *)) self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    self.clipsToBounds = YES;
+    for (UIView *v in @[self.contentView, self.backgroundView ?: self.contentView]) DHSetFixedCorners(v, r);
 }
 @end
 // v1.69: radius < 0 = style default; list rows pass 14 so they are not capsules.
@@ -14447,7 +14462,19 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
     search.returnKeyType = UIReturnKeySearch;
     search.leftView.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
     search.delegate = self;
+    // v1.7-4: same glass card as the rows, so the search row matches them
+    search.backgroundColor = [UIColor clearColor];
+    search.layer.borderWidth = 0;
+    UIView *searchBg = DHPanelCardBackgroundViewR(14);
+    searchBg.translatesAutoresizingMaskIntoConstraints = NO;
+    searchBg.userInteractionEnabled = NO;
+    [header addSubview:searchBg];
     [header addSubview:search];
+    [NSLayoutConstraint activateConstraints:@[
+        [searchBg.leadingAnchor constraintEqualToAnchor:search.leadingAnchor],
+        [searchBg.trailingAnchor constraintEqualToAnchor:search.trailingAnchor],
+        [searchBg.topAnchor constraintEqualToAnchor:search.topAnchor],
+        [searchBg.bottomAnchor constraintEqualToAnchor:search.bottomAnchor]]];
 
     [NSLayoutConstraint activateConstraints:@[
         [card.topAnchor constraintEqualToAnchor:header.topAnchor constant:12],
@@ -14636,7 +14663,8 @@ static NSArray<NSDictionary *> *DHSettingsSearchIndex(void) {
         static NSString *cid = @"DHCardCell";
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            cell = [[DHFixedCornerCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            if (@available(iOS 14.0, *)) cell.backgroundConfiguration = [UIBackgroundConfiguration clearConfiguration];
             UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]]];
             chev.tintColor = [UIColor colorWithWhite:1 alpha:0.4];
             cell.accessoryView = chev;
@@ -15327,11 +15355,9 @@ static NSInteger dhTwoFingerOpenCount = 0;
     if (g != self.dhBackPan) return YES;
     if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator) return NO;
     UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)g;
-    CGPoint start = [p locationInView:self.view];
+    // v1.7-4: a right swipe anywhere on the page goes back
     CGPoint v = [p velocityInView:self.view];
-    CGFloat t = [p translationInView:self.view].x;
-    if (start.x - t > CGRectGetWidth(self.view.bounds) * 0.45) return NO;   // began in the left part
-    return v.x > 0 && fabs(v.x) > fabs(v.y) * 1.2;
+    return v.x > 0 && fabs(v.x) > fabs(v.y);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
     // the page's own vertical scroll waits for a horizontal back swipe to fail
@@ -15980,6 +16006,9 @@ static void DHPatchLiveWatermarkSelector(Class cls, SEL sel, BOOL isObject, NSMu
     // v1.7-1: forbidWatermark / shouldForbidWartermark mean "no watermark"
     // when YES; v1.7-0 returned NO there, which asked for the watermark.
     BOOL forbid = [NSStringFromSelector(sel) rangeOfString:@"forbid" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    // v1.7-4: isForbidDownload / checkShouldForbidDownload... block the
+    // native 实况照片 on some videos ("此类视频暂不支持下载"): NO while armed.
+    if ([NSStringFromSelector(sel) rangeOfString:@"Download"].location != NSNotFound) forbid = NO;
     if (isObject) {
         if (!types || types[0] != '@') return;
         id (*fo)(id, SEL) = (id (*)(id, SEL))orig;
@@ -16091,7 +16120,8 @@ static void DHInstallShareLiveNoWatermark(void) {
                     NSString *sn = NSStringFromSelector(method_getName(ml[k]));
                     if ([sn containsString:@":"] || [sn hasPrefix:@"."] || [sn hasPrefix:@"set"]) continue;
                     [ms addObject:sn];
-                    if ([sn rangeOfString:@"watermark" options:NSCaseInsensitiveSearch].location == NSNotFound
+                    BOOL dlForbid = [sn isEqualToString:@"isForbidDownload"] || [sn hasPrefix:@"checkShouldForbidDownload"];
+                    if (!dlForbid && [sn rangeOfString:@"watermark" options:NSCaseInsensitiveSearch].location == NSNotFound
                         && [sn rangeOfString:@"wartermark" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
                     if ([log containsObject:[NSString stringWithFormat:@"%@.%@", cn, sn]]) continue;
                     const char *ty = method_getTypeEncoding(ml[k]);
@@ -18765,6 +18795,17 @@ static char kDHBarGapShiftKey;
 // the bar's own layout also triggers this (via the label kept on the
 // interaction controller), and the bar it found is used directly.
 static char kDHPublishLabelKey;
+// v1.7-4: the bar's frame includes a transparent band above its text, so
+// the gap is measured to the 相关搜索 / 合集 text itself.
+static UIView *DHBarTextView(UIView *v, int depth) {
+    if (!v || v.hidden || v.alpha < 0.01 || depth > 9) return nil;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string;
+        if ([t containsString:@"相关搜索"] || [t containsString:@"合集"]) return v;
+    }
+    for (UIView *s in v.subviews) { UIView *r = DHBarTextView(s, depth + 1); if (r) return r; }
+    return nil;
+}
 static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -18789,7 +18830,8 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     CGFloat labelBottom0 = CGRectGetMaxY(labelF);
     UIView *bar = nil;
     CGFloat barTop = 0;
-    for (UIView *v in views) {
+    for (UIView *v0 in views) {
+        UIView *v = DHBarTextView(v0, 0) ?: v0;
         if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) continue;
         CGRect f = [v convertRect:v.bounds toView:win];
         if (CGRectGetMinY(f) < labelBottom0 - 80) continue;   // not the bar under this line
@@ -18824,7 +18866,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     CGFloat shift = block.transform.ty;
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
     CGFloat gap = barTop - labelBottom;
-    CGFloat want = (gap > 6 && gap < 140) ? MIN(gap - 2, 64) : 0;   // v1.69: tighter (bar row has its own padding)
+    CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt   // v1.69: tighter (bar row has its own padding)
     if (fabs(want - shift) < 0.5) { dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@，已是目标）", gap, want, NSStringFromClass([block class])]; return; }
     block.transform = want > 0 ? CGAffineTransformMakeTranslation(0, want) : CGAffineTransformIdentity;
     objc_setAssociatedObject(block, &kDHBarGapShiftKey, want > 0 ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
