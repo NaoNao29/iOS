@@ -1,12 +1,13 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - 第三页：账号 / 备忘录
 // 分成左右两边竖列排：
 // 左边是分类大标题（固定在那里，一列竖着排，点一个就选中，底下 + 新增分类）；
 // 右边是这个分类下面一条条的记录，竖着往下排，可以一直往下加，底下 + 新增一条。
 // 新增的默认从上往下排（新的在下面）；两边都有「排序」按钮，
-// 点开后长按一条就能拖动换位置。
+// 点开后长按一条就能拖动换位置（长按 0.3 秒震一下拿起来，
+// 手指移到哪一行就换到哪，换一个位置震一下）。
+// 新建、新增分类、编辑三个面板都是居中的液态玻璃卡片，不是抽屉。
 
 struct VaultView: View {
     @EnvironmentObject private var vault: VaultStore
@@ -20,10 +21,17 @@ struct VaultView: View {
     @State private var showNewCategory: Bool = false
     @State private var categoryToDelete: String? = nil
     @State private var showDeleteCategoryConfirm: Bool = false
+    @State private var renamingCategory: String? = nil
+    @State private var renameCategoryText: String = ""
+    @State private var showRenameCategoryAlert: Bool = false
     @State private var reorderCategories: Bool = false
     @State private var reorderEntries: Bool = false
-    @State private var draggedEntry: VaultItem? = nil
-    @State private var draggedCategory: String? = nil
+    @State private var draggingEntryID: UUID? = nil
+    @State private var draggingEntryY: CGFloat? = nil
+    @State private var draggingCategoryTag: String? = nil
+    @State private var draggingCategoryY: CGFloat? = nil
+    @State private var entryFrames: [String: CGRect] = [:]
+    @State private var categoryFrames: [String: CGRect] = [:]
 
     private var selectedKind: VaultKind? {
         switch kindFilter {
@@ -126,12 +134,10 @@ struct VaultView: View {
                 }
 
                 // 全部 / 账号 / 文案
-                Picker("", selection: $kindFilter) {
-                    Text("全部").tag(0)
-                    Text("账号").tag(1)
-                    Text("文案").tag(2)
-                }
-                .pickerStyle(.segmented)
+                GlassSegmented(
+                    options: [(0, "全部"), (1, "账号"), (2, "文案")],
+                    selection: $kindFilter
+                )
                 .onChange(of: kindFilter) { _, _ in reorderCategories = false }
 
                 // 左右两边
@@ -155,16 +161,19 @@ struct VaultView: View {
                         Button(action: { showNewCategory = true }) {
                             Label("新增分类", systemImage: "plus")
                                 .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
                                 .liquidGlass(cornerRadius: 12)
                         }
                         .buttonStyle(.plain)
                     }
                     .frame(width: 128)
+                    .coordinateSpace(name: "vaultCategories")
+                    .onPreferenceChange(VaultRowFramesKey.self) { categoryFrames = $0 }
 
                     // 右边：这个分类下面一条条的记录
-                    VStack(spacing: 0) {
+                    // 顶上的标题行和左边「分类」那行一样高，下面卡片的顶边就对齐了
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text(isSearching ? "搜索结果" : (selectedSection?.tag ?? "记录"))
                                 .font(.headline)
@@ -173,68 +182,65 @@ struct VaultView: View {
                                 .disabled(isSearching)
                                 .opacity(isSearching ? 0.4 : 1)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .padding(.bottom, 4)
+                        .padding(.horizontal, 4)
 
-                        if entryItems.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "note.text")
-                                    .font(.largeTitle)
-                                    .foregroundColor(.secondary)
-                                Text(vault.sections.isEmpty
-                                     ? "还没有分类，先在左边建一个"
-                                     : isSearching ? "没有找到匹配的记录" : "这个分类下面还没有记录，点下面的 + 加一条")
-                                    .font(.subheadline)
-                                    .foregroundColor(.secondary)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 32)
-                        } else {
-                            ForEach(Array(entryItems.enumerated()), id: \.element.id) { index, item in
-                                VaultRow(item: item, showTag: isSearching, reordering: reorderEntries) {
-                                    editorItem = item
-                                    editorPreset = nil
-                                    showEditor = true
+                        VStack(spacing: 0) {
+                            if entryItems.isEmpty {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "note.text")
+                                        .font(.largeTitle)
+                                        .foregroundColor(.secondary)
+                                    Text(vault.sections.isEmpty
+                                         ? "还没有分类，先在左边建一个"
+                                         : isSearching ? "没有找到匹配的记录" : "这个分类下面还没有记录，点下面的 + 加一条")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                        .multilineTextAlignment(.center)
                                 }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        vault.remove(item)
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-                                }
-                                .applyIf(reorderEntries) {
-                                    $0.onDrag {
-                                        draggedEntry = item
-                                        return NSItemProvider(object: item.id.uuidString as NSString)
-                                    }
-                                }
-                                .onDrop(of: [.text], delegate: MoveDropDelegate(
-                                    dragged: draggedEntry,
-                                    target: item,
-                                    items: entryItems,
-                                    onMove: { dragged, to in vault.moveItem(dragged, to: to) }
-                                ))
-                                if index < entryItems.count - 1 {
-                                    Divider()
-                                        .padding(.leading, 16)
-                                }
-                            }
-                        }
-                        Divider()
-                        Button(action: addEntry) {
-                            Label("新增一条", systemImage: "plus")
-                                .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
+                                .padding(.vertical, 32)
+                            } else {
+                                ForEach(Array(entryItems.enumerated()), id: \.element.id) { index, item in
+                                    ZStack {
+                                        VaultRow(item: item, showTag: isSearching, reordering: reorderEntries, lifted: draggingEntryID == item.id) {
+                                            editorItem = item
+                                            editorPreset = nil
+                                            showEditor = true
+                                        }
+                                        .offset(y: entryDragOffset(item: item))
+                                    }
+                                    .background(
+                                        GeometryReader { proxy in
+                                            Color.clear.preference(
+                                                key: VaultRowFramesKey.self,
+                                                value: ["entry-\(item.id)": proxy.frame(in: .named("vaultEntries"))]
+                                            )
+                                        }
+                                    )
+                                    .applyIf(reorderEntries) {
+                                        $0.highPriorityGesture(entryReorderGesture(item: item))
+                                    }
+                                    if index < entryItems.count - 1 {
+                                        Divider()
+                                            .padding(.leading, 16)
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button(action: addEntry) {
+                                Label("新增一条", systemImage: "plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundColor(.blue)
                         }
-                        .buttonStyle(.plain)
-                        .foregroundColor(.blue)
+                        .padding(.vertical, 4)
+                        .liquidGlass(cornerRadius: 18)
+                        .coordinateSpace(name: "vaultEntries")
+                        .onPreferenceChange(VaultRowFramesKey.self) { entryFrames = $0 }
                     }
-                    .padding(.vertical, 4)
-                    .liquidGlass(cornerRadius: 18)
                 }
 
                 Text("当记性不好的时候，就会意识到记录的重要性")
@@ -245,15 +251,39 @@ struct VaultView: View {
             .padding(20)
         }
         .onChange(of: searchText) { _, _ in reorderEntries = false }
-        .sheet(isPresented: $showEditor) {
-            VaultEditorView(item: editorItem, presetTag: editorPreset?.tag, presetKind: editorPreset?.kind)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showNewCategory) {
-            NewCategoryView(onSaved: { name in selectedTag = name })
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        // 新建、新增分类、编辑：居中的液态玻璃卡片，点外面空白处关掉
+        .overlay {
+            GeometryReader { proxy in
+                ZStack {
+                    if showEditor {
+                        Color.black.opacity(0.35)
+                            .ignoresSafeArea()
+                            .onTapGesture { showEditor = false }
+                            .gesture(DragGesture().onChanged { _ in }) // 挡住卡片后面的页面滚动
+                        VaultEditorView(item: editorItem, presetTag: editorPreset?.tag, presetKind: editorPreset?.kind, onClose: { showEditor = false })
+                            .frame(width: proxy.size.width - 40, height: min(proxy.size.height * 0.78, 760))
+                            .clipShape(RoundedRectangle(cornerRadius: 24))
+                            .liquidGlass(cornerRadius: 24)
+                            .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
+                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    }
+                    if showNewCategory {
+                        Color.black.opacity(0.35)
+                            .ignoresSafeArea()
+                            .onTapGesture { showNewCategory = false }
+                            .gesture(DragGesture().onChanged { _ in }) // 挡住卡片后面的页面滚动
+                        NewCategoryView(onSaved: { name in selectedTag = name }, onClose: { showNewCategory = false })
+                            .frame(width: proxy.size.width - 40, height: min(proxy.size.height * 0.55, 470))
+                            .clipShape(RoundedRectangle(cornerRadius: 24))
+                            .liquidGlass(cornerRadius: 24)
+                            .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
+                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showEditor)
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showNewCategory)
+            }
         }
         .alert("删除这个分类？", isPresented: $showDeleteCategoryConfirm) {
             Button("分类和记录一起删", role: .destructive) {
@@ -269,43 +299,71 @@ struct VaultView: View {
                 Text("「\(tag)」下面所有的记录都会被删掉，删了就找不回来了。")
             }
         }
+        .alert("修改分类名字", isPresented: $showRenameCategoryAlert) {
+            TextField("分类名", text: $renameCategoryText)
+            Button("保存") {
+                if let old = renamingCategory {
+                    let newName = renameCategoryText.trimmingCharacters(in: .whitespaces)
+                    vault.renameCategory(oldName: old, newName: newName)
+                    if selectedTag == old { selectedTag = newName }
+                    renamingCategory = nil
+                }
+            }
+            Button("取消", role: .cancel) { renamingCategory = nil }
+        }
     }
 
     // 左边的一个分类
     private func categoryButton(_ section: VaultSection) -> some View {
         let selected = selectedSection?.tag == section.tag
-        return Button(action: {
-            if !reorderCategories { selectedTag = section.tag }
-        }) {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(section.tag)
-                        .font(.title3.weight(.bold))
-                        .lineLimit(2)
-                    Text("\(section.kind.rawValue) · \(section.items.count) 条")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+        let lifted = draggingCategoryTag == section.tag
+        return ZStack {
+            Button(action: {
+                if !reorderCategories { selectedTag = section.tag }
+            }) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(section.tag)
+                            .font(.title3.weight(.bold))
+                            .lineLimit(2)
+                        Text("\(section.kind.rawValue) · \(section.items.count) 条")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if reorderCategories {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundColor(.secondary)
+                    }
                 }
-                Spacer(minLength: 0)
-                if reorderCategories {
-                    Image(systemName: "line.3.horizontal")
-                        .foregroundColor(.secondary)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .liquidGlassTint(selected ? .blue : .clear, cornerRadius: 14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(selected ? Color.blue : Color.clear, lineWidth: 1.5)
+                )
+                .scaleEffect(lifted ? 1.04 : 1)
+                .shadow(color: lifted ? .black.opacity(0.3) : .clear, radius: 10, y: 4)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(
-                selected ? Color.blue.opacity(0.16) : Color.primary.opacity(0.06),
-                in: RoundedRectangle(cornerRadius: 14)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(selected ? Color.blue : Color.clear, lineWidth: 1.5)
-            )
+            .buttonStyle(.plain)
+            .offset(y: categoryDragOffset(tag: section.tag))
         }
-        .buttonStyle(.plain)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: VaultRowFramesKey.self,
+                    value: ["cat-\(section.tag)": proxy.frame(in: .named("vaultCategories"))]
+                )
+            }
+        )
         .applyIf(!reorderCategories) {
             $0.contextMenu {
+                Button("修改「\(section.tag)」的名字") {
+                    renamingCategory = section.tag
+                    renameCategoryText = section.tag
+                    showRenameCategoryAlert = true
+                }
                 Button("删除「\(section.tag)」", role: .destructive) {
                     categoryToDelete = section.tag
                     showDeleteCategoryConfirm = true
@@ -313,48 +371,147 @@ struct VaultView: View {
             }
         }
         .applyIf(reorderCategories) {
-            $0.onDrag {
-                draggedCategory = section.tag
-                return NSItemProvider(object: section.tag as NSString)
-            }
+            $0.highPriorityGesture(categoryReorderGesture(tag: section.tag))
         }
-        .onDrop(of: [.text], delegate: MoveDropDelegate(
-            dragged: draggedCategory,
-            target: section.tag,
-            items: visibleSections.map(\.tag),
-            onMove: { dragged, to in vault.moveCategory(tag: dragged, to: to) }
-        ))
+    }
+
+    // MARK: - 长按拖动排序（手动实现）
+    //
+    // 之前用系统 onDrag / onDrop 做分类排序，长按拖了没效果；
+    // 改成自己拿手势：长按 0.3 秒震一下拿起来，手指移到哪一行
+    // 就换到哪，换一个位置震一下。两边共用同一套做法。
+
+    private func entryReorderGesture(item: VaultItem) -> some Gesture {
+        let longPress = LongPressGesture(minimumDuration: 0.3)
+        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultEntries"))
+        return longPress.sequenced(before: drag)
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    draggingEntryID = item.id
+                    haptic(.medium)
+                case .second(true, let dragValue):
+                    guard let dragValue = dragValue, draggingEntryID == item.id else { return }
+                    draggingEntryY = dragValue.location.y
+                    moveEntryDrag(item: item, toY: dragValue.location.y)
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                draggingEntryID = nil
+                draggingEntryY = nil
+            }
+    }
+
+    private func moveEntryDrag(item: VaultItem, toY y: CGFloat) {
+        let ids = entryItems.map(\.id)
+        guard let current = ids.firstIndex(of: item.id) else { return }
+        let frames = ids.compactMap { entryFrames["entry-\($0)"] }.sorted { $0.minY < $1.minY }
+        guard frames.count == ids.count else { return }
+        let target = frames.filter { $0.midY < y }.count
+        let dest = target > current ? target - 1 : target
+        if dest != current {
+            vault.moveItem(item, to: dest)
+            haptic(.light)
+        }
+    }
+
+    // 被拖的那行跟着手指走（别飞出列表上下界）
+    private func entryDragOffset(item: VaultItem) -> CGFloat {
+        guard draggingEntryID == item.id,
+              let fingerY = draggingEntryY,
+              let frame = entryFrames["entry-\(item.id)"],
+              let top = entryFrames.values.map(\.minY).min(),
+              let bottom = entryFrames.values.map(\.maxY).max() else { return 0 }
+        let raw = fingerY - frame.midY
+        return min(max(raw, top - frame.minY), bottom - frame.maxY)
+    }
+
+    private func categoryReorderGesture(tag: String) -> some Gesture {
+        let longPress = LongPressGesture(minimumDuration: 0.3)
+        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .named("vaultCategories"))
+        return longPress.sequenced(before: drag)
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    draggingCategoryTag = tag
+                    haptic(.medium)
+                case .second(true, let dragValue):
+                    guard let dragValue = dragValue, draggingCategoryTag == tag else { return }
+                    draggingCategoryY = dragValue.location.y
+                    moveCategoryDrag(tag: tag, toY: dragValue.location.y)
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                draggingCategoryTag = nil
+                draggingCategoryY = nil
+            }
+    }
+
+    private func moveCategoryDrag(tag: String, toY y: CGFloat) {
+        guard vault.categories.contains(where: { $0.name == tag }) else { return }
+        let tags = visibleSections.map(\.tag)
+        guard let current = tags.firstIndex(of: tag) else { return }
+        let frames = tags.compactMap { categoryFrames["cat-\($0)"] }.sorted { $0.minY < $1.minY }
+        guard frames.count == tags.count else { return }
+        let target = frames.filter { $0.midY < y }.count
+        let dest = target > current ? target - 1 : target
+        if dest != current {
+            vault.moveCategory(tag: tag, to: dest)
+            haptic(.light)
+        }
+    }
+
+    private func categoryDragOffset(tag: String) -> CGFloat {
+        guard draggingCategoryTag == tag,
+              let fingerY = draggingCategoryY,
+              let frame = categoryFrames["cat-\(tag)"],
+              let top = categoryFrames.values.map(\.minY).min(),
+              let bottom = categoryFrames.values.map(\.maxY).max() else { return 0 }
+        let raw = fingerY - frame.midY
+        return min(max(raw, top - frame.minY), bottom - frame.maxY)
     }
 }
 
-// MARK: - 长按拖动换位置用的 drop 代理
+// 震一下
+private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+    UIImpactFeedbackGenerator(style: style).impactOccurred()
+}
 
-private final class MoveDropDelegate<Item: Equatable>: NSObject, DropDelegate {
-    let dragged: Item?
-    let target: Item
-    let items: [Item]
-    let onMove: (Item, Int) -> Void
-
-    init(dragged: Item?, target: Item, items: [Item], onMove: @escaping (Item, Int) -> Void) {
-        self.dragged = dragged
-        self.target = target
-        self.items = items
-        self.onMove = onMove
+// 拖动排序用的行框：每行在自己那一列里的位置
+private struct VaultRowFramesKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
     }
+}
 
-    func dropEntered(info: DropInfo) {
-        guard let dragged = dragged, dragged != target,
-              let from = items.firstIndex(of: dragged),
-              let to = items.firstIndex(of: target),
-              from != to else { return }
-        onMove(dragged, to)
+// MARK: - 液态玻璃分段选择：全部 / 账号 / 文案、账号标签 / 文案标签、移动 / 复制
+
+private struct GlassSegmented<T: Hashable>: View {
+    let options: [(T, String)]
+    @Binding var selection: T
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options, id: \.0) { value, title in
+                Button(action: { selection = value }) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(selection == value ? Color.blue : Color.clear, in: Capsule())
+                        .foregroundColor(selection == value ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .liquidGlass(cornerRadius: 19)
     }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool { true }
 }
 
 // MARK: - 右边的一行记录
@@ -363,6 +520,7 @@ private struct VaultRow: View {
     let item: VaultItem
     let showTag: Bool
     let reordering: Bool
+    let lifted: Bool
     let onTap: () -> Void
 
     var body: some View {
@@ -423,6 +581,8 @@ private struct VaultRow: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .contentShape(Rectangle())
+            .scaleEffect(lifted ? 1.04 : 1)
+            .shadow(color: lifted ? .black.opacity(0.3) : .clear, radius: 10, y: 4)
         }
         .buttonStyle(.plain)
     }
@@ -436,13 +596,13 @@ private struct VaultRow: View {
     }
 }
 
-// MARK: - 新建一个分类：名字 + 账号 / 文案
+// MARK: - 新建一个分类：名字 + 账号 / 文案（居中卡片）
 
 private struct NewCategoryView: View {
     @EnvironmentObject private var vault: VaultStore
-    @Environment(\.dismiss) private var dismiss
 
     var onSaved: (String) -> Void
+    var onClose: () -> Void
 
     @State private var name: String = ""
     @State private var kind: VaultKind = .account
@@ -454,15 +614,33 @@ private struct NewCategoryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(alignment: .leading, spacing: 16) {
+            // 卡片顶栏：关闭在左，标题居中，键盘起来时右边出「完成」
+            HStack {
+                Button("关闭", action: onClose)
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                Spacer()
+                Text("新增分类")
+                    .font(.headline)
+                Spacer()
+                Button("完成") { nameFocused = false }
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                    .opacity(nameFocused ? 1 : 0)
+                    .disabled(!nameFocused)
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Picker("类型", selection: $kind) {
-                        ForEach(VaultKind.allCases, id: \.self) { k in
-                            Text("\(k.rawValue)标签").tag(k)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    GlassSegmented(
+                        options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                        selection: $kind
+                    )
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("分类名字")
@@ -471,6 +649,8 @@ private struct NewCategoryView: View {
                             .padding(10)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($nameFocused)
+                            .submitLabel(.done)
+                            .onSubmit { nameFocused = false }
                         if !vault.tags.isEmpty {
                             FlowChips(tags: vault.tags) { t in name = t }
                         }
@@ -486,7 +666,7 @@ private struct NewCategoryView: View {
                         let trimmed = name.trimmingCharacters(in: .whitespaces)
                         vault.addCategory(name: trimmed, kind: kind)
                         onSaved(trimmed)
-                        dismiss()
+                        onClose()
                     }) {
                         Text("建好分类")
                             .font(.headline)
@@ -499,25 +679,14 @@ private struct NewCategoryView: View {
                     .buttonStyle(.plain)
                     .disabled(!canSave)
                 }
-                .padding(20)
             }
-            .navigationTitle("新增分类")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { nameFocused = false }
-                }
-            }
-            .onAppear { nameFocused = true }
         }
+        .padding(20)
+        .onAppear { nameFocused = true }
     }
 }
 
-// MARK: - 新建 / 编辑一条
+// MARK: - 新建 / 编辑一条（居中卡片）
 
 private enum VaultFocus: Hashable {
     case tag, account, password, content, note
@@ -525,11 +694,11 @@ private enum VaultFocus: Hashable {
 
 private struct VaultEditorView: View {
     @EnvironmentObject private var vault: VaultStore
-    @Environment(\.dismiss) private var dismiss
 
     let item: VaultItem?
     let presetTag: String?
     let presetKind: VaultKind?
+    var onClose: () -> Void
 
     @State private var kind: VaultKind
     @State private var tag: String
@@ -543,10 +712,11 @@ private struct VaultEditorView: View {
     @State private var copyFeedback: String? = nil
     @FocusState private var focusedField: VaultFocus?
 
-    init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil) {
+    init(item: VaultItem?, presetTag: String? = nil, presetKind: VaultKind? = nil, onClose: @escaping () -> Void) {
         self.item = item
         self.presetTag = presetTag
         self.presetKind = presetKind
+        self.onClose = onClose
         _kind = State(initialValue: item?.kind ?? presetKind ?? .account)
         _tag = State(initialValue: item?.tag ?? presetTag ?? "")
         _account = State(initialValue: item?.account ?? "")
@@ -579,7 +749,7 @@ private struct VaultEditorView: View {
             createdAt: item?.createdAt ?? Date()
         )
         if item == nil { vault.add(newItem) } else { vault.update(newItem) }
-        dismiss()
+        onClose()
     }
 
     private func copy(_ value: String, field: String) {
@@ -602,7 +772,27 @@ private struct VaultEditorView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(alignment: .leading, spacing: 16) {
+            // 卡片顶栏：关闭在左，标题居中，键盘起来时右边出「完成」
+            HStack {
+                Button("关闭", action: onClose)
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                Spacer()
+                Text(item == nil ? "新建" : "编辑")
+                    .font(.headline)
+                Spacer()
+                Button("完成") { focusedField = nil }
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule()
+                    .opacity(focusedField == nil ? 0 : 1)
+                    .disabled(focusedField == nil)
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let presetTag = presetTag {
@@ -618,34 +808,27 @@ private struct VaultEditorView: View {
                         .liquidGlass(cornerRadius: 18)
                     } else {
                         // 账号标签 / 文案标签
-                        Picker("类型", selection: $kind) {
-                            ForEach(VaultKind.allCases, id: \.self) { k in
-                                Text("\(k.rawValue)标签").tag(k)
-                            }
-                        }
-                        .pickerStyle(.segmented)
+                        GlassSegmented(
+                            options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                            selection: $kind
+                        )
 
-                        // 标签卡：编辑已有记录时，这里就是「移动 / 复制到其他分类」
-                        VStack(alignment: .leading, spacing: 8) {
+                        // 标签卡（紧凑版）：编辑已有记录时，这里就是「移动 / 复制到其他分类」
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text("标签")
                                     .font(.headline)
                                 Spacer()
-                                Picker("", selection: $moveOrCopy) {
-                                    Text("移动").tag(0)
-                                    Text("复制").tag(1)
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 150)
+                                GlassSegmented(options: [(0, "移动"), (1, "复制")], selection: $moveOrCopy)
+                                    .frame(width: 130)
                             }
                             TextField("标签，如：微信", text: $tag)
-                                .padding(10)
+                                .padding(8)
                                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                                 .focused($focusedField, equals: .tag)
+                                .submitLabel(.done)
+                                .onSubmit { focusedField = nil }
                             if !otherTags.isEmpty {
-                                Text("点一下就移过去 / 复制过去：")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
                                 FlowChips(tags: otherTags, onTap: { t in
                                     if moveOrCopy == 0 {
                                         tag = t
@@ -677,11 +860,11 @@ private struct VaultEditorView: View {
                                         .foregroundColor(.green)
                                 }
                             }
-                            Text("长按一个标签可以改名字、删掉它。")
+                            Text("长按标签可改名、删除。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
-                        .padding(12)
+                        .padding(10)
                         .liquidGlass(cornerRadius: 18)
                     }
 
@@ -696,6 +879,8 @@ private struct VaultEditorView: View {
                                     .padding(10)
                                     .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                                     .focused($focusedField, equals: .account)
+                                    .submitLabel(.done)
+                                    .onSubmit { focusedField = nil }
                                 copyButton(account, field: "account")
                             }
                             HStack(spacing: 8) {
@@ -712,6 +897,8 @@ private struct VaultEditorView: View {
                                 .padding(10)
                                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                                 .focused($focusedField, equals: .password)
+                                .submitLabel(.done)
+                                .onSubmit { focusedField = nil }
                                 Button(action: { showPassword.toggle() }) {
                                     Image(systemName: showPassword ? "eye.slash" : "eye")
                                         .foregroundColor(.secondary)
@@ -749,6 +936,8 @@ private struct VaultEditorView: View {
                             .padding(10)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($focusedField, equals: .note)
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
                     }
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
@@ -768,7 +957,7 @@ private struct VaultEditorView: View {
                     if let item = item {
                         Button(role: .destructive) {
                             vault.remove(item)
-                            dismiss()
+                            onClose()
                         } label: {
                             Label("删除这条", systemImage: "trash")
                                 .font(.headline)
@@ -779,20 +968,9 @@ private struct VaultEditorView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(20)
-            }
-            .navigationTitle(item == nil ? "新建" : "编辑")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { focusedField = nil }
-                }
             }
         }
+        .padding(20)
     }
 }
 
