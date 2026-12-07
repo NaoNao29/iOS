@@ -283,6 +283,10 @@ struct VaultView: View {
                         .frame(width: proxy.size.width - 40)
                         .clipShape(RoundedRectangle(cornerRadius: 24))
                         .liquidGlass(cornerRadius: 24)
+                        // 点面板本身不关：整块面板都算可点，再用一个空手势把点按吃掉，
+                        // 别透到后面那层黑底的关面板手势上去
+                        .contentShape(Rectangle())
+                        .onTapGesture {}
                         .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
                         .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
@@ -295,6 +299,10 @@ struct VaultView: View {
                             .frame(width: proxy.size.width - 40)
                             .clipShape(RoundedRectangle(cornerRadius: 24))
                             .liquidGlass(cornerRadius: 24)
+                            // 点面板本身不关：整块面板都算可点，再用一个空手势把点按吃掉，
+                            // 别透到后面那层黑底的关面板手势上去
+                            .contentShape(Rectangle())
+                            .onTapGesture {}
                             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
                             .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
