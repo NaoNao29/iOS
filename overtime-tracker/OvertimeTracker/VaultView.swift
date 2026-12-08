@@ -29,6 +29,10 @@ struct VaultView: View {
     @State private var renamingCategory: String? = nil
     @State private var renameCategoryText: String = ""
     @State private var showRenameCategoryAlert: Bool = false
+    // 长按一条记录：改备注 / 显示-隐藏账号
+    @State private var noteEditingItem: VaultItem? = nil
+    @State private var noteEditingText: String = ""
+    @State private var showNoteEditAlert: Bool = false
     @State private var reorderCategories: Bool = false
     @State private var reorderEntries: Bool = false
     @State private var draggingEntryID: UUID? = nil
@@ -75,6 +79,22 @@ struct VaultView: View {
         } else {
             showNewCategory = true
         }
+    }
+
+    // 长按一条记录：改备注（直接改，不用进编辑面板）
+    private func saveNoteEdit() {
+        guard let item = noteEditingItem else { return }
+        var updated = item
+        updated.note = noteEditingText
+        vault.update(updated)
+        noteEditingItem = nil
+    }
+
+    // 长按一条记录：显示 / 隐藏账号（藏了就只显示备注）
+    private func toggleHideAccount(_ item: VaultItem) {
+        var updated = item
+        updated.hideAccount.toggle()
+        vault.update(updated)
     }
 
     // 每边的「排序」小按钮：点一下进排序模式，再点一下退出
@@ -230,6 +250,19 @@ struct VaultView: View {
                                     }
                                     // 增删一条记录：行淡入淡出；切分类也一样
                                     .transition(.scale(scale: 0.96).combined(with: .opacity))
+                                    // 长按一条记录：改备注 / 显示-隐藏账号（排序模式里不长按）
+                                    .applyIf(!reorderEntries) {
+                                        $0.contextMenu {
+                                            Button("修改备注") {
+                                                noteEditingItem = item
+                                                noteEditingText = item.note
+                                                showNoteEditAlert = true
+                                            }
+                                            Button(item.hideAccount ? "显示账号" : "隐藏账号") {
+                                                toggleHideAccount(item)
+                                            }
+                                        }
+                                    }
                                     .background(
                                         GeometryReader { proxy in
                                             Color.clear.preference(
@@ -347,6 +380,11 @@ struct VaultView: View {
                 }
             }
             Button("取消", role: .cancel) { renamingCategory = nil }
+        }
+        .alert("修改备注", isPresented: $showNoteEditAlert) {
+            TextField("备注", text: $noteEditingText)
+            Button("保存") { saveNoteEdit() }
+            Button("取消", role: .cancel) { noteEditingItem = nil }
         }
     }
 
@@ -578,18 +616,24 @@ private struct VaultRow: View {
                         Text(item.note)
                             .font(.subheadline)
                             .lineLimit(3)
-                        Text(recordSummary)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    } else if item.kind == .account {
-                        HStack(spacing: 4) {
-                            Text("账号")
+                        // 藏账号：只显示备注，下面那行账号小字不显示
+                        if !item.hideAccount {
+                            Text(recordSummary)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Text(item.account.isEmpty ? "未填" : item.account)
-                                .font(.subheadline)
                                 .lineLimit(1)
+                        }
+                    } else if item.kind == .account {
+                        // 没备注时账号就是主内容，藏了就只剩密码那行
+                        if !item.hideAccount {
+                            HStack(spacing: 4) {
+                                Text("账号")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text(item.account.isEmpty ? "未填" : item.account)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                            }
                         }
                         HStack(spacing: 4) {
                             Text("密码")
@@ -752,6 +796,12 @@ private struct VaultEditorView: View {
     @State private var copiedField: String? = nil
     @State private var moveOrCopy: Int = 0 // 0 移动，1 复制
     @State private var showDeleteConfirm: Bool = false
+    // 脚本：管理页、新建/编辑页、贴上和应用完的短暂提示
+    @State private var showScriptManager: Bool = false
+    @State private var showScriptEditor: Bool = false
+    @State private var editingScript: VaultScript? = nil
+    @State private var pasteFlash: String? = nil
+    @State private var scriptFlash: String? = nil
     @FocusState private var focusedField: VaultFocus?
 
 
@@ -779,8 +829,8 @@ private struct VaultEditorView: View {
     private func save() {
         let trimmedTag = tag.trimmingCharacters(in: .whitespaces)
         if let original = item, moveOrCopy == 1, trimmedTag != original.tag {
-            // 复制：原记录不动，新建一条到新标签
-            vault.add(VaultItem(kind: kind, tag: trimmedTag, account: account, password: password, content: content, note: note))
+            // 复制：原记录不动，新建一条到新标签（藏账号的状态也跟着过去）
+            vault.add(VaultItem(kind: kind, tag: trimmedTag, account: account, password: password, content: content, note: note, hideAccount: original.hideAccount))
         } else {
             let newItem = VaultItem(
                 id: item?.id ?? UUID(),
@@ -790,7 +840,8 @@ private struct VaultEditorView: View {
                 password: password,
                 content: content,
                 note: note,
-                createdAt: item?.createdAt ?? Date()
+                createdAt: item?.createdAt ?? Date(),
+                hideAccount: item?.hideAccount ?? false
             )
             if item == nil { vault.add(newItem) } else { vault.update(newItem) }
         }
@@ -815,6 +866,31 @@ private struct VaultEditorView: View {
         }
         .buttonStyle(.pressSpring)
         .disabled(value.isEmpty)
+    }
+
+    // 粘贴：把剪贴板里的字贴到文案最后面（空的就是整段，有字的就续在后面）
+    private func pasteContent() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            pasteFlash = "剪贴板为空"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if pasteFlash == "剪贴板为空" { pasteFlash = nil }
+            }
+            return
+        }
+        content += text
+        pasteFlash = "已粘贴"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if pasteFlash == "已粘贴" { pasteFlash = nil }
+        }
+    }
+
+    // 脚本：按顺序跑一遍操作，改完文案
+    private func applyScript(_ script: VaultScript) {
+        content = script.apply(to: content)
+        scriptFlash = "已应用"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if scriptFlash == "已应用" { scriptFlash = nil }
+        }
     }
 
     var body: some View {
@@ -965,12 +1041,37 @@ private struct VaultEditorView: View {
                             Text("文案")
                                 .font(.headline)
                             Spacer()
+                            // 脚本在复制左边，粘贴在复制右边
+                            Menu {
+                                ForEach(vault.scripts) { script in
+                                    Button(script.name) { applyScript(script) }
+                                }
+                                if !vault.scripts.isEmpty { Divider() }
+                                Button("新建脚本…") {
+                                    editingScript = nil
+                                    showScriptEditor = true
+                                }
+                                Button("管理脚本…") { showScriptManager = true }
+                            } label: {
+                                Text(scriptFlash ?? "脚本")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(scriptFlash == nil ? .blue : .green)
+                            }
+                            .buttonStyle(.pressSpring)
                             copyButton(content, field: "content")
+                            Button(action: pasteContent) {
+                                Text(pasteFlash ?? "粘贴")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(pasteFlash == "已粘贴" ? .green : .blue)
+                            }
+                            .buttonStyle(.pressSpring)
                         }
+                        // 输入框：淡底 + 圆角，看得清往哪输（跟账号、密码、备注那几个框一个样式）
                         TextEditor(text: $content)
                             .scrollContentBackground(.hidden)
                             .frame(minHeight: 120, maxHeight: 200)
-                            .padding(6)
+                            .padding(10)
+                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($focusedField, equals: .content)
                     }
                     .padding(12)
@@ -1001,6 +1102,134 @@ private struct VaultEditorView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("删了就找不回来了。")
+        }
+        .sheet(isPresented: $showScriptManager) {
+            ScriptManagerView { showScriptManager = false }
+        }
+        .sheet(isPresented: $showScriptEditor) {
+            NavigationStack {
+                ScriptEditorView(script: editingScript)
+            }
+        }
+    }
+}
+
+// MARK: - 脚本：管理页 + 新建/编辑页
+//
+// 脚本就是几项操作拼起来（去空格、去换行、只留数字……），点一下按顺序跑一遍；
+// 第一次用会先放一个「去空格」当例子，之后删了就不再补。
+
+private struct ScriptManagerView: View {
+    @EnvironmentObject private var vault: VaultStore
+    var onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if vault.scripts.isEmpty {
+                    Text("还没有脚本，点下面新建一个。")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(vault.scripts) { script in
+                        NavigationLink {
+                            ScriptEditorView(script: script)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(script.name)
+                                    .font(.headline)
+                                Text(script.operations.map(\.rawValue).joined(separator: "、"))
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .onDelete { indexSet in
+                        for i in indexSet { vault.removeScript(vault.scripts[i]) }
+                    }
+                }
+                NavigationLink {
+                    ScriptEditorView(script: nil)
+                } label: {
+                    Label("新建脚本", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.blue)
+                }
+            }
+            .navigationTitle("管理脚本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { onClose() }
+                }
+            }
+        }
+    }
+}
+
+private struct ScriptEditorView: View {
+    @EnvironmentObject private var vault: VaultStore
+    @Environment(\.dismiss) private var dismiss
+    let script: VaultScript? // nil 就是新建
+
+    @State private var name: String
+    @State private var selected: Set<ScriptOperation>
+
+    init(script: VaultScript?) {
+        self.script = script
+        _name = State(initialValue: script?.name ?? "")
+        _selected = State(initialValue: Set(script?.operations ?? []))
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty && !selected.isEmpty
+    }
+
+    var body: some View {
+        Form {
+            Section("名字") {
+                TextField("脚本名字，如：去空格", text: $name)
+            }
+            Section("操作（按这个顺序跑一遍）") {
+                ForEach(ScriptOperation.allCases, id: \.self) { op in
+                    Button(action: {
+                        if selected.contains(op) { selected.remove(op) } else { selected.insert(op) }
+                    }) {
+                        HStack {
+                            Text(op.rawValue)
+                            Spacer()
+                            Image(systemName: selected.contains(op) ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(selected.contains(op) ? .blue : Color.secondary.opacity(0.4))
+                        }
+                    }
+                    .buttonStyle(.pressSpring)
+                }
+            }
+            if script != nil {
+                Section {
+                    Button("删除这个脚本", role: .destructive) {
+                        if let s = script { vault.removeScript(s) }
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .navigationTitle(script == nil ? "新建脚本" : "编辑脚本")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("保存") {
+                    let trimmed = name.trimmingCharacters(in: .whitespaces)
+                    let ops = ScriptOperation.allCases.filter { selected.contains($0) }
+                    if let s = script {
+                        vault.updateScript(VaultScript(id: s.id, name: trimmed, operations: ops, createdAt: s.createdAt))
+                    } else {
+                        vault.addScript(VaultScript(name: trimmed, operations: ops))
+                    }
+                    dismiss()
+                }
+                .disabled(!canSave)
+            }
         }
     }
 }
