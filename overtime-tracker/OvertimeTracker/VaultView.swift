@@ -33,6 +33,9 @@ struct VaultView: View {
     @State private var noteEditingItem: VaultItem? = nil
     @State private var noteEditingText: String = ""
     @State private var showNoteEditAlert: Bool = false
+    // 长按菜单：点哪条、弹不弹（底部动作条，不用系统 contextMenu）
+    @State private var rowMenuItem: VaultItem? = nil
+    @State private var showRowMenu: Bool = false
     @State private var reorderCategories: Bool = false
     @State private var reorderEntries: Bool = false
     @State private var draggingEntryID: UUID? = nil
@@ -91,10 +94,21 @@ struct VaultView: View {
     }
 
     // 长按一条记录：显示 / 隐藏账号（藏了就只显示备注）
+    // 高度变化用弹簧动画带过去，别让行高一下子跳变
     private func toggleHideAccount(_ item: VaultItem) {
         var updated = item
         updated.hideAccount.toggle()
-        vault.update(updated)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            vault.update(updated)
+        }
+    }
+
+    // 长按菜单的标题：就用这条的备注（没有就用账号/文案），点错条能看出来
+    private var rowMenuTitle: String {
+        guard let item = rowMenuItem else { return "记录" }
+        if item.hasNote { return item.note }
+        if item.kind == .account { return item.account.isEmpty ? "记录" : item.account }
+        return item.content.isEmpty ? "记录" : item.content
     }
 
     // 每边的「排序」小按钮：点一下进排序模式，再点一下退出
@@ -250,17 +264,12 @@ struct VaultView: View {
                                     }
                                     // 增删一条记录：行淡入淡出；切分类也一样
                                     .transition(.scale(scale: 0.96).combined(with: .opacity))
-                                    // 长按一条记录：改备注 / 显示-隐藏账号（排序模式里不长按）
+                                    // 长按一条记录：弹出底部动作条（改备注 / 显示-隐藏账号），排序模式里不长按
+                                    // 不用系统 contextMenu：它会让点按变迟钝，长按时浮起来的预览也飘
                                     .applyIf(!reorderEntries) {
-                                        $0.contextMenu {
-                                            Button("修改备注") {
-                                                noteEditingItem = item
-                                                noteEditingText = item.note
-                                                showNoteEditAlert = true
-                                            }
-                                            Button(item.hideAccount ? "显示账号" : "隐藏账号") {
-                                                toggleHideAccount(item)
-                                            }
+                                        $0.onLongPressGesture(minimumDuration: 0.5) {
+                                            rowMenuItem = item
+                                            showRowMenu = true
                                         }
                                     }
                                     .background(
@@ -385,6 +394,24 @@ struct VaultView: View {
             TextField("备注", text: $noteEditingText)
             Button("保存") { saveNoteEdit() }
             Button("取消", role: .cancel) { noteEditingItem = nil }
+        }
+        .confirmationDialog(rowMenuTitle, isPresented: $showRowMenu, titleVisibility: .visible) {
+            Button("修改备注") {
+                if let item = rowMenuItem {
+                    noteEditingItem = item
+                    noteEditingText = item.note
+                    showNoteEditAlert = true
+                }
+            }
+            if let item = rowMenuItem {
+                Button(item.hideAccount ? "显示账号" : "隐藏账号") {
+                    toggleHideAccount(item)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .onChange(of: showRowMenu) { _, isPresented in
+            if !isPresented { rowMenuItem = nil }
         }
     }
 
@@ -613,15 +640,18 @@ private struct VaultRow: View {
                             .foregroundColor(.blue)
                     }
                     if item.hasNote {
+                        // 藏账号后只剩备注这一行，字加粗
                         Text(item.note)
-                            .font(.subheadline)
+                            .font(.subheadline.weight(item.hideAccount ? .bold : .regular))
                             .lineLimit(3)
                         // 藏账号：只显示备注，下面那行账号小字不显示
+                        // 淡入淡出 + 行高弹簧动画，别让文字一下子跳
                         if !item.hideAccount {
                             Text(recordSummary)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
+                                .transition(.opacity)
                         }
                     } else if item.kind == .account {
                         // 没备注时账号就是主内容，藏了就只剩密码那行
@@ -634,6 +664,7 @@ private struct VaultRow: View {
                                     .font(.subheadline)
                                     .lineLimit(1)
                             }
+                            .transition(.opacity)
                         }
                         HStack(spacing: 4) {
                             Text("密码")
@@ -1067,9 +1098,10 @@ private struct VaultEditorView: View {
                             .buttonStyle(.pressSpring)
                         }
                         // 输入框：淡底 + 圆角，看得清往哪输（跟账号、密码、备注那几个框一个样式）
+                        // 空的时候矮一点（80），字多了自己长到 200 再往里滑
                         TextEditor(text: $content)
                             .scrollContentBackground(.hidden)
-                            .frame(minHeight: 120, maxHeight: 200)
+                            .frame(minHeight: 80, maxHeight: 200)
                             .padding(10)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($focusedField, equals: .content)
