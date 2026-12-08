@@ -315,7 +315,7 @@ struct VaultView: View {
                                                 height: entryFrames["entry-\(item.id)"]?.height,
                                                 alignment: .topLeading
                                             )
-                                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
                                         }
                                     }
                                     .background(
