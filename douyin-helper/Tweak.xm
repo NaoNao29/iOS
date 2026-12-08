@@ -1290,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-11"
+#define DH_PLUGIN_VERSION @"1.7-12"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19194,6 +19194,37 @@ static CGFloat DHBarContentTop(UIView *bar, UIWindow *win, int depth) {
     }
     return best;
 }
+// v1.7-12 (item 1): a bar kept in the tree under a hidden / transparent
+// container (videos with no 相关搜索 / 合集) is not a bar: walk up to the
+// cell and require every ancestor to be shown, plus some visible content.
+static BOOL DHGapBarReallyVisible(UIView *v, UIView *cell, UIWindow *win) {
+    if (!v || !win) return NO;
+    for (UIView *u = v; u && u != cell && u != win; u = u.superview) {
+        if (u.hidden || u.alpha < 0.05 || u.layer.opacity < 0.05) return NO;
+    }
+    CGRect f = [v convertRect:v.bounds toView:win];
+    if (f.size.width < 20 || f.size.height < 8) return NO;
+    if (!CGRectIntersectsRect(f, win.bounds)) return NO;
+    if ([v isKindOfClass:[UILabel class]]) { NSString *t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string; return t.length > 0; }
+    return v.subviews.count == 0 || DHBarContentTop(v, win, 0) != CGFLOAT_MAX;
+}
+// v1.7-12 (item 2): the caption block can hold more lines under the
+// publish line (作者声明 etc.); the gap is measured from the lowest
+// visible text line of the block, not from the publish label.
+static CGFloat DHBlockContentBottom(UIView *v, UIWindow *win, int depth) {
+    CGFloat best = -CGFLOAT_MAX;
+    if (!v || depth > 10) return best;
+    for (UIView *s in v.subviews) {
+        if (s.hidden || s.alpha < 0.05) continue;
+        CGRect f = [s convertRect:s.bounds toView:win];
+        if (f.size.width < 2 || f.size.height < 2) continue;
+        CGFloat b;
+        if (s.subviews.count) b = DHBlockContentBottom(s, win, depth + 1);
+        else b = f.size.height <= 60 ? CGRectGetMaxY(f) : -CGFLOAT_MAX;   // a text line / icon, not a background
+        if (b > best) best = b;
+    }
+    return best;
+}
 static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -19233,6 +19264,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
         NSString *tag = [NSString stringWithFormat:@"%@ y%.0f-%.0f x%.0f-%.0f", NSStringFromClass([v class]), CGRectGetMinY(f), CGRectGetMaxY(f), CGRectGetMinX(f), CGRectGetMaxX(f)];
         if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) { [why addObject:[tag stringByAppendingString:@" 含发布行"]]; continue; }
         if (gapCell && ![v isDescendantOfView:gapCell]) { [why addObject:[tag stringByAppendingString:@" 不在同一视频"]]; continue; }
+        if (!DHGapBarReallyVisible(v0, gapCell, win) || (v != v0 && !DHGapBarReallyVisible(v, gapCell, win))) { [why addObject:[tag stringByAppendingString:@" 不可见"]]; continue; }
         // a tall container: use its bottom-most text line instead
         if (CGRectGetHeight(f) > 80 && CGRectGetMaxY(f) > labelBottom0) {
             UIView *t = DHBarTextView(v, 0);
@@ -19260,7 +19292,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
             if ([t containsString:@"相关搜索"]) textHits++;
             if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v] && (!gapCell || [v isDescendantOfView:gapCell])) {
                 CGRect f = [v convertRect:v.bounds toView:win];
-                if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop)) { bar = v; barTop = CGRectGetMinY(f); }
+                if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop) && DHGapBarReallyVisible(v, gapCell, win)) { bar = v; barTop = CGRectGetMinY(f); }
                 continue;
             }
             [stack addObjectsFromArray:v.subviews];
@@ -19297,7 +19329,11 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     // global scale on AWEElementStackView); our shift rides on top of it
     // and the scale code keeps it (kDHBarGapTyKey).
     CGFloat shift = [objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue];
-    CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:win]) - shift;
+    CGFloat labelBottomRaw = CGRectGetMaxY([label convertRect:label.bounds toView:win]);
+    CGFloat blockBottom = DHBlockContentBottom(block, win, 0);
+    // only lines that sit above the bar count (the bar itself is never in the block)
+    if (blockBottom > labelBottomRaw && blockBottom < barTop + shift + 2) labelBottomRaw = blockBottom;
+    CGFloat labelBottom = labelBottomRaw - shift;
     CGFloat gap = barTop - labelBottom;
     CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt
     want = round(want);   // v1.7-9: whole points, no back-and-forth on sub-point jitter
