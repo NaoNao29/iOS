@@ -1290,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-12"
+#define DH_PLUGIN_VERSION @"1.7-13"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -18990,11 +18990,28 @@ static void DHBarClearSearchAnchorNow(UIView *v) {
 }
 
 static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind);
+static void DHGapPokeFromView(UIView *v);   // v1.7-13
 %hook AWEPlayInteractionSearchAnchorView
 - (void)layoutSubviews {
     %orig;
     @try { DHBarClearSearchAnchorNow((UIView *)(id)self); } @catch (NSException *e) { }
     @try { DHPublishBarGapFromBar((UIView *)(id)self, DHBarKindRelated); } @catch (NSException *e) { }
+}
+// v1.7-13: the bar going away (hidden / faded / removed) re-measures its
+// video, so a shift made for it never outlives it
+- (void)setHidden:(BOOL)h {
+    BOOL was = ((UIView *)(id)self).hidden;
+    %orig;
+    if (was != h) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+}
+- (void)setAlpha:(CGFloat)a {
+    CGFloat was = ((UIView *)(id)self).alpha;
+    %orig;
+    if ((was < 0.05) != (a < 0.05)) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+}
+- (void)willMoveToWindow:(UIWindow *)w {
+    if (!w) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+    %orig;
 }
 - (void)didMoveToWindow {
     %orig;
@@ -19012,6 +19029,20 @@ static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind);
     @try { DHBarClearRowNow((UIView *)(id)self); } @catch (NSException *e) { }
     UIView *dhRow = (UIView *)(id)self;
     if (dhRow.window) { @try { DHPublishBarGapFromBar(dhRow, DHBarKindOfRow(dhRow)); } @catch (NSException *e) { } }
+}
+- (void)setHidden:(BOOL)h {
+    BOOL was = ((UIView *)(id)self).hidden;
+    %orig;
+    if (was != h) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+}
+- (void)setAlpha:(CGFloat)a {
+    CGFloat was = ((UIView *)(id)self).alpha;
+    %orig;
+    if ((was < 0.05) != (a < 0.05)) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+}
+- (void)willMoveToWindow:(UIWindow *)w {
+    if (!w) { @try { DHGapPokeFromView((UIView *)(id)self); } @catch (NSException *e) { } }
+    %orig;
 }
 - (void)didMoveToWindow {
     %orig;
@@ -19357,6 +19388,34 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
         else if (kind == DHBarKindCollection) dhBarGapProbeCollection = dhBarGapProbe;
     }
 }
+static UIView *DHGapCurrentLabel(UIView *set, BOOL write) {
+    static __weak UIView *cur = nil;
+    if (write) cur = set;
+    return cur;
+}
+static void DHGapWaitSettled(UIView *label, UIView *bar, UIView *cell, int tries, NSHashTable *pending) {
+    UIWindow *w = label.window;
+    CGFloat y0 = (cell && w) ? CGRectGetMinY([cell convertRect:cell.bounds toView:w]) : 0;
+    __weak UIView *wl = label, *wb = bar, *wc = cell;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((tries ? 0.1 : 0.04) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *l = wl;
+        if (!l) return;
+        UIView *c = wc;
+        UIWindow *w2 = l.window;
+        if (c && w2 && tries < 40) {
+            CGRect cf = [c convertRect:c.bounds toView:w2];
+            BOOL still = fabs(CGRectGetMinY(cf) - y0) < 0.5;
+            // a full-screen video at rest covers the window's middle
+            BOOL front = CGRectGetMinY(cf) < w2.bounds.size.height * 0.25 && CGRectGetMaxY(cf) > w2.bounds.size.height * 0.75;
+            if (!still) { DHGapWaitSettled(l, wb, c, tries + 1, pending); return; }
+            if (!front) { [pending removeObject:l]; return; }   // at rest but not the current video
+        }
+        [pending removeObject:l];
+        if (!l.window || !DHGapOnScreen(l)) return;
+        DHGapCurrentLabel(l, YES);
+        @try { DHTightenPublishBarGap(l, wb); } @catch (NSException *e) {}
+    });
+}
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
     static NSHashTable *pending = nil;
@@ -19370,14 +19429,11 @@ static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!DHGapOnScreen(label)) return;
     if ([pending containsObject:label]) return;
     [pending addObject:label];
-    __weak UIView *wl = label;
-    __weak UIView *wb = bar;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIView *l = wl;
-        if (!l) return;
-        [pending removeObject:l];
-        @try { DHTightenPublishBarGap(l, wb); } @catch (NSException *e) {}
-    });
+    // v1.7-13 (first-view misjudge): measuring while the feed is still
+    // scrolling saw half the video (the bar below the screen edge was
+    // "不可见", or a neighbour's view was mid-flight) and nothing measured
+    // again once it stopped. Wait until the video has stopped moving.
+    DHGapWaitSettled(label, bar, cell, 0, pending);
 }
 static void DHSchedulePublishBarGap(UIView *label) {
     DHSchedulePublishBarGapWithBar(label, nil);
@@ -19415,7 +19471,7 @@ static void DHGapRefreshForController(UIViewController *vc) {
     if (now - [objc_getAssociatedObject(label, &kDHGapRefreshAtKey) doubleValue] < 0.25) return;
     objc_setAssociatedObject(label, &kDHGapRefreshAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIView *wl = label;
-    NSArray<NSNumber *> *delays = @[@0.05, @0.3, @0.8];
+    NSArray<NSNumber *> *delays = @[@0.05, @0.3, @0.8, @1.6];   // v1.7-13: + late bars
     for (NSNumber *d in delays) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *l = wl;
@@ -19430,6 +19486,22 @@ static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind) {
     if (!cell && !vc) return;
     UIView *label = objc_getAssociatedObject(cell ?: (id)vc, &kDHPublishLabelKey);
     if (label.window) DHSchedulePublishBarGapWithBar(label, bar);
+}
+// v1.7-13: a bar of this video changed visibility: measure it again
+// (without the bar, so the sweep decides afresh)
+static void DHGapPokeFromView(UIView *v) {
+    UIView *cell = DHGapCellOf(v);
+    if (!cell) return;
+    UIView *label = objc_getAssociatedObject(cell, &kDHPublishLabelKey);
+    if (!label.window) return;
+    __weak UIView *wl = label;
+    dispatch_async(dispatch_get_main_queue(), ^{ UIView *l = wl; if (l.window) DHSchedulePublishBarGapWithBar(l, nil); });
+}
+// v1.7-13: the 2 s feed tick re-checks the current video, catching a bar
+// that came or went without any layout pass
+static void DHGapTick(void) {
+    UIView *l = DHGapCurrentLabel(nil, NO);
+    if (l.window && DHGapOnScreen(l)) DHSchedulePublishBarGapWithBar(l, nil);
 }
 
 // v1.62: 2s backup-sweep timer, running only while the feed is in the
@@ -19448,6 +19520,7 @@ static void DHBarTickTimerEnsure(void) {
     NSTimer *t = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         if (!dhBarFeedVisible) { DHBarTickTimerStop(); return; }
+        DHGapTick();   // v1.7-13
         DHBarSweepRun();
     }];
     dhBarTickTimer = t;
