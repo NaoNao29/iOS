@@ -1289,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-19"
+#define DH_PLUGIN_VERSION @"1.7-20"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2143,6 +2143,7 @@ static NSArray<NSString *> *DHAllActions(void) {
     return @[@"default", @"comment", @"share", @"favorite", @"like", @"follow",
              @"next", @"prev", @"speed", @"mute", @"copylink", @"author", @"download", @"saveimage",
              // v1.16 (item 6): every new v1.16 feature is gesture-triggerable.
+             @"apisave",   // v1.7-20
              @"duration", @"publishinfo", @"sortcycle",
              @"sorttoggle", @"expandtoggle", @"topchannel", @"bottombar"];
 }
@@ -2156,6 +2157,7 @@ static NSString *DHActionDisplayName(NSString *action) {
             @"next": @"下一条", @"prev": @"上一条", @"speed": @"倍速切换",
             @"mute": @"静音", @"copylink": @"复制链接", @"author": @"打开作者主页",
             @"download": @"强行下载视频", @"saveimage": @"保存当前图片",
+            @"apisave": @"接口保存",   // v1.7-20
             // v1.16 (item 6): new gesture actions for the copied features.
             @"duration": @"显示视频时长（开关）",
             @"publishinfo": @"发布时间与地区（开关）", @"sortcycle": @"切换评论排序",
@@ -13420,6 +13422,13 @@ static BOOL DHPerformGestureAction(NSString *action, CGPoint point, UIView *inte
     if ([action isEqualToString:@"download"]) {
         return DHDownloadAweme(DHCurrentAwemeFromSource(sourceObj, interactionView), DHTopViewController());
     }
+    if ([action isEqualToString:@"apisave"]) {   // v1.7-20
+        if (!DHParseAPIPrefix()) { DHShowToast(@"还没填写解析接口（设置 → 媒体保存 → 接口解析）"); return YES; }
+        id a = DHCurrentAwemeFromSource(sourceObj, interactionView);
+        if (!a) return NO;
+        DHAPISave(a, @"手势·接口保存");
+        return YES;
+    }
     if ([action isEqualToString:@"saveimage"]) {
         id a = DHCurrentAwemeFromSource(sourceObj, interactionView);
         if (!a) return NO;
@@ -19739,10 +19748,18 @@ static void DHAdProbeMethods(Class cls, NSMutableArray *out, NSUInteger cap) {
         if (ms) free(ms);
     }
 }
+// v1.7-20: only the cell that covers the screen centre counts, so a
+// preloaded neighbour or a page pushed on top is never probed.
+static BOOL DHAdProbeOnCentre(UIViewController *vc) {
+    if (!vc.isViewLoaded || !vc.view.window || vc.view.hidden) return NO;
+    UIWindow *w = vc.view.window;
+    CGRect f = [vc.view convertRect:vc.view.bounds toView:nil];
+    return CGRectContainsPoint(f, CGPointMake(CGRectGetMidX(w.bounds), CGRectGetMidY(w.bounds)));
+}
 static void DHAdProbeCollectVCs(UIViewController *vc, NSMutableArray *out, NSInteger depth) {
-    if (!vc || depth > 14 || out.count >= 4) return;
+    if (!vc || depth > 18 || out.count >= 4) return;
     NSString *cn = NSStringFromClass([vc class]);
-    if (([cn rangeOfString:@"PlayVideo"].location != NSNotFound || [cn rangeOfString:@"Player"].location != NSNotFound) && vc.isViewLoaded && vc.view.window && ![out containsObject:vc]) [out addObject:vc];
+    if (([cn rangeOfString:@"PlayVideo"].location != NSNotFound || [cn rangeOfString:@"Player"].location != NSNotFound || [cn rangeOfString:@"PlayInteraction"].location != NSNotFound) && DHAdProbeOnCentre(vc) && ![out containsObject:vc]) [out addObject:vc];
     for (UIViewController *ch in vc.childViewControllers) DHAdProbeCollectVCs(ch, out, depth + 1);
     if (vc.presentedViewController) DHAdProbeCollectVCs(vc.presentedViewController, out, depth + 1);
 }
@@ -19755,12 +19772,19 @@ static void DHAdProbeCollectSliders(UIView *v, NSMutableArray *out, NSInteger de
     }
     for (UIView *s in v.subviews) DHAdProbeCollectSliders(s, out, depth + 1);
 }
-static NSString *DHAdSkipProbeReport(void) {
+static NSString *dhAdProbeCache = nil;      // v1.7-20: last on-screen video's probe
+static NSString *dhAdProbeCacheId = nil;
+static NSString *DHAdSkipProbeBuild(void) {
     NSMutableString *r = [NSMutableString string];
-    id aweme = dhInteractor ? DHValueForKeySafe(dhInteractor, @"model") : nil;
-    if (!aweme) return @"拿不到当前作品（先在首页播放一个带插播节点的视频再打开诊断）";
+    UIWindow *win = DHKeyWindow();
+    NSMutableArray *vcs = [NSMutableArray array];
+    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
+    id aweme = nil;
+    for (UIViewController *vc in vcs) { aweme = DHValueForAwemeModel(vc); if (aweme) break; }
+    if (!aweme) return nil;
     id aid = DHValueForKeySafe(aweme, @"awemeId");
-    [r appendFormat:@"作品 %@（%@）\n", aid ?: @"?", NSStringFromClass([aweme class])];
+    dhAdProbeCacheId = [aid isKindOfClass:[NSString class]] ? aid : nil;
+    [r appendFormat:@"作品 %@（%@）记录于 %@\n", aid ?: @"?", NSStringFromClass([aweme class]), [NSDate date]];
     NSMutableArray *hits = [NSMutableArray array];
     DHAdProbeProps(aweme, NO, hits, 40);
     [r appendFormat:@"作品字段命中: %@\n", hits.count ? [hits componentsJoinedByString:@"；"] : @"无"];
@@ -19775,9 +19799,6 @@ static NSString *DHAdSkipProbeReport(void) {
             [r appendFormat:@"  #%lu %@: %@\n", (unsigned long)i, NSStringFromClass([arr[i] class]), [props componentsJoinedByString:@"；"]];
         }
     }
-    NSMutableArray *vcs = [NSMutableArray array];
-    UIWindow *win = DHKeyWindow();
-    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
     for (UIViewController *vc in vcs) {
         NSMutableArray *ms = [NSMutableArray array];
         DHAdProbeMethods([vc class], ms, 30);
@@ -19807,6 +19828,23 @@ static NSString *DHAdSkipProbeReport(void) {
     if (!sliders.count) [r appendString:@"进度条: 屏上没找到\n"];
     return r;
 }
+// feed tick: rebuild only when the on-screen video changed
+static void DHAdSkipProbeTick(void) {
+    UIWindow *win = DHKeyWindow();
+    NSMutableArray *vcs = [NSMutableArray array];
+    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
+    id aweme = nil;
+    for (UIViewController *vc in vcs) { aweme = DHValueForAwemeModel(vc); if (aweme) break; }
+    id aid = aweme ? DHValueForKeySafe(aweme, @"awemeId") : nil;
+    if (!aid || (dhAdProbeCache && [aid isEqual:dhAdProbeCacheId])) return;
+    @try { NSString *b = DHAdSkipProbeBuild(); if (b) dhAdProbeCache = b; } @catch (NSException *e) { }
+}
+static NSString *DHAdSkipProbeReport(void) {
+    NSString *live = nil;
+    @try { live = DHAdSkipProbeBuild(); } @catch (NSException *e) { }
+    if (live) return live;
+    return dhAdProbeCache ?: @"还没记录到视频（在首页停在带插播节点的视频上 3 秒，再打开诊断）";
+}
 
 // v1.7-13: the 2 s feed tick re-checks the current video, catching a bar
 // that came or went without any layout pass
@@ -19832,6 +19870,7 @@ static void DHBarTickTimerEnsure(void) {
         (void)timer;
         if (!dhBarFeedVisible) { DHBarTickTimerStop(); return; }
         DHGapTick();   // v1.7-13
+        DHAdSkipProbeTick();   // v1.7-20
         DHBarSweepRun();
     }];
     dhBarTickTimer = t;
