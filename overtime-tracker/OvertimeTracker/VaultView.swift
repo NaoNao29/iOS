@@ -265,12 +265,16 @@ struct VaultView: View {
                                     // 增删一条记录：行淡入淡出；切分类也一样
                                     .transition(.scale(scale: 0.96).combined(with: .opacity))
                                     // 长按一条记录：弹出底部动作条（改备注 / 显示-隐藏账号），排序模式里不长按
-                                    // 不用系统 contextMenu：它会让点按变迟钝，长按时浮起来的预览也飘
+                                    // 必须用 highPriorityGesture：Button 会把手指吃掉，
+                                    // 普通 onLongPressGesture 根本收不到，长按就没反应
                                     .applyIf(!reorderEntries) {
-                                        $0.onLongPressGesture(minimumDuration: 0.5) {
-                                            rowMenuItem = item
-                                            showRowMenu = true
-                                        }
+                                        $0.highPriorityGesture(
+                                            LongPressGesture(minimumDuration: 0.5)
+                                                .onEnded { _ in
+                                                    rowMenuItem = item
+                                                    showRowMenu = true
+                                                }
+                                        )
                                     }
                                     .background(
                                         GeometryReader { proxy in
@@ -1098,10 +1102,12 @@ private struct VaultEditorView: View {
                             .buttonStyle(.pressSpring)
                         }
                         // 输入框：淡底 + 圆角，看得清往哪输（跟账号、密码、备注那几个框一个样式）
-                        // 空的时候矮一点（80），字多了自己长到 200 再往里滑
+                        // TextEditor 没有自己的高度，会撑到 maxHeight 再停，
+                        // 所以真正决定框多高的是 maxHeight（不是 minHeight）：
+                        // 空的时候 80 起步，字多了长到 120 就往里滑
                         TextEditor(text: $content)
                             .scrollContentBackground(.hidden)
-                            .frame(minHeight: 80, maxHeight: 200)
+                            .frame(minHeight: 80, maxHeight: 120)
                             .padding(10)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($focusedField, equals: .content)
