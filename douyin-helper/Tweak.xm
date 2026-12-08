@@ -1289,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-20"
+#define DH_PLUGIN_VERSION @"1.7-21"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19715,6 +19715,16 @@ static BOOL DHAdProbeNameHit(NSString *n) {
     if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"chapter|keypoint|key_point|node|segment|insert|midroll|commerc|soft|brand|sponsor|highlight|mark|point|^ad|Ad[A-Z]|seek|currentTime|playbackTime|duration" options:NSRegularExpressionCaseInsensitive error:nil];
     return n.length && [re firstMatchInString:n options:0 range:NSMakeRange(0, n.length)] != nil;
 }
+// v1.7-21: read a key only when it is a declared strong/copy object property
+static id DHAdProbeSafeGet(id obj, NSString *key) {
+    if (!obj || !key.length) return nil;
+    objc_property_t pr = class_getProperty([obj class], key.UTF8String);
+    if (!pr) return nil;
+    const char *ac = property_getAttributes(pr);
+    NSString *attr = ac ? [NSString stringWithUTF8String:ac] : @"";
+    if (![attr hasPrefix:@"T@"] || !([attr containsString:@",&"] || [attr containsString:@",C"])) return nil;
+    return DHValueForKeySafe(obj, key);
+}
 static NSString *DHAdProbeValue(id v) {
     if (!v || v == [NSNull null]) return nil;
     if ([v isKindOfClass:[NSString class]]) { NSString *t = v; return t.length > 60 ? [[t substringToIndex:60] stringByAppendingString:@"…"] : t; }
@@ -19730,7 +19740,17 @@ static void DHAdProbeProps(id obj, BOOL all, NSMutableArray *out, NSUInteger cap
         for (unsigned int i = 0; i < n && out.count < cap; i++) {
             NSString *name = [NSString stringWithUTF8String:property_getName(props[i])];
             if (!all && !DHAdProbeNameHit(name)) continue;
-            NSString *val = DHAdProbeValue(DHValueForKeySafe(obj, name));
+            // v1.7-21: calling an arbitrary getter crashed the diag page
+            // (an assign/unsafe pointer to a freed object is a hard crash
+            // @try cannot catch). Only strong/copy objects and plain
+            // numbers are read; everything else shows its type only.
+            const char *ac = property_getAttributes(props[i]);
+            NSString *attr = ac ? [NSString stringWithUTF8String:ac] : @"";
+            unichar t = attr.length > 1 ? [attr characterAtIndex:1] : 0;
+            BOOL readable = NO;
+            if (t == '@') readable = [attr containsString:@",&"] || [attr containsString:@",C"];
+            else if (t && strchr("cislqCISLQfdB", (char)t)) readable = YES;
+            NSString *val = readable ? DHAdProbeValue(DHValueForKeySafe(obj, name)) : [NSString stringWithFormat:@"(%@)", [[attr componentsSeparatedByString:@","] firstObject] ?: @"?"];
             if (!val && !all) continue;
             [out addObject:[NSString stringWithFormat:@"%@=%@", name, val ?: @"nil"]];
         }
@@ -19789,7 +19809,7 @@ static NSString *DHAdSkipProbeBuild(void) {
     DHAdProbeProps(aweme, NO, hits, 40);
     [r appendFormat:@"作品字段命中: %@\n", hits.count ? [hits componentsJoinedByString:@"；"] : @"无"];
     for (NSString *key in @[@"chapterList", @"chapterInfo", @"keyPointList", @"videoChapterList"]) {
-        id list = DHValueForKeySafe(aweme, key);
+        id list = DHAdProbeSafeGet(aweme, key);
         if (!list) continue;
         NSArray *arr = [list isKindOfClass:[NSArray class]] ? list : @[list];
         [r appendFormat:@"%@: %lu 个\n", key, (unsigned long)arr.count];
@@ -19806,7 +19826,7 @@ static NSString *DHAdSkipProbeBuild(void) {
         DHAdProbeProps(vc, NO, ps, 12);
         [r appendFormat:@"播放 VC %@\n  方法: %@\n  字段: %@\n", NSStringFromClass([vc class]), [ms componentsJoinedByString:@" "], [ps componentsJoinedByString:@"；"]];
         for (NSString *key in @[@"player", @"playerController", @"videoPlayer", @"playController"]) {
-            id pl = DHValueForKeySafe(vc, key);
+            id pl = DHAdProbeSafeGet(vc, key);
             if (!pl) continue;
             NSMutableArray *pm = [NSMutableArray array];
             DHAdProbeMethods([pl class], pm, 30);
@@ -19829,7 +19849,16 @@ static NSString *DHAdSkipProbeBuild(void) {
     return r;
 }
 // feed tick: rebuild only when the on-screen video changed
+// v1.7-21: crash guard. A flag is set while a probe runs; if the app dies
+// mid-probe the flag survives and the probe stays off from then on.
+static BOOL DHAdProbeBlocked(void) { return [DHDefaults() boolForKey:@"DouyinHelperAdProbeRunning"]; }
+static void DHAdProbeMark(BOOL running) {
+    if (running) [DHDefaults() setBool:YES forKey:@"DouyinHelperAdProbeRunning"];
+    else [DHDefaults() removeObjectForKey:@"DouyinHelperAdProbeRunning"];
+    [DHDefaults() synchronize];
+}
 static void DHAdSkipProbeTick(void) {
+    if (DHAdProbeBlocked()) return;
     UIWindow *win = DHKeyWindow();
     NSMutableArray *vcs = [NSMutableArray array];
     DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
@@ -19837,11 +19866,16 @@ static void DHAdSkipProbeTick(void) {
     for (UIViewController *vc in vcs) { aweme = DHValueForAwemeModel(vc); if (aweme) break; }
     id aid = aweme ? DHValueForKeySafe(aweme, @"awemeId") : nil;
     if (!aid || (dhAdProbeCache && [aid isEqual:dhAdProbeCacheId])) return;
+    DHAdProbeMark(YES);
     @try { NSString *b = DHAdSkipProbeBuild(); if (b) dhAdProbeCache = b; } @catch (NSException *e) { }
+    DHAdProbeMark(NO);
 }
 static NSString *DHAdSkipProbeReport(void) {
+    if (DHAdProbeBlocked()) return dhAdProbeCache ?: @"上次探查时闪退，探查已自动关闭（其余诊断正常）";
     NSString *live = nil;
+    DHAdProbeMark(YES);
     @try { live = DHAdSkipProbeBuild(); } @catch (NSException *e) { }
+    DHAdProbeMark(NO);
     if (live) return live;
     return dhAdProbeCache ?: @"还没记录到视频（在首页停在带插播节点的视频上 3 秒，再打开诊断）";
 }
