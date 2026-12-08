@@ -1290,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-16"
+#define DH_PLUGIN_VERSION @"1.7-17"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -10965,6 +10965,18 @@ static NSInteger DHBarKindOfRow(UIView *row) {
     return DHBarKindNone;
 }
 
+// v1.7-17 (user's idea): the bars whose grey background we cleared
+static NSHashTable<UIView *> *gDHGapClearedBars = nil;
+static void DHGapPokeForBar(UIView *bar);
+static BOOL DHBarTopHasClearedBackground(UIView *top) {
+    for (UIView *v in [gDYRelatedBarClearedViews allObjects]) if (v == top || [v isDescendantOfView:top]) return YES;
+    for (UIView *v in [gDHRelatedBarLayerClearedViews allObjects]) if (v == top || [v isDescendantOfView:top]) return YES;
+    for (UIView *v in [gDHRelatedBarHiddenImageViews allObjects]) if (v == top || [v isDescendantOfView:top]) return YES;
+    for (CALayer *l in [gDHRelatedBarHiddenLayers allObjects]) {
+        for (CALayer *u = l; u; u = u.superlayer) if (u == top.layer) return YES;
+    }
+    return NO;
+}
 static void DHBarClearFromAnchor(UIView *anchor, NSInteger kind) {
     UIWindow *win = anchor.window;
     if (!win || !DHBarKindEnabled(kind)) return;
@@ -10979,6 +10991,14 @@ static void DHBarClearFromAnchor(UIView *anchor, NSInteger kind) {
     gDHBarClearingKind = kind;
     DHBarClearSubtree(top, top, 0);
     gDHBarClearingKind = DHBarKindNone;
+    // v1.7-17: a bar whose grey background we actually cleared is the
+    // one and only thing the publish-line gap pairs with
+    if (DHBarTopHasClearedBackground(top)) {
+        if (!gDHGapClearedBars) gDHGapClearedBars = [NSHashTable weakObjectsHashTable];
+        BOOL isNew = ![gDHGapClearedBars containsObject:top];
+        [gDHGapClearedBars addObject:top];
+        if (isNew) DHGapPokeForBar(top);
+    }
 }
 
 
@@ -19285,6 +19305,7 @@ static CGFloat DHBarContentSpan(UIView *bar, UIView *cs) {
 // at rest on screen, the bar is looked for in the whole window; only bars
 // actually on screen count, so a neighbour's bar (off screen) never pairs.
 static char kDHGapRestTriesKey;
+static BOOL DHGapChainHidden(UIView *v);   // v1.7-17
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar);
 static BOOL DHGapCellAtRest(UIView *cell, UIWindow *win) {
     if (!cell || !win) return NO;
@@ -19318,17 +19339,18 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     UIWindow *cs = gapCell ? (UIWindow *)gapCell : win;
     if (!gapCell && !DHGapOnScreen(label)) return;
     if (DHGapOnScreen(label)) DHGapCurrentLabel(label, YES);
-    NSMutableArray<UIView *> *views = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
-    if (knownBar && knownBar.window == win && !knownBar.hidden && (!gapCell || [knownBar isDescendantOfView:gapCell])) [views addObject:knownBar];
-    NSInteger visited = 0;
-    if (!views.count) { @try { DHBarSweepFind(root, cs, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
-    // v1.7-1: the bar is often not inside the play VC's view / cell
-    // (diag: 候选 0 个), so fall back to the whole window
-    // v1.7-11 (perf): with a feed cell, anything outside it is rejected
-    // anyway (不在同一视频), so the window-wide sweep is skipped
+    // v1.7-17: candidates are only the bars whose grey background was
+    // cleared (the transparent 相关搜索 / 合集 bar itself); no geometry
+    // or text guessing any more
+    (void)knownBar;
     BOOL rest = gapCell && DHGapOnScreen(label) && DHGapCellAtRest(gapCell, win);   // v1.7-16
-    if (!views.count && (!gapCell || rest)) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    for (UIView *b in [gDHGapClearedBars allObjects]) {
+        if (b.window != win || DHGapChainHidden(b)) continue;
+        if (!DHBarTopHasClearedBackground(b)) continue;   // restored since
+        if (gapCell && ![b isDescendantOfView:gapCell] && !rest) continue;
+        [views addObject:b];
+    }
     CGRect labelF = [label convertRect:label.bounds toView:cs];
     CGFloat labelBottom0 = CGRectGetMaxY(labelF);
     UIView *bar = nil;
@@ -19359,31 +19381,6 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
         if (CGRectGetMinY(f) > labelBottom0 + 200) { [why addObject:[tag stringByAppendingString:@" 偏下"]]; continue; }
         if (CGRectGetMaxX(f) < CGRectGetMinX(labelF) || CGRectGetMinX(f) > CGRectGetMaxX(labelF) + 40) { [why addObject:[tag stringByAppendingString:@" 横向不重叠"]]; continue; }
         if (!bar || CGRectGetMinY(f) < barTop) { bar = v; barTop = CGRectGetMinY(f); }
-    }
-    // v1.7-6 (item 2): still nothing — look for the 相关搜索/合集 text
-    // itself anywhere in the window, just below the caption
-    if (!bar) {
-        NSMutableArray<UIView *> *stack = [NSMutableArray array];
-        if (gapCell && !rest) [stack addObject:gapCell];   // v1.7-11 (perf): same video only; v1.7-16: whole window once at rest
-        else for (UIWindow *w in UIApplication.sharedApplication.windows) if (!w.hidden) [stack addObject:w];
-        NSInteger seen = 0, textHits = 0;
-        while (stack.count && seen < 6000) {
-            UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
-            if (v.hidden || v.alpha < 0.01) continue;
-            NSString *t = nil;
-            if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string;
-            else if ([v respondsToSelector:@selector(attributedText)]) { @try { id at = [v valueForKey:@"attributedText"]; if ([at isKindOfClass:[NSAttributedString class]]) t = [at string]; } @catch (NSException *e) {} }
-            else if ([v respondsToSelector:@selector(text)]) { @try { id tx = [v valueForKey:@"text"]; if ([tx isKindOfClass:[NSString class]]) t = tx; } @catch (NSException *e) {} }
-            if ([t containsString:@"相关搜索"]) textHits++;
-            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v] && (!gapCell || rest || [v isDescendantOfView:gapCell])) {
-                CGRect f = [v convertRect:v.bounds toView:cs];
-                if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop) && DHGapBarReallyVisible(v, gapCell, cs)) { bar = v; barTop = CGRectGetMinY(f); }
-                continue;
-            }
-            [stack addObjectsFromArray:v.subviews];
-        }
-        [why addObject:[NSString stringWithFormat:@"%@文字扫 %ld 个视图，含“相关搜索” %ld 个", (gapCell && !rest) ? @"本视频" : @"全窗", (long)seen, (long)textHits]];
-        if (bar) views = [NSMutableArray arrayWithObject:bar];
     }
     // the block to move: the highest ancestor of the label that does not
     // contain the bar and is no taller than the left info area
@@ -19578,6 +19575,15 @@ static void DHGapPokeFromView(UIView *v) {
     UIView *cell = DHGapCellOf(v);
     if (!cell) return;
     UIView *label = objc_getAssociatedObject(cell, &kDHPublishLabelKey);
+    if (!label.window) return;
+    __weak UIView *wl = label;
+    dispatch_async(dispatch_get_main_queue(), ^{ UIView *l = wl; if (l.window) DHSchedulePublishBarGapWithBar(l, nil); });
+}
+// v1.7-17: a newly cleared bar re-measures its own video, or the video
+// on screen when the bar lives outside any feed cell
+static void DHGapPokeForBar(UIView *bar) {
+    if (DHGapCellOf(bar)) { DHGapPokeFromView(bar); return; }
+    UIView *label = DHGapCurrentLabel(nil, NO);
     if (!label.window) return;
     __weak UIView *wl = label;
     dispatch_async(dispatch_get_main_queue(), ^{ UIView *l = wl; if (l.window) DHSchedulePublishBarGapWithBar(l, nil); });
