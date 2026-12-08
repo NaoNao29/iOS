@@ -22,8 +22,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: 牛马日记
         CFBundleName: 牛马日记
-        CFBundleShortVersionString: "9.15"
-        CFBundleVersion: "25"
+        CFBundleShortVersionString: "9.16"
+        CFBundleVersion: "26"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
