@@ -315,7 +315,9 @@ struct VaultView: View {
                                                 height: entryFrames["entry-\(item.id)"]?.height,
                                                 alignment: .topLeading
                                             )
-                                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+                                            // 底改成液态玻璃，跟外面那张大卡一个做法
+                                            // （iOS 26+ 是真 glassEffect，老系统退回磨砂）
+                                            .liquidGlass(cornerRadius: 8)
                                         }
                                     }
                                     .background(
