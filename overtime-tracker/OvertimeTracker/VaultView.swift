@@ -317,7 +317,10 @@ struct VaultView: View {
                                             )
                                             // 底改成液态玻璃，跟外面那张大卡一个做法
                                             // （iOS 26+ 是真 glassEffect，老系统退回磨砂）
-                                            .liquidGlass(cornerRadius: 8)
+                                            // 再裁一刀：只改圆角数字没用，系统会把预览按药片形裁，
+                                            // 必须用 clipShape 把整张卡硬裁成小圆角，不然还是个药片
+                                            .liquidGlass(cornerRadius: 6)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6))
                                         }
                                     }
                                     .background(
