@@ -970,6 +970,7 @@ static BOOL DHPanelShowing(void);
 static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
 static void DHSchedulePublishBarGap(UIView *label);   // v1.68
+static void DHGapRefreshForController(UIViewController *vc);   // v1.7-11
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
@@ -1289,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-10"
+#define DH_PLUGIN_VERSION @"1.7-11"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2676,6 +2677,35 @@ static UIVisualEffect *DHLiquidGlassEffect(void) {
     }
     return nil;
 }
+// v1.7-11 (item 2): the top tip capsules (toast + save progress) use the
+// system liquid glass (UIGlassEffect, iOS 26+) with a soft shadow and a
+// springy drop-in. Older iOS keeps the material + hairline border.
+static BOOL DHApplyCapsuleGlass(UIView *capsule, UIVisualEffectView *blur) {
+    UIVisualEffect *glass = DHLiquidGlassEffect();
+    if (!glass || !capsule || !blur) return NO;
+    blur.effect = glass;
+    CGFloat r = capsule.bounds.size.height / 2;
+    blur.layer.cornerRadius = r;
+    if (@available(iOS 13.0, *)) blur.layer.cornerCurve = kCACornerCurveContinuous;
+    blur.clipsToBounds = YES;
+    capsule.layer.borderWidth = 0;
+    capsule.clipsToBounds = NO;
+    capsule.backgroundColor = [UIColor clearColor];
+    capsule.layer.shadowColor = [UIColor blackColor].CGColor;
+    capsule.layer.shadowOpacity = 0.18;
+    capsule.layer.shadowRadius = 10;
+    capsule.layer.shadowOffset = CGSizeMake(0, 4);
+    capsule.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:capsule.bounds cornerRadius:r].CGPath;
+    return YES;
+}
+static void DHCapsuleDropIn(UIView *capsule, BOOL glass) {
+    if (!glass) { [UIView animateWithDuration:0.25 animations:^{ capsule.alpha = 1; }]; return; }
+    capsule.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.7, 0.7), CGAffineTransformMakeTranslation(0, -14));
+    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.4 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        capsule.alpha = 1;
+        capsule.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
 static UIView *DHGlassBackgroundView(void);
 static UIView *DHPanelBackgroundView(void) {
     if (DHPanelStyle() != 1) return DHGlassBackgroundView();
@@ -3049,15 +3079,16 @@ static void DHShowToast(NSString *text) {
         label.font = font;
         label.textAlignment = NSTextAlignmentCenter;
         [blur.contentView addSubview:label];
+        BOOL glass = DHApplyCapsuleGlass(capsule, blur);
         capsule.alpha = 0;
         [win addSubview:capsule];
-        [UIView animateWithDuration:0.25 animations:^{
-            capsule.alpha = 1;
-        } completion:^(BOOL finished) {
-            [UIView animateWithDuration:0.3 delay:1.6 options:0 animations:^{
+        DHCapsuleDropIn(capsule, glass);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{
                 capsule.alpha = 0;
+                if (glass) capsule.transform = CGAffineTransformMakeScale(0.85, 0.85);
             } completion:^(BOOL done) { [capsule removeFromSuperview]; }];
-        }];
+        });
     });
 }
 
@@ -3354,10 +3385,11 @@ static void DHDownloadBatchShowCard(DHDownloadBatch *batch) {
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:DHDownloadHelperShared() action:@selector(progressCardPanned:)];
         [capsule addGestureRecognizer:pan];
         objc_setAssociatedObject(capsule, &kDHDownloadBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        BOOL glass = DHApplyCapsuleGlass(capsule, blur);   // v1.7-11 liquid glass
         [win addSubview:capsule];
         batch.card = capsule;
         capsule.alpha = 0;
-        [UIView animateWithDuration:0.2 animations:^{ capsule.alpha = 1; }];
+        DHCapsuleDropIn(capsule, glass);
     });
 }
 
@@ -17021,6 +17053,7 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
         DHBarFeedVisibilityChanged(YES);
         DHBarSweepIfNeeded();
         DHTwoFingerInstallIfNeeded();
+        DHGapRefreshForController(self);   // v1.7-11: re-measure once the video is the current one
     } else if ([clsName isEqualToString:@"AWESettingsTableViewController"] ||
         [clsName isEqualToString:@"AWEIMChatListViewController"] ||
         [clsName isEqualToString:@"AWEProfileBaseContainerViewController"] ||
@@ -19004,9 +19037,10 @@ static void DHBarSweepFind(UIView *v, UIWindow *win, NSInteger depth, NSInteger 
     if (!v || depth > 40 || *visited >= 5000 || views.count >= 4) return;
     (*visited)++;
     if (v.hidden || v.alpha <= 0.01) return;
-    if ([v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) {
-        // prefetched neighbour cells sit outside the window; nothing to clear there
-        if (!CGRectIntersectsRect([v convertRect:v.bounds toView:win], win.bounds)) return;
+    if (v.clipsToBounds || [v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) {
+        // prefetched neighbour cells sit outside the window; nothing to clear there.
+        // v1.7-11 (perf): any clipping view that is fully offscreen can't hold a visible bar
+        if (v != win && !CGRectIntersectsRect([v convertRect:v.bounds toView:win], win.bounds)) return;
     }
     static Class anchorCls = nil, rowCls = nil;
     if (!anchorCls) anchorCls = NSClassFromString(@"AWEPlayInteractionSearchAnchorView");
@@ -19103,8 +19137,13 @@ static BOOL DHGapOnScreen(UIView *v) {
 }
 // the right-hand button column (avatar / like / comment / share): moves
 // down with the caption block
+static char kDHGapRightCacheKey;
 static UIView *DHGapRightColumn(UIView *root, UIWindow *win, UIView *block) {
     if (!root) return nil;
+    // v1.7-11 (perf): reuse the column found last time for this cell
+    UIView *(^cachedBox)(void) = objc_getAssociatedObject(root, &kDHGapRightCacheKey);
+    UIView *cached = cachedBox ? cachedBox() : nil;
+    if (cached && !cached.hidden && [cached isDescendantOfView:root] && block && ![cached isDescendantOfView:block] && ![block isDescendantOfView:cached]) return cached;
     static Class stackCls = nil;
     if (!stackCls) stackCls = NSClassFromString(@"AWEElementStackView");
     if (!stackCls) return nil;
@@ -19115,7 +19154,12 @@ static UIView *DHGapRightColumn(UIView *root, UIWindow *win, UIView *block) {
         if (v.hidden || v.alpha < 0.01) continue;
         if (v != block && [v isKindOfClass:stackCls] && ![v isDescendantOfView:block] && ![block isDescendantOfView:v]) {
             CGRect f = [v convertRect:v.bounds toView:win];
-            if (CGRectGetMinX(f) > win.bounds.size.width * 0.6 && f.size.height > 120) return v;
+            if (CGRectGetMinX(f) > win.bounds.size.width * 0.6 && f.size.height > 120) {
+                __weak UIView *wv = v;
+                UIView *(^box)(void) = ^UIView *{ return wv; };
+                objc_setAssociatedObject(root, &kDHGapRightCacheKey, [box copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                return v;
+            }
         }
         [q addObjectsFromArray:v.subviews];
     }
@@ -19171,7 +19215,9 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     if (!views.count) { @try { DHBarSweepFind(root, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
     // v1.7-1: the bar is often not inside the play VC's view / cell
     // (diag: 候选 0 个), so fall back to the whole window
-    if (!views.count) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
+    // v1.7-11 (perf): with a feed cell, anything outside it is rejected
+    // anyway (不在同一视频), so the window-wide sweep is skipped
+    if (!views.count && !gapCell) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
     CGRect labelF = [label convertRect:label.bounds toView:win];
     CGFloat labelBottom0 = CGRectGetMaxY(labelF);
     UIView *bar = nil;
@@ -19201,7 +19247,8 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
     // itself anywhere in the window, just below the caption
     if (!bar) {
         NSMutableArray<UIView *> *stack = [NSMutableArray array];
-        for (UIWindow *w in UIApplication.sharedApplication.windows) if (!w.hidden) [stack addObject:w];
+        if (gapCell) [stack addObject:gapCell];   // v1.7-11 (perf): same video only
+        else for (UIWindow *w in UIApplication.sharedApplication.windows) if (!w.hidden) [stack addObject:w];
         NSInteger seen = 0, textHits = 0;
         while (stack.count && seen < 6000) {
             UIView *v = stack.lastObject; [stack removeLastObject]; seen++;
@@ -19218,7 +19265,7 @@ static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
             }
             [stack addObjectsFromArray:v.subviews];
         }
-        [why addObject:[NSString stringWithFormat:@"全窗文字扫 %ld 个视图，含“相关搜索” %ld 个", (long)seen, (long)textHits]];
+        [why addObject:[NSString stringWithFormat:@"%@文字扫 %ld 个视图，含“相关搜索” %ld 个", gapCell ? @"本视频" : @"全窗", (long)seen, (long)textHits]];
         if (bar) views = [NSMutableArray arrayWithObject:bar];
     }
     // the block to move: the highest ancestor of the label that does not
@@ -19298,9 +19345,47 @@ static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
 }
 static void DHSchedulePublishBarGap(UIView *label) {
     DHSchedulePublishBarGapWithBar(label, nil);
-    // the bar can arrive a moment later; check again then
+    // the bar can arrive a moment later; check again then.
+    // v1.7-11 (perf): one delayed re-check per label at a time, not one
+    // per layout pass
+    static NSHashTable *later = nil;
+    if (!later) later = [NSHashTable weakObjectsHashTable];
+    if (!label || [later containsObject:label]) return;
+    [later addObject:label];
     __weak UIView *wl = label;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (wl) DHSchedulePublishBarGapWithBar(wl, nil); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *l = wl;
+        if (!l) return;
+        [later removeObject:l];
+        DHSchedulePublishBarGapWithBar(l, nil);
+    });
+}
+// v1.7-11 (item 1): the first pass often runs while the video is still a
+// prefetched neighbour (skipped as offscreen) or before the bar / our
+// ×0.95 scale has settled, and nothing re-ran it until the cell laid out
+// again (hence "swipe away and back fixes it"). When a feed video
+// becomes the current one, re-measure now and after it settles.
+static void DHGapRefreshForController(UIViewController *vc) {
+    if (!vc.isViewLoaded || !vc.view.window) return;
+    UIView *cell = DHGapCellOf(vc.view);
+    UIView *label = objc_getAssociatedObject(cell ?: (id)vc, &kDHPublishLabelKey);
+    if (!label && !cell) {   // the play VC may sit above the cell's label holder
+        for (UIViewController *p = vc.parentViewController; p && !label; p = p.parentViewController) label = objc_getAssociatedObject(p, &kDHPublishLabelKey);
+    }
+    if (!label) return;
+    // several feed VCs appear for one swipe: one refresh round per label
+    static char kDHGapRefreshAtKey;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - [objc_getAssociatedObject(label, &kDHGapRefreshAtKey) doubleValue] < 0.25) return;
+    objc_setAssociatedObject(label, &kDHGapRefreshAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *wl = label;
+    NSArray<NSNumber *> *delays = @[@0.05, @0.3, @0.8];
+    for (NSNumber *d in delays) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *l = wl;
+            if (l.window) DHSchedulePublishBarGapWithBar(l, nil);
+        });
+    }
 }
 static void DHPublishBarGapFromBar(UIView *bar, NSInteger kind) {
     if (!bar.window || kind == DHBarKindNone) return;
