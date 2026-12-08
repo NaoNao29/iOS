@@ -1289,7 +1289,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-18"
+#define DH_PLUGIN_VERSION @"1.7-19"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2051,6 +2051,18 @@ static BOOL DHMediaSaveFeedAllImagesEnabled(void) {
     if (DHPrefObject(@"DouyinHelperMediaSaveFeedAllImages") == nil) return YES;
     return DHPrefBool(@"DouyinHelperMediaSaveFeedAllImages");
 }
+// v1.7-19: DYYY-style parse API (接口解析保存媒体). The value is a URL
+// prefix; the work's share link, percent-encoded, is appended to it.
+static NSString *DHParseAPIPrefix(void) {
+    id v = DHPrefObject(@"DouyinHelperParseAPI");
+    if (![v isKindOfClass:[NSString class]]) return nil;
+    NSString *t = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return t.length ? t : nil;
+}
+static BOOL DHParseAPIShowQualityEnabled(void) {
+    if (DHPrefObject(@"DouyinHelperParseAPIShowQuality") == nil) return NO;
+    return DHPrefBool(@"DouyinHelperParseAPIShowQuality");
+}
 static BOOL DHMediaSaveFeedCoverEnabled(void) {
     if (DHPrefObject(@"DouyinHelperMediaSaveFeedCover") == nil) return NO;
     return DHPrefBool(@"DouyinHelperMediaSaveFeedCover");
@@ -2298,6 +2310,7 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
 // Everything the user used to need ClassInspector for, collected by
 // the plugin itself. Shown only when the floating "诊" button is
 // tapped; the Copy button puts the whole report on the clipboard.
+static NSString *DHAdSkipProbeReport(void);   // v1.7-19
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -2416,6 +2429,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）"];
+    @try { [r appendFormat:@"\n【插播广告探查（v1.7-19）】\n%@\n", DHAdSkipProbeReport()]; } @catch (NSException *e) { [r appendString:@"\n【插播广告探查】异常\n"]; }
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -7366,6 +7380,7 @@ static void DHApplyCurrentSort(void) {
         case 281: key = @"DouyinHelperTwoFingerSettings"; break;
         case 282: key = @"DouyinHelperBlockUpgradeAlert"; break;
         case 283: key = @"DouyinHelperShareLivePhotoNoWatermark"; break;
+        case 284: key = @"DouyinHelperParseAPIShowQuality"; break;   // v1.7-19
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -8895,7 +8910,7 @@ static NSArray *DHFeedPanelMergeGroups(NSArray *groups, NSArray *added, BOOL rem
 }
 
 static NSArray *DHFeedPanelMergeSaveItems(NSArray *groups, id panel) {
-    if (!DHMediaSaveFeedVideoEnabled() && !DHMediaSaveFeedCurrentImageEnabled() && !DHMediaSaveFeedAllImagesEnabled() && !DHMediaSaveFeedCoverEnabled() && !DHMediaSaveFeedMusicEnabled()) return groups;
+    if (!DHMediaSaveFeedVideoEnabled() && !DHMediaSaveFeedCurrentImageEnabled() && !DHMediaSaveFeedAllImagesEnabled() && !DHMediaSaveFeedCoverEnabled() && !DHMediaSaveFeedMusicEnabled() && !DHParseAPIPrefix()) return groups;
     if (![groups isKindOfClass:[NSArray class]]) return groups;
     // DYKiller reads awemeModel off the panel VC; fall back to the
     // validated interactor model when the panel has none.
@@ -8932,6 +8947,10 @@ static NSArray *DHFeedPanelMergeSaveItems(NSArray *groups, id panel) {
     }
     if (DHMediaSaveFeedMusicEnabled() && DHMusicURLForAweme(aweme).length) {
         id item = DHFeedPanelSaveItem(aweme, @"保存音乐", 7705, 4, panel);
+        if (item) [added addObject:item];
+    }
+    if (DHParseAPIPrefix()) {   // v1.7-19
+        id item = DHFeedPanelSaveItem(aweme, @"接口保存", 7706, 5, panel);
         if (item) [added addObject:item];
     }
     if (!added.count) return groups;
@@ -8985,10 +9004,14 @@ static void DHSaveCoverImage(id aweme, NSString *source) {
     DHDownloadCandidatesToPhotos(cands, NO, @"封面", nil);
 }
 
+static void DHSaveMusicURL(NSString *urlString, NSString *source);
 static void DHSaveMusic(id aweme, NSString *source) {
     DHDownloadResolveProbe(aweme, source);
     NSString *urlString = DHMusicURLForAweme(aweme);
     if (!urlString.length) { DHShowToast(@"这条没有可保存的音乐"); DHMediaSaveRecord(source, @"—", @"无音乐地址"); return; }
+    DHSaveMusicURL(urlString, source);
+}
+static void DHSaveMusicURL(NSString *urlString, NSString *source) {
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) { DHShowToast(@"音乐地址无效"); DHMediaSaveRecord(source, @"—", @"地址无效"); return; }
     DHShowToast(@"正在下载音乐…");
@@ -9018,6 +9041,134 @@ static void DHSaveMusic(id aweme, NSString *source) {
     }] resume];
 }
 
+// ---------- v1.7-19: 接口解析保存媒体 (DYYY README format) ----------
+// GET <prefix><encoded share link>; JSON {code: 0|200, msg, data:{
+// video_list:[{url,level}], videos:[], video_url / video / url, cover / pics,
+// music / music_url, images:[] / img:[]}}.
+static NSString *DHAPIStr(NSDictionary *d, NSArray<NSString *> *keys) {
+    for (NSString *k in keys) {
+        id v = d[k];
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    }
+    return nil;
+}
+static NSArray<NSString *> *DHAPIStrList(NSDictionary *d, NSArray<NSString *> *keys) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *k in keys) {
+        id v = d[k];
+        if (![v isKindOfClass:[NSArray class]]) continue;
+        for (id u in (NSArray *)v) if ([u isKindOfClass:[NSString class]] && [(NSString *)u length] && ![out containsObject:u]) [out addObject:u];
+    }
+    return out;
+}
+static void DHAPISaveVideoURL(NSString *u, NSString *music, NSString *label) {
+    DHDownloadCandidatesToPhotos(@[@{@"urls": @[u], @"tag": @"api"}], YES, label, DHVideoAudioMixEnabled() ? music : nil);
+}
+static void DHAPISaveImageURLs(NSArray<NSString *> *urls) {
+    for (NSString *u in urls) DHDownloadCandidatesToPhotos(@[@{@"urls": @[u], @"tag": @"api"}], NO, @"接口图片", nil);
+}
+static void DHAPIHandleData(NSDictionary *data, NSString *source) {
+    NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray *actions = [NSMutableArray array];
+    NSString *music = DHAPIStr(data, @[@"music", @"music_url"]);
+    NSString *cover = DHAPIStr(data, @[@"cover", @"pics"]);
+    NSString *single = DHAPIStr(data, @[@"video_url", @"video", @"url"]);
+    NSArray<NSString *> *videos = DHAPIStrList(data, @[@"videos"]);
+    NSArray<NSString *> *images = DHAPIStrList(data, @[@"images", @"img"]);
+    NSMutableArray *levels = [NSMutableArray array];
+    id vl = data[@"video_list"];
+    if ([vl isKindOfClass:[NSArray class]]) {
+        for (id e in (NSArray *)vl) {
+            if (![e isKindOfClass:[NSDictionary class]]) continue;
+            NSString *u = DHAPIStr(e, @[@"url"]);
+            if (!u) continue;
+            [levels addObject:@{@"url": u, @"level": DHAPIStr(e, @[@"level"]) ?: [NSString stringWithFormat:@"清晰度 %lu", (unsigned long)levels.count + 1]}];
+        }
+    }
+    BOOL pick = DHParseAPIShowQualityEnabled();
+    BOOL hasVideo = levels.count || single || videos.count;
+    DHMediaSaveRecord(source, [NSString stringWithFormat:@"接口返回 清晰度%lu 视频%@ 多视频%lu 图片%lu 封面%@ 音乐%@", (unsigned long)levels.count, single ? @"有" : @"无", (unsigned long)videos.count, (unsigned long)images.count, cover ? @"有" : @"无", music ? @"有" : @"无"], hasVideo || images.count ? @"已解析" : @"无可下载资源");
+    if (!hasVideo) {
+        NSMutableArray *all = [images mutableCopy];
+        if (!all.count && cover) [all addObject:cover];
+        if (!all.count) { DHShowToast(@"接口没有返回可下载的资源"); return; }
+        DHAPISaveImageURLs(all);
+        return;
+    }
+    if (!pick) {   // no picker: best (first) quality straight away
+        if (levels.count) DHAPISaveVideoURL(levels[0][@"url"], music, @"接口视频");
+        else if (single) DHAPISaveVideoURL(single, music, @"接口视频");
+        else for (NSString *u in videos) DHAPISaveVideoURL(u, music, @"接口视频");
+        if (images.count) DHAPISaveImageURLs(images);
+        return;
+    }
+    for (NSDictionary *lv in levels) {
+        NSString *u = lv[@"url"];
+        [titles addObject:[@"下载视频 · " stringByAppendingString:lv[@"level"]]];
+        [actions addObject:[^{ DHAPISaveVideoURL(u, music, @"接口视频"); } copy]];
+    }
+    if (!levels.count && single) {
+        [titles addObject:@"下载视频"];
+        [actions addObject:[^{ DHAPISaveVideoURL(single, music, @"接口视频"); } copy]];
+    }
+    if (!levels.count && !single && videos.count) {
+        [titles addObject:[NSString stringWithFormat:@"下载全部视频（%lu 个）", (unsigned long)videos.count]];
+        [actions addObject:[^{ for (NSString *u in videos) DHAPISaveVideoURL(u, music, @"接口视频"); } copy]];
+    }
+    if (images.count) {
+        [titles addObject:[NSString stringWithFormat:@"下载图片（%lu 张）", (unsigned long)images.count]];
+        [actions addObject:[^{ DHAPISaveImageURLs(images); } copy]];
+    }
+    if (cover) {
+        [titles addObject:@"下载封面"];
+        [actions addObject:[^{ DHAPISaveImageURLs(@[cover]); } copy]];
+    }
+    if (music) {
+        [titles addObject:@"下载背景音乐"];
+        [actions addObject:[^{ DHSaveMusicURL(music, source); } copy]];
+    }
+    UIViewController *top = DHTopViewController();
+    if (!top) { DHShowToast(@"无法弹出选项"); return; }
+    [DHGlassOptionPanelViewController showFrom:top title:@"接口解析" options:titles current:-1 onSelect:^(NSInteger index) {
+        if (index < 0 || index >= (NSInteger)actions.count) return;
+        ((void (^)(void))actions[index])();
+    }];
+}
+static void DHAPISave(id aweme, NSString *source) {
+    NSString *prefix = DHParseAPIPrefix();
+    if (!prefix) { DHShowToast(@"还没填写解析接口"); return; }
+    NSString *share = DHValueForKeySafe(aweme, @"shareURL");
+    if (![share isKindOfClass:[NSString class]] || !share.length) {
+        id aid = DHValueForKeySafe(aweme, @"awemeId");
+        share = [aid isKindOfClass:[NSString class]] && [(NSString *)aid length] ? [@"https://www.douyin.com/video/" stringByAppendingString:aid] : nil;
+    }
+    if (!share.length) { DHShowToast(@"拿不到分享链接"); DHMediaSaveRecord(source, @"—", @"无分享链接"); return; }
+    NSMutableCharacterSet *allowed = [NSMutableCharacterSet alphanumericCharacterSet];
+    [allowed addCharactersInString:@"-._~"];
+    NSString *enc = [share stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    NSURL *url = [NSURL URLWithString:[prefix stringByAppendingString:enc ?: @""]];
+    if (!url) { DHShowToast(@"解析接口地址无效"); DHMediaSaveRecord(source, @"—", @"接口地址无效"); return; }
+    DHShowToast(@"正在请求解析接口…");
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *body, NSURLResponse *resp, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !body.length) { DHShowToast(error ? [@"接口请求失败：" stringByAppendingString:error.localizedDescription ?: @"?"] : @"接口没有返回内容"); DHMediaSaveRecord(source, url.host ?: @"?", @"请求失败"); return; }
+            id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+            if (![json isKindOfClass:[NSDictionary class]]) { DHShowToast(@"接口返回的不是 JSON"); DHMediaSaveRecord(source, url.host ?: @"?", @"非 JSON"); return; }
+            NSInteger code = [((NSDictionary *)json)[@"code"] integerValue];
+            if (code != 0 && code != 200) {
+                id msg = ((NSDictionary *)json)[@"msg"];
+                DHShowToast([@"接口返回错误：" stringByAppendingString:[msg isKindOfClass:[NSString class]] ? msg : @"未知错误"]);
+                DHMediaSaveRecord(source, url.host ?: @"?", [NSString stringWithFormat:@"code=%ld", (long)code]);
+                return;
+            }
+            id data = ((NSDictionary *)json)[@"data"];
+            if (![data isKindOfClass:[NSDictionary class]]) { DHShowToast(@"接口返回数据为空"); DHMediaSaveRecord(source, url.host ?: @"?", @"data 为空"); return; }
+            DHAPIHandleData(data, source);
+        });
+    }] resume];
+}
+
 static void DHFeedSaveRun(id aweme, NSInteger kind, NSString *source, id panel) {
     __block BOOL started = NO;
     void (^run)(void) = ^{
@@ -9028,6 +9179,7 @@ static void DHFeedSaveRun(id aweme, NSInteger kind, NSString *source, id panel) 
         else if (kind == 2) DHSaveAllAlbumImages(aweme, source);
         else if (kind == 3) DHSaveCoverImage(aweme, source);
         else if (kind == 4) DHSaveMusic(aweme, source);
+        else if (kind == 5) DHAPISave(aweme, source);   // v1.7-19
     };
     // Dismiss the panel first (DYKiller: manager dismiss + 0.6s
     // fallback so a missing completion can never swallow the save).
@@ -14977,23 +15129,26 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     [super viewDidLoad];
     DHSettingsThemeAttach(self);
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 4; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 7;
     if (section == 1) return 4;
     if (section == 2) return 1;
+    if (section == 3) return 2;   // v1.7-19
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"作品长按面板";
     if (section == 1) return @"评论区";
     if (section == 2) return @"私信与表情面板";
+    if (section == 3) return @"接口解析";
     return @"反馈";
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"长按作品弹出的菜单里出现对应的保存项，点了真的保存（无水印）。视频/当前图片开启时，原生“保存至相册”会被移走。";
     if (section == 1) return @"评论区图片与视频、表情包在评论长按菜单里保存；后两项是抖音原生保存入口，保存时去掉水印。";
     if (section == 2) return @"聊天与表情面板里的表情包，在长按菜单或预览页里保存。";
+    if (section == 3) return @"填入自定义解析接口（格式同 DYYY 的 README），长按作品菜单里会出现“接口保存”。打开清晰选项后，可以选清晰度、封面或音乐。";
     return @"保存成功后震动一下。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -15016,7 +15171,35 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     if (indexPath.section == 2) {
         return DHSettingsSwitchCell(tableView, @"保存聊天与表情面板表情包", @"聊天与表情面板里长按保存表情包", @"face.smiling", DHSaveChatStickerEnabled(), 104);
     }
+    if (indexPath.section == 3) {
+        if (indexPath.row == 0) return DHSettingsNavCell(tableView, @"接口解析保存媒体", DHParseAPIPrefix() ?: @"不填关闭", @"icloud.and.arrow.down");
+        return DHSettingsSwitchCell(tableView, @"接口显示清晰选项", @"保存时先选清晰度、封面或音乐", @"list.bullet.circle", DHParseAPIShowQualityEnabled(), 284);
+    }
     return DHSettingsSwitchCell(tableView, @"保存完成震动", @"保存成功后震动一下", @"iphone.radiowaves.left.and.right", DHMediaSaveHapticEnabled(), 265);
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 3 || indexPath.row != 0) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"接口解析保存媒体" message:@"填入解析接口地址前缀，如 https://example.com/api?url=\n作品分享链接会接在后面。不填关闭。" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"不填关闭";
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.text = DHParseAPIPrefix() ?: @"";
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (text.length && ![text hasPrefix:@"http://"] && ![text hasPrefix:@"https://"]) { DHShowToast(@"地址要以 http:// 或 https:// 开头"); return; }
+        if (text.length) [DHDefaults() setObject:text forKey:@"DouyinHelperParseAPI"];
+        else [DHDefaults() removeObjectForKey:@"DouyinHelperParseAPI"];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 @end
 
@@ -19514,6 +19697,117 @@ static void DHGapPoke(UIView *v) {
     __weak UIView *wl = label;
     dispatch_async(dispatch_get_main_queue(), ^{ UIView *l = wl; if (l.window) DHGapMeasureSoon(l); });
 }
+// ---------- v1.7-19: probe for in-video ad segments (progress-bar nodes) ----------
+// Read-only: dumps the current work's chapter / node data, the player
+// controllers' time + seek API and the progress slider's node fields, so
+// the skip can be built on real names. Nothing here changes playback.
+static BOOL DHAdProbeNameHit(NSString *n) {
+    static NSRegularExpression *re = nil;
+    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"chapter|keypoint|key_point|node|segment|insert|midroll|commerc|soft|brand|sponsor|highlight|mark|point|^ad|Ad[A-Z]|seek|currentTime|playbackTime|duration" options:NSRegularExpressionCaseInsensitive error:nil];
+    return n.length && [re firstMatchInString:n options:0 range:NSMakeRange(0, n.length)] != nil;
+}
+static NSString *DHAdProbeValue(id v) {
+    if (!v || v == [NSNull null]) return nil;
+    if ([v isKindOfClass:[NSString class]]) { NSString *t = v; return t.length > 60 ? [[t substringToIndex:60] stringByAppendingString:@"…"] : t; }
+    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
+    if ([v isKindOfClass:[NSArray class]]) return [NSString stringWithFormat:@"%@[%lu]", NSStringFromClass([v class]), (unsigned long)[(NSArray *)v count]];
+    return NSStringFromClass([v class]);
+}
+// properties of obj (up to NSObject); all = YES lists every one, else only name hits
+static void DHAdProbeProps(id obj, BOOL all, NSMutableArray *out, NSUInteger cap) {
+    for (Class c = [obj class]; c && c != [NSObject class] && out.count < cap; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        objc_property_t *props = class_copyPropertyList(c, &n);
+        for (unsigned int i = 0; i < n && out.count < cap; i++) {
+            NSString *name = [NSString stringWithUTF8String:property_getName(props[i])];
+            if (!all && !DHAdProbeNameHit(name)) continue;
+            NSString *val = DHAdProbeValue(DHValueForKeySafe(obj, name));
+            if (!val && !all) continue;
+            [out addObject:[NSString stringWithFormat:@"%@=%@", name, val ?: @"nil"]];
+        }
+        if (props) free(props);
+    }
+}
+static void DHAdProbeMethods(Class cls, NSMutableArray *out, NSUInteger cap) {
+    for (Class c = cls; c && c != [NSObject class] && c != [UIViewController class] && c != [UIView class] && out.count < cap; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(c, &n);
+        for (unsigned int i = 0; i < n && out.count < cap; i++) {
+            NSString *name = NSStringFromSelector(method_getName(ms[i]));
+            if (DHAdProbeNameHit(name) && ![out containsObject:name]) [out addObject:name];
+        }
+        if (ms) free(ms);
+    }
+}
+static void DHAdProbeCollectVCs(UIViewController *vc, NSMutableArray *out, NSInteger depth) {
+    if (!vc || depth > 14 || out.count >= 4) return;
+    NSString *cn = NSStringFromClass([vc class]);
+    if (([cn rangeOfString:@"PlayVideo"].location != NSNotFound || [cn rangeOfString:@"Player"].location != NSNotFound) && vc.isViewLoaded && vc.view.window && ![out containsObject:vc]) [out addObject:vc];
+    for (UIViewController *ch in vc.childViewControllers) DHAdProbeCollectVCs(ch, out, depth + 1);
+    if (vc.presentedViewController) DHAdProbeCollectVCs(vc.presentedViewController, out, depth + 1);
+}
+static void DHAdProbeCollectSliders(UIView *v, NSMutableArray *out, NSInteger depth) {
+    if (!v || depth > 40 || out.count >= 3 || v.hidden) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if ([cn rangeOfString:@"Slider"].location != NSNotFound || [cn rangeOfString:@"Chapter"].location != NSNotFound) {
+        CGRect f = [v convertRect:v.bounds toView:nil];
+        if (CGRectIntersectsRect(f, v.window.bounds)) { [out addObject:v]; return; }
+    }
+    for (UIView *s in v.subviews) DHAdProbeCollectSliders(s, out, depth + 1);
+}
+static NSString *DHAdSkipProbeReport(void) {
+    NSMutableString *r = [NSMutableString string];
+    id aweme = dhInteractor ? DHValueForKeySafe(dhInteractor, @"model") : nil;
+    if (!aweme) return @"拿不到当前作品（先在首页播放一个带插播节点的视频再打开诊断）";
+    id aid = DHValueForKeySafe(aweme, @"awemeId");
+    [r appendFormat:@"作品 %@（%@）\n", aid ?: @"?", NSStringFromClass([aweme class])];
+    NSMutableArray *hits = [NSMutableArray array];
+    DHAdProbeProps(aweme, NO, hits, 40);
+    [r appendFormat:@"作品字段命中: %@\n", hits.count ? [hits componentsJoinedByString:@"；"] : @"无"];
+    for (NSString *key in @[@"chapterList", @"chapterInfo", @"keyPointList", @"videoChapterList"]) {
+        id list = DHValueForKeySafe(aweme, key);
+        if (!list) continue;
+        NSArray *arr = [list isKindOfClass:[NSArray class]] ? list : @[list];
+        [r appendFormat:@"%@: %lu 个\n", key, (unsigned long)arr.count];
+        for (NSUInteger i = 0; i < arr.count && i < 8; i++) {
+            NSMutableArray *props = [NSMutableArray array];
+            DHAdProbeProps(arr[i], YES, props, 24);
+            [r appendFormat:@"  #%lu %@: %@\n", (unsigned long)i, NSStringFromClass([arr[i] class]), [props componentsJoinedByString:@"；"]];
+        }
+    }
+    NSMutableArray *vcs = [NSMutableArray array];
+    UIWindow *win = DHKeyWindow();
+    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
+    for (UIViewController *vc in vcs) {
+        NSMutableArray *ms = [NSMutableArray array];
+        DHAdProbeMethods([vc class], ms, 30);
+        NSMutableArray *ps = [NSMutableArray array];
+        DHAdProbeProps(vc, NO, ps, 12);
+        [r appendFormat:@"播放 VC %@\n  方法: %@\n  字段: %@\n", NSStringFromClass([vc class]), [ms componentsJoinedByString:@" "], [ps componentsJoinedByString:@"；"]];
+        for (NSString *key in @[@"player", @"playerController", @"videoPlayer", @"playController"]) {
+            id pl = DHValueForKeySafe(vc, key);
+            if (!pl) continue;
+            NSMutableArray *pm = [NSMutableArray array];
+            DHAdProbeMethods([pl class], pm, 30);
+            [r appendFormat:@"  %@=%@ 方法: %@\n", key, NSStringFromClass([pl class]), [pm componentsJoinedByString:@" "]];
+        }
+    }
+    if (!vcs.count) [r appendString:@"播放 VC: 没找到\n"];
+    NSMutableArray *sliders = [NSMutableArray array];
+    DHAdProbeCollectSliders(win, sliders, 0);
+    for (UIView *sl in sliders) {
+        NSMutableArray *ps = [NSMutableArray array];
+        DHAdProbeProps(sl, NO, ps, 16);
+        NSMutableArray *ms = [NSMutableArray array];
+        DHAdProbeMethods([sl class], ms, 20);
+        NSMutableArray *subs = [NSMutableArray array];
+        for (UIView *s in sl.subviews) if (!s.hidden && s.bounds.size.width < 12 && s.bounds.size.width > 0) [subs addObject:[NSString stringWithFormat:@"%@ x%.0f", NSStringFromClass([s class]), CGRectGetMidX(s.frame)]];
+        [r appendFormat:@"进度条 %@ 宽%.0f\n  字段: %@\n  方法: %@\n  小节点: %@\n", NSStringFromClass([sl class]), sl.bounds.size.width, [ps componentsJoinedByString:@"；"], [ms componentsJoinedByString:@" "], subs.count ? [subs componentsJoinedByString:@"，"] : @"无"];
+    }
+    if (!sliders.count) [r appendString:@"进度条: 屏上没找到\n"];
+    return r;
+}
+
 // v1.7-13: the 2 s feed tick re-checks the current video, catching a bar
 // that came or went without any layout pass
 static void DHGapTick(void) {
