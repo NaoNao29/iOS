@@ -39,8 +39,9 @@ struct VaultItem: Identifiable, Codable, Equatable {
     var content: String      // 文案类才用
     var note: String         // 备注（可选）
     var createdAt: Date
+    var hideAccount: Bool = false // 列表里只显示备注，把账号藏起来（长按一条记录可以开关）
 
-    init(id: UUID = UUID(), kind: VaultKind = .account, tag: String = "", account: String = "", password: String = "", content: String = "", note: String = "", createdAt: Date = Date()) {
+    init(id: UUID = UUID(), kind: VaultKind = .account, tag: String = "", account: String = "", password: String = "", content: String = "", note: String = "", createdAt: Date = Date(), hideAccount: Bool = false) {
         self.id = id
         self.kind = kind
         self.tag = tag
@@ -49,6 +50,26 @@ struct VaultItem: Identifiable, Codable, Equatable {
         self.content = content
         self.note = note
         self.createdAt = createdAt
+        self.hideAccount = hideAccount
+    }
+
+    // 老数据里没有 hideAccount 这一项（v9.9 才加），读不到就默认 false，
+    // 不能让整批记录因为缺一个键就读不出来
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, tag, account, password, content, note, createdAt, hideAccount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        kind = try container.decode(VaultKind.self, forKey: .kind)
+        tag = try container.decode(String.self, forKey: .tag)
+        account = try container.decode(String.self, forKey: .account)
+        password = try container.decode(String.self, forKey: .password)
+        content = try container.decode(String.self, forKey: .content)
+        note = try container.decode(String.self, forKey: .note)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        hideAccount = try container.decodeIfPresent(Bool.self, forKey: .hideAccount) ?? false
     }
 
     // 右边显示什么：有备注就显示备注，没备注就直接显示记录本身
@@ -56,6 +77,68 @@ struct VaultItem: Identifiable, Codable, Equatable {
 
     static func maskedPassword(_ password: String) -> String {
         password.isEmpty ? "" : String(repeating: "•", count: 8)
+    }
+}
+
+// MARK: - 脚本：把文案按顺序过一遍操作（去空格、去换行……），自己拼
+//
+// 比如一串数字里带空格，建一个「去空格」脚本，点一下就把空格清掉。
+// 操作是固定的几项，拼法是自己选哪几项、起个名字存起来。
+
+enum ScriptOperation: String, CaseIterable, Codable {
+    case removeSpaces = "去除空格"
+    case removeNewlines = "去除换行"
+    case removeAllWhitespace = "去除所有空白"
+    case digitsOnly = "只留数字"
+    case lettersOnly = "只留字母"
+    case uppercase = "转大写"
+    case lowercase = "转小写"
+    case trim = "去首尾空白"
+    case removeEmptyLines = "去掉空行"
+
+    func apply(to text: String) -> String {
+        switch self {
+        case .removeSpaces:
+            // 普通空格和中文全角空格都清掉
+            return text.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "　", with: "")
+        case .removeNewlines:
+            return text.replacingOccurrences(of: "\n", with: "")
+        case .removeAllWhitespace:
+            return text.filter { !$0.isWhitespace }
+        case .digitsOnly:
+            return text.filter { $0.isASCII && $0.isNumber }
+        case .lettersOnly:
+            return text.filter { $0.isASCII && $0.isLetter }
+        case .uppercase:
+            return text.uppercased()
+        case .lowercase:
+            return text.lowercased()
+        case .trim:
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .removeEmptyLines:
+            return text.components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .joined(separator: "\n")
+        }
+    }
+}
+
+struct VaultScript: Identifiable, Codable, Equatable {
+    var id: UUID
+    var name: String
+    var operations: [ScriptOperation]
+    var createdAt: Date
+
+    init(id: UUID = UUID(), name: String = "", operations: [ScriptOperation] = [], createdAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.operations = operations
+        self.createdAt = createdAt
+    }
+
+    // 按顺序过一遍操作
+    func apply(to text: String) -> String {
+        operations.reduce(text) { $1.apply(to: $0) }
     }
 }
 
@@ -69,12 +152,27 @@ final class VaultStore: ObservableObject {
         didSet { saveCategories() }
     }
 
+    // 脚本列表（文案编辑页里用）
+    @Published var scripts: [VaultScript] = [] {
+        didSet { saveScripts() }
+    }
+
     private let storageKey = "vaultItems.v1"
     private let categoriesKey = "vaultCategories.v1"
+    private let scriptsKey = "vaultScripts.v1"
 
     init() {
         load()
         loadCategories()
+        loadScripts()
+        // 第一次用：先放一个「去空格」当例子，之后删了就不再补
+        if !UserDefaults.standard.bool(forKey: "vaultScriptsSeeded.v1") {
+            if scripts.isEmpty {
+                scripts.append(VaultScript(name: "去空格", operations: [.removeSpaces]))
+            }
+            UserDefaults.standard.set(true, forKey: "vaultScriptsSeeded.v1")
+            saveScripts()
+        }
         // v9 一次性迁移：之前新的是排在上面的，改成从上往下排
         // （老的在上面，新的往下面加），以后都按手动顺序，不再按时间排
         if !UserDefaults.standard.bool(forKey: "vaultOrderMigrated.v9") {
@@ -114,6 +212,35 @@ final class VaultStore: ObservableObject {
         if let data = try? JSONEncoder().encode(categories) {
             UserDefaults.standard.set(data, forKey: categoriesKey)
         }
+    }
+
+    private func loadScripts() {
+        guard let data = UserDefaults.standard.data(forKey: scriptsKey),
+              let decoded = try? JSONDecoder().decode([VaultScript].self, from: data) else {
+            scripts = []
+            return
+        }
+        scripts = decoded
+    }
+
+    private func saveScripts() {
+        if let data = try? JSONEncoder().encode(scripts) {
+            UserDefaults.standard.set(data, forKey: scriptsKey)
+        }
+    }
+
+    func addScript(_ script: VaultScript) {
+        scripts.append(script)
+    }
+
+    func updateScript(_ script: VaultScript) {
+        if let index = scripts.firstIndex(where: { $0.id == script.id }) {
+            scripts[index] = script
+        }
+    }
+
+    func removeScript(_ script: VaultScript) {
+        scripts.removeAll { $0.id == script.id }
     }
 
     // 分组：先按分类列表的顺序，没进分类列表的标签（旧数据）排在后面
