@@ -33,9 +33,6 @@ struct VaultView: View {
     @State private var noteEditingItem: VaultItem? = nil
     @State private var noteEditingText: String = ""
     @State private var showNoteEditAlert: Bool = false
-    // 长按菜单：点哪条、弹不弹（底部动作条，不用系统 contextMenu）
-    @State private var rowMenuItem: VaultItem? = nil
-    @State private var showRowMenu: Bool = false
     @State private var reorderCategories: Bool = false
     @State private var reorderEntries: Bool = false
     @State private var draggingEntryID: UUID? = nil
@@ -101,14 +98,6 @@ struct VaultView: View {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
             vault.update(updated)
         }
-    }
-
-    // 长按菜单的标题：就用这条的备注（没有就用账号/文案），点错条能看出来
-    private var rowMenuTitle: String {
-        guard let item = rowMenuItem else { return "记录" }
-        if item.hasNote { return item.note }
-        if item.kind == .account { return item.account.isEmpty ? "记录" : item.account }
-        return item.content.isEmpty ? "记录" : item.content
     }
 
     // 每边的「排序」小按钮：点一下进排序模式，再点一下退出
@@ -264,17 +253,61 @@ struct VaultView: View {
                                     }
                                     // 增删一条记录：行淡入淡出；切分类也一样
                                     .transition(.scale(scale: 0.96).combined(with: .opacity))
-                                    // 长按一条记录：弹出底部动作条（改备注 / 显示-隐藏账号），排序模式里不长按
-                                    // 必须用 highPriorityGesture：Button 会把手指吃掉，
-                                    // 普通 onLongPressGesture 根本收不到，长按就没反应
+                                    // 长按一条记录：系统 contextMenu，跟左边分类卡长按时一个样子
+                                    // （浮起来的小卡片，里面是「修改备注」和「显示/隐藏账号」），排序模式里不长按
                                     .applyIf(!reorderEntries) {
-                                        $0.highPriorityGesture(
-                                            LongPressGesture(minimumDuration: 0.5)
-                                                .onEnded { _ in
-                                                    rowMenuItem = item
-                                                    showRowMenu = true
+                                        $0.contextMenu {
+                                            Button("修改备注") {
+                                                noteEditingItem = item
+                                                noteEditingText = item.note
+                                                showNoteEditAlert = true
+                                            }
+                                            Button(item.hideAccount ? "显示账号" : "隐藏账号") {
+                                                toggleHideAccount(item)
+                                            }
+                                        } preview: {
+                                            // 长按时浮起来的预览：实底的卡片，别让文字飘在透明底上
+                                            // （行本身是透明的，底在外面那张大卡上，不给实底预览就飘）
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                if item.hasNote {
+                                                    Text(item.note)
+                                                        .font(.subheadline.weight(item.hideAccount ? .bold : .regular))
+                                                        .lineLimit(3)
+                                                    if !item.hideAccount {
+                                                        Text(item.kind == .account ? "账号：\(item.account.isEmpty ? "未填" : item.account)" : item.content)
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                } else if item.kind == .account {
+                                                    if !item.hideAccount {
+                                                        HStack(spacing: 4) {
+                                                            Text("账号")
+                                                                .font(.caption)
+                                                                .foregroundColor(.secondary)
+                                                            Text(item.account.isEmpty ? "未填" : item.account)
+                                                                .font(.subheadline)
+                                                                .lineLimit(1)
+                                                        }
+                                                    }
+                                                    HStack(spacing: 4) {
+                                                        Text("密码")
+                                                            .font(.caption)
+                                                            .foregroundColor(.secondary)
+                                                        Text(VaultItem.maskedPassword(item.password))
+                                                            .font(.subheadline)
+                                                    }
+                                                } else {
+                                                    Text(item.content.isEmpty ? "（空）" : item.content)
+                                                        .font(.subheadline)
+                                                        .lineLimit(3)
                                                 }
-                                        )
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 12)
+                                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                                        }
                                     }
                                     .background(
                                         GeometryReader { proxy in
@@ -398,24 +431,6 @@ struct VaultView: View {
             TextField("备注", text: $noteEditingText)
             Button("保存") { saveNoteEdit() }
             Button("取消", role: .cancel) { noteEditingItem = nil }
-        }
-        .confirmationDialog(rowMenuTitle, isPresented: $showRowMenu, titleVisibility: .visible) {
-            Button("修改备注") {
-                if let item = rowMenuItem {
-                    noteEditingItem = item
-                    noteEditingText = item.note
-                    showNoteEditAlert = true
-                }
-            }
-            if let item = rowMenuItem {
-                Button(item.hideAccount ? "显示账号" : "隐藏账号") {
-                    toggleHideAccount(item)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .onChange(of: showRowMenu) { _, isPresented in
-            if !isPresented { rowMenuItem = nil }
         }
     }
 
@@ -1102,12 +1117,12 @@ private struct VaultEditorView: View {
                             .buttonStyle(.pressSpring)
                         }
                         // 输入框：淡底 + 圆角，看得清往哪输（跟账号、密码、备注那几个框一个样式）
-                        // TextEditor 没有自己的高度，会撑到 maxHeight 再停，
-                        // 所以真正决定框多高的是 maxHeight（不是 minHeight）：
-                        // 空的时候 80 起步，字多了长到 120 就往里滑
+                        // 定高 60：这张文案卡就跟账号那张卡一边高了，
+                        // 账号标签和文案标签切换时面板不用拉伸，也更统一；
+                        // 字多了在 60 里面滑
                         TextEditor(text: $content)
                             .scrollContentBackground(.hidden)
-                            .frame(minHeight: 80, maxHeight: 120)
+                            .frame(height: 60)
                             .padding(10)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             .focused($focusedField, equals: .content)
