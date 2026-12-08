@@ -1290,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-14"
+#define DH_PLUGIN_VERSION @"1.7-15"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19280,7 +19280,7 @@ static CGFloat DHBarContentSpan(UIView *bar, UIView *cs) {
     DHBarContentSpanAcc(bar, cs, &lo, &hi, 0);
     return hi > lo ? hi - lo : 0;
 }
-static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
+static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
     UIView *gapCell = DHGapCellOf(label);
@@ -19422,6 +19422,39 @@ static UIView *DHGapCurrentLabel(UIView *set, BOOL write) {
     static __weak UIView *cur = nil;
     if (write) cur = set;
     return cur;
+}
+// v1.7-15 (diag: 本视频文字扫 1 个视图, 候选 0): Douyin keeps a coming-up
+// video's cell hidden / transparent until it shows. Measuring then found
+// nothing and cleared the shift, and nothing re-measured once it showed.
+// Now a hidden video waits and retries, and only the on-screen video
+// writes the diag lines.
+static char kDHGapHiddenTriesKey;
+static BOOL DHGapChainHidden(UIView *v) {
+    for (UIView *u = v; u; u = u.superview) {
+        if (u.hidden || u.alpha < 0.05 || u.layer.opacity < 0.05) return YES;
+        if ([u isKindOfClass:[UIWindow class]]) break;
+    }
+    return NO;
+}
+static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar);
+static void DHTightenPublishBarGap(UIView *label, UIView *knownBar) {
+    if (!label.window) return;
+    if (DHGapChainHidden(label)) {
+        NSInteger n = [objc_getAssociatedObject(label, &kDHGapHiddenTriesKey) integerValue];
+        if (n >= 30) return;
+        objc_setAssociatedObject(label, &kDHGapHiddenTriesKey, @(n + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak UIView *wl = label, *wb = knownBar;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIView *l = wl;
+            if (l.window) DHSchedulePublishBarGapWithBar(l, wb);
+        });
+        return;
+    }
+    objc_setAssociatedObject(label, &kDHGapHiddenTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BOOL onScreen = DHGapOnScreen(label);
+    NSString *p0 = dhBarGapProbe, *p1 = dhBarGapProbeRelated, *p2 = dhBarGapProbeCollection;
+    DHTightenPublishBarGapCore(label, knownBar);
+    if (!onScreen) { dhBarGapProbe = p0; dhBarGapProbeRelated = p1; dhBarGapProbeCollection = p2; }
 }
 static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar) {
     if (!label) return;
