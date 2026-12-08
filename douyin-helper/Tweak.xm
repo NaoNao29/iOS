@@ -1290,7 +1290,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-15"
+#define DH_PLUGIN_VERSION @"1.7-16"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19280,6 +19280,25 @@ static CGFloat DHBarContentSpan(UIView *bar, UIView *cs) {
     DHBarContentSpanAcc(bar, cs, &lo, &hi, 0);
     return hi > lo ? hi - lo : 0;
 }
+// v1.7-16 (diag: 本视频文字扫 116 个视图，含“相关搜索” 0 个): the 相关搜索
+// bar is not always inside the video's own cell. Once the current video is
+// at rest on screen, the bar is looked for in the whole window; only bars
+// actually on screen count, so a neighbour's bar (off screen) never pairs.
+static char kDHGapRestTriesKey;
+static void DHSchedulePublishBarGapWithBar(UIView *label, UIView *bar);
+static BOOL DHGapCellAtRest(UIView *cell, UIWindow *win) {
+    if (!cell || !win) return NO;
+    for (UIView *u = cell.superview; u; u = u.superview) {
+        if ([u isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)u;
+            if (sv.isDragging || sv.isDecelerating) return NO;
+            break;
+        }
+    }
+    CGRect f = [cell convertRect:cell.bounds toView:win];
+    CGFloat h = win.bounds.size.height;
+    return CGRectGetMinY(f) > -h * 0.1 && CGRectGetMinY(f) < h * 0.1;
+}
 static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -19308,7 +19327,8 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     // (diag: 候选 0 个), so fall back to the whole window
     // v1.7-11 (perf): with a feed cell, anything outside it is rejected
     // anyway (不在同一视频), so the window-wide sweep is skipped
-    if (!views.count && !gapCell) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
+    BOOL rest = gapCell && DHGapOnScreen(label) && DHGapCellAtRest(gapCell, win);   // v1.7-16
+    if (!views.count && (!gapCell || rest)) { visited = 0; @try { DHBarSweepFind(win, win, 0, &visited, views, kinds); } @catch (NSException *e) { return; } }
     CGRect labelF = [label convertRect:label.bounds toView:cs];
     CGFloat labelBottom0 = CGRectGetMaxY(labelF);
     UIView *bar = nil;
@@ -19323,7 +19343,11 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
         }
         NSString *tag = [NSString stringWithFormat:@"%@ y%.0f-%.0f x%.0f-%.0f", NSStringFromClass([v class]), CGRectGetMinY(f), CGRectGetMaxY(f), CGRectGetMinX(f), CGRectGetMaxX(f)];
         if (v == label || [label isDescendantOfView:v] || [v isDescendantOfView:label]) { [why addObject:[tag stringByAppendingString:@" 含发布行"]]; continue; }
-        if (gapCell && ![v isDescendantOfView:gapCell]) { [why addObject:[tag stringByAppendingString:@" 不在同一视频"]]; continue; }
+        if (gapCell && ![v isDescendantOfView:gapCell] && !rest) { [why addObject:[tag stringByAppendingString:@" 不在同一视频"]]; continue; }
+        if (rest && ![v isDescendantOfView:gapCell]) {   // v1.7-16: outside the cell it must really be on screen
+            CGRect wf = [v convertRect:v.bounds toView:win];
+            if (!CGRectIntersectsRect(CGRectInset(win.bounds, 0, 1), wf)) { [why addObject:[tag stringByAppendingString:@" 不在屏上"]]; continue; }
+        }
         if (!DHGapBarReallyVisible(v0, gapCell, cs) || (v != v0 && !DHGapBarReallyVisible(v, gapCell, cs))) { [why addObject:[tag stringByAppendingString:@" 不可见"]]; continue; }
         if (v == v0 && DHBarContentSpan(v0, cs) < cs.bounds.size.width * 0.4) { [why addObject:[tag stringByAppendingString:@" 内容太窄"]]; continue; }
         // a tall container: use its bottom-most text line instead
@@ -19340,7 +19364,7 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     // itself anywhere in the window, just below the caption
     if (!bar) {
         NSMutableArray<UIView *> *stack = [NSMutableArray array];
-        if (gapCell) [stack addObject:gapCell];   // v1.7-11 (perf): same video only
+        if (gapCell && !rest) [stack addObject:gapCell];   // v1.7-11 (perf): same video only; v1.7-16: whole window once at rest
         else for (UIWindow *w in UIApplication.sharedApplication.windows) if (!w.hidden) [stack addObject:w];
         NSInteger seen = 0, textHits = 0;
         while (stack.count && seen < 6000) {
@@ -19351,14 +19375,14 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
             else if ([v respondsToSelector:@selector(attributedText)]) { @try { id at = [v valueForKey:@"attributedText"]; if ([at isKindOfClass:[NSAttributedString class]]) t = [at string]; } @catch (NSException *e) {} }
             else if ([v respondsToSelector:@selector(text)]) { @try { id tx = [v valueForKey:@"text"]; if ([tx isKindOfClass:[NSString class]]) t = tx; } @catch (NSException *e) {} }
             if ([t containsString:@"相关搜索"]) textHits++;
-            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v] && (!gapCell || [v isDescendantOfView:gapCell])) {
+            if (t.length && t.length < 60 && ([t containsString:@"相关搜索"] || [t hasPrefix:@"合集"]) && v != label && ![v isDescendantOfView:label] && ![label isDescendantOfView:v] && (!gapCell || rest || [v isDescendantOfView:gapCell])) {
                 CGRect f = [v convertRect:v.bounds toView:cs];
                 if (CGRectGetMinY(f) >= labelBottom0 - 4 && CGRectGetMinY(f) <= labelBottom0 + 200 && (!bar || CGRectGetMinY(f) < barTop) && DHGapBarReallyVisible(v, gapCell, cs)) { bar = v; barTop = CGRectGetMinY(f); }
                 continue;
             }
             [stack addObjectsFromArray:v.subviews];
         }
-        [why addObject:[NSString stringWithFormat:@"%@文字扫 %ld 个视图，含“相关搜索” %ld 个", gapCell ? @"本视频" : @"全窗", (long)seen, (long)textHits]];
+        [why addObject:[NSString stringWithFormat:@"%@文字扫 %ld 个视图，含“相关搜索” %ld 个", (gapCell && !rest) ? @"本视频" : @"全窗", (long)seen, (long)textHits]];
         if (bar) views = [NSMutableArray arrayWithObject:bar];
     }
     // the block to move: the highest ancestor of the label that does not
@@ -19379,6 +19403,21 @@ static void DHTightenPublishBarGapCore(UIView *label, UIView *knownBar) {
     UIView *right = block ? DHGapRightColumn(gapCell ?: root, cs, block) : nil;
     UIView *prevRight = objc_getAssociatedObject(label, &kDHBarGapRightKey);
     if (prevRight && prevRight != right) DHGapSetExtra(prevRight, 0);
+    if (!bar && gapCell && !rest && DHGapOnScreen(label)) {
+        // v1.7-16: current video still moving; keep what it has and look
+        // again once it rests (the bar may be outside its cell)
+        NSInteger n = [objc_getAssociatedObject(label, &kDHGapRestTriesKey) integerValue];
+        if (n < 30) {
+            objc_setAssociatedObject(label, &kDHGapRestTriesKey, @(n + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak UIView *wl = label;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *l = wl;
+                if (l.window) DHSchedulePublishBarGapWithBar(l, nil);
+            });
+            return;
+        }
+    }
+    objc_setAssociatedObject(label, &kDHGapRestTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!block || !bar) {
         DHGapSetExtra(prevRight, 0);
         objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
