@@ -87,7 +87,7 @@ struct VaultView: View {
                 .foregroundColor(reordering.wrappedValue ? .white : .blue)
                 .background(reordering.wrappedValue ? Color.blue : Color.blue.opacity(0.12), in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressSpring)
     }
 
     var body: some View {
@@ -115,7 +115,7 @@ struct VaultView: View {
                             .foregroundColor(showSearch ? .white : .primary)
                             .liquidGlassTint(showSearch ? .blue : .clear, cornerRadius: 19)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressSpring)
                 }
 
                 // 搜索框：点放大镜才出来
@@ -130,12 +130,13 @@ struct VaultView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundColor(.secondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.pressSpring)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .liquidGlass(cornerRadius: 14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 // 全部 / 账号 / 文案
@@ -170,11 +171,13 @@ struct VaultView: View {
                                 .contentShape(Rectangle())
                                 .liquidGlass(cornerRadius: 12)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     }
                     .frame(width: 128)
                     .coordinateSpace(name: "vaultCategories")
                     .onPreferenceChange(VaultRowFramesKey.self) { categoryFrames = $0 }
+                    // 只按分类个数动：增删分类时卡片淡入淡出，拖动排序时个数不变，不受影响
+                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: visibleSections.count)
 
                     // 右边：这个分类下面一条条的记录
                     // 顶上的标题行和左边「分类」那行一样高，下面卡片的顶边就对齐了
@@ -225,6 +228,8 @@ struct VaultView: View {
                                         )
                                         .offset(y: entryDragOffset(item: item))
                                     }
+                                    // 增删一条记录：行淡入淡出；切分类也一样
+                                    .transition(.scale(scale: 0.96).combined(with: .opacity))
                                     .background(
                                         GeometryReader { proxy in
                                             Color.clear.preference(
@@ -246,13 +251,17 @@ struct VaultView: View {
                                     .frame(maxWidth: .infinity, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.pressSpring)
                             .foregroundColor(.blue)
                         }
                         .padding(.vertical, 4)
                         .liquidGlass(cornerRadius: 18)
                         .coordinateSpace(name: "vaultEntries")
                         .onPreferenceChange(VaultRowFramesKey.self) { entryFrames = $0 }
+                        // 只按条数和选中的分类动：增删、切分类时行有动画，
+                        // 拖动排序时条数和分类都不变，拖拽不受影响
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: entryItems.count)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: selectedTag)
                     }
                 }
 
@@ -288,7 +297,8 @@ struct VaultView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {}
                         .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
-                        .transition(.scale(scale: 0.96).combined(with: .opacity))
+                        // 面板进来：从下面滑上来 + 放大 + 淡入，出去反过来
+                        .transition(.scale(scale: 0.92).combined(with: .opacity).combined(with: .offset(y: 16)))
                     }
                     if showNewCategory {
                         Color.black.opacity(0.35)
@@ -304,12 +314,12 @@ struct VaultView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {}
                             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
-                            .transition(.scale(scale: 0.96).combined(with: .opacity))
+                            .transition(.scale(scale: 0.92).combined(with: .opacity).combined(with: .offset(y: 16)))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showEditor)
-                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showNewCategory)
+                .animation(.spring(response: 0.4, dampingFraction: 0.8), value: showEditor)
+                .animation(.spring(response: 0.4, dampingFraction: 0.8), value: showNewCategory)
             }
         }
         .alert("删除这个分类？", isPresented: $showDeleteCategoryConfirm) {
@@ -376,10 +386,12 @@ struct VaultView: View {
                     RoundedRectangle(cornerRadius: 14)
                         .stroke(selected ? Color.blue : Color.clear, lineWidth: 1.5)
                 )
+                // 选中哪个分类：蓝底和描边淡过去，不再是直接跳色
+                .animation(.spring(response: 0.3, dampingFraction: 0.8), value: selected)
                 .scaleEffect(lifted ? 1.04 : 1)
                 .shadow(color: lifted ? .black.opacity(0.3) : .clear, radius: 10, y: 4)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
             .offset(y: categoryDragOffset(tag: section.tag))
         }
         .contentShape(Rectangle())
@@ -404,6 +416,8 @@ struct VaultView: View {
                 }
             }
         }
+        // 增删分类：卡片淡入淡出
+        .transition(.scale(scale: 0.96).combined(with: .opacity))
     }
 
     // MARK: - 排序：直接拖把柄，不用长按
@@ -506,19 +520,31 @@ private struct VaultRowFramesKey: PreferenceKey {
 private struct GlassSegmented<T: Hashable>: View {
     let options: [(T, String)]
     @Binding var selection: T
+    @Namespace private var pillNamespace
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(options, id: \.0) { value, title in
-                Button(action: { selection = value }) {
+                Button(action: {
+                    // 选中那颗蓝丸子滑过去，不是直接换一块颜色
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        selection = value
+                    }
+                }) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(selection == value ? Color.blue : Color.clear, in: Capsule())
+                        .background {
+                            if selection == value {
+                                Capsule()
+                                    .fill(Color.blue)
+                                    .matchedGeometryEffect(id: "pill", in: pillNamespace)
+                            }
+                        }
                         .foregroundColor(selection == value ? .white : .primary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressSpring)
             }
         }
         .padding(3)
@@ -605,7 +631,7 @@ private struct VaultRow: View {
             .scaleEffect(lifted ? 1.04 : 1)
             .shadow(color: lifted ? .black.opacity(0.3) : .clear, radius: 10, y: 4)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressSpring)
     }
 
     // 备注下面那行小字：这条到底记的是什么
@@ -654,7 +680,7 @@ private struct NewCategoryView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .liquidGlassCapsule()
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     Spacer()
                     Button("完成", action: saveCategory)
                         .font(.headline)
@@ -662,7 +688,7 @@ private struct NewCategoryView: View {
                         .padding(.vertical, 8)
                         .liquidGlassCapsule()
                         .foregroundColor(canSave ? .blue : .secondary)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                         .disabled(!canSave)
                 }
             }
@@ -787,7 +813,7 @@ private struct VaultEditorView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(copiedField == field ? .green : .blue)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressSpring)
         .disabled(value.isEmpty)
     }
 
@@ -804,7 +830,7 @@ private struct VaultEditorView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .liquidGlassCapsule()
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     Spacer()
                     if item != nil {
                         Button(action: { showDeleteConfirm = true }) {
@@ -815,7 +841,7 @@ private struct VaultEditorView: View {
                                 .padding(.vertical, 8)
                                 .liquidGlassCapsule()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     }
                     Button("完成", action: save)
                         .font(.headline)
@@ -823,7 +849,7 @@ private struct VaultEditorView: View {
                         .padding(.vertical, 8)
                         .liquidGlassCapsule()
                         .foregroundColor(canSave ? .blue : .secondary)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                         .disabled(!canSave)
                 }
             }
@@ -926,7 +952,7 @@ private struct VaultEditorView: View {
                                 Image(systemName: showPassword ? "eye.slash" : "eye")
                                     .foregroundColor(.secondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.pressSpring)
                             copyButton(password, field: "password")
                         }
                     }
@@ -1095,7 +1121,7 @@ private struct FlowChips: View {
                                 .foregroundColor(.red)
                                 .background(Color.white, in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                         .offset(x: 6, y: -6)
                     }
                 }
