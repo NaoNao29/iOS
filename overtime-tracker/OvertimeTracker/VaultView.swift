@@ -266,8 +266,12 @@ struct VaultView: View {
                                                 toggleHideAccount(item)
                                             }
                                         } preview: {
-                                            // 长按时浮起来的预览：实底的卡片，别让文字飘在透明底上
-                                            // （行本身是透明的，底在外面那张大卡上，不给实底预览就飘）
+                                            // 长按时浮起来的预览：必须跟原来那行一边大、一边高，
+                                            // 不然就错位，原来那行的字会从白卡后面露出来（就是图里那个怪样子）。
+                                            // 上一版的 maxWidth: .infinity 在预览里撑不到行的宽度，
+                                            // 所以预览比行窄、还往右偏；这版直接拿行自己的框（entryFrames 里量好的）。
+                                            // 底也不用磨砂了：预览里磨砂没东西可糊，会糊成死白，
+                                            // 改成系统次级底色，浅色是浅灰、深色是深灰，跟着系统走。
                                             VStack(alignment: .leading, spacing: 4) {
                                                 if item.hasNote {
                                                     Text(item.note)
@@ -306,7 +310,12 @@ struct VaultView: View {
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .padding(.horizontal, 16)
                                             .padding(.vertical, 12)
-                                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                                            .frame(
+                                                width: entryFrames["entry-\(item.id)"]?.width,
+                                                height: entryFrames["entry-\(item.id)"]?.height,
+                                                alignment: .topLeading
+                                            )
+                                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
                                         }
                                     }
                                     .background(
