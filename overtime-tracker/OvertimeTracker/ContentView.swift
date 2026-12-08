@@ -52,7 +52,7 @@ private struct CustomHoursEditor: View {
                     .frame(width: 44, height: 44)
                     .liquidGlassCapsule()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
             Spacer()
             VStack(spacing: 2) {
                 TextField("3", text: $text)
@@ -81,7 +81,7 @@ private struct CustomHoursEditor: View {
                     .frame(width: 44, height: 44)
                     .liquidGlassCapsule()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
         }
         .onChange(of: hours) { _, newValue in
             text = format(newValue)
@@ -117,6 +117,23 @@ extension View {
     }
 }
 
+// MARK: - 点按回弹（iOS 27 风格）
+//
+// 之前全是 .plain，按下去一点反应都没有，看着生硬；
+// 现在这个样式按下去缩一点、暗一点，松开弹回来，整个 App 的按钮都用它
+struct PressSpringButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .brightness(configuration.isPressed ? -0.05 : 0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+extension ButtonStyle where Self == PressSpringButtonStyle {
+    static var pressSpring: PressSpringButtonStyle { PressSpringButtonStyle() }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var store: OvertimeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -132,6 +149,7 @@ struct ContentView: View {
     @State private var showClearMonthConfirm: Bool = false
     @State private var selectedTab: Int = 0
     @State private var exemptionText: String = "0"
+    @State private var monthDirection: Int = 1 // 切月时日历往哪边滑：1 下个月（从右边进），-1 上个月（从左边进）
     @FocusState private var exemptionFocused: Bool
 
     // 3 -> "3"，3.5 -> "3.5"
@@ -255,12 +273,14 @@ struct ContentView: View {
                                 .foregroundColor(.red)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
-                                .buttonStyle(.plain)
+                                .buttonStyle(.pressSpring)
                             }
                             Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                                 .padding(.bottom, 24)
+                                .contentTransition(.numericText())
+                                .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.totalHoursAllTime())
                         }
                         .padding(.horizontal, 20)
                         .padding(.top, 12)
@@ -330,8 +350,10 @@ struct ContentView: View {
                         .font(.headline)
                     Spacer()
                     Button("取消") {
-                        batchSelected.removeAll()
-                        batchMode = false
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            batchSelected.removeAll()
+                            batchMode = false
+                        }
                     }
                     .buttonStyle(.bordered)
                     Button("去记录") {
@@ -342,6 +364,7 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
                 .liquidGlass(cornerRadius: 20)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .alert("清零今天？", isPresented: $showClearTodayConfirm) {
@@ -404,7 +427,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
         }
     }
 
@@ -450,7 +473,7 @@ struct ContentView: View {
                         .background(Color.white.opacity(0.25))
                         .foregroundColor(.white)
                         .cornerRadius(12)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                 }
                 if store.record(for: Date()) != nil {
                     Button(action: { showClearTodayConfirm = true }) {
@@ -461,7 +484,7 @@ struct ContentView: View {
                             .foregroundColor(.white)
                             .liquidGlass(cornerRadius: 16)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressSpring)
                 }
                 Button(action: { daySheet = DayTarget(date: Date()) }) {
                     HStack(spacing: 4) {
@@ -474,15 +497,19 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .liquidGlassTint(.green, cornerRadius: 16)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressSpring)
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(OvertimeStore.formatHours(monthTotal))
                     .font(.system(size: 46, weight: .bold))
                     .foregroundColor(.white)
+                    .contentTransition(.numericText())
+                    .animation(.spring(response: 0.4, dampingFraction: 0.85), value: monthTotal)
                 Text("共 \(monthRecords.count) 天")
                     .font(.headline)
                     .foregroundColor(.white.opacity(0.9))
+                    .contentTransition(.numericText())
+                    .animation(.spring(response: 0.4, dampingFraction: 0.85), value: monthRecords.count)
             }
             if monthRecords.isEmpty {
                 Text("这个月还没开工，点下面日历任意一天开始记。")
@@ -492,6 +519,8 @@ struct ContentView: View {
                 Text("平均每天 \(String(format: "%.1f", monthTotal / Double(monthRecords.count))) 小时")
                     .font(.subheadline)
                     .foregroundColor(.white.opacity(0.85))
+                    .contentTransition(.numericText())
+                    .animation(.spring(response: 0.4, dampingFraction: 0.85), value: monthTotal)
             }
             HStack(spacing: 8) {
                 ForEach(quickHours, id: \.self) { h in
@@ -505,6 +534,8 @@ struct ContentView: View {
                         .padding(.vertical, 7)
                         .background(Color.white.opacity(0.22))
                         .cornerRadius(12)
+                        .contentTransition(.numericText())
+                        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: c)
                 }
             }
         }
@@ -533,12 +564,13 @@ struct ContentView: View {
                     .frame(width: 40, height: 40)
                     .liquidGlassCapsule()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
             Spacer()
             Text(monthFormatter.string(from: viewedMonth))
                 .font(.title3.weight(.bold))
             if !isCurrentMonth {
                 Button("本月") {
+                    monthDirection = viewedMonth < store.monthStart(containing: Date()) ? 1 : -1
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                         viewedMonth = store.monthStart(containing: Date())
                         batchSelected.removeAll()
@@ -554,12 +586,13 @@ struct ContentView: View {
                     .frame(width: 40, height: 40)
                     .liquidGlassCapsule()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressSpring)
         }
     }
 
     private func shiftMonth(by value: Int) {
         if let next = calendar.date(byAdding: .month, value: value, to: viewedMonth) {
+            monthDirection = value
             withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                 viewedMonth = next
                 batchSelected.removeAll()
@@ -586,6 +619,7 @@ struct ContentView: View {
         }
         .padding(14)
         .liquidGlass(cornerRadius: 16)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     private func selectWeekdays() {
@@ -631,9 +665,16 @@ struct ContentView: View {
                     }
                 }
             }
+            // 切月：整个日历格子按方向滑进来、旧的滑出去，不再是直接换一张
+            .id(viewedMonth)
+            .transition(.asymmetric(
+                insertion: .move(edge: monthDirection > 0 ? .trailing : .leading).combined(with: .opacity),
+                removal: .move(edge: monthDirection > 0 ? .leading : .trailing).combined(with: .opacity)
+            ))
         }
         .padding(14)
         .liquidGlass(cornerRadius: 24)
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: viewedMonth)
     }
 
     private func dayCell(_ day: Date) -> some View {
@@ -676,13 +717,15 @@ struct ContentView: View {
             .frame(height: 48)
             .foregroundColor(isBatchSelected ? .white : .primary)
             .background(bg)
+            // 记上 / 清掉某天：格子底色淡入淡出地变，不再是直接跳色
+            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: rec?.hours)
             .cornerRadius(14)
             .overlay(
                 RoundedRectangle(cornerRadius: 14)
                     .stroke(isToday && !isBatchSelected ? Color.blue : Color.clear, lineWidth: 2)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressSpring)
         .contextMenu {
             if let r = rec {
                 Button("改成 3小时") { store.setHours(3, for: day, note: r.note); showToast("\(dayFormatter.string(from: day)) 已改成 3小时") }
@@ -751,11 +794,13 @@ struct ContentView: View {
                                 .padding(.vertical, 6)
                                 .background(hoursColor(r.hours).opacity(0.14))
                                 .cornerRadius(10)
+                                .contentTransition(.numericText())
                         }
                         .contentShape(Rectangle())
                         .padding(.vertical, 8)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressSpring)
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             store.remove(record: r)
@@ -772,6 +817,8 @@ struct ContentView: View {
         }
         .padding(16)
         .liquidGlass(cornerRadius: 24)
+        // 增删一条记录：行淡入淡出，不再是直接出现 / 消失
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: monthRecords.count)
     }
 
     private var copyButton: some View {
@@ -785,7 +832,7 @@ struct ContentView: View {
                 .padding(.vertical, 14)
                 .liquidGlass(cornerRadius: 16)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressSpring)
     }
 
     private func showToast(_ text: String) {
@@ -859,7 +906,7 @@ private struct DaySheetView: View {
                                         .stroke(record?.hours == h ? hoursColor(h) : Color.clear, lineWidth: 2)
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.pressSpring)
                         }
                     }
                     .sensoryFeedback(.selection, trigger: record?.hours ?? 0)
@@ -881,7 +928,7 @@ private struct DaySheetView: View {
                         .background(Color.blue)
                         .foregroundColor(.white)
                         .cornerRadius(14)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     }
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
@@ -900,7 +947,7 @@ private struct DaySheetView: View {
                                 .contentShape(Rectangle())
                                 .liquidGlass(cornerRadius: 14)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressSpring)
                     }
                 }
                 .padding(20)
@@ -979,8 +1026,10 @@ private struct BatchSheetView: View {
                     HStack(spacing: 10) {
                         ForEach([3.0, 8.0, 11.0], id: \.self) { h in
                             Button(action: {
-                                useCustom = false
-                                pickedHours = h
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    useCustom = false
+                                    pickedHours = h
+                                }
                             }) {
                                 VStack(spacing: 3) {
                                     Text(OvertimeStore.formatHours(h))
@@ -1001,7 +1050,7 @@ private struct BatchSheetView: View {
                                         .stroke(!useCustom && pickedHours == h ? hoursColor(h) : Color.clear, lineWidth: 2)
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.pressSpring)
                         }
                     }
 
@@ -1021,7 +1070,11 @@ private struct BatchSheetView: View {
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
                     .contentShape(Rectangle())
-                    .onTapGesture { useCustom = true }
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            useCustom = true
+                        }
+                    }
 
                     Button(action: saveAll) {
                         Text("为 \(dates.count) 天保存")
@@ -1032,7 +1085,7 @@ private struct BatchSheetView: View {
                             .foregroundColor(.white)
                             .cornerRadius(16)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressSpring)
                     .disabled(dates.isEmpty)
                 }
                 .padding(20)
