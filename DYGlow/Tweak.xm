@@ -145,6 +145,7 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
 // grey capsule rows, centred text, small triangle on top).
 @interface DHGlassOptionPanelViewController : UIViewController <UIGestureRecognizerDelegate>
 + (void)showFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options current:(NSInteger)current onSelect:(void (^)(NSInteger index))onSelect;
++ (void)showThemedFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options onSelect:(void (^)(NSInteger index))onSelect;
 @end
 static NSArray *DHShareMenuCatalog(void);
 static NSString *DHShareMenuHideKey(NSString *itemID);
@@ -439,7 +440,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-9"
+#define DH_PLUGIN_VERSION @"1.8-10"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -6738,7 +6739,8 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
 @property (nonatomic, copy) NSArray<NSString *> *panelOptions;
 @property (nonatomic) NSInteger panelCurrent;
 @property (nonatomic, copy) void (^panelOnSelect)(NSInteger index);
-@property (nonatomic, strong) UIVisualEffectView *panelCard;
+@property (nonatomic, strong) UIView *panelCard;
+@property (nonatomic) BOOL panelThemed;   // v1.8-10: follows the two-finger panel style
 @property (nonatomic, strong) UIView *panelTriangle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *panelRows;
 @end
@@ -6750,6 +6752,21 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     panel.panelOptions = options;
     panel.panelCurrent = current;
     panel.panelOnSelect = onSelect;
+    panel.panelThemed = YES;   // v1.8-10: settings pickers follow the panel style too
+    panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [vc presentViewController:panel animated:YES completion:nil];
+}
+// v1.8-10 (user, 2026-12-09): the 接口解析 panel takes the two-finger
+// panel's 毛玻璃 / 液态玻璃 style.
++ (void)showThemedFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options onSelect:(void (^)(NSInteger))onSelect {
+    if (!vc || !options.count) return;
+    DHGlassOptionPanelViewController *panel = [[self alloc] init];
+    panel.panelTitle = title;
+    panel.panelOptions = options;
+    panel.panelCurrent = -1;
+    panel.panelOnSelect = onSelect;
+    panel.panelThemed = YES;
     panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [vc presentViewController:panel animated:YES completion:nil];
@@ -6760,13 +6777,26 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dhPanelDismiss)];
     tap.delegate = self;
     [self.view addGestureRecognizer:tap];
-    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    UIView *card = nil;
+    if (self.panelThemed) {
+        card = DHPanelStyle() == 1 ? DHPanelCardBackgroundViewR(18) : DHGlassBackgroundView();
+        card.userInteractionEnabled = YES;
+        if (DHPanelStyle() != 1) {
+            card.layer.borderWidth = 0.5;
+            card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        }
+    } else {
+        card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    }
     card.layer.cornerRadius = 18;
+    if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
     card.clipsToBounds = YES;
     self.panelCard = card;
+    UIView *host = DHCardHost(card);
     [self.view addSubview:card];
     UIView *triangle = [[UIView alloc] init];
     triangle.backgroundColor = [UIColor clearColor];
+    triangle.hidden = self.panelThemed;
     self.panelTriangle = triangle;
     [self.view addSubview:triangle];
     UILabel *titleLabel = [[UILabel alloc] init];
@@ -6774,7 +6804,8 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     titleLabel.textAlignment = NSTextAlignmentCenter;
     titleLabel.tag = 1001;
-    [card.contentView addSubview:titleLabel];
+    if (self.panelThemed) titleLabel.textColor = [UIColor whiteColor];
+    [host addSubview:titleLabel];
     NSMutableArray *rows = [NSMutableArray array];
     for (NSInteger i = 0; i < (NSInteger)self.panelOptions.count; i++) {
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -6783,12 +6814,13 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
         if (i == self.panelCurrent) label = [@"✓ " stringByAppendingString:label];
         [row setTitle:label forState:UIControlStateNormal];
         row.titleLabel.font = [UIFont systemFontOfSize:15 weight:(i == self.panelCurrent ? UIFontWeightSemibold : UIFontWeightRegular)];
-        [row setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        row.backgroundColor = [UIColor systemGray5Color];
+        [row setTitleColor:self.panelThemed ? [UIColor whiteColor] : [UIColor labelColor] forState:UIControlStateNormal];
+        row.backgroundColor = self.panelThemed ? DHPanelCellColor() : [UIColor systemGray5Color];
         row.layer.cornerRadius = 13;
+        if (self.panelThemed) row.titleLabel.adjustsFontSizeToFitWidth = YES;
         row.clipsToBounds = YES;
         [row addTarget:self action:@selector(dhPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [card.contentView addSubview:row];
+        [host addSubview:row];
         [rows addObject:row];
     }
     self.panelRows = rows;
@@ -6813,7 +6845,7 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     mask.path = path.CGPath;
     self.panelTriangle.layer.mask = mask;
     self.panelTriangle.backgroundColor = [UIColor systemBackgroundColor];
-    UILabel *titleLabel = (UILabel *)[self.panelCard.contentView viewWithTag:1001];
+    UILabel *titleLabel = (UILabel *)[DHCardHost(self.panelCard) viewWithTag:1001];
     titleLabel.frame = CGRectMake(16, 18, cardW - 32, 22);
     CGFloat y = 18 + 22 + 14;
     for (UIButton *row in self.panelRows) {
@@ -8288,6 +8320,71 @@ static void DHAPISaveVideoURL(NSString *u, NSString *music, NSString *label) {
 static void DHAPISaveImageURLs(NSArray<NSString *> *urls) {
     for (NSString *u in urls) DHDownloadCandidatesToPhotos(@[@{@"urls": @[u], @"tag": @"api"}], NO, @"接口图片", nil);
 }
+// v1.8-10 (user, 2026-12-09): file size per quality. The API's own
+// size field when it gives one, else a HEAD (or a 1-byte Range GET)
+// per link; the picker waits at most 2 s, links without an answer
+// show no size.
+static long long DHAPISizeFromResponse(NSURLResponse *resp) {
+    if (![resp isKindOfClass:[NSHTTPURLResponse class]]) return 0;
+    NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
+    if (h.statusCode >= 400) return 0;
+    NSDictionary *hd = h.allHeaderFields;
+    for (id k in hd) {
+        if (![k isKindOfClass:[NSString class]] || [(NSString *)k caseInsensitiveCompare:@"Content-Range"] != NSOrderedSame) continue;
+        NSString *v = [hd[k] description];
+        NSRange sl = [v rangeOfString:@"/" options:NSBackwardsSearch];
+        if (sl.location != NSNotFound) { long long t = [[v substringFromIndex:sl.location + 1] longLongValue]; if (t > 1) return t; }
+    }
+    long long n = h.expectedContentLength;
+    return h.statusCode != 206 && n > 1 ? n : 0;
+}
+static void DHAPIProbeSizes(NSArray<NSString *> *urls, void (^done)(NSDictionary<NSString *, NSNumber *> *sizes)) {
+    NSMutableDictionary *sizes = [NSMutableDictionary dictionary];
+    __block BOOL fired = NO;
+    __block NSInteger left = (NSInteger)urls.count;
+    void (^finish)(void) = ^{
+        if (fired) return;
+        fired = YES;
+        done([sizes copy]);
+    };
+    if (!urls.count) { finish(); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), finish);
+    for (NSString *u in urls) {
+        NSURL *url = [NSURL URLWithString:u];
+        if (!url) { if (--left == 0) finish(); continue; }
+        NSMutableURLRequest *head = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2];
+        head.HTTPMethod = @"HEAD";
+        [[[NSURLSession sharedSession] dataTaskWithRequest:head completionHandler:^(__unused NSData *b1, NSURLResponse *r1, __unused NSError *e1) {
+            long long n1 = DHAPISizeFromResponse(r1);
+            void (^store)(long long) = ^(long long n) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (n > 0) sizes[u] = @(n);
+                    if (--left == 0) finish();
+                });
+            };
+            if (n1 > 0) { store(n1); return; }
+            NSMutableURLRequest *rg = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2];
+            [rg setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
+            [[[NSURLSession sharedSession] dataTaskWithRequest:rg completionHandler:^(__unused NSData *b2, NSURLResponse *r2, __unused NSError *e2) {
+                store(DHAPISizeFromResponse(r2));
+            }] resume];
+        }] resume];
+    }
+}
+static NSString *DHAPISizeText(NSNumber *n) {
+    long long b = n.longLongValue;
+    if (b <= 0) return nil;
+    if (b >= 1024LL * 1024 * 1024) return [NSString stringWithFormat:@"%.2f GB", b / (1024.0 * 1024 * 1024)];
+    if (b >= 1024LL * 1024) return [NSString stringWithFormat:@"%.1f MB", b / (1024.0 * 1024)];
+    return [NSString stringWithFormat:@"%lld KB", MAX(1LL, b / 1024)];
+}
+static NSNumber *DHAPISizeField(NSDictionary *e) {
+    for (NSString *k in @[@"size", @"data_size", @"file_size", @"filesize"]) {
+        id v = e[k];
+        if (([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) && [v longLongValue] > 1) return @([v longLongValue]);
+    }
+    return nil;
+}
 static void DHAPIHandleData(NSDictionary *data, NSString *source) {
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     NSMutableArray *actions = [NSMutableArray array];
@@ -8303,7 +8400,10 @@ static void DHAPIHandleData(NSDictionary *data, NSString *source) {
             if (![e isKindOfClass:[NSDictionary class]]) continue;
             NSString *u = DHAPIStr(e, @[@"url"]);
             if (!u) continue;
-            [levels addObject:@{@"url": u, @"level": DHAPIStr(e, @[@"level"]) ?: [NSString stringWithFormat:@"清晰度 %lu", (unsigned long)levels.count + 1]}];
+            NSMutableDictionary *lv = [@{@"url": u, @"level": DHAPIStr(e, @[@"level"]) ?: [NSString stringWithFormat:@"清晰度 %lu", (unsigned long)levels.count + 1]} mutableCopy];
+            NSNumber *sz = DHAPISizeField(e);
+            if (sz) lv[@"size"] = sz;
+            [levels addObject:lv];
         }
     }
     BOOL pick = DHParseAPIShowQualityEnabled();
@@ -8323,13 +8423,20 @@ static void DHAPIHandleData(NSDictionary *data, NSString *source) {
         if (images.count) DHAPISaveImageURLs(images);
         return;
     }
+    NSMutableArray<NSString *> *probe = [NSMutableArray array];
+    for (NSDictionary *lv in levels) if (!lv[@"size"] && ![probe containsObject:lv[@"url"]]) [probe addObject:lv[@"url"]];
+    if (!levels.count && single) [probe addObject:single];
+    DHAPIProbeSizes(probe, ^(NSDictionary<NSString *, NSNumber *> *sizes) {
     for (NSDictionary *lv in levels) {
         NSString *u = lv[@"url"];
-        [titles addObject:[@"下载视频 · " stringByAppendingString:lv[@"level"]]];
+        NSString *st = DHAPISizeText(lv[@"size"] ?: sizes[u]);
+        NSString *t = [@"下载视频 · " stringByAppendingString:lv[@"level"]];
+        [titles addObject:st ? [NSString stringWithFormat:@"%@ · %@", t, st] : t];
         [actions addObject:[^{ DHAPISaveVideoURL(u, music, @"接口视频"); } copy]];
     }
     if (!levels.count && single) {
-        [titles addObject:@"下载视频"];
+        NSString *st = DHAPISizeText(sizes[single]);
+        [titles addObject:st ? [@"下载视频 · " stringByAppendingString:st] : @"下载视频"];
         [actions addObject:[^{ DHAPISaveVideoURL(single, music, @"接口视频"); } copy]];
     }
     if (!levels.count && !single && videos.count) {
@@ -8350,10 +8457,11 @@ static void DHAPIHandleData(NSDictionary *data, NSString *source) {
     }
     UIViewController *top = DHTopViewController();
     if (!top) { DHShowToast(@"无法弹出选项"); return; }
-    [DHGlassOptionPanelViewController showFrom:top title:@"接口解析" options:titles current:-1 onSelect:^(NSInteger index) {
+    [DHGlassOptionPanelViewController showThemedFrom:top title:@"接口解析" options:titles onSelect:^(NSInteger index) {
         if (index < 0 || index >= (NSInteger)actions.count) return;
         ((void (^)(void))actions[index])();
     }];
+    });
 }
 static void DHAPISave(id aweme, NSString *source) {
     NSString *prefix = DHParseAPIPrefix();
