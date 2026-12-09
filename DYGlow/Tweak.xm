@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-5"
+#define DH_PLUGIN_VERSION @"1.8-6"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1240,10 +1240,16 @@ static NSString *DHParseAPIPrefix(void) {
     NSString *t = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return t.length ? t : nil;
 }
-// v1.7-22: skip in-video ad chapters (default off).
+// v1.7-22: skip in-video ad chapters by chapter-name keyword (default off).
 static BOOL DHAdSkipEnabled(void) {
     if (DHPrefObject(@"DYGlowAdSkip") == nil) return NO;
     return DHPrefBool(@"DYGlowAdSkip");
+}
+// v1.8-6: skip the segment from the yellow progress-bar anchor to the next
+// anchor (default off). Shares 每段跳过次数 with the keyword switch.
+static BOOL DHAdSkipAnchorEnabled(void) {
+    if (DHPrefObject(@"DYGlowAdSkipAnchor") == nil) return NO;
+    return DHPrefBool(@"DYGlowAdSkipAnchor");
 }
 // v1.7-23: how many times each ad segment is skipped (0 = every time).
 static NSInteger DHAdSkipTimes(void) {
@@ -1254,10 +1260,10 @@ static NSString *DHAdSkipTimesName(void) {
     NSInteger n = DHAdSkipTimes();
     return n == 0 ? @"每次都跳" : [NSString stringWithFormat:@"%ld 次", (long)n];
 }
-static NSString *DHAdSkipDefaultKeywords(void) { return @"广告 推广 赞助 恰饭 植入 安利 口播 软广 商务合作 品牌合作 合作 带货 种草 好物 金主 小黄车"; }
+// v1.8-6: no default keywords; an empty list means the keyword path skips nothing
 static NSArray<NSString *> *DHAdSkipKeywords(void) {
     id v = DHPrefObject(@"DYGlowAdSkipKeywords");
-    NSString *src = [v isKindOfClass:[NSString class]] && [(NSString *)v length] ? v : DHAdSkipDefaultKeywords();
+    NSString *src = [v isKindOfClass:[NSString class]] ? v : @"";
     NSMutableArray *out = [NSMutableArray array];
     for (NSString *w in [src componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" ,，、;；\n"]]) if (w.length) [out addObject:w];
     return out;
@@ -1642,7 +1648,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n章节字段：%@\n黄标：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", dhAdSkipChapterProbe ?: @"（开着跳过插播、播到带章节的视频后才有）", dhAdYellowProbe ?: @"（还没读过进度条）"];
+    [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n章节字段：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", dhAdSkipChapterProbe ?: @"（开着跳过插播、播到带章节的视频后才有）", dhAdYellowProbe ?: @"（还没读过进度条）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -6569,6 +6575,7 @@ static void DHApplyCurrentSort(void) {
         case 228: key = @"DYGlowShowPublishTime"; break;
         case 229: key = @"DYGlowShowPublishRegion"; break;
         case 285: key = @"DYGlowAdSkip"; break;   // v1.7-22
+        case 287: key = @"DYGlowAdSkipAnchor"; break;   // v1.8-6
         case 240: key = @"DYGlowCommentSortEnabled"; break;
         case 241: key = @"DYGlowCommentExpandEnabled"; break;
         // v1.17 (item 7): media-save switches from DYKiller 0.7.4.
@@ -13324,10 +13331,13 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsNavCell(tableView, @"发布时间字号", [NSString stringWithFormat:@"%.0f pt", DHPublishFontSize()], @"textformat.size");
         }
         if (indexPath.row == 11) {   // v1.7-22
-            return DHSettingsSwitchCell(tableView, @"跳过插播广告", @"播到广告章节时直接跳到下一个节点", @"forward.end", DHAdSkipEnabled(), 285);
+            return DHSettingsSwitchCell(tableView, @"按关键词跳过", @"章节名含关键词的那一段播到就跳到下一个节点", @"forward.end", DHAdSkipEnabled(), 285);
+        }
+        if (indexPath.row == 14) {   // v1.8-6
+            return DHSettingsSwitchCell(tableView, @"按锚点跳过", @"进度条上黄色锚点到下一个锚点之间的那段播到就跳过", @"forward.end.alt", DHAdSkipAnchorEnabled(), 287);
         }
         if (indexPath.row == 12) {
-            return DHSettingsNavCell(tableView, @"广告章节关键词", [DHAdSkipKeywords() componentsJoinedByString:@" "], @"text.magnifyingglass");
+            return DHSettingsNavCell(tableView, @"广告章节关键词", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"未设置", @"text.magnifyingglass");
         }
         if (indexPath.row == 13) {   // v1.7-23
             return DHSettingsNavCell(tableView, @"每段跳过次数", DHAdSkipTimesName(), @"repeat");
@@ -13588,9 +13598,9 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     [self presentViewController:ac animated:YES completion:nil];
 }
 - (void)dhPickAdSkipKeywords {   // v1.7-22
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"广告章节关键词" message:@"章节名包含任一关键词就跳过，用空格或逗号隔开。不填恢复默认。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"广告章节关键词" message:@"章节名包含任一关键词就跳过，用空格或逗号隔开。不填就不按关键词跳。" preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = DHAdSkipDefaultKeywords();
+        tf.placeholder = @"例如：广告 推广 恰饭";
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
         id v = DHPrefObject(@"DYGlowAdSkipKeywords");
         tf.text = [v isKindOfClass:[NSString class]] ? v : @"";
@@ -13833,7 +13843,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"发布信息", @"f": @"显示在视频左下角，播放页立即生效。", @"i": DHRows(7, @[@7, @8, @9, @10])},
             @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。全屏观看按钮：隐藏只是看不见、点原位置照样进横屏；移除连按钮一起去掉。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2], @[@11, @6]]},
             @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
-            @{@"t": @"插播广告", @"f": @"进度条上有章节节点的视频，章节名含关键词的那一段播到就跳过，同一段跳满设定次数后就不再跳，拖回去照常播放。", @"i": DHRows(7, @[@11, @12, @13])},
+            @{@"t": @"插播广告", @"f": @"按锚点：进度条上黄色锚点是广告起点，下一个锚点是终点。按关键词：章节名含关键词的那一段。两种共用每段跳过次数，跳满后就不再跳，拖回去照常播放。", @"i": DHRows(7, @[@14, @11, @12, @13])},
             @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4, @7])},
         ];
         case 2: return @[
@@ -19320,7 +19330,8 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
         dhAdYellowStart >= 0 ? [NSString stringWithFormat:@"广告段 %.0f–%.0fs%@", dhAdYellowStart, dhAdYellowEnd, dhAdYellowConfirmed ? @"（已确认）" : @"（等确认：黄标要在播别段时也在这）"] : @"没对上章节"];
 }
 static void DHAdSkipTick(void) {
-    if (!DHAdSkipEnabled() || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    BOOL kwOn = DHAdSkipEnabled(), anchorOn = DHAdSkipAnchorEnabled();
+    if ((!kwOn && !anchorOn) || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     UIViewController *player = DHAdSkipFindPlayer();
     if (!player) return;
     id aweme = DHAdSkipAwemeNear(player);
@@ -19328,7 +19339,7 @@ static void DHAdSkipTick(void) {
     if (![chapters isKindOfClass:[NSArray class]] || chapters.count < 2) return;
     double now = DHAdSkipNumber(player, @"currentPlaybackTime");
     if (now < 0) return;
-    NSArray<NSString *> *words = DHAdSkipKeywords();
+    NSArray<NSString *> *words = kwOn ? DHAdSkipKeywords() : @[];
     // v1.8-2: awemeId read nil on device (章节字段 stayed empty); use the
     // shared id helper, and fall back to the chapter list itself
     NSString *aid = DHAwemeID(aweme);
@@ -19353,14 +19364,14 @@ static void DHAdSkipTick(void) {
         double ms = [DHValueForKeySafe(DHAdSkipSafeGet(aweme, @"video"), @"duration") doubleValue];
         duration = ms > 1000 ? ms / 1000.0 : ms;
     }
-    @try { DHAdYellowUpdate(player, aid, chapters, now, duration); } @catch (NSException *e) { dhAdYellowProbe = @"读进度条出错"; }
+    if (anchorOn) @try { DHAdYellowUpdate(player, aid, chapters, now, duration); } @catch (NSException *e) { dhAdYellowProbe = @"读进度条出错"; }
     NSInteger yellowIdx = -1;
-    if (dhAdYellowConfirmed && dhAdYellowStart >= 0)
+    if (anchorOn && dhAdYellowConfirmed && dhAdYellowStart >= 0)
         for (NSUInteger i = 0; i < chapters.count; i++) if (fabs(DHAdSkipNumber(chapters[i], @"timestamp") / 1000.0 - dhAdYellowStart) < 0.5) { yellowIdx = (NSInteger)i; break; }
     for (NSUInteger i = 0; i < chapters.count; i++) {
         NSString *desc = DHValueForKeySafe(chapters[i], @"desc");
         if (![desc isKindOfClass:[NSString class]]) desc = @"";
-        NSString *flag = DHAdSkipFlagOf(chapters[i]);   // v1.8-1: declared ad flag wins
+        NSString *flag = kwOn ? DHAdSkipFlagOf(chapters[i]) : nil;   // v1.8-1: declared ad flag wins (keyword switch)
         NSString *hit = flag ?: ((NSInteger)i == yellowIdx ? @"黄标" : nil);
         if (!hit && desc.length) for (NSString *w in words) if ([desc rangeOfString:w].location != NSNotFound) { hit = w; break; }
         // v1.8-2 (device: 「安利结束继续炒龙虾」 was skipped): a title that says
