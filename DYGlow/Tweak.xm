@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-1"
+#define DH_PLUGIN_VERSION @"1.8-2"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19200,10 +19200,16 @@ static void DHAdSkipTick(void) {
     double now = DHAdSkipNumber(player, @"currentPlaybackTime");
     if (now < 0) return;
     NSArray<NSString *> *words = DHAdSkipKeywords();
-    id aid = DHValueForKeySafe(aweme, @"awemeId");
+    // v1.8-2: awemeId read nil on device (章节字段 stayed empty); use the
+    // shared id helper, and fall back to the chapter list itself
+    NSString *aid = DHAwemeID(aweme);
+    static __weak NSArray *probedList = nil;
     static NSString *probedAid = nil;
-    NSString *aidS = [aid isKindOfClass:[NSString class]] ? aid : [aid description];
-    if (aidS && ![aidS isEqualToString:probedAid]) { probedAid = aidS; @try { DHAdSkipNoteChapters(aweme, chapters); } @catch (NSException *e) { } }
+    BOOL fresh = aid.length ? ![aid isEqualToString:probedAid] : (probedList != chapters);
+    if (fresh || !dhAdSkipChapterProbe) {
+        probedAid = aid; probedList = chapters;
+        @try { DHAdSkipNoteChapters(aweme, chapters); } @catch (NSException *e) { dhAdSkipChapterProbe = [NSString stringWithFormat:@"读取出错：%@", e.reason ?: e.name]; }
+    }
     // whole length: the last chapter's end (or start)
     double total = -1;
     {
@@ -19217,6 +19223,12 @@ static void DHAdSkipTick(void) {
         NSString *flag = DHAdSkipFlagOf(chapters[i]);   // v1.8-1: declared ad flag wins
         NSString *hit = flag;
         if (!hit && desc.length) for (NSString *w in words) if ([desc rangeOfString:w].location != NSNotFound) { hit = w; break; }
+        // v1.8-2 (device: 「安利结束继续炒龙虾」 was skipped): a title that says
+        // the ad is over is the content after it, not the ad
+        if (hit && !flag) {
+            for (NSString *e in @[@"结束", @"完毕", @"之后", @"继续", @"回到", @"回归", @"正片"]) if ([desc rangeOfString:e].location != NSNotFound) { hit = nil; break; }
+            if (!hit) continue;
+        }
         if (!hit) continue;
         double start = DHAdSkipNumber(chapters[i], @"timestamp") / 1000.0;
         double end = DHAdSkipNumber(chapters[i], @"endTime");
