@@ -1,4 +1,4 @@
-// DHFullscreen.xm — DouyinHelper v1.29 (item 1: DKProgressUnderline ported): 视频全屏。
+// DHFullscreen.xm — DYGlow v1.29 (item 1: DKProgressUnderline ported): 视频全屏。
 //
 // DYKiller 0.7.4 (MIT) 的 VideoFullscreen + TabBarBackdrop 移植：
 //   ① 视频表撑高 (DKVideoFeedTable.xm)
@@ -6,7 +6,7 @@
 //   ③ 视频容器拉满 + Merge 补钉 + videoDidShrink 拦截 (DKVideoGeometry.xm、DKVideoPageChrome.xm)
 //   ④ HUD 钉回表原高 (DKVideoFeedTable.xm DKFeedHUDAdjustFrame)
 //   ⑤ 底栏透明 (DKTabBarBackdrop.xm)
-// 开关：一个总开关 DouyinHelperFullscreenEnabled，默认关。
+// 开关：一个总开关 DYGlowFullscreenEnabled，默认关。
 // 未移植的部分（不在方案第 3 节的 5 环节内）：图文背景延伸/居中/贴底压暗、
 // 评论态顶部黑遮罩同步、iPad 推荐页行高 (DKVideoPadFeedTable.xm)、
 // FeedCard 相关。见文件末尾注释。
@@ -132,7 +132,7 @@
 @end
 
 // ---------- 开关（Tweak.xm 共用同一个 key；默认关） ----------
-static NSString *const kDHFullscreenKey = @"DouyinHelperFullscreenEnabled";
+static NSString *const kDHFullscreenKey = @"DYGlowFullscreenEnabled";
 
 // v1.63 (perf): read through Tweak.xm's main-thread preference cache —
 // this runs inside the global UIView setFrame: hook.

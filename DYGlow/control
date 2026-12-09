@@ -1,9 +1,11 @@
-Package: com.naonao.douyinhelper
-Name: DouyinHelper
-Version: 1.800.0
+Package: com.naonao.dyglow
+Name: DYGlow
+Version: 1.801.0
 Architecture: iphoneos-arm64
 Description: 抖音助手：评论排序、分享精简、消息/主页精简、四区手势、去水印保存，设置都在抖音设置页
 Maintainer: Carolina
 Author: Carolina
 Section: Tweaks
 Depends: mobilesubstrate
+Conflicts: com.naonao.douyinhelper
+Replaces: com.naonao.douyinhelper

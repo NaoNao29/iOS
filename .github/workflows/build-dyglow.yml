@@ -1,10 +1,10 @@
-name: Build DouyinHelper dylib
+name: Build DYGlow dylib
 
 on:
   push:
     branches: [main, master]
     paths:
-      - 'douyin-helper/**'
+      - 'DYGlow/**'
   workflow_dispatch:
 
 jobs:
@@ -22,23 +22,23 @@ jobs:
           echo "THEOS=/opt/theos" >> $GITHUB_ENV
 
       - name: Build
-        working-directory: douyin-helper
+        working-directory: DYGlow
         run: |
           make clean
           make package
 
       - name: Collect dylib
-        working-directory: douyin-helper
+        working-directory: DYGlow
         run: |
           mkdir -p dist
-          cp $(find .theos -name "DouyinHelper.dylib" | head -n 1) dist/DouyinHelper.dylib
+          cp $(find .theos -name "DYGlow.dylib" | head -n 1) dist/DYGlow.dylib
           cp *.deb dist/ 2>/dev/null || true
-          lipo -info dist/DouyinHelper.dylib
+          lipo -info dist/DYGlow.dylib
           ls -lh dist/
 
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
-          name: DouyinHelper-dylib
-          path: douyin-helper/dist/
+          name: DYGlow-dylib
+          path: DYGlow/dist/
           retention-days: 30
