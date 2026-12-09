@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-2"
+#define DH_PLUGIN_VERSION @"1.8-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1521,6 +1521,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *dhAdSkipDone = nil;   // seg
 static NSInteger dhAdSkipCount = 0;
 static NSString *dhAdSkipProbe = nil;
 static NSString *dhAdSkipChapterProbe = nil;   // v1.8-1: chapter fields of the last video with chapters
+static NSString *dhAdYellowProbe = nil;        // v1.8-3: yellow ad tick read off the progress bar
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -1640,7 +1641,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n章节字段：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", dhAdSkipChapterProbe ?: @"（开着跳过插播、播到带章节的视频后才有）"];
+    [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n章节字段：%@\n黄标：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", dhAdSkipChapterProbe ?: @"（开着跳过插播、播到带章节的视频后才有）", dhAdYellowProbe ?: @"（还没读过进度条）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -19190,6 +19191,84 @@ static void DHAdSkipNoteChapters(id aweme, NSArray *chapters) {
     [m appendFormat:@"；视频标记：%@", af.count ? [af componentsJoinedByString:@" "] : @"无"];
     dhAdSkipChapterProbe = m;
 }
+// v1.8-3 (user, 2026-12-09): Douyin marks an inserted ad with a yellow
+// tick on the progress bar; the ad runs from that tick to the next chapter
+// anchor. Chapters carry no ad flag in data, so read the tick off the bar:
+// a small yellow view/layer inside an AWEDProgress* container, mapped to a
+// time and snapped to a chapter start. The mark only counts once it was
+// seen while playback was OUTSIDE that segment, so a tick that merely
+// follows the current chapter can never trigger a skip.
+static NSString *dhAdYellowAid = nil;
+static double dhAdYellowStart = -1, dhAdYellowEnd = -1;
+static BOOL dhAdYellowConfirmed = NO;
+static NSInteger dhAdYellowScanTick = 0;
+static BOOL DHAdTickColor(CGColorRef cg, BOOL *yellow, BOOL *white) {
+    *yellow = NO; *white = NO;
+    if (!cg) return NO;
+    UIColor *c = [UIColor colorWithCGColor:cg];
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a] || a < 0.4) return NO;
+    if (r >= 0.75 && g >= 0.5 && b <= 0.5 && r >= g && r - b >= 0.35) *yellow = YES;
+    else if (r >= 0.85 && g >= 0.85 && b >= 0.85) *white = YES;
+    return *yellow || *white;
+}
+static void DHAdTickScanLayer(CALayer *l, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSInteger *budget) {
+    if (!l || depth > 12 || --(*budget) < 0) return;
+    CGRect f = l.frame;
+    if (f.size.width > 0.5 && f.size.width <= 10 && f.size.height > 0.5 && f.size.height <= 14 && l.superlayer && l.superlayer.bounds.size.width > 100) {
+        BOOL y = NO, w = NO;
+        if (DHAdTickColor(l.backgroundColor, &y, &w)) {
+            double ratio = CGRectGetMidX(f) / l.superlayer.bounds.size.width;
+            if (ratio >= 0 && ratio <= 1) [(y ? yel : wht) addObject:@(ratio)];
+        }
+    }
+    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, depth + 1, yel, wht, budget);
+}
+static UIView *DHAdProgressIn(UIView *v, NSInteger depth, NSInteger *budget) {
+    if (!v || depth > 30 || --(*budget) < 0) return nil;
+    if ([NSStringFromClass([v class]) hasPrefix:@"AWEDProgress"] && v.bounds.size.width > 100) return v;
+    for (UIView *sv in v.subviews) { UIView *h = DHAdProgressIn(sv, depth + 1, budget); if (h) return h; }
+    return nil;
+}
+static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *chapters, double now, double duration) {
+    if (!aid.length) aid = [NSString stringWithFormat:@"%p", chapters];
+    if (![aid isEqualToString:dhAdYellowAid]) {
+        dhAdYellowAid = aid; dhAdYellowStart = dhAdYellowEnd = -1; dhAdYellowConfirmed = NO; dhAdYellowScanTick = 0;
+        dhAdYellowProbe = nil;
+    }
+    if (dhAdYellowStart >= 0 && dhAdYellowConfirmed) return;
+    if (dhAdYellowScanTick++ % 2) return;   // every other 0.7s tick
+    if (duration <= 0) { dhAdYellowProbe = @"没取到视频总时长"; return; }
+    UIView *bar = nil;
+    NSInteger budget = 4000;
+    for (UIView *a = player.view; a && !bar; a = a.superview) { budget = 4000; bar = DHAdProgressIn(a, 0, &budget); }
+    if (!bar) { dhAdYellowProbe = @"没找到进度条"; return; }
+    NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array];
+    NSInteger lb = 1500;
+    DHAdTickScanLayer(bar.layer, 0, yel, wht, &lb);
+    NSMutableString *ws = [NSMutableString string];
+    for (NSNumber *r in wht) [ws appendFormat:@"%.0f ", r.doubleValue * duration];
+    NSMutableString *ys = [NSMutableString string];
+    for (NSNumber *r in yel) [ys appendFormat:@"%.0f ", r.doubleValue * duration];
+    double best = -1, bestEnd = -1;
+    if (yel.count) {
+        double t = [yel.firstObject doubleValue] * duration, tol = MAX(3.0, duration * 0.02), bd = tol;
+        for (NSUInteger i = 0; i < chapters.count; i++) {
+            double cs = DHAdSkipNumber(chapters[i], @"timestamp") / 1000.0;
+            if (fabs(cs - t) <= bd) {
+                bd = fabs(cs - t); best = cs;
+                double ce = DHAdSkipNumber(chapters[i], @"endTime");
+                bestEnd = ce > 0 ? ce / 1000.0 : (i + 1 < chapters.count ? DHAdSkipNumber(chapters[i + 1], @"timestamp") / 1000.0 : -1);
+            }
+        }
+    }
+    if (best >= 0 && bestEnd > best) {
+        if (fabs(best - dhAdYellowStart) > 0.5) { dhAdYellowStart = best; dhAdYellowEnd = bestEnd; dhAdYellowConfirmed = NO; }
+        if (now < dhAdYellowStart - 0.5 || now >= dhAdYellowEnd) dhAdYellowConfirmed = YES;
+    }
+    dhAdYellowProbe = [NSString stringWithFormat:@"进度条=%@ 总长%.0fs 黄标≈%@白标≈%@→ %@", NSStringFromClass([bar class]), duration, ys.length ? ys : @"无 ", ws.length ? ws : @"无 ",
+        dhAdYellowStart >= 0 ? [NSString stringWithFormat:@"广告段 %.0f–%.0fs%@", dhAdYellowStart, dhAdYellowEnd, dhAdYellowConfirmed ? @"（已确认）" : @"（等确认：黄标要在播别段时也在这）"] : @"没对上章节"];
+}
 static void DHAdSkipTick(void) {
     if (!DHAdSkipEnabled() || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     UIViewController *player = DHAdSkipFindPlayer();
@@ -19217,15 +19296,26 @@ static void DHAdSkipTick(void) {
         double le = DHAdSkipNumber(lastCh, @"endTime"), ls = DHAdSkipNumber(lastCh, @"timestamp");
         total = (le > 0 ? le : ls) / 1000.0;
     }
+    // v1.8-3: real duration for mapping the yellow tick
+    double duration = DHAdSkipNumber(player, @"videoDuration");
+    if (duration > 1000) duration /= 1000.0;
+    if (duration <= 0) {
+        double ms = [DHValueForKeySafe(DHAdSkipSafeGet(aweme, @"video"), @"duration") doubleValue];
+        duration = ms > 1000 ? ms / 1000.0 : ms;
+    }
+    @try { DHAdYellowUpdate(player, aid, chapters, now, duration); } @catch (NSException *e) { dhAdYellowProbe = @"读进度条出错"; }
+    NSInteger yellowIdx = -1;
+    if (dhAdYellowConfirmed && dhAdYellowStart >= 0)
+        for (NSUInteger i = 0; i < chapters.count; i++) if (fabs(DHAdSkipNumber(chapters[i], @"timestamp") / 1000.0 - dhAdYellowStart) < 0.5) { yellowIdx = (NSInteger)i; break; }
     for (NSUInteger i = 0; i < chapters.count; i++) {
         NSString *desc = DHValueForKeySafe(chapters[i], @"desc");
         if (![desc isKindOfClass:[NSString class]]) desc = @"";
         NSString *flag = DHAdSkipFlagOf(chapters[i]);   // v1.8-1: declared ad flag wins
-        NSString *hit = flag;
+        NSString *hit = flag ?: ((NSInteger)i == yellowIdx ? @"黄标" : nil);
         if (!hit && desc.length) for (NSString *w in words) if ([desc rangeOfString:w].location != NSNotFound) { hit = w; break; }
         // v1.8-2 (device: 「安利结束继续炒龙虾」 was skipped): a title that says
         // the ad is over is the content after it, not the ad
-        if (hit && !flag) {
+        if (hit && !flag && (NSInteger)i != yellowIdx) {
             for (NSString *e in @[@"结束", @"完毕", @"之后", @"继续", @"回到", @"回归", @"正片"]) if ([desc rangeOfString:e].location != NSNotFound) { hit = nil; break; }
             if (!hit) continue;
         }
@@ -19237,7 +19327,7 @@ static void DHAdSkipTick(void) {
         // v1.8-1: a keyword hit must look like an inserted ad: at most 3 min
         // and under half the video (a long chapter that merely mentions
         // 合作 / 安利 is content, not an ad)
-        if (!flag) {
+        if (!flag && (NSInteger)i != yellowIdx) {
             if (end - start > 180) continue;
             if (total > 0 && end - start > total * 0.5) continue;
         }
