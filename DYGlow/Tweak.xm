@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-4"
+#define DH_PLUGIN_VERSION @"1.8-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19205,28 +19205,58 @@ static NSString *dhAdYellowAid = nil;
 static double dhAdYellowStart = -1, dhAdYellowEnd = -1;
 static BOOL dhAdYellowConfirmed = NO;
 static NSInteger dhAdYellowScanTick = 0;
-static BOOL DHAdTickColor(CGColorRef cg, BOOL *yellow, BOOL *white) {
-    *yellow = NO; *white = NO;
-    if (!cg) return NO;
-    UIColor *c = [UIColor colorWithCGColor:cg];
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if (![c getRed:&r green:&g blue:&b alpha:&a] || a < 0.4) return NO;
-    if (r >= 0.75 && g >= 0.5 && b <= 0.5 && r >= g && r - b >= 0.35) *yellow = YES;
-    else if (r >= 0.85 && g >= 0.85 && b >= 0.85) *white = YES;
-    return *yellow || *white;
+// v1.8-5 (device: the 24s tick matched neither colour while 50/251 read
+// white): the yellow mark is not a plain backgroundColor. Read the colour
+// from backgroundColor, a shape layer's fill/stroke, or the average pixel
+// of the layer's image, and classify by hue instead of fixed RGB cut-offs.
+static BOOL DHAdLayerRGBA(CALayer *l, CGFloat *rgba) {
+    CGColorRef cg = l.backgroundColor;
+    if ((!cg || CGColorGetAlpha(cg) < 0.3) && [l isKindOfClass:[CAShapeLayer class]]) {
+        cg = ((CAShapeLayer *)l).fillColor;
+        if (!cg || CGColorGetAlpha(cg) < 0.3) cg = ((CAShapeLayer *)l).strokeColor;
+    }
+    if (cg && CGColorGetAlpha(cg) >= 0.3) {
+        UIColor *c = [UIColor colorWithCGColor:cg];
+        if ([c getRed:&rgba[0] green:&rgba[1] blue:&rgba[2] alpha:&rgba[3]]) return YES;
+    }
+    id contents = l.contents;
+    if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+        CGImageRef img = (__bridge CGImageRef)contents;
+        unsigned char px[4] = {0};
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return NO;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, 1, 1), img);
+        CGContextRelease(ctx);
+        if (px[3] < 40) return NO;
+        CGFloat al = px[3] / 255.0;
+        rgba[0] = px[0] / 255.0 / al; rgba[1] = px[1] / 255.0 / al; rgba[2] = px[2] / 255.0 / al; rgba[3] = al;
+        return YES;
+    }
+    return NO;
 }
-static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSInteger *budget) {
-    if (!l || depth > 12 || --(*budget) < 0) return;
+static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSMutableArray *oth, NSInteger *budget) {
+    if (!l || depth > 14 || --(*budget) < 0) return;
     CGRect f = l.bounds;
-    if (f.size.width > 0.5 && f.size.width <= 10 && f.size.height > 0.5 && f.size.height <= 14) {
-        BOOL y = NO, w = NO;
-        if (DHAdTickColor(l.backgroundColor, &y, &w)) {
+    if (!l.hidden && f.size.width > 0.5 && f.size.width <= 24 && f.size.height > 0.5 && f.size.height <= 16) {
+        CGFloat c4[4] = {0};
+        if (DHAdLayerRGBA(l, c4)) {
             CGPoint c = [l convertPoint:CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f)) toLayer:ref];
             double ratio = c.x / ref.bounds.size.width;
-            if (ratio >= -0.01 && ratio <= 1.01 && fabs(c.y - CGRectGetMidY(ref.bounds)) < 30) [(y ? yel : wht) addObject:@(MAX(0.0, MIN(1.0, ratio)))];
+            if (ratio >= -0.01 && ratio <= 1.01 && fabs(c.y - CGRectGetMidY(ref.bounds)) < 30) {
+                ratio = MAX(0.0, MIN(1.0, ratio));
+                UIColor *uc = [UIColor colorWithRed:c4[0] green:c4[1] blue:c4[2] alpha:1];
+                CGFloat h = 0, sat = 0, bri = 0, al = 0;
+                [uc getHue:&h saturation:&sat brightness:&bri alpha:&al];
+                if (h >= 0.07 && h <= 0.20 && sat >= 0.35 && bri >= 0.5) [yel addObject:@(ratio)];
+                else if (sat < 0.15 && bri >= 0.8) [wht addObject:@(ratio)];
+                else if (oth.count < 6) [oth addObject:[NSString stringWithFormat:@"%.3f:%@(%.0f,%.0f,%.0f %.1f %.0fx%.0f)", ratio, NSStringFromClass([l class]), c4[0] * 255, c4[1] * 255, c4[2] * 255, c4[3], f.size.width, f.size.height]];
+            }
         }
     }
-    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, ref, depth + 1, yel, wht, budget);
+    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, ref, depth + 1, yel, wht, oth, budget);
 }
 // v1.8-4: the bar is AWEFeedProgressSlider (tracked by its layout hook);
 // v1.8-3 searched for AWEDProgress* views, which are not views (device:
@@ -19257,10 +19287,15 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
     NSInteger coreTotal = DHDurationTotal(DHDurationCore(bar), duration > 0 ? duration : 0);
     if (coreTotal > 0) duration = coreTotal;
     if (duration <= 0) { dhAdYellowProbe = @"没取到视频总时长"; return; }
-    NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array];
-    NSInteger lb = 2500;
+    NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array], *oth = [NSMutableArray array];
+    NSInteger lb = 3000;
     // ticks may sit in the slider or in a sibling overlay on its superview
-    DHAdTickScanLayer((bar.superview ?: bar).layer, bar.layer, 0, yel, wht, &lb);
+    DHAdTickScanLayer((bar.superview ?: bar).layer, bar.layer, 0, yel, wht, oth, &lb);
+    NSMutableString *os = [NSMutableString string];
+    for (NSString *o in oth) {
+        double r = [[o componentsSeparatedByString:@":"].firstObject doubleValue];
+        [os appendFormat:@"%.0fs=%@ ", r * duration, [o substringFromIndex:[o rangeOfString:@":"].location + 1]];
+    }
     NSMutableString *ws = [NSMutableString string];
     for (NSNumber *r in wht) [ws appendFormat:@"%.0f ", r.doubleValue * duration];
     NSMutableString *ys = [NSMutableString string];
@@ -19281,7 +19316,7 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
         if (fabs(best - dhAdYellowStart) > 0.5) { dhAdYellowStart = best; dhAdYellowEnd = bestEnd; dhAdYellowConfirmed = NO; }
         if (now < dhAdYellowStart - 0.5 || now >= dhAdYellowEnd) dhAdYellowConfirmed = YES;
     }
-    dhAdYellowProbe = [NSString stringWithFormat:@"进度条=%@ 总长%.0fs 黄标≈%@白标≈%@→ %@", NSStringFromClass([bar class]), duration, ys.length ? ys : @"无 ", ws.length ? ws : @"无 ",
+    dhAdYellowProbe = [NSString stringWithFormat:@"进度条=%@ 总长%.0fs 黄标≈%@白标≈%@其他≈%@→ %@", NSStringFromClass([bar class]), duration, ys.length ? ys : @"无 ", ws.length ? ws : @"无 ", os.length ? os : @"无 ",
         dhAdYellowStart >= 0 ? [NSString stringWithFormat:@"广告段 %.0f–%.0fs%@", dhAdYellowStart, dhAdYellowEnd, dhAdYellowConfirmed ? @"（已确认）" : @"（等确认：黄标要在播别段时也在这）"] : @"没对上章节"];
 }
 static void DHAdSkipTick(void) {
