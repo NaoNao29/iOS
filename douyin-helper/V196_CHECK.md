@@ -148,3 +148,47 @@ v1.9-5 的「我的评论变色」是**纯本地渲染**：`UILabel setAttribute
 - 原因 1：文件里早已有一个 `%hook NSURLSession`（约 19430 行，实况照片水印地址改写，含同样的两个 dataTask 方法），v1.9-6 又加了一个 `%hook NSURLSession` 定义同样的两个方法；Logos 按（类，方法）只生成一份 `_logos_method$` / `_logos_orig$` 静态符号，两处定义撞车。修法：删掉 v1.9-6 单独的 block，两个 dataTask 方法改成链式调用 `DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request))`，downloadTask 方法不动（标记注入只走 data 任务）。水印改写与标记注入的行为都保留。
 - 原因 2：`||` 里裸 `&&`，与 v1.70 的水印 dump 同类问题；修法：`|| ([escaped length] && [body containsString:escaped])` 加括号。
 - 其余一字未动。本地与用户上传的 `Tweak-363a4be3.xm` 的 diff 只有这三处（+8/−12 行），核对脚本 `verify/v196_full.py` 已更新（hook/end 改为 90/98，新增合并与括号检查），**73/73 全过**，Logos 预处理 exit 0。
+
+---
+
+## Push / Build（构建助手追加，2026-12-09）
+
+- 第一次推送：commit 58fda3ee（Tweak.xm、control、V196_CHECK.md、verify/v196_full.py），构建 #199（run 48229566444）失败，见上节。
+- 修复后重推：commit e4f3771b（Tweak.xm、V196_CHECK.md、verify/v196_full.py；control 未变），读回远程 Tweak.xm blob 1a404953 与本地一致。
+- 构建 **#200**：run ID 48230053614，状态 **Success**（2026-12-09 04:38:58Z 创建，04:40:17Z 完成，约 79 秒）。运行页面：https://github.com/NaoNao29/iOS/actions/runs/48230053614
+- Artifact：**DouyinHelper-dylib**，ID **16249427578**，大小 **1,546,345 字节**，digest `sha256:7fff8a681ff312e95615d34368e7d083dae46ddd701d332770fbbf8247bae2fc`，未过期。下载链接：https://github.com/NaoNao29/iOS/actions/runs/48230053614/artifacts/16249427578
+- zip 本身未验（子代理下载 artifact 返回 401，已知限制），需主代理走浏览器任务下载后本地核对（sha256sum 对上面这个 digest、unzip、`file` 看 arm64+arm64e、`strings` 查 `1.9-6` 以及新符号 `DHMyCommentTag` / `DHCommentTagInjectRequest`）。
+
+---
+
+## v1.9-6 修订版（2026-12-09，构建助手追加）
+
+### 修订版 patch 来源
+
+- 用户上传：`douyin-helper-v1.9-6-comment-color-05664464.patch`（420 行，12 个 hunk，普通 unified diff，`--- Tweak.xm.orig` / `+++ Tweak.xm`，无 git index）与已打好补丁的完整文件 `Tweak-156b1028.xm`（19,614 行）。这次没有 control 文件——版本号仍是 1.9-6，control 仍是 1.906.0，不用改 control，不用新开版本号。
+- **关键**：这个修订版 patch 的 base 是 **v1.9-5**（版本行从 `@"1.9-5"` 改成 `@"1.9-6"`），不是已交付的 v1.9-6。所以没有直接打到本地 v1.9-6 上，而是打到备份 `Tweak.xm.v195.bak`（v1.9-5 原版）上，`git apply --check` 通过，apply 结果与上传的 `Tweak-156b1028.xm` **逐字节一致**。本地已交付的 v1.9-6 已另存为 `Tweak.xm.v196.bak`。
+- 上传文件里两处 v1.70 构建修复都在（842 行 `static UIView *dhSortPanelMask`，`||` 加括号版），两处 v1.9-5 构建修复都在（dhBarHotProbe 定义在 648 行、DHHotBarTransparentEnabled 前向声明在 59 行）；`@interface AWELeftSideBarEntranceView : UIView @end` 保留在 17517 行；DHIconTile 未加回（仅 v1.67 注释，1 处）；v1.9-5 的图标自定义（DHIconSpecs / DHIconPickerDelegate）、上升热点透明（DHHotBarTransparentEnabled）、跳过插播广告（DHAdSkipEnabled / DHAdSkipTick）都在。
+
+### 修订版相对上一版 v1.9-6 多改的内容（diff 本地已交付版 19,545 行 → 上传 19,614 行，+65 行净增）
+
+1. **「发布探测」诊断**：新增 `dhCommentPostSeen` / `dhCommentPostLastURL` / `dhCommentPostUrlLog`（653–655 行），诊断加两行「发布探测：POST 共 N 次，最近 URL=…」与「评论类 POST: …」（1634–1635 行）。
+2. **真正原因找到了**：她在注释里写明——抖音 41.4.0 发评论走的是 AWENetworkService（隐私功能早已 hook 的同一个入口），**不是**普通的 NSURLSession 请求；评论正文到的是 `params` 字典，不是 HTTP body 字符串——所以上一版只 hook NSURLSession 的注入从来没触发过（诊断里「已注入 0 次」）。两条入口都留着：字典形式是主路，NSURLSession 形式作兜底。
+3. **新增 `DHCommentTagInjectParams`**（约 18460 行）：给 params 字典里 `text` / `content` 字段追加标记（只认这两个字段名，大小写不敏感；已带标记跳过；正文为空或 ≥1000 字不注入；字典先 `mutableCopy` 再改，不动调用方的原对象；只改第一个命中的正文字段就 `break`；注入成功才 `dhMyCommentTagInjected++` 并更新 `dhMyCommentTagProbe`）。
+4. **AWENetworkService post hook 扩展**（18678 行起，仍是同一个 `%hook AWENetworkService` block 内，原有 `postProfileRecordWithKey` 两方法不动）：每个 POST 都计数并记最近 URL（超 90 字符截断）；URL 含 `comment` 或 `reply` 的记进 `dhCommentPostUrlLog`（上限 600 字符、去重）；URL 匹配 `/comment/publish`、`/comment/insert`、`/aweme/v1/comment/` 时 `params = DHCommentTagInjectParams(params)`，再 `%orig(URLString, params, completion)`。get hook 只保留隐私拦截，不计数。
+5. **新增 `DHMyCommentShouldPaint`**（约 18407 行）：正文在标记表或本机表里命中才值得染色；`UILabel setText:` 里先判它，命中就把正文包成 attributed string 走 `DHMyCommentPaint` 再 `setAttributedText:`，这样纯文本标签上的带标记评论也能变色（`setText:` 本身带不了属性，直接塞 attributed string 会出乱码）。
+6. 其余：注入函数前的注释改写（说明两条入口），`DHCommentPublishURLMatches` 不变。
+
+### 新 hook 签名核对（AwemeCore 方法表，dh_method_enc.py）
+
+- `AWENetworkService + postWithURLString:params:completion:` → `@40@0:8@16@24@?32`，存在；与 patch 里的 `+ (id)postWithURLString:(NSString *)URLString params:(id)params completion:(id)completion` 一致。
+- `AWENetworkService + getWithURLString:params:completion:` → `@40@0:8@16@24@?32`，存在；与 patch 里的声明一致。
+- 两个方法在文件里各只有一处定义，无 Logos 撞车。
+
+### `&` / `=` / `+` 编码问题：这次修订版没修
+
+- `DHCommentTagInjectInBody` 里重编码仍用 `URLQueryAllowedCharacterSet`（18488 行、18504 行两处），它不转义 `&`、`=`、`+`。正文含 `&`（如 A&B）时服务端仍会把正文读成 `A`、标记丢了；含字面 `+` 时服务端仍会读成空格。常见评论（无 `&`/`+`）不受影响。**注意**：这次新增的主路 `DHCommentTagInjectParams` 是直接往 params 字典里追加标记，不走 URL 编码，所以走 AWENetworkService 主路发出的评论不受这个编码问题影响；只有兜底的 NSURLSession body 路径还带着这个问题。修法仍是重编码改用排除 `&`、`=`、`+` 的自定义字符集——未擅自改她的 patch，等她确认。
+
+### 构建 #199 的两处修复：修订版 patch 里又回来了，已重新处理
+
+- 修订版 patch 的 base 是 v1.9-5，所以它**重新引入了构建 #199 的两个问题**：①又加了一个独立的 `%hook NSURLSession` block（18559 行），定义同样的两个 dataTask 方法，Logos 符号撞车；②`DHCommentTagInjectInBody` 里 `||` 裸 `&&`（18490 行）又回来了，`-Werror,-Wlogical-op-parentheses`。
+- 修法与 #199 完全相同：删掉独立的 block，两个 dataTask 方法改成链式调用 `DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request))`，downloadTask 不动；`||` 加括号。其余一字未动。本地与上传的 `Tweak-156b1028.xm` 的 diff 只有这三处（+9/−11 行），核对脚本 `verify/v196b_full.py` **64/64 全过**，Logos 预处理 exit 0，hook/end/group 90/98/8（与已交付 v1.9-6 一致，上传文件是 91/99）。

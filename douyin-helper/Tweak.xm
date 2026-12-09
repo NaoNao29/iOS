@@ -650,6 +650,9 @@ static NSInteger dhMyCommentSeen = 0, dhMyCommentPainted = 0;   // v1.9-5
 static NSInteger dhMyCommentTagInjected = 0;                     // v1.9-6: tags added to published bodies
 static NSInteger dhMyCommentTagSeen = 0;                          // v1.9-6: tagged bodies recognised
 static NSString *dhMyCommentTagProbe = nil;                      // v1.9-6: last injection note
+static NSInteger dhCommentPostSeen = 0;                          // v1.9-6: AWENetworkService POSTs seen
+static NSString *dhCommentPostLastURL = nil;                     // v1.9-6: last POST URL (any)
+static NSString *dhCommentPostUrlLog = nil;                      // v1.9-6: comment-ish POST URLs collected
 static BOOL DHMyCommentColorEnabled(void);
 static BOOL DHMyCommentColorRed(void);
 // v1.9-6 forward declarations: the comment-copy hook (line ~18000) and the
@@ -1628,6 +1631,8 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"我的评论变色: %@ %@，模式=%@，认出我的评论 %ld 条，已上色 %ld 次，我的uid=%@\n", DHMyCommentColorEnabled() ? @"开" : @"关", DHMyCommentColorRed() ? @"红" : @"蓝", DHMyCommentCrossDeviceEnabled() ? @"跨设备（写标记）" : @"仅本机", (long)dhMyCommentSeen, (long)dhMyCommentPainted, [DHDefaults() stringForKey:@"DouyinHelperMeUID"].length ? @"有" : @"无（用昵称匹配）"];
     [r appendFormat:@"  跨设备标记: 已注入 %ld 次，最近：%@\n", (long)dhMyCommentTagInjected, dhMyCommentTagProbe ?: @"（还没发布过评论）"];
+    [r appendFormat:@"  发布探测: POST 共 %ld 次，最近 URL=%@\n", (long)dhCommentPostSeen, dhCommentPostLastURL ?: @"（还没发过 POST）"];
+    [r appendFormat:@"  评论类 POST: %@\n", dhCommentPostUrlLog.length ? dhCommentPostUrlLog : @"（没见到含 comment/reply 的 POST）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
@@ -18398,6 +18403,17 @@ static void DHMyCommentNote(id comment, NSString *content) {
     }
     DHMyCommentUnlock();
 }
+// YES when this body text would be coloured (tag recorded, or it is mine).
+static BOOL DHMyCommentShouldPaint(NSString *text) {
+    if (!DHMyCommentColorEnabled() || ![text isKindOfClass:[NSString class]] || !text.length) return NO;
+    NSString *k = DHMyCommentKey(text);
+    if (!k) return NO;
+    DHMyCommentLock();
+    BOOL hit = (dhMyCommentTagColors[k] != nil) ||
+               (dhMyCommentTexts.count && [dhMyCommentTexts containsObject:k]);
+    DHMyCommentUnlock();
+    return hit;
+}
 static NSAttributedString *DHMyCommentPaint(NSAttributedString *a) {
     if (![a isKindOfClass:[NSAttributedString class]] || a.length == 0 || a.length > 2000) return a;
     if (!DHMyCommentColorEnabled()) return a;
@@ -18425,18 +18441,47 @@ static NSAttributedString *DHMyCommentPaint(NSAttributedString *a) {
     return m;
 }
 // ---------- v1.9-6: cross-device tag injection at comment publish ----------
-// Douyin routes the comment POST through /aweme/v1/comment/publish (or the
-// related reply endpoints). The body is URL form or multipart; the comment
-// text lives in the "text" / "content" field. We only append the tag when
-// the tag is not already there, so edits do not stack duplicates.
+// Douyin 41.4.0 sends comments through AWENetworkService (the same entry
+// this tweak already hooks for the privacy feature), NOT through a plain
+// NSURLSession request. The comment body therefore arrives as a `params`
+// dictionary, not as an HTTP body string — the earlier NSURLSession-only
+// hook never fired (diagnostics showed "已注入 0 次").
+// Both entry points are handled: the dictionary form (primary) and the
+// NSURLSession form (kept as a fallback in case a build routes it there).
 static BOOL DHCommentPublishURLMatches(NSString *u) {
     if (![u isKindOfClass:[NSString class]] || !u.length) return NO;
     return [u containsString:@"/comment/publish"] ||
            [u containsString:@"/comment/insert"] ||
            [u containsString:@"/aweme/v1/comment/"];
 }
-// Percent-decoded round trip: the body is form-encoded, so the tag arrives
-// as %E2%81%A3 / %E2%81%A4. Compare against the decoded form and re-encode.
+// Append the tag to every text-ish field of a params dictionary. Douyin
+// names the field "text"; "content" is accepted as a fallback. The
+// dictionary is copied so the caller's object is never mutated in place.
+static id DHCommentTagInjectParams(id params) {
+    if (!DHMyCommentColorEnabled() || !DHMyCommentCrossDeviceEnabled()) return params;
+    if (![params isKindOfClass:[NSDictionary class]]) return params;
+    NSString *tag = DHMyCommentTag();
+    NSMutableDictionary *m = [(NSDictionary *)params mutableCopy];
+    BOOL injected = NO;
+    for (NSString *key in [m copy]) {
+        NSString *keyLower = [key lowercaseString];
+        if (!([keyLower isEqualToString:@"text"] || [keyLower isEqualToString:@"content"])) continue;
+        id v = m[key];
+        if (![v isKindOfClass:[NSString class]]) continue;
+        NSString *s = v;
+        if ([s containsString:DH_TAG_RED] || [s containsString:DH_TAG_BLUE]) continue;   // already tagged
+        if (!s.length || s.length >= 1000) continue;
+        m[key] = [s stringByAppendingString:tag];
+        injected = YES;
+        break;   // only the body field is tagged; "content" elsewhere is left alone
+    }
+    if (!injected) return params;
+    dhMyCommentTagInjected++;
+    dhMyCommentTagProbe = [NSString stringWithFormat:@"已注入 %@", DHMyCommentColorRed() ? @"红" : @"蓝"];
+    return m;
+}
+// Percent-decoded round trip for the NSURLSession fallback: the body is
+// form-encoded, so the tag arrives as %E2%81%A3 / %E2%81%A4.
 static NSString *DHCommentTagInjectInBody(NSString *body) {
     if (![body isKindOfClass:[NSString class]] || !body.length) return body;
     NSString *tag = DHMyCommentTag();
@@ -18496,19 +18541,27 @@ static NSURLRequest *DHCommentTagInjectRequest(NSURLRequest *req) {
 - (void)setAttributedText:(NSAttributedString *)text {
     %orig(DHMyCommentPaint(text));
 }
-// v1.9-6: plain-text labels never see DHMyCommentPaint, so the tag would
-// otherwise sit in the body as an invisible character. Strip it here; a
-// plain text label cannot be coloured anyway, so nothing is lost.
+// v1.9-6: plain-text labels never reach DHMyCommentPaint. Strip the tag, and
+// when the body carries a colour tag, forward it to setAttributedText:
+// instead so it is actually coloured (setText: cannot carry attributes,
+// so handing an attributed string to it would print garbage).
 - (void)setText:(NSString *)text {
+    if (![text isKindOfClass:[NSString class]] || !text.length) { %orig(text); return; }
+    if (DHMyCommentShouldPaint(text)) {
+        NSAttributedString *painted = DHMyCommentPaint([[NSAttributedString alloc] initWithString:text]);
+        if (painted != nil) { [self setAttributedText:painted]; return; }
+    }
     %orig(DHMyCommentStripTag(text));
 }
 %end
 
 // v1.9-6: tag the outgoing comment body in cross-device mode.
-// (build #199 fix: this used to be a second %hook NSURLSession block here,
-// but Logos emits one _logos_method$ symbol per (class, method), so two
-// blocks defining the same two dataTask methods collide. Both rewrites now
-// chain in the single NSURLSession block below.)
+// (build #199 fix, re-applied in the v1.9-6 revision: a second %hook
+// NSURLSession block here defining the same two dataTask methods collides —
+// Logos emits one _logos_method$ symbol per (class, method). Both rewrites
+// chain in the single NSURLSession block below. The revision patch was based
+// on v1.9-5, so it re-introduced the separate block; merged again here.)
+
 %hook AWECommentModel
 - (NSString *)content {
     NSString *r = %orig;
@@ -18627,7 +18680,21 @@ static BOOL DHPrivacyIsBlockObject(id object) {
         }
         return nil;
     }
-    return %orig;
+    // v1.9-6: comment publish route — append the colour tag to the body.
+    // Every POST is also recorded so the real comment endpoint can be
+    // identified from the diagnostics even when the path guess is wrong.
+    dhCommentPostSeen++;
+    if ([URLString isKindOfClass:[NSString class]]) {
+        dhCommentPostLastURL = URLString.length > 90 ? [URLString substringToIndex:90] : URLString;
+        if ([URLString containsString:@"comment"] || [URLString containsString:@"reply"]) {
+            if (!dhCommentPostUrlLog) dhCommentPostUrlLog = @"";
+            if (dhCommentPostUrlLog.length < 600 && ![dhCommentPostUrlLog containsString:dhCommentPostLastURL]) {
+                dhCommentPostUrlLog = [dhCommentPostUrlLog stringByAppendingFormat:@"%@\n", dhCommentPostLastURL];
+            }
+        }
+    }
+    if (DHCommentPublishURLMatches(URLString)) params = DHCommentTagInjectParams(params);
+    return %orig(URLString, params, completion);
 }
 + (id)getWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
     if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
