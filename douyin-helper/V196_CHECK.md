@@ -136,3 +136,15 @@ v1.9-5 的「我的评论变色」是**纯本地渲染**：`UILabel setAttribute
 - **一处真实问题（不拦构建，等她定）**：`DHCommentTagInjectInBody` 重编码用的是 `URLQueryAllowedCharacterSet`，这个集合**不转义 `&`、`=`、`+`**。正文里含 `&` 时（如 `A&B`），重编码后字段边界会被打断：`text=A&B…%E2%81%A4`，服务端会把正文读成 `A`，标记丢在无名片段里；含字面 `+`（原先是 `%2B`）时重编码后仍是 `+`，服务端按表单规则会读成空格。她的 Node 复刻用的是 `encodeURIComponent` 语义（会转义 `&`/`=`/`+`），所以第 5 项在 Node 里过了，但真机 ObjC 代码行为不同。常见评论（无 `&`/`+`）不受影响；修法是重编码改用排除 `&`、`=`、`+` 的自定义字符集——未擅自改她的 patch，等她确认。
 - `dhMyCommentTagSeen` 只写不读（诊断没用它）：静态全局变量，写操作本身算使用，不会触发构建警告，只是诊断里看不到“认出带标记正文 N 条”这个数。
 - 边缘观察：`AWECommentModel -content` 里调用 `DHMyCommentNote` 的条件是 `dhMyCommentTexts.count < 500`（v1.9-5 就有的门槛）；自己评论记满 500 条后，别人带标记的评论也不会再进 `dhMyCommentTagColors`。不影响常见使用。
+
+---
+
+## 构建 #199 失败与修复（构建助手追加，2026-12-09）
+
+- 第一次推送（commit 58fda3ee）构建 #199（run 48229566444）失败，Build 步骤 5 个报错，日志原文：
+  1. `Tweak.xm:11193: redefinition of '_logos_orig$_ungrouped$NSURLSession$dataTaskWithRequest$completionHandler$'`（及同名 `dataTaskWithRequest:`）
+  2. `Tweak.xm:18445:55: '&&' within '||' [-Werror,-Wlogical-op-parentheses]`，行：`if ([body containsString:tag] || [escaped length] && [body containsString:escaped]) return body;`
+  3. `Tweak.xm:19431/19437: redefinition of '_logos_method$_ungrouped$NSURLSession$dataTaskWithRequest$...'`
+- 原因 1：文件里早已有一个 `%hook NSURLSession`（约 19430 行，实况照片水印地址改写，含同样的两个 dataTask 方法），v1.9-6 又加了一个 `%hook NSURLSession` 定义同样的两个方法；Logos 按（类，方法）只生成一份 `_logos_method$` / `_logos_orig$` 静态符号，两处定义撞车。修法：删掉 v1.9-6 单独的 block，两个 dataTask 方法改成链式调用 `DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request))`，downloadTask 方法不动（标记注入只走 data 任务）。水印改写与标记注入的行为都保留。
+- 原因 2：`||` 里裸 `&&`，与 v1.70 的水印 dump 同类问题；修法：`|| ([escaped length] && [body containsString:escaped])` 加括号。
+- 其余一字未动。本地与用户上传的 `Tweak-363a4be3.xm` 的 diff 只有这三处（+8/−12 行），核对脚本 `verify/v196_full.py` 已更新（hook/end 改为 90/98，新增合并与括号检查），**73/73 全过**，Logos 预处理 exit 0。

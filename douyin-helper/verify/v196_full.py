@@ -20,9 +20,22 @@ s = open(TWEAK, encoding="utf-8", errors="replace").read()
 lines = s.splitlines()
 up = open(UPLOAD, encoding="utf-8", errors="replace").read()
 
-# 1. byte identity with the uploaded file
-check("apply result byte-identical to uploaded Tweak-363a4be3.xm",
-      hashlib.sha256(s.encode()).hexdigest() == hashlib.sha256(up.encode()).hexdigest())
+# 1. local file vs the uploaded file: differs ONLY by the build #199 fixes
+# (duplicate NSURLSession hook merged + && parenthesised). The patch itself
+# applied byte-identically before the fixes; this check pins the divergence.
+import difflib
+udiff = list(difflib.unified_diff(up.splitlines(), s.splitlines(), lineterm=""))
+added = [l[1:] for l in udiff if l.startswith("+") and not l.startswith("+++")]
+removed = [l[1:] for l in udiff if l.startswith("-") and not l.startswith("---")]
+check("local differs from upload only by the build #199 fixes",
+      len(added) == 8 and len(removed) == 12 and
+      any("this used to be a second %hook NSURLSession block" in l for l in added) and
+      any("DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)), completionHandler" in l for l in added) and
+      any("DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)))" in l for l in added) and
+      any("([escaped length] && [body containsString:escaped])" in l for l in added) and
+      any("return %orig(DHCommentTagInjectRequest(request), completionHandler);" in l for l in removed) and
+      any("return %orig(DHCommentTagInjectRequest(request));" in l for l in removed),
+      f"+{len(added)} -{len(removed)} lines")
 
 # 2. version
 check("DH_PLUGIN_VERSION is 1.9-6",
@@ -51,11 +64,20 @@ check("DHIconTile not back (only the v1.67 comment)",
       s.count("DHIconTile") == 1)
 
 # 6. Logos balance
-check("hook/end/group balance 91/99/8 (end = hook + group)",
+# (build #199 fix: the v1.9-6 NSURLSession block was merged into the existing
+# one, so hook/end are 90/98 here, not 91/99)
+check("hook/end/group balance 90/98/8 (end = hook + group)",
       s.count("\n%hook") + s.count("\n%group") == s.count("\n%end") and
-      len(re.findall(r"^%hook", s, re.M)) == 91 and
-      len(re.findall(r"^%end", s, re.M)) == 99 and
+      len(re.findall(r"^%hook", s, re.M)) == 90 and
+      len(re.findall(r"^%end", s, re.M)) == 98 and
       len(re.findall(r"^%group", s, re.M)) == 8)
+check("only one %hook NSURLSession block (build #199 redefinition fix)",
+      len(re.findall(r"^%hook NSURLSession", s, re.M)) == 1)
+check("comment-tag inject chains after watermark rewrite in dataTask hooks",
+      "DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)), completionHandler" in s and
+      "DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)))" in s)
+check("no bare && inside || in tag-inject fast bail (build #199 -Werror fix)",
+      "([escaped length] && [body containsString:escaped])" in s)
 
 # 7. brace balance with a proper tokenizer (strings/comments excluded)
 def brace_depth(text):

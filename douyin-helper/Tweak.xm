@@ -18442,7 +18442,7 @@ static NSString *DHCommentTagInjectInBody(NSString *body) {
     NSString *tag = DHMyCommentTag();
     NSString *escaped = [tag stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
     // Fast bail: the tag is already present in either form.
-    if ([body containsString:tag] || [escaped length] && [body containsString:escaped]) return body;
+    if ([body containsString:tag] || ([escaped length] && [body containsString:escaped])) return body;
     NSArray *fields = [body componentsSeparatedByString:@"&"];
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:fields.count];
     BOOL injected = NO;
@@ -18505,15 +18505,10 @@ static NSURLRequest *DHCommentTagInjectRequest(NSURLRequest *req) {
 %end
 
 // v1.9-6: tag the outgoing comment body in cross-device mode.
-%hook NSURLSession
-- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
-    return %orig(DHCommentTagInjectRequest(request), completionHandler);
-}
-- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
-    return %orig(DHCommentTagInjectRequest(request));
-}
-%end
-
+// (build #199 fix: this used to be a second %hook NSURLSession block here,
+// but Logos emits one _logos_method$ symbol per (class, method), so two
+// blocks defining the same two dataTask methods collide. Both rewrites now
+// chain in the single NSURLSession block below.)
 %hook AWECommentModel
 - (NSString *)content {
     NSString *r = %orig;
@@ -19428,14 +19423,15 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     return m;
 }
 %hook NSURLSession
+// v1.9-6: comment-tag inject chains after the watermark rewrite (see above).
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
-    return %orig(DHShareLiveRewriteRequest(request), completionHandler);
+    return %orig(DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)), completionHandler);
 }
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
     return %orig(DHShareLiveRewriteRequest(request), completionHandler);
 }
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
-    return %orig(DHShareLiveRewriteRequest(request));
+    return %orig(DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)));
 }
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request {
     return %orig(DHShareLiveRewriteRequest(request));
