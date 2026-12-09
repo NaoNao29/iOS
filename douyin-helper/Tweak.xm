@@ -653,6 +653,9 @@ static NSString *dhMyCommentTagProbe = nil;                      // v1.9-6: last
 static NSInteger dhCommentPostSeen = 0;                          // v1.9-6: AWENetworkService POSTs seen
 static NSString *dhCommentPostLastURL = nil;                     // v1.9-6: last POST URL (any)
 static NSString *dhCommentPostUrlLog = nil;                      // v1.9-6: comment-ish POST URLs collected
+static NSInteger dhSessionSeen = 0;                              // v1.9-6: NSURLSession tasks created
+static NSString *dhSessionLastURL = nil;                         // v1.9-6: last NSURLSession URL
+static NSString *dhSessionCommentLog = nil;                      // v1.9-6: NSURLSession URLs mentioning comment
 static BOOL DHMyCommentColorEnabled(void);
 static BOOL DHMyCommentColorRed(void);
 // v1.9-6 forward declarations: the comment-copy hook (line ~18000) and the
@@ -1631,8 +1634,10 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"我的评论变色: %@ %@，模式=%@，认出我的评论 %ld 条，已上色 %ld 次，我的uid=%@\n", DHMyCommentColorEnabled() ? @"开" : @"关", DHMyCommentColorRed() ? @"红" : @"蓝", DHMyCommentCrossDeviceEnabled() ? @"跨设备（写标记）" : @"仅本机", (long)dhMyCommentSeen, (long)dhMyCommentPainted, [DHDefaults() stringForKey:@"DouyinHelperMeUID"].length ? @"有" : @"无（用昵称匹配）"];
     [r appendFormat:@"  跨设备标记: 已注入 %ld 次，最近：%@\n", (long)dhMyCommentTagInjected, dhMyCommentTagProbe ?: @"（还没发布过评论）"];
-    [r appendFormat:@"  发布探测: POST 共 %ld 次，最近 URL=%@\n", (long)dhCommentPostSeen, dhCommentPostLastURL ?: @"（还没发过 POST）"];
+    [r appendFormat:@"  发布探测: AWENetworkService POST %ld 次，最近 URL=%@\n", (long)dhCommentPostSeen, dhCommentPostLastURL ?: @"（还没发过 POST）"];
     [r appendFormat:@"  评论类 POST: %@\n", dhCommentPostUrlLog.length ? dhCommentPostUrlLog : @"（没见到含 comment/reply 的 POST）"];
+    [r appendFormat:@"  NSURLSession: 共 %ld 次，最近 URL=%@\n", (long)dhSessionSeen, dhSessionLastURL ?: @"（没创建过 session 任务）"];
+    [r appendFormat:@"  NSURLSession 评论类: %@\n", dhSessionCommentLog.length ? dhSessionCommentLog : @"（没见到含 comment/reply 的 URL）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
@@ -18448,6 +18453,23 @@ static NSAttributedString *DHMyCommentPaint(NSAttributedString *a) {
 // hook never fired (diagnostics showed "已注入 0 次").
 // Both entry points are handled: the dictionary form (primary) and the
 // NSURLSession form (kept as a fallback in case a build routes it there).
+// v1.9-6: network probe. Records whether NSURLSession carries traffic at
+// all, and which URLs mention "comment", so the real publish endpoint can be
+// identified from the diagnostics instead of guessed.
+static void DHProbeRecordRequest(NSURLRequest *req) {
+    if (!req.URL) return;
+    dhSessionSeen++;
+    NSString *u = req.URL.absoluteString;
+    if (!u.length) return;
+    dhSessionLastURL = u.length > 90 ? [u substringToIndex:90] : u;
+    if ([u containsString:@"comment"] || [u containsString:@"reply"]) {
+        NSString *shortU = u.length > 90 ? [u substringToIndex:90] : u;
+        if (!dhSessionCommentLog) dhSessionCommentLog = @"";
+        if (dhSessionCommentLog.length < 800 && ![dhSessionCommentLog containsString:shortU]) {
+            dhSessionCommentLog = [dhSessionCommentLog stringByAppendingFormat:@"%@\n", shortU];
+        }
+    }
+}
 static BOOL DHCommentPublishURLMatches(NSString *u) {
     if (![u isKindOfClass:[NSString class]] || !u.length) return NO;
     return [u containsString:@"/comment/publish"] ||
@@ -18555,12 +18577,12 @@ static NSURLRequest *DHCommentTagInjectRequest(NSURLRequest *req) {
 }
 %end
 
-// v1.9-6: tag the outgoing comment body in cross-device mode.
-// (build #199 fix, re-applied in the v1.9-6 revision: a second %hook
-// NSURLSession block here defining the same two dataTask methods collides —
-// Logos emits one _logos_method$ symbol per (class, method). Both rewrites
-// chain in the single NSURLSession block below. The revision patch was based
-// on v1.9-5, so it re-introduced the separate block; merged again here.)
+// (build #199 fix, re-applied a third time in the v1.9-6 revision 2: a second
+// %hook NSURLSession block here defining the same two dataTask methods collides —
+// Logos emits one _logos_method$ symbol per (class, method). Probe + tag inject +
+// watermark rewrite all chain in the single NSURLSession block below. This file
+// was based on the pre-revision state, so it re-introduced the separate block;
+// merged again here. uploadTask only probes, it never injects or rewrites.)
 
 %hook AWECommentModel
 - (NSString *)content {
@@ -19490,18 +19512,23 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     return m;
 }
 %hook NSURLSession
-// v1.9-6: comment-tag inject chains after the watermark rewrite (see above).
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
+    DHProbeRecordRequest(request);
     return %orig(DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)), completionHandler);
 }
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
     return %orig(DHShareLiveRewriteRequest(request), completionHandler);
 }
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+    DHProbeRecordRequest(request);
     return %orig(DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)));
 }
 - (NSURLSessionDownloadTask *)downloadTaskWithRequest:(NSURLRequest *)request {
     return %orig(DHShareLiveRewriteRequest(request));
+}
+- (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)data completionHandler:(id)completionHandler {
+    DHProbeRecordRequest(request);
+    return %orig(request, data, completionHandler);
 }
 %end
 %hook AVAssetExportSession

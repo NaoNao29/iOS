@@ -192,3 +192,43 @@ v1.9-5 的「我的评论变色」是**纯本地渲染**：`UILabel setAttribute
 
 - 修订版 patch 的 base 是 v1.9-5，所以它**重新引入了构建 #199 的两个问题**：①又加了一个独立的 `%hook NSURLSession` block（18559 行），定义同样的两个 dataTask 方法，Logos 符号撞车；②`DHCommentTagInjectInBody` 里 `||` 裸 `&&`（18490 行）又回来了，`-Werror,-Wlogical-op-parentheses`。
 - 修法与 #199 完全相同：删掉独立的 block，两个 dataTask 方法改成链式调用 `DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request))`，downloadTask 不动；`||` 加括号。其余一字未动。本地与上传的 `Tweak-156b1028.xm` 的 diff 只有这三处（+9/−11 行），核对脚本 `verify/v196b_full.py` **64/64 全过**，Logos 预处理 exit 0，hook/end/group 90/98/8（与已交付 v1.9-6 一致，上传文件是 91/99）。
+
+---
+
+## Push / Build（修订版，构建助手追加，2026-12-09）
+
+- 推送：commit 16ecda68fce3b96b9b59d5d9d7d0adc26f90bb95（Tweak.xm、V196_CHECK.md、verify/v196b_full.py、verify/v196b_poll_build.py；**control 未变，未推**），审批卡已点允许。读回远程 Tweak.xm blob `e2c191451d1db3c4ee8ac18ffe3e22c68304971f` 与本地 `git hash-object` 一致。
+- 构建 **#201**：run ID 48232860636，状态 **Success**（2026-12-09 05:01:38Z 创建，05:03:04Z 完成，约 86 秒，一次成功，没有排队等 Mac runner）。运行页面：https://github.com/NaoNao29/iOS/actions/runs/48232860636
+- Artifact：**DouyinHelper-dylib**，ID **16250114011**，大小 **1,552,579 字节**，digest `sha256:5bcda155297be4b2cff715feaf7d08e51fa477f998ae222af46d7239204da41b`，未过期。下载链接：https://github.com/NaoNao29/iOS/actions/runs/48232860636/artifacts/16250114011
+- zip 本身未验（子代理下载 artifact 返回 401，已知限制），需主代理走浏览器任务下载后本地核对（sha256sum 对上面这个 digest、unzip、`file` 看 arm64+arm64e、`strings` 查 `1.9-6` 以及新符号 `DHCommentTagInjectParams` / `DHMyCommentShouldPaint` / `dhCommentPostSeen`，并确认 `DHIconTile` 已不在包里）。
+
+---
+
+## v1.9-6 修订版二（NSURLSession 探测，2026-12-09，构建助手追加）
+
+### 上传文件来源
+
+- 用户只上传了一个完整文件 `~/workspace/user/files/Tweak-f6c53cb7.xm`（19,644 行），**没有 patch，也没有 control**。版本号仍是 `DH_PLUGIN_VERSION @"1.9-6"`，control 仍是 1.906.0，未改。
+- 与已交付的 v1.9-6 修订版（`Tweak.xm.v196r.bak`，19,612 行，commit 16ecda68）逐字节比对：plain `diff` 共 66 行（删 10 行 / 加 42 行 / 其余为 hunk 头），不是 identical，所以重建。
+
+### 相对已交付修订版的 diff（66 行）
+
+1. **新增 NSURLSession 探测**：三个诊断变量 `dhSessionSeen` / `dhSessionLastURL` / `dhSessionCommentLog`（655–658 行）+ 新函数 `DHProbeRecordRequest(NSURLRequest *)`（18456–18472 行，计数所有 NSURLSession 任务并收集含 comment/reply 的 URL，上限 800 字符、去重）。
+2. **诊断改动**：`发布探测` 一行改成 `AWENetworkService POST N 次`，新增两行 `NSURLSession: 共 N 次，最近 URL=…` 与 `NSURLSession 评论类: …`。
+3. **构建 #199 的两处修复又被 revert 了**（上传文件是基于修订版 patch 之前的状态再加探测）：①18490 行 `||` 里的 `&&` 又变回裸的了；②又加了一个独立的 `%hook NSURLSession` block（约 18581 行，含两个 dataTask 方法 + 新增的 `uploadTaskWithRequest:fromData:completionHandler:`，每个方法里调 `DHProbeRecordRequest(request)`，dataTask 里调 `%orig(DHCommentTagInjectRequest(request), …)`），同时旧的那个 block（水印改写）里又只剩 `DHShareLiveRewriteRequest(request)`，链式调用没了。两个 block 定义同样的两个 dataTask 方法，Logos 会撞车，构建 #199 就是这么失败的。
+
+### 构建 #199 修复第三次重做（只动这几处，其余一字不动）
+
+- 合并两个 `%hook NSURLSession` block 成一个（19514 行起，共 5 个方法）：
+  - `dataTaskWithRequest:completionHandler:` 与 `dataTaskWithRequest:`：先调 `DHProbeRecordRequest(request)`，再 `%orig(DHCommentTagInjectRequest(DHShareLiveRewriteRequest(request)), …)`——**探测 + 标记注入 + 水印改写三者都在**；
+  - `downloadTaskWithRequest:completionHandler:` 与 `downloadTaskWithRequest:`：不动，只做水印改写；
+  - `uploadTaskWithRequest:fromData:completionHandler:`（新增）：调 `DHProbeRecordRequest(request)` 后 `%orig(request, data, completionHandler)`——**只探测，不注入、不改写**。uploadTask 签名是 Foundation 标准方法（completionHandler 用 `id`，与现有 dataTask hook 的写法一致）。
+- 18490 行 `||` 里的裸 `&&` 加括号（与 v1.70 / 构建 #199 同类问题）。
+- 本地与上传的 `Tweak-f6c53cb7.xm` 的 diff 只有这几处（+15/−20 行）。核对脚本 `verify/v196c_full.py` **77/77 全过**，Logos 预处理 exit 0，hook/end/group 90/98/8（与已交付修订版一致；上传文件单独算是 91/99）。
+- 保留项复核：两处 v1.70 修复都在（845 行 `static UIView *dhSortPanelMask`，水印 dump `||` 加括号版），两处 v1.9-5 构建修复都在（dhBarHotProbe 定义在 648 行、DHHotBarTransparentEnabled 前向声明在 59 行）；`@interface AWELeftSideBarEntranceView : UIView @end` 在 17522 行；DHIconTile 未加回（仅 v1.67 注释，1 处）；v1.9-5 图标自定义 / 上升热点透明 / 跳过插播广告、v1.9-6 修订版的 DHCommentTagInjectParams / AWENetworkService post hook / 发布探测都在。
+- 新代码检查：`DHProbeRecordRequest` 定义在 18459 行、使用在 19516/19523/19530 行（定义先于使用），3 个调用者；诊断变量声明在 655–658 行、使用在诊断 1639–1640 行和函数里（先声明后使用）；花括号配平深度 0。
+- `&` / `=` / `+` 编码问题：**这次上传文件里也没修**——`DHCommentTagInjectInBody` 里重编码仍用 `URLQueryAllowedCharacterSet`（18510、18526 行两处）。但走 AWENetworkService 字典主路发出的评论不受影响；只有兜底的 NSURLSession body 路径还带着这个问题。修法仍是重编码改用排除 `&`、`=`、`+` 的自定义字符集——未擅自改，等她确认。核对脚本里已把这点钉成一项检查（确认仍是 URLQueryAllowedCharacterSet，共 2 处），免得有人误以为修好了。
+
+### Push / Build（修订版二，构建助手追加，2026-12-09）
+
+- 推送：待填。
