@@ -449,7 +449,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-2"
+#define DH_PLUGIN_VERSION @"1.9-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -18797,7 +18797,8 @@ static void DHFavSetRemoved(UIView *v, BOOL on) {
 static void DHFavSetShift(UIView *v, CGFloat dx) {
     BOOL ours = objc_getAssociatedObject(v, &kDHFavShiftKey) != nil;
     if (dx != 0) {
-        v.transform = CGAffineTransformMakeTranslation(dx, 0);
+        CGAffineTransform t = CGAffineTransformMakeTranslation(dx, 0);
+        if (!CGAffineTransformEqualToTransform(v.transform, t)) v.transform = t;
         objc_setAssociatedObject(v, &kDHFavShiftKey, @(dx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else if (ours) {
         v.transform = CGAffineTransformIdentity;
@@ -18892,8 +18893,16 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         }
     }
     // default 我的收藏夹, once per page
-    if (vc && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && ![objc_getAssociatedObject(vc, &kDHFavDefaultDoneKey) boolValue]) {
-        objc_setAssociatedObject(vc, &kDHFavDefaultDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // v1.9-3 (user, 2026-12-10): 我的收藏夹 / 视频 kept flashing — the fav VC
+    // is rebuilt on a chip switch, so "once per VC" re-selected 我的收藏夹 over
+    // and over. Now once per profile page (its container VC), only when
+    // the folder chip is not already selected, via the delegate alone.
+    UIViewController *owner = vc;
+    for (UIViewController *p = vc; p; p = p.parentViewController) {
+        if ([NSStringFromClass([p class]) containsString:@"ProfileBaseContainer"]) { owner = p; break; }
+    }
+    if (owner && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && ![objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) boolValue]) {
+        objc_setAssociatedObject(owner, &kDHFavDefaultDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         BOOL done = NO;
         if ([folderChip isKindOfClass:[UICollectionViewCell class]]) {
             UICollectionViewCell *cc = (UICollectionViewCell *)folderChip;
@@ -18902,7 +18911,6 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
             UICollectionView *cv = (UICollectionView *)a;
             NSIndexPath *ip = cv ? [cv indexPathForCell:cc] : nil;
             if (ip && !cc.isSelected) {
-                [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
                 if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
             }
             done = ip != nil;
@@ -18949,8 +18957,9 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
             [overlay addTarget:DHFavPlusHelperShared() action:@selector(plusTapped:) forControlEvents:UIControlEventTouchUpInside];
             [plus.superview addSubview:overlay];
         }
-        overlay.frame = CGRectInset(plus.frame, -10, -10);
-        [plus.superview bringSubviewToFront:overlay];
+        CGRect of = CGRectInset(plus.frame, -10, -10);
+        if (!CGRectEqualToRect(overlay.frame, of)) overlay.frame = of;
+        if (plus.superview.subviews.lastObject != overlay) [plus.superview bringSubviewToFront:overlay];
     } else if (overlay) {
         [overlay removeFromSuperview];
     }
@@ -18971,15 +18980,32 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         }
         UIColor *tc = [favTab isKindOfClass:[UILabel class]] ? ((UILabel *)favTab).textColor : nil;
         own.tintColor = tc ?: [UIColor secondaryLabelColor];
-        CGFloat right = CGRectGetMaxX(favTab.frame);
-        for (UIView *s in host.subviews) {
-            if (s == own || s == favTab || s.hidden || s.alpha < 0.05) continue;
-            CGRect f = s.frame;
-            if (f.size.width <= 24 && f.size.height <= 24 && CGRectGetMinX(f) >= right - 2 && CGRectGetMinX(f) - right < 12
-                && fabs(CGRectGetMidY(f) - CGRectGetMidY(favTab.frame)) < 10) right = CGRectGetMaxX(f);
+        // v1.9-3: "收藏" and "383" are separate labels (the + landed on the
+        // count); walk right over every small neighbour (count, lock) in
+        // the tab's row, searched two levels up, in host coordinates.
+        CGRect tabF = favTab.frame;
+        CGFloat right = CGRectGetMaxX(tabF), midY = CGRectGetMidY(tabF);
+        NSMutableArray<UIView *> *near = [NSMutableArray array];
+        UIView *top = host.superview ?: host;
+        NSMutableArray *st = [NSMutableArray arrayWithObject:top];
+        NSInteger g = 0;
+        while (st.count && g++ < 300) {
+            UIView *v = st.lastObject; [st removeLastObject];
+            if (v != top && v != own && v != favTab && v != host && !v.hidden && v.alpha > 0.05 && v.subviews.count == 0) [near addObject:v];
+            if (v != own) for (UIView *c in v.subviews) [st addObject:c];
         }
-        own.frame = CGRectMake(right + 2, CGRectGetMidY(favTab.frame) - 15, 30, 30);
-        [host bringSubviewToFront:own];
+        BOOL grew = YES;
+        for (NSInteger pass = 0; grew && pass < 6; pass++) {
+            grew = NO;
+            for (UIView *v in near) {
+                CGRect f = [v convertRect:v.bounds toView:host];
+                if (f.size.width > 0 && f.size.width <= 80 && f.size.height <= 30 && CGRectGetMinX(f) >= right - 4
+                    && CGRectGetMinX(f) - right < 14 && fabs(CGRectGetMidY(f) - midY) < 10 && CGRectGetMaxX(f) > right) { right = CGRectGetMaxX(f); grew = YES; }
+            }
+        }
+        CGRect nf = CGRectMake(right + 2, midY - 15, 30, 30);
+        if (!CGRectEqualToRect(own.frame, nf)) own.frame = nf;
+        if (host.subviews.lastObject != own) [host bringSubviewToFront:own];
     } else if (own) {
         [own removeFromSuperview];
         own = nil;
