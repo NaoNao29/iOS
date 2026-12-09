@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-3"
+#define DH_PLUGIN_VERSION @"1.8-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1522,6 +1522,7 @@ static NSInteger dhAdSkipCount = 0;
 static NSString *dhAdSkipProbe = nil;
 static NSString *dhAdSkipChapterProbe = nil;   // v1.8-1: chapter fields of the last video with chapters
 static NSString *dhAdYellowProbe = nil;        // v1.8-3: yellow ad tick read off the progress bar
+static NSHashTable *dhAdSliders = nil;          // v1.8-4: AWEFeedProgressSlider instances seen in layout (weak)
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -17731,6 +17732,8 @@ static BOOL dhTabBarLayoutBusy = NO;
 %hook AWEFeedProgressSlider
 - (void)layoutSubviews {
     %orig;
+    if (!dhAdSliders) dhAdSliders = [NSHashTable weakObjectsHashTable];
+    [dhAdSliders addObject:self];   // v1.8-4: the ad-skip yellow tick is read off this bar
     UIView *right = DHValueForKeySafe(self, @"sliderRightView");
     dhProgressPlayedCalls++;
     if ([right isKindOfClass:[UIView class]]) {
@@ -19212,23 +19215,34 @@ static BOOL DHAdTickColor(CGColorRef cg, BOOL *yellow, BOOL *white) {
     else if (r >= 0.85 && g >= 0.85 && b >= 0.85) *white = YES;
     return *yellow || *white;
 }
-static void DHAdTickScanLayer(CALayer *l, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSInteger *budget) {
+static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSInteger *budget) {
     if (!l || depth > 12 || --(*budget) < 0) return;
-    CGRect f = l.frame;
-    if (f.size.width > 0.5 && f.size.width <= 10 && f.size.height > 0.5 && f.size.height <= 14 && l.superlayer && l.superlayer.bounds.size.width > 100) {
+    CGRect f = l.bounds;
+    if (f.size.width > 0.5 && f.size.width <= 10 && f.size.height > 0.5 && f.size.height <= 14) {
         BOOL y = NO, w = NO;
         if (DHAdTickColor(l.backgroundColor, &y, &w)) {
-            double ratio = CGRectGetMidX(f) / l.superlayer.bounds.size.width;
-            if (ratio >= 0 && ratio <= 1) [(y ? yel : wht) addObject:@(ratio)];
+            CGPoint c = [l convertPoint:CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f)) toLayer:ref];
+            double ratio = c.x / ref.bounds.size.width;
+            if (ratio >= -0.01 && ratio <= 1.01 && fabs(c.y - CGRectGetMidY(ref.bounds)) < 30) [(y ? yel : wht) addObject:@(MAX(0.0, MIN(1.0, ratio)))];
         }
     }
-    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, depth + 1, yel, wht, budget);
+    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, ref, depth + 1, yel, wht, budget);
 }
-static UIView *DHAdProgressIn(UIView *v, NSInteger depth, NSInteger *budget) {
-    if (!v || depth > 30 || --(*budget) < 0) return nil;
-    if ([NSStringFromClass([v class]) hasPrefix:@"AWEDProgress"] && v.bounds.size.width > 100) return v;
-    for (UIView *sv in v.subviews) { UIView *h = DHAdProgressIn(sv, depth + 1, budget); if (h) return h; }
-    return nil;
+// v1.8-4: the bar is AWEFeedProgressSlider (tracked by its layout hook);
+// v1.8-3 searched for AWEDProgress* views, which are not views (device:
+// 没找到进度条). Pick the on-screen slider inside the playing video's frame.
+static UIView *DHAdSliderFor(UIViewController *player) {
+    UIView *pv = player.view;
+    if (!pv.window) return nil;
+    CGRect pr = [pv convertRect:pv.bounds toView:nil];
+    UIView *best = nil;
+    for (UIView *sl in dhAdSliders.allObjects) {
+        if (!sl.window || sl.window != pv.window || sl.bounds.size.width < 100) continue;
+        CGRect r = [sl convertRect:sl.bounds toView:nil];
+        if (!CGRectIntersectsRect(r, pr) || CGRectGetMidY(r) < 0 || CGRectGetMidY(r) > pv.window.bounds.size.height) continue;
+        if (!best || r.size.width > best.bounds.size.width) best = sl;
+    }
+    return best;
 }
 static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *chapters, double now, double duration) {
     if (!aid.length) aid = [NSString stringWithFormat:@"%p", chapters];
@@ -19238,14 +19252,15 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
     }
     if (dhAdYellowStart >= 0 && dhAdYellowConfirmed) return;
     if (dhAdYellowScanTick++ % 2) return;   // every other 0.7s tick
+    UIView *bar = DHAdSliderFor(player);
+    if (!bar) { dhAdYellowProbe = [NSString stringWithFormat:@"没找到进度条（见过 %lu 个）", (unsigned long)dhAdSliders.allObjects.count]; return; }
+    NSInteger coreTotal = DHDurationTotal(DHDurationCore(bar), duration > 0 ? duration : 0);
+    if (coreTotal > 0) duration = coreTotal;
     if (duration <= 0) { dhAdYellowProbe = @"没取到视频总时长"; return; }
-    UIView *bar = nil;
-    NSInteger budget = 4000;
-    for (UIView *a = player.view; a && !bar; a = a.superview) { budget = 4000; bar = DHAdProgressIn(a, 0, &budget); }
-    if (!bar) { dhAdYellowProbe = @"没找到进度条"; return; }
     NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array];
-    NSInteger lb = 1500;
-    DHAdTickScanLayer(bar.layer, 0, yel, wht, &lb);
+    NSInteger lb = 2500;
+    // ticks may sit in the slider or in a sibling overlay on its superview
+    DHAdTickScanLayer((bar.superview ?: bar).layer, bar.layer, 0, yel, wht, &lb);
     NSMutableString *ws = [NSMutableString string];
     for (NSNumber *r in wht) [ws appendFormat:@"%.0f ", r.doubleValue * duration];
     NSMutableString *ys = [NSMutableString string];
