@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-5"
+#define DH_PLUGIN_VERSION @"1.9-6"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -647,8 +647,19 @@ static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhBarGapProbeHot = nil;   // v1.8-0: last 上升热点 result
 static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised (v1.9-5 build fix: definition moved up here from near line 10154 — DHDiagnosisReport at line ~1619 reads it before that point; a tentative declaration + later = nil definition is a redefinition error in ObjC++, which is what failed build #197)
 static NSInteger dhMyCommentSeen = 0, dhMyCommentPainted = 0;   // v1.9-5
+static NSInteger dhMyCommentTagInjected = 0;                     // v1.9-6: tags added to published bodies
+static NSInteger dhMyCommentTagSeen = 0;                          // v1.9-6: tagged bodies recognised
+static NSString *dhMyCommentTagProbe = nil;                      // v1.9-6: last injection note
 static BOOL DHMyCommentColorEnabled(void);
 static BOOL DHMyCommentColorRed(void);
+// v1.9-6 forward declarations: the comment-copy hook (line ~18000) and the
+// content getter call these, but their definitions sit at the end of the
+// file. Without these the file does not compile ("implicit declaration of
+// function" in ObjC++ is an error).
+static NSString *DHMyCommentStripTag(NSString *t);
+static NSInteger DHMyCommentTagColor(NSString *t);
+static NSString *DHMyCommentTag(void);
+static BOOL DHMyCommentCrossDeviceEnabled(void);
 static NSString *dhShareLiveWMProbe = nil;
 static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
 static NSInteger dhShareLiveHits = 0;
@@ -1615,7 +1626,8 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
-    [r appendFormat:@"我的评论变色: %@ %@，认出我的评论 %ld 条，已上色 %ld 次，我的uid=%@\n", DHMyCommentColorEnabled() ? @"开" : @"关", DHMyCommentColorRed() ? @"红" : @"蓝", (long)dhMyCommentSeen, (long)dhMyCommentPainted, [DHDefaults() stringForKey:@"DouyinHelperMeUID"].length ? @"有" : @"无（用昵称匹配）"];
+    [r appendFormat:@"我的评论变色: %@ %@，模式=%@，认出我的评论 %ld 条，已上色 %ld 次，我的uid=%@\n", DHMyCommentColorEnabled() ? @"开" : @"关", DHMyCommentColorRed() ? @"红" : @"蓝", DHMyCommentCrossDeviceEnabled() ? @"跨设备（写标记）" : @"仅本机", (long)dhMyCommentSeen, (long)dhMyCommentPainted, [DHDefaults() stringForKey:@"DouyinHelperMeUID"].length ? @"有" : @"无（用昵称匹配）"];
+    [r appendFormat:@"  跨设备标记: 已注入 %ld 次，最近：%@\n", (long)dhMyCommentTagInjected, dhMyCommentTagProbe ?: @"（还没发布过评论）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
@@ -6547,6 +6559,7 @@ static void DHApplyCurrentSort(void) {
         case 240: key = @"DouyinHelperCommentSortEnabled"; break;
         case 241: key = @"DouyinHelperCommentExpandEnabled"; break;
         case 287: key = @"DouyinHelperMyCommentColor"; break;   // v1.9-5
+        case 288: key = @"DouyinHelperMyCommentCrossDevice"; break;   // v1.9-6
         // v1.17 (item 7): media-save switches from DYKiller 0.7.4.
         case 260: key = @"DouyinHelperMediaSaveFeedVideo"; break;
         case 261: key = @"DouyinHelperMediaSaveFeedCurrentImage"; break;
@@ -7567,7 +7580,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
-    return 3;   // v1.9-5: + 我的评论变色 / 颜色
+    return 4;   // v1.9-6: + 我的评论变色 / 颜色 / 跨设备
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"评论排序";
@@ -7575,7 +7588,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"默认关闭。开启后重新打开评论区即可，在右上角放大按钮左侧显示排序图标；切换此开关无需重启抖音。安装新包后需完全退出并重开抖音。可选点赞数高的、图片分类、表情分类、语音分类或抖音默认；按当前作品记住选择。只整理已经加载的评论，继续下滑加载后会重新排序。图片/表情/语音分类把对应评论排在前面，其余评论保留原顺序；置顶与特殊内容保留位置，回复随主评论移动。";
-    return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。\n我的评论变色：只改你自己手机上的显示，别人看到的还是原样；重新打开评论区生效。";
+    return @"默认关闭。开启后立即展开当前可见的长评论，后续浏览的长评论也会自动展开。仍可点击“收起”，在当前评论面板内不会再次自动展开您手动操作过的评论。\n我的评论变色：只改你自己手机上的显示，别人看到的还是原样；重新打开评论区生效。\n跨设备变色：开启后，你之后发布的评论会在正文尾部写入一个零宽字符（U+2063 红 / U+2064 蓝）。肉眼完全看不见、不占宽度；装了本插件的人看到彩色正文，没装的人看到普通黑字。发表评论时生效，已发布的旧评论不会补写。复制这条评论时会带上这个不可见字符。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 && indexPath.row == 0) {
@@ -7586,6 +7599,7 @@ static UITableViewCell *DHSettingsNavCell(UITableView *tv, NSString *title, NSSt
     }
     if (indexPath.row == 1) return DHSettingsSwitchCell(tableView, @"我的评论变色", @"自己发的评论正文显示为彩色（仅本机可见）", @"paintbrush", DHMyCommentColorEnabled(), 287);
     if (indexPath.row == 2) return DHSettingsNavCell(tableView, @"评论颜色", DHMyCommentColorRed() ? @"红色" : @"蓝色", @"paintpalette");
+    if (indexPath.row == 3) return DHSettingsSwitchCell(tableView, @"跨设备变色", @"发布时在正文尾部写入零宽标记，装了本插件的人也能看到彩色", @"antenna.radiowaves.left.and.right", DHMyCommentCrossDeviceEnabled(), 288);
     return DHSettingsSwitchCell(tableView, @"评论正文默认展开", @"长评论自动展开，保留原生展开与收起操作", @"text.alignleft", DHCommentExpandEnabled(), 241);
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -17984,7 +17998,20 @@ static NSString *DHIconFileForButtonName(NSString *name) {
 dhCommentCopyTappedCount++;
 NSInteger before = [UIPasteboard generalPasteboard].changeCount;
 %orig;
-if (!DHCommentCopyWithoutNameEnabled()) return;
+// v1.9-6: the cross-device tag is invisible but would be pasted along with
+// the text, so it is stripped on every copy regardless of the
+// "copy without @nickname" switch.
+void (^stripTagNow)(void) = ^{
+UIPasteboard *pb = [UIPasteboard generalPasteboard];
+NSString *s = pb.string;
+NSString *clean = DHMyCommentStripTag(s);
+if (clean && ![clean isEqualToString:s]) pb.string = clean;
+};
+stripTagNow();
+if (!DHCommentCopyWithoutNameEnabled()) {
+if ([UIPasteboard generalPasteboard].changeCount == before) dispatch_async(dispatch_get_main_queue(), stripTagNow);
+return;
+}
 // DYKiller DKCommentCopyName: the pasteboard write can be
 // async — check changeCount and re-check on the next runloop
 // before deciding there is nothing to strip.
@@ -17992,6 +18019,7 @@ void (^stripNow)(void) = ^{
 UIPasteboard *pb = [UIPasteboard generalPasteboard];
 NSString *s = pb.string;
 NSString *stripped = DHStripCommentCopyName(s);
+stripped = DHMyCommentStripTag(stripped);   // v1.9-6
 if (stripped && ![stripped isEqualToString:s]) {
 pb.string = stripped;
 dhCommentCopyStrippedCount++;
@@ -18265,16 +18293,58 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
 }
 %end
 
-// ---------- v1.9-5: my own comments drawn in blue or red (display only, this phone only) ----------
+// ---------- v1.9-5: my own comments drawn in blue or red ----------
+// v1.9-6: two modes, selectable in the settings page.
+//   mode 0 (仅本机): the old behaviour. Colour is a local render override,
+//          recognised by uid / nickname. Nobody else can ever see it.
+//   mode 1 (跨设备): the trickle tag is appended to the comment body when
+//          it is published. U+2063 = red, U+2064 = blue. Zero width, so the
+//          text looks identical; a device running this tweak strips the tag
+//          and paints the body. Devices without the tweak show plain black
+//          body text (plus the invisible character).
+// The tag is written by DHCommentTagInject below and stripped by
+// DHMyCommentStripTag in every display / copy path.
 static BOOL DHMyCommentColorEnabled(void) { return DHPrefBool(@"DouyinHelperMyCommentColor"); }
 static BOOL DHMyCommentColorRed(void) { return [[DHDefaults() stringForKey:@"DouyinHelperMyCommentColorName"] isEqualToString:@"red"]; }
-static UIColor *DHMyCommentUIColor(void) {
-    return DHMyCommentColorRed() ? [UIColor colorWithRed:1.0 green:0.25 blue:0.33 alpha:1.0] : [UIColor colorWithRed:0.25 green:0.56 blue:1.0 alpha:1.0];
+// Cross-device mode: default OFF so an existing install keeps the old
+// local-only behaviour until the user turns it on.
+static BOOL DHMyCommentCrossDeviceEnabled(void) {
+    id v = DHPrefObject(@"DouyinHelperMyCommentCrossDevice");
+    return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : NO;
+}
+static UIColor *DHMyCommentUIColorFor(BOOL red) {
+    return red ? [UIColor colorWithRed:1.0 green:0.25 blue:0.33 alpha:1.0] : [UIColor colorWithRed:0.25 green:0.56 blue:1.0 alpha:1.0];
+}
+static UIColor *DHMyCommentUIColor(void) { return DHMyCommentUIColorFor(DHMyCommentColorRed()); }
+
+// Tag code points. U+2064 in front of U+2063 would make the pair
+// indistinguishable from two separate tags, so the two values are chosen
+// to be a single distinct code point each and stripped as a set.
+#define DH_TAG_RED   @"\u2063"
+#define DH_TAG_BLUE  @"\u2064"
+static NSString *DHMyCommentTag(void) { return DHMyCommentColorRed() ? DH_TAG_RED : DH_TAG_BLUE; }
+// Which colour a piece of text asks for, or -1 when it carries no tag.
+static NSInteger DHMyCommentTagColor(NSString *t) {
+    if (![t isKindOfClass:[NSString class]] || !t.length) return -1;
+    BOOL red = [t containsString:DH_TAG_RED];
+    BOOL blue = [t containsString:DH_TAG_BLUE];
+    if (!red && !blue) return -1;
+    // A body carrying both is treated as red only when red comes last,
+    // i.e. the newest tag wins; this keeps repeated edits stable.
+    if (red && blue) return [t rangeOfString:DH_TAG_RED].location > [t rangeOfString:DH_TAG_BLUE].location ? 1 : 0;
+    return red ? 1 : 0;
+}
+static NSString *DHMyCommentStripTag(NSString *t) {
+    if (![t isKindOfClass:[NSString class]] || !t.length) return t;
+    if (![t containsString:DH_TAG_RED] && ![t containsString:DH_TAG_BLUE]) return t;
+    return [[t stringByReplacingOccurrencesOfString:DH_TAG_RED withString:@""]
+                stringByReplacingOccurrencesOfString:DH_TAG_BLUE withString:@""];
 }
 static NSMutableSet<NSString *> *dhMyCommentTexts = nil;
 static NSString *DHMyCommentKey(NSString *t) {
     if (![t isKindOfClass:[NSString class]]) return nil;
-    NSString *k = [[t stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *k = DHMyCommentStripTag([t stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""]);
+    k = [k stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return k.length >= 1 ? k : nil;
 }
 static BOOL DHCommentIsMine(id comment) {
@@ -18289,38 +18359,168 @@ static BOOL DHCommentIsMine(id comment) {
     return meNick.length && [nick isKindOfClass:[NSString class]] && [meNick isEqualToString:nick];
 }
 static char kDHMyCommentChecked;
+// Maps a plain body (tag stripped, U+FFFC removed, trimmed) -> colour, where
+// -1 means "no tag". Written by DHMyCommentNote from the RAW model content
+// (before DHMyCommentStripTag runs in the content getter), and read by
+// DHMyCommentPaint, which only ever sees the already-stripped text.
+static NSMutableDictionary<NSString *, NSNumber *> *dhMyCommentTagColors = nil;
+// UILabel setText:/setAttributedText: can run off the main thread, while
+// AWECommentModel -content: fills these collections. Serialise both sides.
+static NSLock *DHMyCommentMutex(void) {
+    static dispatch_once_t once;
+    static NSLock *lock;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+static void DHMyCommentLock(void) { [DHMyCommentMutex() lock]; }
+static void DHMyCommentUnlock(void) { [DHMyCommentMutex() unlock]; }
 static void DHMyCommentNote(id comment, NSString *content) {
     if (!DHMyCommentColorEnabled() || !content.length) return;
     if (objc_getAssociatedObject(comment, &kDHMyCommentChecked)) return;   // each model checked once
     objc_setAssociatedObject(comment, &kDHMyCommentChecked, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!DHCommentIsMine(comment)) return;
+    // Read the tag from the RAW content: the content getter strips it before
+    // any caller sees it.
+    NSInteger tagColor = DHMyCommentTagColor(content);
     NSString *k = DHMyCommentKey(content);
-    if (!k) return;
-    if (!dhMyCommentTexts) dhMyCommentTexts = [NSMutableSet set];
-    if (![dhMyCommentTexts containsObject:k]) { [dhMyCommentTexts addObject:k]; dhMyCommentSeen++; }
+    // "Is it mine?" is needed independently of the tag: a tagged body is
+    // still my own comment and must stay eligible for local recognition in
+    // case the tag is later removed by an edit.
+    BOOL mine = k ? DHCommentIsMine(comment) : NO;
+    DHMyCommentLock();
+    if (tagColor >= 0 && k) {
+        if (!dhMyCommentTagColors) dhMyCommentTagColors = [NSMutableDictionary dictionary];
+        if (dhMyCommentTagColors.count < 3000) dhMyCommentTagColors[k] = @(tagColor);
+        dhMyCommentTagSeen++;
+    }
+    if (mine && k) {
+        if (!dhMyCommentTexts) dhMyCommentTexts = [NSMutableSet set];
+        if (![dhMyCommentTexts containsObject:k]) { [dhMyCommentTexts addObject:k]; dhMyCommentSeen++; }
+    }
+    DHMyCommentUnlock();
 }
 static NSAttributedString *DHMyCommentPaint(NSAttributedString *a) {
-    if (!dhMyCommentTexts.count || ![a isKindOfClass:[NSAttributedString class]] || a.length == 0 || a.length > 2000) return a;
+    if (![a isKindOfClass:[NSAttributedString class]] || a.length == 0 || a.length > 2000) return a;
     if (!DHMyCommentColorEnabled()) return a;
-    NSString *k = DHMyCommentKey(a.string);
-    if (!k || ![dhMyCommentTexts containsObject:k]) return a;
+    NSString *raw = a.string;
+    // AWECommentModel -content already stripped the tag, so the colour is
+    // looked up by body text rather than by scanning for the tag here.
+    NSString *k = DHMyCommentKey(raw);
+    if (!k) return a;
+    // Cross-device mode: any body with a recorded tag is painted, whoever
+    // wrote it.
+    DHMyCommentLock();
+    NSNumber *tagged = dhMyCommentTagColors[k];
+    BOOL isMine = (dhMyCommentTexts.count && [dhMyCommentTexts containsObject:k]);
+    DHMyCommentUnlock();
+    if (tagged) {
+        NSMutableAttributedString *m = [a mutableCopy];
+        [m addAttribute:NSForegroundColorAttributeName value:DHMyCommentUIColorFor(tagged.integerValue == 1) range:NSMakeRange(0, m.length)];
+        dhMyCommentPainted++;
+        return m;
+    }
+    if (!isMine) return a;
     NSMutableAttributedString *m = [a mutableCopy];
     [m addAttribute:NSForegroundColorAttributeName value:DHMyCommentUIColor() range:NSMakeRange(0, m.length)];
     dhMyCommentPainted++;
     return m;
 }
+// ---------- v1.9-6: cross-device tag injection at comment publish ----------
+// Douyin routes the comment POST through /aweme/v1/comment/publish (or the
+// related reply endpoints). The body is URL form or multipart; the comment
+// text lives in the "text" / "content" field. We only append the tag when
+// the tag is not already there, so edits do not stack duplicates.
+static BOOL DHCommentPublishURLMatches(NSString *u) {
+    if (![u isKindOfClass:[NSString class]] || !u.length) return NO;
+    return [u containsString:@"/comment/publish"] ||
+           [u containsString:@"/comment/insert"] ||
+           [u containsString:@"/aweme/v1/comment/"];
+}
+// Percent-decoded round trip: the body is form-encoded, so the tag arrives
+// as %E2%81%A3 / %E2%81%A4. Compare against the decoded form and re-encode.
+static NSString *DHCommentTagInjectInBody(NSString *body) {
+    if (![body isKindOfClass:[NSString class]] || !body.length) return body;
+    NSString *tag = DHMyCommentTag();
+    NSString *escaped = [tag stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    // Fast bail: the tag is already present in either form.
+    if ([body containsString:tag] || [escaped length] && [body containsString:escaped]) return body;
+    NSArray *fields = [body componentsSeparatedByString:@"&"];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:fields.count];
+    BOOL injected = NO;
+    for (NSString *field in fields) {
+        NSRange eq = [field rangeOfString:@"="];
+        NSString *key = eq.location == NSNotFound ? field : [field substringToIndex:eq.location];
+        NSString *keyLower = [key lowercaseString];
+        NSString *value = eq.location == NSNotFound ? @"" : [field substringFromIndex:NSMaxRange(eq)];
+        // Accept both the form field and a raw (multipart) fragment.
+        if (!injected && ([keyLower isEqualToString:@"text"] || [keyLower isEqualToString:@"content"])) {
+            NSString *decoded = [value stringByRemovingPercentEncoding] ?: value;
+            if (decoded.length && decoded.length < 1000) {
+                NSString *tagged = [decoded stringByAppendingString:tag];
+                NSString *reencoded = [tagged stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: tagged;
+                [out addObject:[NSString stringWithFormat:@"%@=%@", key, reencoded]];
+                injected = YES;
+                continue;
+            }
+        }
+        [out addObject:field];
+    }
+    if (!injected) return body;
+    dhMyCommentTagInjected++;
+    dhMyCommentTagProbe = [NSString stringWithFormat:@"已注入 %@", DHMyCommentColorRed() ? @"红" : @"蓝"];
+    return [out componentsJoinedByString:@"&"];
+}
+static NSURLRequest *DHCommentTagInjectRequest(NSURLRequest *req) {
+    if (!req || !DHMyCommentColorEnabled() || !DHMyCommentCrossDeviceEnabled()) return req;
+    NSString *u = req.URL.absoluteString;
+    if (!DHCommentPublishURLMatches(u)) return req;
+    NSData *bodyData = req.HTTPBody;
+    if (!bodyData.length) return req;
+    NSString *body = [[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding];
+    if (!body.length) return req;
+    // Only URL-form bodies are understood. JSON starts with "{", multipart
+    // with "--"; both are left untouched.
+    if (([body hasPrefix:@"{"] || [body hasPrefix:@"--"])) return req;
+    if (![body containsString:@"="]) return req;
+    NSString *patched = DHCommentTagInjectInBody(body);
+    if ([patched isEqualToString:body]) return req;
+    NSData *patchedData = [patched dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableURLRequest *m = [req mutableCopy];
+    [m setHTTPBody:patchedData];
+    // The tag adds 3 UTF-8 bytes; any stale length makes the server reject it.
+    [m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)patchedData.length]
+        forHTTPHeaderField:@"Content-Length"];
+    return m;
+}
+
 %hook UILabel
 - (void)setAttributedText:(NSAttributedString *)text {
     %orig(DHMyCommentPaint(text));
 }
+// v1.9-6: plain-text labels never see DHMyCommentPaint, so the tag would
+// otherwise sit in the body as an invisible character. Strip it here; a
+// plain text label cannot be coloured anyway, so nothing is lost.
+- (void)setText:(NSString *)text {
+    %orig(DHMyCommentStripTag(text));
+}
 %end
 
-// ---------- v1.16 (item 1): manual collapse tracking for comment text expand ----------
+// v1.9-6: tag the outgoing comment body in cross-device mode.
+%hook NSURLSession
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completionHandler {
+    return %orig(DHCommentTagInjectRequest(request), completionHandler);
+}
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request {
+    return %orig(DHCommentTagInjectRequest(request));
+}
+%end
+
 %hook AWECommentModel
 - (NSString *)content {
     NSString *r = %orig;
+    // v1.9-6: note before stripping — DHMyCommentNote needs the raw value to
+    // read the colour tag, while every caller below must never see it.
     if (dhMyCommentTexts.count < 500 && [r isKindOfClass:[NSString class]]) DHMyCommentNote(self, r);
-    return r;
+    return DHMyCommentStripTag(r);
 }
 - (void)setExpanded:(BOOL)arg1 {
     DHCommentModelDidSetExpanded(self, arg1);
