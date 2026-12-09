@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-7"
+#define DH_PLUGIN_VERSION @"1.8-8"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1526,8 +1526,8 @@ static __weak UIViewController *dhAdSkipPlayer = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *dhAdSkipDone = nil;   // segment -> times skipped
 static NSInteger dhAdSkipCount = 0;
 static NSString *dhAdSkipProbe = nil;
-static NSString *dhAdSkipChapterProbe = nil;   // v1.8-1: chapter fields of the last video with chapters
-static NSString *dhAdYellowProbe = nil;        // v1.8-3: yellow ad tick read off the progress bar
+static NSString *dhAdYellowProbe = nil;        // v1.8-3: yellow ad tick read off the progress bar (errors only)
+static NSString *DHAdYellowProbeText(void);      // v1.8-8: built only when the diag is opened
 static NSHashTable *dhAdSliders = nil;          // v1.8-4: AWEFeedProgressSlider instances seen in layout (weak)
 static NSString *DHDiagnosisReport(void) {
     NSMutableString *r = [NSMutableString string];
@@ -1648,7 +1648,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n章节字段：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", dhAdSkipChapterProbe ?: @"（开着跳过插播、播到带章节的视频后才有）", dhAdYellowProbe ?: @"（还没读过进度条）"];
+    [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -16863,6 +16863,7 @@ static BOOL DHProfileContainerIsMine(id container) {
     return DHProfileIsCurrentUser(DHValueForKeySafe(container, @"context"));
 }
 static char kDHProfileNaviItemKey;
+static char kDHProfileNaviMaskKey;   // v1.8-8: empty mask that hides a nav item (隐藏)
 static NSHashTable *DHProfileNaviViews(void) {
     static NSHashTable *t = nil;
     static dispatch_once_t once;
@@ -16895,11 +16896,28 @@ static void DHProfileNaviApplyView(UIView *view) {
     @try {
 
     NSNumber *n = objc_getAssociatedObject(view, &kDHProfileNaviItemKey);
-    if (!n) return;
+    if (!n) {
+        // not (or no longer) the user's own profile: drop our mask if the view was reused
+        CALayer *old = objc_getAssociatedObject(view, &kDHProfileNaviMaskKey);
+        if (old) { if (view.layer.mask == old) view.layer.mask = nil; objc_setAssociatedObject(view, &kDHProfileNaviMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        return;
+    }
     NSInteger item = [n integerValue] - 1;
     if (item < 0 || item > 3) return;
     NSInteger m = DHProfileModeForKey(DHProfileNavKeys()[item]);
-    DHAdjustFade(view, m == 1 ? 0 : 1, CGSizeZero);
+    // v1.8-8 (device: 添加好友 隐藏 applied 11x yet visible — Douyin
+    // restores the item's alpha): 隐藏 = invisible but still tappable, so
+    // cover it with an empty mask layer instead of alpha. Alpha stays 1,
+    // so hit-testing and the original tap keep working.
+    DHAdjustFade(view, 1, CGSizeZero);
+    CALayer *ourMask = objc_getAssociatedObject(view, &kDHProfileNaviMaskKey);
+    if (m == 1) {
+        if (!ourMask) { ourMask = [CALayer layer]; ourMask.frame = CGRectZero; objc_setAssociatedObject(view, &kDHProfileNaviMaskKey, ourMask, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        if (view.layer.mask != ourMask) view.layer.mask = ourMask;
+    } else if (ourMask) {
+        if (view.layer.mask == ourMask) view.layer.mask = nil;
+        objc_setAssociatedObject(view, &kDHProfileNaviMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     if (m == 2) { view.hidden = YES; objc_setAssociatedObject(view, &kDHHiddenByUsKey, @(YES), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     else if (objc_getAssociatedObject(view, &kDHHiddenByUsKey)) { view.hidden = NO; objc_setAssociatedObject(view, &kDHHiddenByUsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     if (m != 0) dhProfileNavApplied[item]++;
@@ -19135,75 +19153,8 @@ static double DHAdSkipNumber(id obj, NSString *key) {
 // (an inserted ad is a short segment, never most of the video). The
 // diag line 章节字段 lists every chapter's scalar / string fields so a
 // real ad flag can be found from device data.
-static BOOL DHAdSkipNameLooksAd(NSString *n) {
-    NSString *l = n.lowercaseString;
-    return [l hasPrefix:@"isad"] || [l isEqualToString:@"ad"] || [l containsString:@"adtype"] || [l containsString:@"advert"]
-        || [l containsString:@"commerc"] || [l containsString:@"sponsor"] || [l containsString:@"promot"] || [l containsString:@"staratlas"];
-}
-// declared properties of a class chain: kind 0 = scalar, 1 = strong/copy NSString / NSNumber
-static NSArray<NSString *> *DHAdSkipProps(Class cls, NSInteger kind) {
-    static NSMutableDictionary<NSString *, NSArray *> *cache = nil;
-    if (!cls) return @[];
-    if (!cache) cache = [NSMutableDictionary dictionary];
-    NSString *ck = [NSString stringWithFormat:@"%@#%ld", NSStringFromClass(cls), (long)kind];
-    NSArray *hit = cache[ck];
-    if (hit) return hit;
-    NSMutableArray *out = [NSMutableArray array];
-    for (Class c = cls; c && c != [NSObject class] && out.count < 400; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        objc_property_t *ps = class_copyPropertyList(c, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *an = property_getAttributes(ps[i]);
-            if (!an) continue;
-            NSString *attr = [NSString stringWithUTF8String:an];
-            NSString *name = [NSString stringWithUTF8String:property_getName(ps[i])];
-            if (!name.length || [out containsObject:name]) continue;
-            if (kind == 0) {
-                if (attr.length > 1 && strchr("cislqCISLQBfd", [attr characterAtIndex:1])) [out addObject:name];
-            } else if (([attr hasPrefix:@"T@\"NSString\""] || [attr hasPrefix:@"T@\"NSNumber\""]) && ([attr containsString:@",&"] || [attr containsString:@",C"])) {
-                [out addObject:name];
-            }
-        }
-        free(ps);
-    }
-    cache[ck] = out;
-    return out;
-}
-static NSString *DHAdSkipFlagOf(id chapter) {
-    for (NSString *n in DHAdSkipProps([chapter class], 0)) {
-        if (!DHAdSkipNameLooksAd(n)) continue;
-        id v = DHValueForKeySafe(chapter, n);
-        if ([v isKindOfClass:[NSNumber class]] && [v doubleValue] != 0) return n;
-    }
-    return nil;
-}
-static void DHAdSkipNoteChapters(id aweme, NSArray *chapters) {
-    NSMutableString *m = [NSMutableString stringWithFormat:@"%lu 段", (unsigned long)chapters.count];
-    for (NSUInteger i = 0; i < chapters.count && i < 8; i++) {
-        id ch = chapters[i];
-        NSMutableArray *f = [NSMutableArray array];
-        for (NSString *n in DHAdSkipProps([ch class], 0)) {
-            if ([n isEqualToString:@"timestamp"] || [n isEqualToString:@"endTime"]) continue;
-            id v = DHValueForKeySafe(ch, n);
-            if ([v isKindOfClass:[NSNumber class]] && [v doubleValue] != 0) [f addObject:[NSString stringWithFormat:@"%@=%@", n, v]];
-        }
-        for (NSString *n in DHAdSkipProps([ch class], 1)) {
-            if ([n isEqualToString:@"desc"]) continue;
-            id v = DHAdSkipSafeGet(ch, n);
-            NSString *t = [v isKindOfClass:[NSString class]] ? v : ([v isKindOfClass:[NSNumber class]] ? [v stringValue] : nil);
-            if (t.length) [f addObject:[NSString stringWithFormat:@"%@=%@", n, t.length > 16 ? [[t substringToIndex:16] stringByAppendingString:@"…"] : t]];
-        }
-        [m appendFormat:@"；%lu「%@」%.0f-%.0fs%@%@", (unsigned long)i + 1, DHValueForKeySafe(ch, @"desc") ?: @"", DHAdSkipNumber(ch, @"timestamp") / 1000.0, DHAdSkipNumber(ch, @"endTime") / 1000.0, f.count ? @" " : @"", [f componentsJoinedByString:@" "]];
-    }
-    NSMutableArray *af = [NSMutableArray array];
-    for (NSString *n in DHAdSkipProps([aweme class], 0)) {
-        if (!DHAdSkipNameLooksAd(n)) continue;
-        id v = DHValueForKeySafe(aweme, n);
-        if ([v isKindOfClass:[NSNumber class]] && [v doubleValue] != 0) [af addObject:[NSString stringWithFormat:@"%@=%@", n, v]];
-    }
-    [m appendFormat:@"；视频标记：%@", af.count ? [af componentsJoinedByString:@" "] : @"无"];
-    dhAdSkipChapterProbe = m;
-}
+// v1.8-8: chapter scalar-flag probing removed (device: chapters carry no
+// ad flag), along with the chapter-field diag that read every property.
 // v1.8-3 (user, 2026-12-09): Douyin marks an inserted ad with a yellow
 // tick on the progress bar; the ad runs from that tick to the next chapter
 // anchor. Chapters carry no ad flag in data, so read the tick off the bar:
@@ -19217,6 +19168,14 @@ static NSString *dhAdYellowAid = nil;
 // @{@"s": start, @"e": end, @"c": confirmed}.
 static NSMutableArray<NSMutableDictionary *> *dhAdYellowSegs = nil;
 static NSInteger dhAdYellowScanTick = 0;
+// v1.8-8: raw readings for the diag (formatted only when it is opened);
+// scanning stops once every anchor is confirmed, or after 6 bar reads
+// that show anchors but no yellow one
+static NSArray<NSNumber *> *dhAdYellowLastYel = nil, *dhAdYellowLastWht = nil;
+static double dhAdYellowLastDur = 0;
+static Class dhAdYellowBarClass = Nil;
+static NSInteger dhAdYellowNoYellowReads = 0;
+static BOOL dhAdYellowDone = NO;
 // v1.8-5 (device: the 24s tick matched neither colour while 50/251 read
 // white): the yellow mark is not a plain backgroundColor. Read the colour
 // from backgroundColor, a shape layer's fill/stroke, or the average pixel
@@ -19249,7 +19208,7 @@ static BOOL DHAdLayerRGBA(CALayer *l, CGFloat *rgba) {
     }
     return NO;
 }
-static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSMutableArray *oth, NSInteger *budget) {
+static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutableArray *yel, NSMutableArray *wht, NSInteger *budget) {
     if (!l || depth > 14 || --(*budget) < 0) return;
     CGRect f = l.bounds;
     if (!l.hidden && f.size.width > 0.5 && f.size.width <= 24 && f.size.height > 0.5 && f.size.height <= 16) {
@@ -19264,11 +19223,10 @@ static void DHAdTickScanLayer(CALayer *l, CALayer *ref, NSInteger depth, NSMutab
                 [uc getHue:&h saturation:&sat brightness:&bri alpha:&al];
                 if (h >= 0.07 && h <= 0.20 && sat >= 0.35 && bri >= 0.5) [yel addObject:@(ratio)];
                 else if (sat < 0.15 && bri >= 0.8) [wht addObject:@(ratio)];
-                else if (oth.count < 6) [oth addObject:[NSString stringWithFormat:@"%.3f:%@(%.0f,%.0f,%.0f %.1f %.0fx%.0f)", ratio, NSStringFromClass([l class]), c4[0] * 255, c4[1] * 255, c4[2] * 255, c4[3], f.size.width, f.size.height]];
             }
         }
     }
-    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, ref, depth + 1, yel, wht, oth, budget);
+    for (CALayer *sl in [l.sublayers copy]) DHAdTickScanLayer(sl, ref, depth + 1, yel, wht, budget);
 }
 // v1.8-4: the bar is AWEFeedProgressSlider (tracked by its layout hook);
 // v1.8-3 searched for AWEDProgress* views, which are not views (device:
@@ -19290,32 +19248,22 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
     if (!aid.length) aid = [NSString stringWithFormat:@"%p", chapters];
     if (![aid isEqualToString:dhAdYellowAid]) {
         dhAdYellowAid = aid; dhAdYellowSegs = [NSMutableArray array]; dhAdYellowScanTick = 0;
-        dhAdYellowProbe = nil;
+        dhAdYellowProbe = nil; dhAdYellowLastYel = dhAdYellowLastWht = nil; dhAdYellowNoYellowReads = 0; dhAdYellowDone = NO;
     }
     if (!dhAdYellowSegs) dhAdYellowSegs = [NSMutableArray array];
-    BOOL allConfirmed = dhAdYellowSegs.count > 0;
-    for (NSDictionary *g in dhAdYellowSegs) if (![g[@"c"] boolValue]) { allConfirmed = NO; break; }
-    // every other 0.7s tick; once all known anchors are confirmed, keep
-    // looking (later anchors may draw late) but only every 4th tick
-    if (dhAdYellowScanTick++ % (allConfirmed ? 4 : 2)) return;
+    if (dhAdYellowDone) return;
+    if (dhAdYellowScanTick++ % 2) return;   // every other 0.7s tick
     UIView *bar = DHAdSliderFor(player);
     if (!bar) { dhAdYellowProbe = [NSString stringWithFormat:@"没找到进度条（见过 %lu 个）", (unsigned long)dhAdSliders.allObjects.count]; return; }
     NSInteger coreTotal = DHDurationTotal(DHDurationCore(bar), duration > 0 ? duration : 0);
     if (coreTotal > 0) duration = coreTotal;
     if (duration <= 0) { dhAdYellowProbe = @"没取到视频总时长"; return; }
-    NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array], *oth = [NSMutableArray array];
+    NSMutableArray *yel = [NSMutableArray array], *wht = [NSMutableArray array];
     NSInteger lb = 3000;
     // ticks may sit in the slider or in a sibling overlay on its superview
-    DHAdTickScanLayer((bar.superview ?: bar).layer, bar.layer, 0, yel, wht, oth, &lb);
-    NSMutableString *os = [NSMutableString string];
-    for (NSString *o in oth) {
-        double r = [[o componentsSeparatedByString:@":"].firstObject doubleValue];
-        [os appendFormat:@"%.0fs=%@ ", r * duration, [o substringFromIndex:[o rangeOfString:@":"].location + 1]];
-    }
-    NSMutableString *ws = [NSMutableString string];
-    for (NSNumber *r in wht) [ws appendFormat:@"%.0f ", r.doubleValue * duration];
-    NSMutableString *ys = [NSMutableString string];
-    for (NSNumber *r in yel) [ys appendFormat:@"%.0f ", r.doubleValue * duration];
+    DHAdTickScanLayer((bar.superview ?: bar).layer, bar.layer, 0, yel, wht, &lb);
+    dhAdYellowProbe = nil;
+    dhAdYellowLastYel = yel; dhAdYellowLastWht = wht; dhAdYellowLastDur = duration; dhAdYellowBarClass = [bar class];
     double tol = MAX(3.0, duration * 0.02);
     for (NSNumber *yr in yel) {
         double t = yr.doubleValue * duration, bd = tol, best = -1, bestEnd = -1;
@@ -19337,10 +19285,24 @@ static void DHAdYellowUpdate(UIViewController *player, NSString *aid, NSArray *c
         }
         if (now < best - 0.5 || now >= bestEnd) seg[@"c"] = @YES;
     }
-    NSMutableString *gs = [NSMutableString string];
-    for (NSDictionary *g in dhAdYellowSegs) [gs appendFormat:@"%.0f–%.0fs%@ ", [g[@"s"] doubleValue], [g[@"e"] doubleValue], [g[@"c"] boolValue] ? @"（已确认）" : @"（等确认）"];
-    dhAdYellowProbe = [NSString stringWithFormat:@"进度条=%@ 总长%.0fs 黄标≈%@白标≈%@其他≈%@→ %@", NSStringFromClass([bar class]), duration, ys.length ? ys : @"无 ", ws.length ? ws : @"无 ", os.length ? os : @"无 ",
-        gs.length ? [NSString stringWithFormat:@"广告段 %@", gs] : @"没对上章节"];
+    // anchors drawn but no yellow one matched a chapter in 6 reads: stop
+    if (!dhAdYellowSegs.count && (yel.count || wht.count) && ++dhAdYellowNoYellowReads >= 6) dhAdYellowDone = YES;
+    if (dhAdYellowSegs.count) {
+        BOOL all = YES;
+        for (NSDictionary *g in dhAdYellowSegs) if (![g[@"c"] boolValue]) { all = NO; break; }
+        if (all) dhAdYellowDone = YES;   // every anchor confirmed: stop scanning this video
+    }
+}
+static NSString *DHAdYellowProbeText(void) {
+    if (dhAdYellowProbe) return dhAdYellowProbe;
+    if (!dhAdYellowBarClass) return @"（还没读过进度条）";
+    double d = dhAdYellowLastDur;
+    NSMutableString *ys = [NSMutableString string], *ws = [NSMutableString string], *gs = [NSMutableString string];
+    for (NSNumber *v in dhAdYellowLastYel) [ys appendFormat:@"%.0f ", v.doubleValue * d];
+    for (NSNumber *v in dhAdYellowLastWht) [ws appendFormat:@"%.0f ", v.doubleValue * d];
+    for (NSDictionary *g in [dhAdYellowSegs copy]) [gs appendFormat:@"%.0f–%.0fs%@ ", [g[@"s"] doubleValue], [g[@"e"] doubleValue], [g[@"c"] boolValue] ? @"（已确认）" : @"（等确认）"];
+    return [NSString stringWithFormat:@"进度条=%@ 总长%.0fs 黄标≈%@白标≈%@→ %@%@", NSStringFromClass(dhAdYellowBarClass), d, ys.length ? ys : @"无 ", ws.length ? ws : @"无 ",
+        gs.length ? [NSString stringWithFormat:@"广告段 %@", gs] : @"没对上章节", dhAdYellowDone ? @"（已停止扫描）" : @""];
 }
 static void DHAdSkipTick(void) {
     BOOL kwOn = DHAdSkipEnabled(), anchorOn = DHAdSkipAnchorEnabled();
@@ -19353,31 +19315,27 @@ static void DHAdSkipTick(void) {
     double now = DHAdSkipNumber(player, @"currentPlaybackTime");
     if (now < 0) return;
     NSArray<NSString *> *words = kwOn ? DHAdSkipKeywords() : @[];
-    // v1.8-2: awemeId read nil on device (章节字段 stayed empty); use the
-    // shared id helper, and fall back to the chapter list itself
+    // v1.8-2: awemeId read nil on device; use the shared id helper
     NSString *aid = DHAwemeID(aweme);
-    static __weak NSArray *probedList = nil;
-    static NSString *probedAid = nil;
-    BOOL fresh = aid.length ? ![aid isEqualToString:probedAid] : (probedList != chapters);
-    if (fresh || !dhAdSkipChapterProbe) {
-        probedAid = aid; probedList = chapters;
-        @try { DHAdSkipNoteChapters(aweme, chapters); } @catch (NSException *e) { dhAdSkipChapterProbe = [NSString stringWithFormat:@"读取出错：%@", e.reason ?: e.name]; }
-    }
-    // whole length: the last chapter's end (or start)
+    // whole length: the last chapter's end (or start); keyword path only
     double total = -1;
-    {
+    if (kwOn) {
         id lastCh = chapters.lastObject;
         double le = DHAdSkipNumber(lastCh, @"endTime"), ls = DHAdSkipNumber(lastCh, @"timestamp");
         total = (le > 0 ? le : ls) / 1000.0;
     }
-    // v1.8-3: real duration for mapping the yellow tick
-    double duration = DHAdSkipNumber(player, @"videoDuration");
-    if (duration > 1000) duration /= 1000.0;
-    if (duration <= 0) {
-        double ms = [DHValueForKeySafe(DHAdSkipSafeGet(aweme, @"video"), @"duration") doubleValue];
-        duration = ms > 1000 ? ms / 1000.0 : ms;
+    // v1.8-3: real duration for mapping the yellow tick (only while the
+    // bar is still being scanned for this video)
+    BOOL scanning = anchorOn && !(dhAdYellowDone && aid.length && [aid isEqualToString:dhAdYellowAid]);
+    if (scanning) {
+        double duration = DHAdSkipNumber(player, @"videoDuration");
+        if (duration > 1000) duration /= 1000.0;
+        if (duration <= 0) {
+            double ms = [DHValueForKeySafe(DHAdSkipSafeGet(aweme, @"video"), @"duration") doubleValue];
+            duration = ms > 1000 ? ms / 1000.0 : ms;
+        }
+        @try { DHAdYellowUpdate(player, aid, chapters, now, duration); } @catch (NSException *e) { dhAdYellowProbe = @"读进度条出错"; }
     }
-    if (anchorOn) @try { DHAdYellowUpdate(player, aid, chapters, now, duration); } @catch (NSException *e) { dhAdYellowProbe = @"读进度条出错"; }
     NSMutableIndexSet *yellowIdx = [NSMutableIndexSet indexSet];   // v1.8-7: every confirmed anchor
     if (anchorOn)
         for (NSDictionary *g in [dhAdYellowSegs copy]) {
@@ -19385,15 +19343,16 @@ static void DHAdSkipTick(void) {
             double gsT = [g[@"s"] doubleValue];
             for (NSUInteger i = 0; i < chapters.count; i++) if (fabs(DHAdSkipNumber(chapters[i], @"timestamp") / 1000.0 - gsT) < 0.5) { [yellowIdx addIndex:i]; break; }
         }
+    if (!words.count && !yellowIdx.count) return;   // v1.8-8: nothing to match on this tick
     for (NSUInteger i = 0; i < chapters.count; i++) {
         NSString *desc = DHValueForKeySafe(chapters[i], @"desc");
         if (![desc isKindOfClass:[NSString class]]) desc = @"";
-        NSString *flag = kwOn ? DHAdSkipFlagOf(chapters[i]) : nil;   // v1.8-1: declared ad flag wins (keyword switch)
-        NSString *hit = flag ?: ([yellowIdx containsIndex:i] ? @"黄标" : nil);
+        BOOL isYellow = [yellowIdx containsIndex:i];
+        NSString *hit = isYellow ? @"黄标" : nil;
         if (!hit && desc.length) for (NSString *w in words) if ([desc rangeOfString:w].location != NSNotFound) { hit = w; break; }
         // v1.8-2 (device: 「安利结束继续炒龙虾」 was skipped): a title that says
         // the ad is over is the content after it, not the ad
-        if (hit && !flag && ![yellowIdx containsIndex:i]) {
+        if (hit && !isYellow) {
             for (NSString *e in @[@"结束", @"完毕", @"之后", @"继续", @"回到", @"回归", @"正片"]) if ([desc rangeOfString:e].location != NSNotFound) { hit = nil; break; }
             if (!hit) continue;
         }
@@ -19405,7 +19364,7 @@ static void DHAdSkipTick(void) {
         // v1.8-1: a keyword hit must look like an inserted ad: at most 3 min
         // and under half the video (a long chapter that merely mentions
         // 合作 / 安利 is content, not an ad)
-        if (!flag && ![yellowIdx containsIndex:i]) {
+        if (!isYellow) {
             if (end - start > 180) continue;
             if (total > 0 && end - start > total * 0.5) continue;
         }
