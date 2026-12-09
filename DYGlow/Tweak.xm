@@ -439,7 +439,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-8"
+#define DH_PLUGIN_VERSION @"1.8-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -13850,23 +13850,21 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"双击 / 长按", @"f": @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。", @"i": DHRowRange(9, 8)},
             @{@"t": @"反馈", @"f": @"执行已配置的手势动作时震动一次；默认动作不震动。", @"i": @[@[@10, @0]]},
         ];
+        // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
+        // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{@"t": @"", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；分享面板功能行在子页里逐项开关。", @"i": DHRowRange(2, 2)},
+            @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；分享面板功能行在子页里逐项开关。", @"i": DHRowRange(2, 2)},
+            @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
+            @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
         ];
+        // v1.8-9: 首页与底栏 + 消息页 + 个人主页 merged into 页面精简
         case 4: return @[
-            @{@"t": @"顶部", @"f": @"首次打开首页时自动记录全部频道。左上角按钮：隐藏只藏图标、点原位置照样能打开侧栏；移除连按钮一起去掉。", @"i": @[@[@11, @0], @[@11, @5]]},
-            @{@"t": @"底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
-            @{@"t": @"侧栏", @"f": @"", @"i": @[@[@10, @1]]},
-        ];
-        case 5: return @[
-            @{@"t": @"", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
-        ];
-        case 6: return @[
-            @{@"t": @"列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
-        ];
-        case 7: return @[
-            @{@"t": @"自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": DHRowRange(4, 18)},
-            @{@"t": @"实验", @"f": @"", @"i": @[@[@10, @5]]},
+            @{@"t": @"首页 · 顶部", @"f": @"首次打开首页时自动记录全部频道。左上角按钮：隐藏只藏图标、点原位置照样能打开侧栏；移除连按钮一起去掉。", @"i": @[@[@11, @0], @[@11, @5]]},
+            @{@"t": @"首页 · 底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
+            @{@"t": @"首页 · 侧栏", @"f": @"", @"i": @[@[@10, @1]]},
+            @{@"t": @"消息页 · 列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
+            @{@"t": @"个人主页 · 自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": DHRowRange(4, 18)},
+            @{@"t": @"个人主页 · 实验", @"f": @"", @"i": @[@[@10, @5]]},
         ];
         case 8: return @[
             @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
@@ -13898,8 +13896,8 @@ static NSString *DHGestureConfiguredText(void) {
 static NSArray<NSDictionary *> *DHSettingsMainLayout(void) {
     return @[
         @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"四区手势", @"hand.tap", @2]]},
-        @{@"t": @"互动", @"r": @[@[@"评论", @"text.bubble", @-1], @[@"分享", @"square.and.arrow.up", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
-        @{@"t": @"界面精简", @"r": @[@[@"首页与底栏", @"rectangle.3.offgrid", @4], @[@"长按菜单", @"list.bullet.rectangle", @5], @[@"消息页", @"message", @6], @[@"个人主页", @"person.crop.circle", @7]]},
+        @{@"t": @"互动", @"r": @[@[@"互动与菜单", @"bubble.left.and.bubble.right", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
+        @{@"t": @"界面精简", @"r": @[@[@"页面精简", @"rectangle.3.offgrid", @4]]},
         @{@"t": @"其他", @"r": @[@[@"隐私与弹窗", @"eye.slash", @8], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
     ];
 }
@@ -13908,15 +13906,12 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
         case -1: return DHCommentSettingsStatusText();
         case 0: return @"进度条 · 发布信息 · 全屏 · 倍速 · 复制";
         case 2: return DHGestureConfiguredText();
-        case 3: return DHShareHideEnabled() ? @"隐藏建群并发送 · 已开启" : @"建群按钮 · 功能行";
+        case 3: return @"分享 · 长按菜单 · 评论";
         case -2: return @"作品 · 评论 · 聊天表情";
         case 4: {
             NSInteger h = DHChannelHiddenCount();
-            return h > 0 ? [NSString stringWithFormat:@"已隐藏 %ld 个频道", (long)h] : @"顶部频道 · 底栏 · 侧栏";
+            return h > 0 ? [NSString stringWithFormat:@"已隐藏 %ld 个频道 · 消息页 · 个人主页", (long)h] : @"首页与底栏 · 消息页 · 个人主页";
         }
-        case 5: return @"作品 · 评论长按菜单";
-        case 6: return @"列表顶部精简";
-        case 7: return @"顶栏 · 数据行 · 分页";
         case 8: {
             NSInteger n = (DHBlockProfileVisitEnabled() ? 1 : 0) + (DHBlockChatReadReceiptEnabled() ? 1 : 0) + (DHBlockUpgradeAlertEnabled() ? 1 : 0);
             return n ? [NSString stringWithFormat:@"已开启 %ld 项", (long)n] : @"访客 · 已读 · 更新弹窗";
