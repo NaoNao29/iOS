@@ -25,9 +25,17 @@ ut = open(UP_TWEAK, encoding="utf-8", errors="replace").read()
 uc = open(UP_CONTROL, encoding="utf-8", errors="replace").read()
 um = open(UP_MAKEFILE, encoding="utf-8", errors="replace").read()
 
-# 1. byte identity vs uploads (except the 2-line build fix in Tweak.xm)
-check("Tweak.xm differs from upload only by the 2 build-fix lines",
-      t.replace("static BOOL DHHotBarTransparentEnabled(void);   // v1.9-5 build fix: used by DHDiagnosisReport (line ~1617), defined near line 10145; without this the build fails on undeclared identifier\n", "").replace("static NSString *dhBarHotProbe;   // v1.9-5 build fix: tentative declaration; the = nil definition stays near line 10152, but DHDiagnosisReport (line ~1617) reads it before that — without this the build fails on undeclared identifier\n", "") == ut)
+# 1. byte identity vs uploads (except the build fix in Tweak.xm:
+#    +1 fwd decl for DHHotBarTransparentEnabled, and the dhBarHotProbe
+#    definition moved up to the probe block from before DHBarKindEnabled)
+_fwd = "static BOOL DHHotBarTransparentEnabled(void);   // v1.9-5 build fix: used by DHDiagnosisReport (line ~1617), defined near line 10145; without this the build fails on undeclared identifier\n"
+_moved = "static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised (v1.9-5 build fix: definition moved up here from near line 10154 — DHDiagnosisReport at line ~1619 reads it before that point; a tentative declaration + later = nil definition is a redefinition error in ObjC++, which is what failed build #197)\n"
+_orig_def = "static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised\n"
+_reconstructed = t.replace(_fwd, "").replace(_moved, "").replace(
+    "static BOOL DHBarKindEnabled(NSInteger kind) {",
+    _orig_def + "static BOOL DHBarKindEnabled(NSInteger kind) {", 1)
+check("Tweak.xm differs from upload only by the build fix",
+      _reconstructed == ut)
 check("control byte-identical to upload", c == uc)
 check("Makefile byte-identical to upload", m == um)
 
@@ -47,16 +55,14 @@ check("v1.70 fix 2: || with parens", bool(re.search(r"dump\.count < 8 && \[cn co
 # 4. v1.9-5 build fix: the two forward declarations
 check("fwd decl DHHotBarTransparentEnabled exists",
       "static BOOL DHHotBarTransparentEnabled(void);" in t)
-check("fwd decl dhBarHotProbe (tentative) exists",
-      "static NSString *dhBarHotProbe;" in t)
+check("dhBarHotProbe defined exactly once (moved up, no duplicate)",
+      t.count("static NSString *dhBarHotProbe") == 1)
 fwd_fn = t.index("static BOOL DHHotBarTransparentEnabled(void);")
 use_fn = t.index("DHHotBarTransparentEnabled() ?")
 check("fwd decl precedes first use (diagnosis)", fwd_fn < use_fn)
-fwd_v = t.index("static NSString *dhBarHotProbe;")
+def_v = t.index("static NSString *dhBarHotProbe = nil;")
 use_v = t.index("dhBarHotProbe ?:")
-check("tentative dhBarHotProbe precedes first use (diagnosis)", fwd_v < use_v)
-check("dhBarHotProbe = nil definition still present",
-      "static NSString *dhBarHotProbe = nil;" in t)
+check("dhBarHotProbe definition precedes first use (diagnosis)", def_v < use_v)
 
 # 5. no stale old-style calls
 check("no old DHGlobalScaleValue() call (only comment)", t.count("DHGlobalScaleValue()") == 1 and "DHGlobalScaleValue() and build" in t)

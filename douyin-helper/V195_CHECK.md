@@ -27,19 +27,24 @@
   DHAdSkipTimerEnsure / DHAdSkipTimes）、v1.7-19 接口解析保存（DHParseAPIPrefix /
   DHAPISave）、v1.36 已读拦截（TIMX runTaskWithTaskId:）。
 
-## v1.9-5 构建修复（本地加的两行，用户 patch 里没有）
+## v1.9-5 构建修复（本地加的改动，用户 patch 里没有）
 
 用户 patch 有两处“先用后声明”，不补会编不过（现代 Clang 下未声明标识符是错误，
 本地 logos 预处理不做类型检查所以看不出来）：
 
-1. `DHHotBarTransparentEnabled()` 在诊断 `DHDiagnosisReport`（约 1617 行）里被调用，
+1. `DHHotBarTransparentEnabled()` 在诊断 `DHDiagnosisReport`（约 1619 行）里被调用，
    定义在约 10145 行，且无前向声明 → 在 v1.62 前向声明块（`DHCollectionBarTransparentEnabled`
-   旁）加了 `static BOOL DHHotBarTransparentEnabled(void);`。
-2. `dhBarHotProbe` 在诊断（约 1617 行）里被读，定义（`= nil`）在约 10152 行，
-   且无前向声明 → 在探针变量块（`dhBarGapProbeHot` 旁）加了 tentative 声明
-   `static NSString *dhBarHotProbe;`；`= nil` 的定义原样保留在 10152 行
-   （tentative 定义 + 后面的初始化定义是合法 C，不会多一个变量）。
-   其余内容一字未动。`verify/v195_full.py` 专门核对这两处声明在首次使用之前。
+   旁）加了 `static BOOL DHHotBarTransparentEnabled(void);`。这行没出问题。
+2. `dhBarHotProbe` 在诊断（约 1619 行）里被读，定义（`= nil`）在约 10154 行，
+   且无前向声明。**第一次尝试是错的**：在探针变量块加了 tentative 声明
+   `static NSString *dhBarHotProbe;`，结果构建 #197（run 48220973204）失败，
+   唯一报错：`Tweak.xm:10154:18: error: redefinition of 'dhBarHotProbe'`
+   （前一个定义在 648 行）——因为 .xm 按 Objective-C++ 编译，C 的 tentative
+   定义规则不适用，文件作用域的无初始化声明本身就是一个定义。
+   **正确做法是把定义整个上移**：`static NSString *dhBarHotProbe = nil;`
+   从 10154 行移到探针变量块（648 行，`dhBarGapProbeHot` 旁），原位置删除；
+   其余内容一字未动。`verify/v195_full.py` 专门核对这两处声明在首次使用之前、
+   且 `dhBarHotProbe` 只有一个定义。
 
 ## 改动摘要
 
@@ -132,4 +137,20 @@
   DHMyCommentUIColor 2 处、DHMyCommentKey 3 处、DHCommentIsMine 2 处、
   DHMyCommentNote/Paint 各 2 处、dhPickScaleRight: 3 处、dhPickIconAtIndex: 2 处。
 
-## Push / Build（待填）
+## Push / Build
+
+- Commit：`1acaa8d7b14af910a733719c6f7bcedab490f75a`（"DouyinHelper v1.9-5: custom icons, split scale, hot-bar transparency, my-comment color"），审批卡已点允许。
+- 读回远程核对一致：`douyin-helper/Tweak.xm` blob `525a4421002494821d96d0674893bf2ccf14175f`（= 本地 `git hash-object`，含上面两行构建修复；patch 目标 `d76d5ec` 是用户原文件）；`douyin-helper/control` blob `a285256609e2069d03c6dfd0cb6856ac7d3aa938`（= patch 目标 `a285256`），Version 1.905.0；`douyin-helper/Makefile` blob `d127d94863b7e50118244480844010f5b26f89f7`（= patch 目标 `d127d94`），FRAMEWORKS 里有 PhotosUI。
+- 本地：`~/workspace/douyin-helper/Tweak.xm` = v1.9-5（19,349 行 = 上传 19,348 + 1 行前向声明；`dhBarHotProbe` 定义上移净 0 行），备份 `Tweak.xm.v1723.bak` / `control.v1723.bak` / `Makefile.v1723.bak` 已留。
+- 轮询脚本：`douyin-helper/verify/v195_poll_build.py`（沿用 v1723 的，HEAD_SHA 已换成 1acaa8d7；若 run 被取消会自动重跑最多 2 次）。
+
+## 构建 #197 失败（run 48220973204，2026-12-09 03:27:08Z，仅 53 秒）
+
+- Build 步骤失败（19 秒，编译错误），其余步骤成功。Job 日志原文唯一报错：
+  `Tweak.xm:10154:18: error: redefinition of 'dhBarHotProbe'`，
+  前一个定义在 648 行（`static NSString *dhBarHotProbe;`），`1 error generated.`。
+- 原因：第一次构建修复用的 tentative 声明在 ObjC++ 下就是重定义（见上节）。
+  已按上节改成定义上移，重跑全部核对（`verify/v195_full.py` 全过，logos exit 0），
+  重新推送。
+
+## 构建 #198（重新推送后，待填）

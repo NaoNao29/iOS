@@ -645,7 +645,7 @@ static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
 static NSString *dhBarGapProbeRelated = nil;   // v1.7-10: last 相关搜索 result
 static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhBarGapProbeHot = nil;   // v1.8-0: last 上升热点 result
-static NSString *dhBarHotProbe;   // v1.9-5 build fix: tentative declaration; the = nil definition stays near line 10152, but DHDiagnosisReport (line ~1617) reads it before that — without this the build fails on undeclared identifier
+static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised (v1.9-5 build fix: definition moved up here from near line 10154 — DHDiagnosisReport at line ~1619 reads it before that point; a tentative declaration + later = nil definition is a redefinition error in ObjC++, which is what failed build #197)
 static NSInteger dhMyCommentSeen = 0, dhMyCommentPainted = 0;   // v1.9-5
 static BOOL DHMyCommentColorEnabled(void);
 static BOOL DHMyCommentColorRed(void);
@@ -10151,7 +10151,6 @@ static BOOL DHHotBarTransparentEnabled(void) {
 static BOOL DHAnyBarTransparentEnabled(void) {
     return DHRelatedBarTransparentEnabled() || DHCollectionBarTransparentEnabled() || DHHotBarTransparentEnabled();
 }
-static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised
 static BOOL DHBarKindEnabled(NSInteger kind) {
     if (kind == DHBarKindHot) return DHHotBarTransparentEnabled();
     if (kind == DHBarKindRelated) return DHRelatedBarTransparentEnabled();
