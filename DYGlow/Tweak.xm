@@ -26,6 +26,13 @@ static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *actio
 static NSString *DHActionDisplayName(NSString *action);
 static NSArray<NSString *> *DHAllActions(void);
 static UIWindow *DHKeyWindow(void);
+// v1.9-1: profile work-grid time + own-profile 收藏 page options
+static NSString *dhFavProbe = nil;
+static NSString *dhProfileTagProbe = nil;
+static NSInteger dhWorkTimeApplied = 0;
+static NSArray *dhProfileShownSections = nil;   // own-profile header sections as last handed to Douyin
+static void DHWorkTimeRefreshAll(void);
+static void DHFavApplyAll(void);
 static UIViewController *DHTopViewController(void);
 static void DHShowToast(NSString *text);
 static id DHValueForKeySafe(id obj, NSString *key);
@@ -440,7 +447,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.8-10"
+#define DH_PLUGIN_VERSION @"1.9-1"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -496,6 +503,7 @@ static NSMutableArray<NSString *> *dhRecentPages = nil;
 static __weak id dhShareLastVC = nil;
 static NSTimeInterval dhShareLastScan = 0;
 static __weak UIButton *dhDiagButton = nil;
+static char kDHDiagStyleKey;
 static __weak id dhCommentListVC = nil;
 static __weak id dhInnerVC = nil;
 static __weak UIButton *dhSortButton = nil;
@@ -1649,6 +1657,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
+    [r appendFormat:@"作品格子发布时间: %@，已显示 %ld 次\n收藏页: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeApplied, dhFavProbe ?: @"（还没打开过收藏页）", dhProfileTagProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
@@ -2130,7 +2139,20 @@ static void DHGlassWillDisplayCell(id self, SEL _cmd, UITableView *tv, UITableVi
     if (!DHSettingsIsGlass((UIViewController *)self)) return;
     if ([cell.backgroundView viewWithTag:4343] || cell.backgroundView.tag == 4343) {
         cell.backgroundColor = [UIColor clearColor];   // main-page card draws itself
+    } else if (DHPanelStyle() == 1) {
+        // v1.9-1 (user, 2026-12-09): sub-page rows are liquid glass too.
+        // Each row holds the straight middle of one glass sheet with no
+        // corners of its own, so a group reads as one card; the grouped
+        // table rounds the group's outer corners.
+        if (cell.backgroundView.tag != 4344) {
+            UIView *g = DHPanelCardBackgroundViewR(0);
+            g.layer.borderWidth = 0;
+            g.tag = 4344;
+            cell.backgroundView = g;
+        }
+        cell.backgroundColor = [UIColor clearColor];
     } else {
+        if (cell.backgroundView.tag == 4344) cell.backgroundView = nil;
         cell.backgroundColor = DHPanelCellColor();
     }
     if ([cell.accessoryView isKindOfClass:[UISwitch class]]) ((UISwitch *)cell.accessoryView).onTintColor = DHIconTintColor();
@@ -2358,6 +2380,29 @@ static DHDiagHelper *DHDiagHelperShared(void) {
 // itself is always reachable from the settings page ("诊断报告").
 // This gate covers every installer: the %ctor 2s dispatch, the
 // UIViewController viewDidAppear fallback, and the refresh call.
+// v1.9-1 (user, 2026-12-09): the button follows the two-finger panel
+// style, 毛玻璃 or 液态玻璃. Rebuilt on every install / theme change.
+static void DHDiagButtonApplyStyle(UIButton *btn) {
+    if (!btn) return;
+    NSInteger st = DHPanelStyle();
+    UIView *old = [btn viewWithTag:4545];
+    if (old && [objc_getAssociatedObject(old, &kDHDiagStyleKey) integerValue] == st) return;
+    [old removeFromSuperview];
+    UIVisualEffect *eff = st == 1 ? DHLiquidGlassEffect() : nil;
+    UIVisualEffectView *bg = [[UIVisualEffectView alloc] initWithEffect:eff ?: [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    bg.tag = 4545;
+    bg.frame = btn.bounds;
+    bg.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    bg.userInteractionEnabled = NO;
+    bg.layer.cornerRadius = 22;
+    bg.clipsToBounds = YES;
+    objc_setAssociatedObject(bg, &kDHDiagStyleKey, @(st), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [btn insertSubview:bg atIndex:0];
+    btn.backgroundColor = st == 1 ? [UIColor clearColor] : [UIColor colorWithWhite:0.1 alpha:0.35];
+    btn.layer.borderWidth = 0.5;
+    btn.layer.borderColor = [UIColor colorWithWhite:1 alpha:st == 1 ? 0.28 : 0.18].CGColor;
+    if (btn.titleLabel) [btn bringSubviewToFront:btn.titleLabel];
+}
 static void DHInstallDiagButton(void) {
     if (!DHShowDiagButtonEnabled()) return;
     UIWindow *win = DHKeyWindow();
@@ -2368,6 +2413,7 @@ static void DHInstallDiagButton(void) {
             [win addSubview:dhDiagButton];
         }
         [win bringSubviewToFront:dhDiagButton];
+        DHDiagButtonApplyStyle(dhDiagButton);
         return;
     }
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2382,6 +2428,7 @@ static void DHInstallDiagButton(void) {
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:DHDiagHelperShared() action:@selector(diagButtonPanned:)];
     [btn addGestureRecognizer:pan];
     [win addSubview:btn];
+    DHDiagButtonApplyStyle(btn);
     dhDiagButton = btn;
 }
 static void DHRemoveDiagButton(void) {
@@ -6250,6 +6297,48 @@ static void DHRecordCommentPanelOpenedProbe(void) {
     dhCommentOpenProbe = [base stringByAppendingFormat:@" 面板打开时读到%lu条（面板awemeId=%@）", (unsigned long)count, aid];
 }
 
+// v1.8-11 (user, 2026-12-09: 默认分类 did not bring back Douyin's
+// order): Douyin can rebuild the list from its cached, already sorted
+// copy (reopened panel, new section objects), and that sorted copy was
+// then taken as the "original". The first order each comment id was
+// seen in is kept per video and the original is rebuilt from it; rows
+// without an id stay behind the row they followed.
+static NSString *dhSortIdOrderAweme = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *dhSortIdOrder = nil;
+static NSArray *DHSortRestoreIdOrder(NSArray *sections) {
+    NSString *aid = DHCommentPanelAwemeID();
+    if (!aid.length || sections.count < 2) return sections;
+    if (!dhSortIdOrder || ![aid isEqualToString:dhSortIdOrderAweme]) {
+        dhSortIdOrderAweme = [aid copy];
+        dhSortIdOrder = [NSMutableDictionary dictionary];
+    }
+    NSMutableArray *keys = [NSMutableArray arrayWithCapacity:sections.count];
+    double last = -1;
+    for (id svm in sections) {
+        id m = DHCommentModelFromSectionVM(svm);
+        NSString *cid = m ? DHCommentIDString(m) : nil;
+        if (cid.length) {
+            NSNumber *k = dhSortIdOrder[cid];
+            if (!k) { k = @(dhSortIdOrder.count); dhSortIdOrder[cid] = k; }
+            last = k.doubleValue;
+        }
+        [keys addObject:@(last)];
+    }
+    NSMutableArray *idx = [NSMutableArray arrayWithCapacity:sections.count];
+    for (NSUInteger i = 0; i < sections.count; i++) [idx addObject:@(i)];
+    [idx sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        double ka = [keys[a.unsignedIntegerValue] doubleValue], kb = [keys[b.unsignedIntegerValue] doubleValue];
+        return ka < kb ? NSOrderedAscending : (ka > kb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:sections.count];
+    BOOL moved = NO;
+    for (NSUInteger i = 0; i < idx.count; i++) {
+        NSUInteger j = [idx[i] unsignedIntegerValue];
+        if (j != i) moved = YES;
+        [out addObject:sections[j]];
+    }
+    return moved ? [out copy] : sections;
+}
 static void DHApplySortToViewModel(id vm) {
     // v1.22 (item 2): the replaceBySectionViewModels: hooks can fire off
     // the main thread (and while the panel is being torn down) — a
@@ -6360,6 +6449,7 @@ static void DHApplySortToViewModel(id vm) {
     // re-sort is skipped when the mode did not change and the list is
     // already exactly the output of the last apply. Model reads
     // (probe) only happen when we actually have work to do.
+    if (dhOriginalSections) dhOriginalSections = DHSortRestoreIdOrder(dhOriginalSections);
     NSString *mode = DHSortMode();
     BOOL sortOff = !DHCommentSortEnabled();
     // v1.7 (F): do not reorder until the first page has loaded —
@@ -6603,6 +6693,9 @@ static void DHApplyCurrentSort(void) {
         case 282: key = @"DYGlowBlockUpgradeAlert"; break;
         case 283: key = @"DYGlowShareLivePhotoNoWatermark"; break;
         case 284: key = @"DYGlowParseAPIShowQuality"; break;   // v1.7-19
+        case 288: key = @"DYGlowProfileWorkTime"; break;       // v1.9-1
+        case 289: key = @"DYGlowFavDefaultFolder"; break;      // v1.9-1
+        case 290: key = @"DYGlowFavPlusCreate"; break;         // v1.9-1
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -6614,6 +6707,8 @@ static void DHApplyCurrentSort(void) {
     if (sender.tag == 204 || sender.tag == 205) DHProgressRefreshAll();
     else if (sender.tag == 206 && sender.isOn) DHClearNowPlayingIfBlocked();
     else if (sender.tag == 225) DHProfileCleanRefreshAll();
+    else if (sender.tag == 288) DHWorkTimeRefreshAll();
+    else if (sender.tag == 289 || sender.tag == 290) DHFavApplyAll();
     else if (sender.tag == 228 || sender.tag == 229) DHRefreshPublishInfo();
     else if (sender.tag == 240) {
         if (dhSortButtonContainer) dhSortButtonContainer.hidden = !sender.isOn || (dhCurrentTabIndex >= 0 && dhCurrentTabIndex != 0);
@@ -6817,6 +6912,14 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
         [row setTitleColor:self.panelThemed ? [UIColor whiteColor] : [UIColor labelColor] forState:UIControlStateNormal];
         row.backgroundColor = self.panelThemed ? DHPanelCellColor() : [UIColor systemGray5Color];
         row.layer.cornerRadius = 13;
+        if (self.panelThemed && DHPanelStyle() == 1) {
+            // v1.9-1: each option row is its own glass card (13pt)
+            UIView *g = DHPanelCardBackgroundViewR(13);
+            g.userInteractionEnabled = NO;
+            g.tag = 4346;
+            [row insertSubview:g atIndex:0];
+            row.backgroundColor = [UIColor clearColor];
+        }
         if (self.panelThemed) row.titleLabel.adjustsFontSizeToFitWidth = YES;
         row.clipsToBounds = YES;
         [row addTarget:self action:@selector(dhPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -6850,6 +6953,7 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     CGFloat y = 18 + 22 + 14;
     for (UIButton *row in self.panelRows) {
         row.frame = CGRectMake(16, y, cardW - 32, 46);
+        [row viewWithTag:4346].frame = row.bounds;
         y += 46 + 8;
     }
 }
@@ -13394,6 +13498,16 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     } else if (indexPath.section == 4) {
         // v1.15: DYKiller profile slimming (own profile only).
         if (indexPath.row == 11) return DHSettingsSwitchCell(tableView, @"隐藏作品空态引导", @"作品为空时的引导卡片", @"rectangle", DHPrefBool(@"DYGlowProfileHideEmptyGuide"), 225);
+        // v1.9-1 (user, 2026-12-09)
+        if (indexPath.row == 18) return DHSettingsSwitchCell(tableView, @"作品显示发布时间", @"作品格子底部显示发布时间，爱心和点赞数上移一行", @"clock", DHPrefBool(@"DYGlowProfileWorkTime"), 288);
+        if (indexPath.row == 19) return DHSettingsSwitchCell(tableView, @"默认选中我的收藏夹", @"打开收藏时先显示「我的收藏夹」", @"folder", DHPrefBool(@"DYGlowFavDefaultFolder"), 289);
+        if (indexPath.row == 21) return DHSettingsSwitchCell(tableView, @"加号创建收藏夹", @"收藏旁的加号改为创建收藏夹，并去掉底部的创建收藏夹按钮", @"folder.badge.plus", DHPrefBool(@"DYGlowFavPlusCreate"), 290);
+        if (indexPath.row == 20 || (indexPath.row >= 22 && indexPath.row <= 25)) {
+            NSArray *xt = @[@"添加性别等标签", @"", @"收藏·合集", @"收藏·特效与模板", @"收藏·地点", @"收藏·团购"];
+            NSArray *xk = @[@"DYGlowProfileTagGuide", @"", @"DYGlowFavChipCollection", @"DYGlowFavChipEffect", @"DYGlowFavChipPlace", @"DYGlowFavChipGroupon"];
+            NSInteger i = indexPath.row - 20;
+            return DHSettingsModeCell(tableView, xt[i], i == 0 ? @"简介下方的添加标签入口" : @"收藏页顶部的分类", i == 0 ? @"tag" : @"square.grid.2x2", DHDisplayModeForKey(xk[i]));
+        }
         NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹", @"分页·评价"];
         NSArray *details = @[@"顶栏右侧添加好友入口", @"顶栏访客入口", @"顶栏搜索图标", @"顶栏左侧栏图标", @"头像右下角的加号", @"名字旁的切换账号箭头", @"抖音号下方的胶囊操作行", @"获赞 / 关注 / 粉丝一行", @"编辑主页入口", @"观看历史等功能区", @"发布引导横幅", @"作品为空时的引导卡片", @"作品分页", @"日常分页", @"收藏分页", @"喜欢分页", @"足迹分页", @"评价分页"];
         NSArray *keys = @[@"DYGlowProfileNavAddFriend", @"DYGlowProfileNavVisitor", @"DYGlowProfileNavSearch", @"DYGlowProfileNavMore", @"DYGlowProfileAvatarPlus", @"DYGlowProfileSwitchAccount", @"DYGlowProfileGenericCapsule", @"DYGlowProfileDataRow", @"DYGlowProfileEditProfile", @"DYGlowProfileShortcutRow", @"DYGlowProfileGuideBanner", @"", @"DYGlowProfileTabWorks", @"DYGlowProfileTabDaily", @"DYGlowProfileTabFavorites", @"DYGlowProfileTabLikes", @"DYGlowProfileTabFootprint", @"DYGlowProfileTabReview"];
@@ -13562,6 +13676,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             [DHDefaults() setObject:@(i) forKey:@"DYGlowPanelStyle"];
             [DHDefaults() synchronize]; DHPrefCacheReset();
             DHPostSettingsThemeChanged();
+            DHDiagButtonRefresh();
             [self.tableView reloadData];
         }]];
     }
@@ -13854,7 +13969,12 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         NSArray *keys = @[@"DYGlowMessageDailyMode", @"DYGlowMessageFriendAvatarMode", @"DYGlowMessageInteractionMode"];
         NSArray *titles = @[@"限时日常", @"好友大头像", @"互动消息"];
         [self dhPickDisplayModeWithTitle:titles[indexPath.row] key:keys[indexPath.row] refresh:^{ DHMessageCleanRefreshAll(); }];
-    } else if (indexPath.section == 4 && indexPath.row != 11) {
+    } else if (indexPath.section == 4 && (indexPath.row == 20 || (indexPath.row >= 22 && indexPath.row <= 25))) {
+        NSArray *xt = @[@"添加性别等标签", @"", @"收藏·合集", @"收藏·特效与模板", @"收藏·地点", @"收藏·团购"];
+        NSArray *xk = @[@"DYGlowProfileTagGuide", @"", @"DYGlowFavChipCollection", @"DYGlowFavChipEffect", @"DYGlowFavChipPlace", @"DYGlowFavChipGroupon"];
+        NSInteger i = indexPath.row - 20;
+        [self dhPickDisplayModeWithTitle:xt[i] key:xk[i] refresh:^{ if (i == 0) DHProfileCleanRefreshAll(); DHFavApplyAll(); }];
+    } else if (indexPath.section == 4 && indexPath.row < 18 && indexPath.row != 11) {
         NSArray *keys = @[@"DYGlowProfileNavAddFriend", @"DYGlowProfileNavVisitor", @"DYGlowProfileNavSearch", @"DYGlowProfileNavMore", @"DYGlowProfileAvatarPlus", @"DYGlowProfileSwitchAccount", @"DYGlowProfileGenericCapsule", @"DYGlowProfileDataRow", @"DYGlowProfileEditProfile", @"DYGlowProfileShortcutRow", @"DYGlowProfileGuideBanner", @"", @"DYGlowProfileTabWorks", @"DYGlowProfileTabDaily", @"DYGlowProfileTabFavorites", @"DYGlowProfileTabLikes", @"DYGlowProfileTabFootprint", @"DYGlowProfileTabReview"];
         NSArray *titles = @[@"顶栏·添加好友", @"顶栏·访客", @"顶栏·搜索图标", @"顶栏·侧栏图标", @"头像加号", @"切换账号箭头", @"抖音号下方胶囊行", @"数据行", @"编辑主页", @"功能区", @"发布引导横幅", @"作品空态引导", @"分页·作品", @"分页·日常", @"分页·收藏", @"分页·喜欢", @"分页·足迹", @"分页·评价"];
         [self dhPickDisplayModeWithTitle:titles[indexPath.row] key:keys[indexPath.row] refresh:^{ DHProfileCleanRefreshAll(); }];
@@ -13971,7 +14091,9 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"首页 · 底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
             @{@"t": @"首页 · 侧栏", @"f": @"", @"i": @[@[@10, @1]]},
             @{@"t": @"消息页 · 列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
-            @{@"t": @"个人主页 · 自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": DHRowRange(4, 18)},
+            @{@"t": @"个人主页 · 自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": [DHRowRange(4, 18) arrayByAddingObject:@[@4, @20]]},
+            @{@"t": @"个人主页 · 作品", @"f": @"自己和别人的主页都生效。", @"i": @[@[@4, @18]]},
+            @{@"t": @"个人主页 · 收藏", @"f": @"隐藏只是看不见、点原位置照样有效；移除连位置一起去掉，后面的分类往前补。", @"i": DHRows(4, @[@19, @21, @22, @23, @24, @25])},
             @{@"t": @"个人主页 · 实验", @"f": @"", @"i": @[@[@10, @5]]},
         ];
         case 8: return @[
@@ -17365,6 +17487,14 @@ static NSString *DHProfileCleanStatusReport(void) {
     BOOL removeEdit = DHProfileModeForKey(@"DYGlowProfileEditProfile") == 2;
     BOOL removeShortcut = DHProfileModeForKey(@"DYGlowProfileShortcutRow") == 2;
     BOOL removeBanner = DHProfileModeForKey(@"DYGlowProfileGuideBanner") == 2;
+    // v1.9-1: the section holding only 添加性别等标签 (class learnt on device)
+    NSString *tagCls = DHProfileModeForKey(@"DYGlowProfileTagGuide") == 2 ? [DHDefaults() stringForKey:@"DYGlowProfileTagSectionClass"] : nil;
+    if (tagCls.length) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (id vm in arr) if (![NSStringFromClass([vm class]) isEqualToString:tagCls]) [kept addObject:vm];
+        arr = kept;
+    }
+    dhProfileShownSections = arr;
     if (!removeData && !removeEdit && !removeShortcut && !removeBanner) return arr;
     // DYKiller rule: the data row is only deleted when edit is also removed.
     if (removeData && !removeEdit) removeData = NO;
@@ -17381,6 +17511,7 @@ static NSString *DHProfileCleanStatusReport(void) {
         if (drop) dropped++;
         else [out addObject:vm];
     }
+    dhProfileShownSections = [out copy];
     dhProfileSectionProbe = [NSString stringWithFormat:@"过滤 %ld 次，本次去掉 %ld 个 section（数据=%@ 编辑/功能区=%@ 横幅=%@）", (long)dhProfileSectionFilterRuns, (long)dropped, removeData ? @"是" : @"否", (removeEdit || removeShortcut) ? @"是" : @"否", removeBanner ? @"是" : @"否"];
     return out;
 }
@@ -18470,6 +18601,430 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
 }
 %end
 
+// ---------- v1.9-1 (user, 2026-12-09): work-grid publish time ----------
+// Works tab grid (profileTabType 0, normal root component, own and other
+// people's profiles): the publish time sits where the heart + like count
+// were, and the heart + count move up one row. Component path from
+// DYKiller's DKProfilePublishInfo, read by KVC.
+@interface AWEUserWorkCollectionViewComponentCell : UICollectionViewCell
+@end
+static char kDHWorkTimeLabelKey, kDHWorkTimeShiftedKey;
+static NSHashTable<UICollectionView *> *gDHWorkLists = nil;
+static id DHWorkComponent(id list, NSString *name) {
+    if (![list isKindOfClass:[NSArray class]]) return nil;
+    for (id c in (NSArray *)list) if ([NSStringFromClass([c class]) isEqualToString:name]) return c;
+    return nil;
+}
+static NSString *DHWorkTimeText(id aweme) {
+    id ct = DHValueForKeySafe(aweme, @"createTime");
+    double sec = [ct respondsToSelector:@selector(doubleValue)] ? [ct doubleValue] : 0;
+    if (!isfinite(sec) || sec <= 0) return nil;
+    static NSDateFormatter *f = nil;
+    if (!f) {
+        f = [[NSDateFormatter alloc] init];
+        f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        f.dateFormat = @"yyyy-MM-dd HH:mm";
+    }
+    f.timeZone = [NSTimeZone localTimeZone];
+    return [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:sec]];
+}
+static void DHWorkUnshift(UIView *v) {
+    if (v && [objc_getAssociatedObject(v, &kDHWorkTimeShiftedKey) boolValue]) {
+        v.transform = CGAffineTransformIdentity;
+        objc_setAssociatedObject(v, &kDHWorkTimeShiftedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static void DHWorkCellApply(UICollectionViewCell *cell) {
+    @try {
+    UILabel *tl = objc_getAssociatedObject(cell, &kDHWorkTimeLabelKey);
+    id vm = DHValueForKeySafe(cell, @"viewModel");
+    id ctx = DHValueForKeySafe(vm, @"cellContext");
+    NSInteger tab = [DHValueForKeySafe(DHValueForKeySafe(ctx, @"componentConfig"), @"profileTabType") integerValue];
+    id root = DHValueForKeySafe(vm, @"rootComponent");
+    id cover = DHWorkComponent(DHValueForKeySafe(root, @"subComponents"), @"AWEUserWorkCellCoverContainerComponent_NEWAPI");
+    id corner = DHWorkComponent(DHValueForKeySafe(cover, @"subComponents"), @"AWEUserWorkCellLeftBottomContainerComponent_NEWAPI");
+    id dict = DHValueForKeySafe(corner, @"componentDict");
+    id like = [dict isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)dict)[@"AWEUserWorkCellIconLabelStarAtlasTagLabelComponent_NEWAPI"] : nil;
+    UIView *icon = DHValueForKeySafe(DHValueForKeySafe(like, @"iconViewVirtualView"), @"renderedView");
+    UIView *count = DHValueForKeySafe(DHValueForKeySafe(like, @"countLabelVirtualView"), @"renderedView");
+    UIView *box = DHValueForKeySafe(cell, @"coverContainerView");
+    BOOL ok = DHPrefBool(@"DYGlowProfileWorkTime") && tab == 0
+        && [NSStringFromClass([root class]) isEqualToString:@"AWEUserWorkCellNormalRootComponent_NEWAPI"]
+        && [icon isKindOfClass:[UIView class]] && [count isKindOfClass:[UIView class]] && [box isKindOfClass:[UIView class]]
+        && icon.superview && count.superview;
+    NSString *text = ok ? DHWorkTimeText(DHValueForKeySafe(ctx, @"data")) : nil;
+    if (!text.length) {
+        [tl removeFromSuperview];
+        if ([icon isKindOfClass:[UIView class]]) DHWorkUnshift(icon);
+        if ([count isKindOfClass:[UIView class]]) DHWorkUnshift(count);
+        return;
+    }
+    // measure without our own shift
+    icon.transform = CGAffineTransformIdentity;
+    count.transform = CGAffineTransformIdentity;
+    CGRect ir = [icon convertRect:icon.bounds toView:box];
+    CGRect cr = [count convertRect:count.bounds toView:box];
+    if (!tl) {
+        tl = [[UILabel alloc] init];
+        tl.userInteractionEnabled = NO;
+        tl.textColor = [UIColor whiteColor];
+        tl.adjustsFontSizeToFitWidth = YES;
+        tl.minimumScaleFactor = 0.6;
+        tl.layer.shadowColor = [UIColor blackColor].CGColor;
+        tl.layer.shadowOpacity = 0.8;
+        tl.layer.shadowRadius = 1.5;
+        tl.layer.shadowOffset = CGSizeMake(0, 1);
+        objc_setAssociatedObject(cell, &kDHWorkTimeLabelKey, tl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIFont *ref = [count isKindOfClass:[UILabel class]] ? ((UILabel *)count).font : nil;
+    tl.font = [UIFont systemFontOfSize:MAX(10, (ref.pointSize ?: 12) - 1) weight:UIFontWeightMedium];
+    tl.text = text;
+    if (tl.superview != box) [box addSubview:tl];
+    CGFloat rowH = MAX(CGRectGetHeight(ir), CGRectGetHeight(cr));
+    CGFloat midY = MAX(CGRectGetMidY(ir), CGRectGetMidY(cr));
+    CGFloat x = CGRectGetMinX(ir);
+    CGFloat h = ceil(tl.font.lineHeight);
+    tl.frame = CGRectMake(x, midY - h / 2, MAX(0, box.bounds.size.width - x * 2), h);
+    CGFloat up = -(MAX(rowH, h) + 2);
+    icon.transform = CGAffineTransformMakeTranslation(0, up);
+    count.transform = CGAffineTransformMakeTranslation(0, up);
+    objc_setAssociatedObject(icon, &kDHWorkTimeShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(count, &kDHWorkTimeShiftedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dhWorkTimeApplied++;
+    } @catch (NSException *e) { }
+}
+static void DHWorkTrack(UICollectionViewCell *cell) {
+    UIView *a = cell.superview;
+    while (a && ![a isKindOfClass:[UICollectionView class]]) a = a.superview;
+    if (!a) return;
+    if (!gDHWorkLists) gDHWorkLists = [NSHashTable weakObjectsHashTable];
+    [gDHWorkLists addObject:(UICollectionView *)a];
+}
+static void DHWorkTimeRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHWorkTimeRefreshAll(); }); return; }
+    for (UICollectionView *cv in [gDHWorkLists allObjects]) {
+        for (UICollectionViewCell *c in cv.visibleCells) DHWorkCellApply(c);
+    }
+}
+%hook AWEUserWorkCollectionViewComponentCell
+- (void)configWithViewModel:(id)vm {
+    %orig;
+    DHWorkCellApply((UICollectionViewCell *)self);
+}
+- (void)layoutSubviews {
+    %orig;
+    DHWorkTrack((UICollectionViewCell *)self);
+    DHWorkCellApply((UICollectionViewCell *)self);
+}
+%end
+
+// ---------- v1.9-1 (user, 2026-12-09): own-profile 收藏 page ----------
+// Found by the visible text, not by class (no headers for this page):
+// the category chips 合集 / 特效与模板 / 地点 / 团购 (隐藏 = empty mask,
+// tap still works; 移除 = hidden, later chips shifted left), default
+// selection of 我的收藏夹, the + beside 收藏 taking over 创建收藏夹 (whose
+// floating button is then hidden), and the 添加性别等标签 entry. What is
+// found goes to the diag line 收藏页 / 标签行.
+static char kDHFavMaskKey, kDHFavRemovedKey, kDHFavShiftKey, kDHFavDefaultDoneKey;
+static __weak UIView *dhFavCreateView = nil;
+static __weak UIView *dhFavPlusView = nil;
+static NSString *DHFavTextOf(UIView *v) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        UILabel *l = (UILabel *)v;
+        return l.text.length ? l.text : l.attributedText.string;
+    }
+    if ([v isKindOfClass:[UIButton class]]) return [(UIButton *)v titleForState:UIControlStateNormal];
+    return nil;
+}
+static void DHFavCollect(UIView *v, NSInteger depth, NSInteger *budget, NSMutableArray *out) {
+    if (!v || depth > 40 || *budget <= 0) return;
+    (*budget)--;
+    NSString *t = DHFavTextOf(v);
+    if (t.length) [out addObject:v];
+    for (UIView *s in v.subviews) DHFavCollect(s, depth + 1, budget, out);
+}
+static UIView *DHFavChipOf(UIView *label) {
+    UIView *v = label;
+    for (NSInteger i = 0; i < 5 && v; i++) {
+        if ([v isKindOfClass:[UICollectionViewCell class]] || [v.superview isKindOfClass:[UIScrollView class]]) break;
+        v = v.superview;
+    }
+    if (!v || v.bounds.size.width > 240 || v.bounds.size.height > 60) return nil;
+    return v;
+}
+static void DHFavSetMask(UIView *v, BOOL on) {
+    CALayer *old = objc_getAssociatedObject(v, &kDHFavMaskKey);
+    if (on) {
+        if (!old || v.layer.mask != old) {
+            CALayer *m = [CALayer layer];
+            v.layer.mask = m;
+            objc_setAssociatedObject(v, &kDHFavMaskKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } else if (old) {
+        if (v.layer.mask == old) v.layer.mask = nil;
+        objc_setAssociatedObject(v, &kDHFavMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static void DHFavSetRemoved(UIView *v, BOOL on) {
+    BOOL ours = [objc_getAssociatedObject(v, &kDHFavRemovedKey) boolValue];
+    if (on) {
+        if (!v.hidden) v.hidden = YES;
+        if (!ours) objc_setAssociatedObject(v, &kDHFavRemovedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (ours) {
+        v.hidden = NO;
+        objc_setAssociatedObject(v, &kDHFavRemovedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+static void DHFavSetShift(UIView *v, CGFloat dx) {
+    BOOL ours = [objc_getAssociatedObject(v, &kDHFavShiftKey) boolValue];
+    if (dx != 0) {
+        v.transform = CGAffineTransformMakeTranslation(dx, 0);
+        objc_setAssociatedObject(v, &kDHFavShiftKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (ours) {
+        v.transform = CGAffineTransformIdentity;
+        objc_setAssociatedObject(v, &kDHFavShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+// Fire what a tap on v would do: a control's actions, else the target /
+// action pairs of its tap recognizer (read from the recognizer's ivars).
+static BOOL DHFavFireTap(UIView *v) {
+    for (NSInteger i = 0; i < 5 && v; i++, v = v.superview) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+        for (UIGestureRecognizer *g in v.gestureRecognizers) {
+            if (![g isKindOfClass:[UITapGestureRecognizer class]]) continue;
+            id targets = DHIvarValue(g, "_targets");
+            if (![targets isKindOfClass:[NSArray class]]) continue;
+            BOOL fired = NO;
+            for (id t in (NSArray *)targets) {
+                id target = DHIvarValue(t, "_target");
+                Ivar ai = class_getInstanceVariable(object_getClass(t), "_action");
+                if (!target || !ai) continue;
+                SEL sel = *(SEL *)((uint8_t *)(__bridge void *)t + ivar_getOffset(ai));
+                if (!sel || ![target respondsToSelector:sel]) continue;
+                ((void (*)(id, SEL, id))objc_msgSend)(target, sel, g);
+                fired = YES;
+            }
+            if (fired) return YES;
+        }
+    }
+    return NO;
+}
+@interface DHFavPlusHelper : NSObject
+- (void)plusTapped:(UIButton *)b;
+@end
+@implementation DHFavPlusHelper
+- (void)plusTapped:(UIButton *)b {
+    UIView *create = dhFavCreateView;
+    if (create && DHFavFireTap(create)) { dhFavProbe = [NSString stringWithFormat:@"%@ · 加号已触发创建", dhFavProbe ?: @""]; return; }
+    UIView *plus = dhFavPlusView;
+    if (plus) DHFavFireTap(plus);   // nothing to create from: the plus does its own thing
+}
+@end
+static DHFavPlusHelper *DHFavPlusHelperShared(void) {
+    static DHFavPlusHelper *h = nil;
+    if (!h) h = [[DHFavPlusHelper alloc] init];
+    return h;
+}
+static void DHFavApplyIn(UIView *root, UIViewController *vc) {
+    if (!root.window) return;
+    NSMutableArray<UIView *> *texts = [NSMutableArray array];
+    NSInteger budget = 4000;
+    DHFavCollect(root, 0, &budget, texts);
+    NSDictionary *keys = @{@"合集": @"DYGlowFavChipCollection", @"特效与模板": @"DYGlowFavChipEffect", @"地点": @"DYGlowFavChipPlace", @"团购": @"DYGlowFavChipGroupon"};
+    NSMutableArray<UIView *> *chips = [NSMutableArray array];
+    NSMutableDictionary *chipMode = [NSMutableDictionary dictionary];
+    UIView *folderChip = nil, *createLabel = nil, *favTab = nil;
+    for (UIView *v in texts) {
+        NSString *t = [DHFavTextOf(v) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([t isEqualToString:@"创建收藏夹"]) { createLabel = v; continue; }
+        if (!favTab && [t hasPrefix:@"收藏"] && ![t hasPrefix:@"收藏夹"] && t.length <= 12 && v.bounds.size.height < 40) favTab = v;
+        BOOL folder = [t isEqualToString:@"我的收藏夹"];
+        BOOL video = [t hasPrefix:@"视频"] && t.length <= 10;
+        NSString *key = keys[t];
+        if (!folder && !video && !key) continue;
+        UIView *chip = DHFavChipOf(v);
+        if (!chip || [chips containsObject:chip]) continue;
+        [chips addObject:chip];
+        if (folder) folderChip = chip;
+        chipMode[[NSValue valueWithNonretainedObject:chip]] = @(key ? DHDisplayModeForKey(key) : 0);
+    }
+    // chips: 隐藏 / 移除, then close the gaps a removed chip leaves
+    NSArray<UIView *> *sorted = [chips sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGFloat xa = a.center.x - a.transform.tx, xb = b.center.x - b.transform.tx;
+        return xa < xb ? NSOrderedAscending : (xa > xb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    CGFloat shift = 0;
+    for (NSUInteger i = 0; i < sorted.count; i++) {
+        UIView *c = sorted[i];
+        NSInteger m = [chipMode[[NSValue valueWithNonretainedObject:c]] integerValue];
+        DHFavSetMask(c, m == 1);
+        DHFavSetRemoved(c, m == 2);
+        if (m == 2) {
+            DHFavSetShift(c, 0);
+            if (i + 1 < sorted.count && sorted[i + 1].superview == c.superview) {
+                UIView *n = sorted[i + 1];
+                shift += (n.center.x - n.transform.tx) - (c.center.x - c.transform.tx);
+            }
+        } else {
+            DHFavSetShift(c, -shift);
+        }
+    }
+    // default 我的收藏夹, once per page
+    if (vc && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && ![objc_getAssociatedObject(vc, &kDHFavDefaultDoneKey) boolValue]) {
+        objc_setAssociatedObject(vc, &kDHFavDefaultDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        BOOL done = NO;
+        if ([folderChip isKindOfClass:[UICollectionViewCell class]]) {
+            UICollectionViewCell *cc = (UICollectionViewCell *)folderChip;
+            UIView *a = cc.superview;
+            while (a && ![a isKindOfClass:[UICollectionView class]]) a = a.superview;
+            UICollectionView *cv = (UICollectionView *)a;
+            NSIndexPath *ip = cv ? [cv indexPathForCell:cc] : nil;
+            if (ip && !cc.isSelected) {
+                [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+                if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+            }
+            done = ip != nil;
+        }
+        if (!done) (void)DHFavFireTap(folderChip);
+    }
+    // + beside 收藏 → 创建收藏夹; the floating button goes away
+    BOOL plusOn = DHPrefBool(@"DYGlowFavPlusCreate");
+    UIView *create = nil;
+    if (createLabel) {
+        create = createLabel;
+        for (NSInteger i = 0; i < 4 && create.superview; i++) {
+            if ([create isKindOfClass:[UIControl class]]) break;
+            UIView *s = create.superview;
+            if (s.bounds.size.width > 340 || s.bounds.size.height > 90) break;
+            create = s;
+        }
+        dhFavCreateView = create;
+        DHFavSetRemoved(create, plusOn);
+    }
+    UIView *plus = nil;
+    if (favTab) {
+        CGRect tf = [favTab convertRect:favTab.bounds toView:nil];
+        UIView *scope = favTab.superview.superview ?: favTab.superview;
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:scope];
+        NSInteger guard = 0;
+        while (stack.count && guard++ < 400 && !plus) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if (v.tag != 7788 && ([v isKindOfClass:[UIImageView class]] || [v isKindOfClass:[UIButton class]]) && !v.hidden) {
+                CGRect f = [v convertRect:v.bounds toView:nil];
+                if (f.size.width > 4 && f.size.width <= 44 && f.size.height <= 44 && CGRectGetMaxX(f) <= CGRectGetMinX(tf) + 2
+                    && CGRectGetMinX(tf) - CGRectGetMaxX(f) < 80 && fabs(CGRectGetMidY(f) - CGRectGetMidY(tf)) < 14) plus = v;
+            }
+            for (UIView *s in v.subviews) [stack addObject:s];
+        }
+    }
+    UIButton *overlay = nil;
+    for (UIView *s in (plus.superview ?: favTab.superview).subviews) if (s.tag == 7788 && [s isKindOfClass:[UIButton class]]) overlay = (UIButton *)s;
+    if (plus && plusOn) {
+        dhFavPlusView = plus;
+        if (!overlay) {
+            overlay = [UIButton buttonWithType:UIButtonTypeCustom];
+            overlay.tag = 7788;
+            [overlay addTarget:DHFavPlusHelperShared() action:@selector(plusTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [plus.superview addSubview:overlay];
+        }
+        overlay.frame = CGRectInset(plus.frame, -10, -10);
+        [plus.superview bringSubviewToFront:overlay];
+    } else if (overlay) {
+        [overlay removeFromSuperview];
+    }
+    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个（%@）· 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count,
+        [[sorted valueForKey:@"class"] componentsJoinedByString:@","] ?: @"", folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
+        favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : @"没找到", create ? NSStringFromClass([create class]) : @"没找到"];
+}
+static NSHashTable<UIViewController *> *gDHFavPages = nil;
+static UIView *DHFavScopeRoot(UIViewController *vc) {
+    UIViewController *top = vc;
+    while (top.parentViewController && ![top.parentViewController isKindOfClass:[UINavigationController class]] && ![top.parentViewController isKindOfClass:[UITabBarController class]]) top = top.parentViewController;
+    return top.view ?: vc.view;
+}
+static void DHFavApplyAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHFavApplyAll(); }); return; }
+    for (UIViewController *vc in [gDHFavPages allObjects]) @try { DHFavApplyIn(DHFavScopeRoot(vc), vc); } @catch (NSException *e) {}
+}
+static void DHFavSchedule(UIViewController *vc) {
+    if (!gDHFavPages) gDHFavPages = [NSHashTable weakObjectsHashTable];
+    [gDHFavPages addObject:vc];
+    static BOOL pending = NO;
+    if (pending) return;
+    pending = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        pending = NO;
+        DHFavApplyAll();
+    });
+}
+%hook AWEFavoriteV2ViewController_New
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    DHFavSchedule((UIViewController *)self);
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DHFavSchedule((UIViewController *)self);
+}
+%end
+
+// 添加性别等标签 on the own profile header: 隐藏 = empty mask on its chip;
+// 移除 = the header section holding it is dropped, once the section's
+// class has been learnt here (only when that cell shows nothing else).
+static void DHProfileTagApply(UICollectionViewCell *cell) {
+    @try {
+    NSMutableArray<UIView *> *texts = [NSMutableArray array];
+    NSInteger budget = 200;
+    DHFavCollect(cell.contentView, 0, &budget, texts);
+    UIView *tagLabel = nil;
+    BOOL other = NO;
+    for (UIView *v in texts) {
+        NSString *t = DHFavTextOf(v);
+        if ([t containsString:@"添加性别等标签"]) tagLabel = v;
+        else if (t.length && !v.hidden && v.alpha > 0.01) other = YES;
+    }
+    if (!tagLabel) return;
+    UIView *chip = tagLabel;
+    for (NSInteger i = 0; i < 3 && chip.superview && chip.superview != cell.contentView; i++) {
+        UIView *s = chip.superview;
+        if (s.bounds.size.width > 300 || s.bounds.size.height > 50) break;
+        chip = s;
+    }
+    NSInteger m = DHDisplayModeForKey(@"DYGlowProfileTagGuide");
+    DHFavSetMask(chip, m != 0);
+    NSString *secCls = nil;
+    UIView *a = cell.superview;
+    while (a && ![a isKindOfClass:[UICollectionView class]]) a = a.superview;
+    NSIndexPath *ip = a ? [(UICollectionView *)a indexPathForCell:cell] : nil;
+    if (ip && (NSUInteger)ip.section < dhProfileShownSections.count) secCls = NSStringFromClass([dhProfileShownSections[(NSUInteger)ip.section] class]);
+    for (NSString *bad in @[@"Statistic", @"HomeShortcut", @"Banner", @"NameArea", @"Avatar", @"Navi"]) if ([secCls containsString:bad]) secCls = nil;
+    if (secCls.length && !other && ![[DHDefaults() stringForKey:@"DYGlowProfileTagSectionClass"] isEqualToString:secCls]) {
+        [DHDefaults() setObject:secCls forKey:@"DYGlowProfileTagSectionClass"];
+        if (m == 2) dispatch_async(dispatch_get_main_queue(), ^{ DHProfileHeaderRefresh(); });
+    }
+    dhProfileTagProbe = [NSString stringWithFormat:@"%@ · section %@ · %@", NSStringFromClass([cell class]), secCls ?: @"?", other ? @"同一格里还有别的内容，不整行移除" : @"整格只有这个入口"];
+    } @catch (NSException *e) { }
+}
+%hook UICollectionViewCell
+- (void)layoutSubviews {
+    %orig;
+    // cheap gate: only profile header cells (by class name, cached per class)
+    static NSMutableDictionary<NSString *, NSNumber *> *isHeader = nil;
+    if (!isHeader) isHeader = [NSMutableDictionary dictionary];
+    Class c = [self class];
+    NSString *key = NSStringFromClass(c);
+    NSNumber *hit = isHeader[key];
+    if (!hit) {
+        hit = @([key hasPrefix:@"AWEProfileHeader"] || [key hasPrefix:@"AWEUserProfile"]);
+        isHeader[key] = hit;
+    }
+    if (hit.boolValue && (DHPrefObject(@"DYGlowProfileTagGuide") || dhProfileTagProbe == nil)) DHProfileTagApply(self);
+}
+%end
+
 // ================= constructor (must be last: %init references the
 // hook symbols generated from the %hook blocks above) =================
 // ============================================================
@@ -18745,6 +19300,12 @@ static void DHBarSweepFind(UIView *v, UIWindow *win, NSInteger depth, NSInteger 
     if (!v || depth > 40 || *visited >= 5000 || views.count >= 4) return;
     (*visited)++;
     if (v.hidden || v.alpha <= 0.01) return;
+    // v1.8-11: the plug-in's own pages (their 相关搜索 / 合集 / 上升热点
+    // switch rows) are never a bottom bar
+    {
+        UIResponder *nr = v.nextResponder;
+        if ([nr isKindOfClass:[UIViewController class]] && [NSStringFromClass([nr class]) hasPrefix:@"DH"]) return;
+    }
     if (v.clipsToBounds || [v isKindOfClass:[UITableViewCell class]] || [v isKindOfClass:[UICollectionViewCell class]]) {
         // prefetched neighbour cells sit outside the window; nothing to clear there.
         // v1.7-11 (perf): any clipping view that is fully offscreen can't hold a visible bar
