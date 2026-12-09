@@ -10,868 +10,10 @@
 #import <objc/message.h>
 #import <UIKit/UIGestureRecognizerSubclass.h>
 
-// DouyinHelper v1.37 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
-// v1.37 changes (baseline v1.36): COMMENT STICKER GIF SAVE,
-//     per the user's own fix document (upload-a87cc067.txt),
-//     in impact order ①→③→④→②→⑤. ① the saved sticker was
-//     the previous comment's (stale dhLastStickerComment global
-//     wins over the view); ③ the candidate chain ended on a
-//     static image and reported success; ④ the HEIC/ImageIO/YY
-//     rebuilds declared frameCount up front and skipped nil
-//     frames, so Finalize failed; ② the source order was
-//     model-first instead of view-first; ⑤ WebP delays read the
-//     wrong dictionary key and always fell back to 0.1s.
-//     Read-receipt block (v1.36 TIMX runTaskWithTaskId:)
-//     untouched.
-//     v1.35 probe named the sender: entering an unread chat
-//     fires TIMX.runTaskWithTaskId: + TIMX.addTask:withId:
-//     exactly once (v1.35 diagnostic, ~40s), while
-//     p_publishLoadedMessageReadIndex stays 0 and both pigeon
-//     send methods stay 0. The send chain ends at
-//     TIMXMarkReadSendToServerManager — addTask:withId:
-//     enqueues, runTaskWithTaskId: executes the send. Binary
-//     method list (41.4.0 AwemeCore, tools/dh_method_enc.py):
-//     runTaskWithTaskId: is v24@0:8@16 (one object arg),
-//     addTask:withId: is v32@0:8@16@24 (two object args) —
-//     both match the v1.35 hooks. The class has 14 instance
-//     methods and exactly ONE execution entry
-//     (runTaskWithTaskId:); the rest are enqueue
-//     (addTask:withId:), cache bookkeeping (addResult:/
-//     addResultMap:/removeTaskWithId:/removeResultWithId:/
-//     taskCache/resultCache) and the queue property
-//     (reportMarkReadQueue). No flush/timer/retry executor
-//     exists, so blocking runTaskWithTaskId: alone stops the
-//     send — tasks enqueue but never execute. Only runTask is
-//     blocked; addTask is left alone (blocking the enqueue
-//     could break the manager's result bookkeeping, and the
-//     probe shows tasks arriving is harmless). Upstream
-//     mark* / p_recordReadIndex / sendUserAction /
-//     IESIM.markMessageRead keep running normally (local
-//     clearing must not be touched — v1.32 lesson), and
-//     p_publishLoadedMessageReadIndex is still NOT blocked
-//     (probe proved the chain does not go through it).
-// v1.35 changes (baseline v1.34): FIX THE v1.34 CRASH. Tapping a
-//     conversation row crashed immediately. Cause (binary
-//     type-encoding audit of all 12 DHG32 hooks against
-//     41.4.0 AwemeCore): AWEIMNewMessageDataController
-//     sendUserAction:extra:completion: is really
-//     v40@0:8q16@24@?32 — its first argument is an NSInteger
-//     (an action code), but the v1.34 hook declared it as
-//     (id). The build uses -fobjc-arc, so the hook prologue
-//     retains the "object" parameter — objc_retain on a small
-//     integer (0x1/0x2) = EXC_BAD_ACCESS the moment the chat
-//     page calls it. Fixed to (NSInteger)action. Second
-//     defect found by the same audit: the real method is
-//     p_publishLoadedMessageReadIndex: (one NSInteger arg,
-//     v24@0:8q16), but v1.34 hooked the no-arg selector
-//     p_publishLoadedMessageReadIndex, which does not exist —
-//     dead probe, never fires. Fixed to
-//     p_publishLoadedMessageReadIndex:(NSInteger)readIndex.
-//     Also fixed for exactness: markAllMessagesAsRead...
-//     mode is Q (NSUInteger, not NSInteger) on both pigeon
-//     hooks, and sendConversationAllReadMesssage... pigeonBiz-
-//     Type is really an object (@32), not NSInteger. The
-//     other 9 probe hooks matched the binary exactly.
-//     Probe group DHG32 stays (record-only) — its goal is
-//     unchanged: name the method that actually sends the
-//     read receipt when entering an unread chat.
-// v1.34 changes (baseline v1.33):
-// (B) Read-receipt PROBE — v1.33 blocked the two pigeon send
-//     methods and they never fired (0 interceptions in the
-//     v1.33 diagnostic; the other side still shows 已读), so
-//     the receipt goes another way. This version adds
-//     RECORD-ONLY hooks on every candidate send path (each
-//     call notes name + count + last time, %orig always runs)
-//     and a diagnostic section listing them, so the next
-//     on-device report names the method that actually runs
-//     when entering an unread chat; the block lands in v1.36
-//     on the method the probe names (TIMX runTaskWithTaskId:). Candidates (all
-//     binary-verified in 41.4.0 AwemeCore):
-//     TIMXMarkReadSendToServerManager runTaskWithTaskId: /
-//       addTask:withId: (the "send to server" task queue),
-//     AWEIMNewMessageDataController markConversationRead /
-//       msg_markMessageRead: / p_recordReadIndex:ofConvID: /
-//       p_publishLoadedMessageReadIndex: / sendUserAction:
-//       extra:completion:, IESIMMessageDataManager
-//       markMessageRead / markAllMessagesReadBeforeMessage:,
-//     BDECPigeonConversationManager
-//       markAllMessagesAsReadInConversation:mode:completion:,
-//     BDECPigeonClient sendReadMesssageInConversation:
-//       markedMessage: / markAllMessagesAsReadInConversation:
-//       mode:completion:, plus any AWENetworkService URL whose
-//     path contains "read". Nothing new is blocked; the two
-//     pigeon send blocks from v1.33 stay as they are.
-// v1.33 changes (baseline v1.32):
-// (B) Badge direction change — ONLY the receipt SEND is
-//     blocked now. Blocking markConversationRead /
-//     markMessageRead / markAllMessagesAsRead also blocked
-//     local unread clearing, which is why every badge
-//     problem needed getter adjustments, render backstops
-//     and a read-point dictionary (and still never worked:
-//     v1.32 real/thread getters 0 calls, enter/leave 10
-//     attempts with 0 ids, DHG30 hid by "in read set" so
-//     new messages never showed a dot, tab probe read 0
-//     while the tab showed 11). The mark* methods now run
-//     normally (%orig); blocked instead are the two pigeon
-//     send methods that actually put the receipt on the
-//     wire (binary-verified in 41.4.0):
-//     BDECPigeonConversationManager
-//       sendReadMesssageInConversation:markedMessage:
-//       sendConversationAllReadMesssageWithBizConversationID:
-//         conGroupId:pigeonBizType:. Deleted: read-point
-//     dictionary + baseline, id walk, trace rings, DHG26,
-//     DHG29, DHG30, DHG31. Kept as diagnostic read only:
-//     DHMessageTabBadgeText + dhBadgeTabProbe (tab number
-//     when the message list appears). Switch stays: ON =
-//     block receipt send only, everything else normal.
-// v1.31 changes (baseline v1.30):
-// (B) Comment-panel HUD top black cover, continuous: v1.30 hid it
-//     once 0.5s after open — on some videos it appears later, or
-//     is re-created after hiding, so it stayed visible; on others
-//     it was caught in time and only flashed. Now the 0.5s probe
-//     still runs, plus a 0.5s re-check loop while the panel is
-//     open (stops on close). The hider picks the topmost
-//     actually-visible cover (hit-test at the top-center point)
-//     instead of the first match, and counts re-appearances
-//     (a new cover instance after one was hidden). Restore on
-//     close is unchanged, separate key from fullscreen's.
-// v1.27 changes (baseline v1.26):
-// (V) Diagnosis header no longer hardcodes v1.24 — one version
-//     constant (DH_PLUGIN_VERSION) drives the diagnosis, the loaded
-//     log line and the settings footer.
-// (S) The whole v1.24 bisection "safe mode" system deleted: master
-//     switch + 7 group switches, all safe-mode gating checks,
-//     conditional %group %init, the diagnosis safe-mode line. The
-//     features those switches gated are back to always-on (NOT
-//     deleted): profile slimming, long-press speed edge strips,
-//     gesture open-comment, sort panel, sticker save, badge hide,
-//     tab-bar hide.
-// (1) Gesture open-comment: every attempt now records dispatched-
-//     or-why-not (button search branch, element, block nil, target
-//     count, viewModel); the viewModel and tap handlers are taken
-//     from the owning AWEPlayInteractionCommentElement (dump-verified
-//     in 41.4.0), not the button. Failure toast shortened to
-//     "打开评论失败，原因见诊断".
-// (2) Comment long-press share panel: tick no longer disarms after
-//     miss-3 (panel opens after the tick armed); tick scans ALL hosts
-//     (panel + contact + any Share VC + containers); text gate also
-//     matches "分享评论给"; full view-tree + VC-tree census in the
-//     diagnosis; viewDidAppear hook on the contact-list VC.
-// v1.26 changes (baseline v1.24, commit e819dc8; v1.25 changes NOT carried over):
-// (1) Baseline back to v1.24; bisection master + 7 group switches kept
-//     (fullscreen group deleted with item 3), all default OFF.
-// (2) Comment long-press share panel ("分享评论给") gets the same
-//     hide-"建群并发送" + widen-"分别发送" treatment: any Share-class
-//     VC now arms the share tick + delayed apply; the tick also walks
-//     the VC tree for any Share-class host; a UILabel fallback finds
-//     the pair when the buttons are not UIControls. Diagnosis records
-//     the host class, buttons found and apply count.
-// (3) The four fullscreen switches + all fullscreen code deleted:
-//     switches, master/slave linkage, sub keys/functions, table-stretch
-//     + tab-bar-clear experiment switches, appearance/glassEffect
-//     clear, table stretch, HUD pin, backdrop, card fit, immersion,
-//     pure pages, Merge setFrame pin, the fullscreen bisection group.
-// (4) Gesture open-comment chain deleted; new "simulate tap on the
-//     comment button above 收藏": AWEFeedVideoButton's real trigger is
-//     its touchUpInsideBlock (41.4.0 dump-verified); attempts in order
-//     touchUpInsideBlock -> sendActions -> viewModel
-//     onCommentButtonClicked: -> interactor onCommentButtonClicked:,
-//     each verified 0.5s later by panel visibility; probe records the
-//     button inspection, the attempt that opened the panel, and panel
-//     aweme id vs current video id.
-// (5) Badge again: id lookup now tries sessionId (lowercase d — the old
-//     sessionID never matched), groupID/peerID/secPeerID/secUserID, and
-//     descends into cellViewModel.chat; render suppression hook on
-//     AWEIMChatListHintProviderUnreadCountComponent
-//     (reloadHintWithCellContext: / updateCellComponentWhenChatUpdate:,
-//     both dump-verified on the class) suppresses the badge render for
-//     locally-read conversations. Diagnosis records the id source key
-//     + hide/suppress counts.
-// v1.24 changes (v1.23 still crashes ON LAUNCH): bisection safe mode.
-// v1.18 is the last version that launched cleanly. Every hook/helper
-// added in v1.19+ is now gated by a master switch (default OFF) plus
-// one switch per group (fullscreen / profile / speed / comment-open /
-// sort-panel / sticker-save / badge / tab-bar, all default OFF).
-// Master OFF = only v1.18-verified code paths run. Switches take
-// effect only after fully quitting and reopening Douyin.
-// v1.23 changes (v1.22 crashes ON LAUNCH, not on settings-return):
-// - Prime suspect: the v1.22 tab-bar extras clear (UITabBarAppearance
-//   + glassEffect KVC + filler + parent background) runs inside the
-//   tab bar's FIRST layoutSubviews at launch, with fullscreen+
-//   transparent ON. It is now gated behind "底栏背景清除（实验）"
-//   (default OFF); OFF restores the v1.19-level clear, which shipped
-//   in v1.19-v1.21 without a launch crash.
-// - The v1.22 message-list viewDidLayoutSubviews badge sweep is
-//   removed (the list may be preloaded at launch); viewDidAppear +
-//   0.8s delayed sweep keep the badge hide working.
-// - %ctor startup sync is @try-wrapped; sort actionSheet is never
-//   presented from a VC whose view is not in a window; the comment
-//   force-reload asserts the main thread.
-// - Diagnosis gains 【闪跳前最后操作】: last settings change, last
-//   opened page and startup markers, persisted to NSUserDefaults so
-//   they survive a crash and show in the NEXT launch's report.
-// - No single root cause is proven without a crash log; the gates
-//   above are the bisection — turn them on one at a time.
-// v1.22 changes (user feedback on v1.21, 7 items):
-// (1) Fullscreen master/slave linkage: master ON turns all three subs ON,
-//     master OFF turns them OFF; a sub turned OFF turns the master OFF;
-//     sub details say they only take effect with the master on; startup
-//     syncs a contradictory stored state (master ON + sub OFF -> subs ON).
-// (2) Comment open follows the current video (DYKiller DKDoubleTapComment):
-//     the chain re-resolves the aweme from the current play VC before
-//     dispatching, and after the panel opens the panel aweme id is
-//     verified against the current video id — on mismatch the panel is
-//     dismissed and re-opened once with the fresh video (max 1 reload
-//     per 5s). Native-tap path hardened: sort apply is main-thread only
-//     and the container layout hook is window-guarded + @try-wrapped.
-// (3) Sort panel back to the v1.5 ORIGINAL: UIAlertController actionSheet
-//     (title 评论排序, 5 modes + 取消, popover anchored on the sort
-//     button), exactly as v1.5 shipped it (commit f63314b35191). The
-//     v1.8/v1.21 custom 210pt light panel is deleted, not tweaked.
-// (4) All hide/remove switches unified: ON = hide/remove, OFF = show,
-//     default OFF. The four inverted sub-pages (share menu, top channel,
-//     work menu, comment menu) are flipped to ON = hide; keys already
-//     mean "hide" so nobody's display state changes. Bottom bar already
-//     matched since v1.19; profile/message mode pickers already offer
-//     显示/隐藏/移除 with 显示 as default. The share "建群并发送" switch
-//     is untouched (default ON, user-confirmed working — regression only).
-// (5) Home tab bar still black: the clear now covers the real background
-//     — UITabBarAppearance (standard/scrollEdge), the floating platter's
-//     glassEffect, every Background/Platter/Blur subview and the filler
-//     below the bar — with a runtime probe recording the actual background
-//     view class + before/after colors. Only while fullscreen is on.
-// (6) Comment sticker GIF: DYYY's saveAnimatedSticker saves via fileURL
-//     with options:nil (NO UTI) and saveHeifSticker the same — DYYY does
-//     NOT guarantee a GIF, so its shape is NOT copied. Stickers now go
-//     decode-frames -> rebuild a true GIF with per-frame delays -> save
-//     with explicit com.compuserve.gif UTI -> verify the created PHAsset's
-//     uniformTypeIdentifier is com.compuserve.gif; only then "已保存 GIF".
-// (7) Unread badge still shows: DUXBadge is proven (DYKiller UnreadBadge
-//     + DYYY) only for tab bar / top bar / side bar — never the message
-//     list. The list badge is AWEIMChatPanelCellBadgeView (in the 41.4.0
-//     binary class list); the list sweep now scans visible cells at
-//     runtime, records the real badge class + conversation-id source in
-//     the diagnosis, hides by that class + red-dot shape, and re-applies
-//     on every list layout (cell reuse used to resurrect the badge).
-// v1.21 changes (v1.19/v1.20 crash AFTER changing settings, on return home):
-// - The tabArray getter no longer writes _tabArray/_numOfTab ivars
-//   (DHProfileTabStore deleted): the getter filter alone enforces
-//   tab removal, and writing an ivar inside a getter Douyin calls
-//   during layout is a heap-corruption risk on Swift ivars.
-// - Forced profile-tab refresh (updateUser: + p_updateTabView while
-//   the profile page is off-screen) is gated behind
-//   "主页分页强制刷新（实验）", default OFF — tab removal already
-//   takes effect on next profile open (see the subpage footer).
-// - All settings-change refresh entry points assert the main thread
-//   (off-thread calls are re-dispatched) and are logged; the
-//   diagnosis records the last changed setting + recent refreshes.
-// - Tab-bar layoutSubviews has a reentrancy guard + frame-change
-//   guard; top-channel reload never passes an empty channel list.
-// - The v1.19 DYKiller table-stretch + detail row-height port is gated
-//   behind "全屏表格拉伸（实验）" (default OFF, 设置 → 工具与外观):
-//   the table keeps its native height and detail rows keep native
-//   heights until launch is confirmed clean.
-// - Every v1.19-new helper on the launch path is @try-wrapped so one
-//   exception cannot kill the app; the %ctor conditional %init is too.
-// - handleLongPressFastSpeed: now takes the gesture (DYYY proves it);
-//   the old CGPoint declaration read garbage coordinates.
-// - DHProfileTabStore no longer writes _numOfTab by raw pointer.
-// DouyinHelper v1.19 — Douyin (com.ss.iphone.ugc.Aweme) 41.4.0
-// v1.19 changes (user feedback on v1.18, 10 items):
-// (1) Block-read badge: entering a chat locally clears that conversation's unread badge
-// (display only, no read receipt sent); badge stays cleared when returning to the list.
-// (2+7) Fullscreen per DYKiller 0.7.4, whole module ported: video-table stretch (the real
-// fix for the black home tab bar), HUD pin, detail-table prepare + row heights, tab-bar
-// own-background clear, pure-page sync, mall/profile immersion, detail bottom-bar
-// transparency, feed-card fit, rich gradient stretch; the v1.17/v1.18 window-walk
-// "renail" is deleted (diagnosis showed 0 adjustments — it never ran).
-// (3) Comment refresh: opening comments verifies panel aweme id vs current video id;
-// on mismatch the sort cache + session are cleared and the list is re-applied; the
-// 0.5s post-open probe records panel aweme id vs current video id.
-// (4) Sort menu back to the v1.8 look: light liquid-glass panel, 24pt corners, grey
-// capsule rows, centred text, top triangle, expands below the button; button untouched.
-// (5) Diagnosis floating button is off by default; settings adds a "诊断报告" row +
-// a "显示诊断悬浮按钮" switch (default off); both open the same report.
-// (6) Comment sticker save redone per DYYY: long-press sticker -> save menu, animated
-// via saveAnimatedSticker, HEIF via saveHeifSticker; comment audio saves + shares
-// (DYYY downloadAndShareCommentAudio); images/live photos keep save-all.
-// (8) Long-press speed narrowed to left/right edge strips (default 40pt, adjustable);
-// middle long-press no longer speeds (goes to four-zone gesture / long-press menu).
-// The v1.10 central 30%x20% rect is deleted.
-// (9) Profile slimming verified item by item on 41.4.0: tabs use DYKiller's tabArray
-// filter (the v1.18 "no tabArray" claim was wrong); section filter uses exact classes;
-// own-profile gate (isCurrentUser) added everywhere; refresh really reloads
-// (reloadData/reloadSections/updateUser+p_updateTabView) instead of setNeedsLayout.
-// (10) Bottom-bar switches inverted: ON = hide, OFF = show, default OFF. Stored keys
-// already mean "hide", so no stored values change and everyone's tab bar stays as-is.
-// v1.18 changes (from the user's 2026-12-04 22:50 request + 2 follow-ups — 11 items):
-// (1) PRIORITY: open-comment latency + black block on top of the panel. Chain reordered:
-// performCommentAction first (the path the v1.17 report proves works), then interactor
-// commentViewModel / interactor / simulated tap; verification polls every 0.1s (max 0.4s
-// per step) instead of a fixed 0.5s wait; button search deferred to the tap step; haptic
-// feedback fires at trigger time. Black block: 0.5s after open, probe the panel-top strip
-// + HUD status-bar cover; hide DYKiller's opaque-black cover when the panel is open;
-// Merge videoDidShrink is suppressed while fullscreen is on; results go in the diagnosis.
-// (2) HEIF animated stickers: probe ImageIO/YY/Heic frame counts first; >=2 frames rebuild
-// GIF; a static 1-frame file advances to the next candidate instead of being stored.
-// (3) Fullscreen per DYKiller 0.7.4: Merge willDisplay pin + videoDidShrink suppression +
-// backdrop extension to the tab bar + tab-bar / clear-screen / speed-hint transparency,
-// behind three sub-switches (fill / backdrop / transparent).
-// (4) Duration: DYKiller 6 styles (off / inline / trailing-above / trailing-below /
-// split-above / split-below), time view mounted on the progress container by the slider
-// (the v1.16 mount on the CoreContainer never produced a visible label), above styles
-// lift the nickname/description stack 12pt.
-// (5) Options completed for every copied feature: duration 6 styles, fullscreen sub-options,
-// publish-time format picker; sort 5 modes, publish style, blue symbols, top channels,
-// bottom bar, long-press menus and media-save switches already had theirs.
-// (6) Sort menu keeps the Fig-4 liquid-glass capsule panel + triangle (v1.17 look).
-// (7) Save dedup: same URL (or same Live Photo pair) within 2s saves once.
-// (8) Static stickers/images are stored as the original file (PNG->PNG, HEIF->HEIF,
-// webp->webp); only animated webp/heif become GIF; JPEG is only a fallback.
-// (9) Sort button follows its own traitCollection live (traitCollectionDidChange) so
-// light/dark switches re-tint it immediately, matching the neighbour buttons.
-// (10) Share-menu slimming: data-source filter counters + a view-level fallback that hides
-// function rows by title on the main AWESharePanelViewController too.
-// (11) Sort modes back to the original 5 (likes / image / emoji / voice / default);
-// session is now really established per aweme id (gesture open captures the id).
-// v1.16 changes (from the user's 2026-12-04 20:12 request + 3 follow-ups — 6 items):
-// (1) DY778 "评论设置" copied from the user's real-device screenshots
-// (Fig 1 main page, Fig 2 comment-settings sub-page): the old 5 modes
-// (点赞数高的/图片/表情/语音/抖音默认) are replaced by DY778's 5 modes
-// (点赞最多/回复最多/时间最近/图片实况/恢复默认); sort icon stays left
-// of the expand button; choice remembered per work; only loaded
-// comments are reordered, re-sorted after loading more; 图片实况 is a
-// stable partition (image/live first, rest kept); pins keep their
-// positions, replies move with the main comment. New sub-page
-// DHCommentSettingsViewController mirrors Fig 2: 启用评论排序, 评论正文
-// 默认展开.
-// DY778's repo was re-cloned in full and searched end-to-end AGAIN for
-// this version (keywords + hit counts in V116_CHECK.md): the released
-// TG build has the feature, the GitHub repo does not — implemented from
-// the screenshot text, not from copied code.
-// (2) Settings page restyled per DY778 Fig 1: InsetGrouped cards, teal
-// (#55CDB9) icons, title + status subtitle + chevron rows, nav rows
-// showing "已开启/未开启·功能摘要". All 11 sections' content kept,
-// plus a new section 11 界面精简. Header card removed (title stays in
-// the nav bar), dark/light adaptive kept.
-// (3) DYKiller copied (full clone, see V116_CHECK.md for the per-item
-// 41.4.0 evidence): 移除顶部频道, 作品长按菜单, 评论长按菜单,
-// 全屏显示 (v1.15-deferred 6.1, now done), 发布时间与地区,
-// 显示视频时长. New switches in the settings page.
-// (4) Four-zone gesture open-comment fixed: primary path is now the
-// validated interactor's commentViewModel onCommentButtonClicked:
-// (no fragile view search); simulated tap kept + extended (viewModel
-// class containing "Comment"); performCommentAction kept as fallback.
-// Any failure toasts the reason and records button/method/videoId in
-// the diagnosis probe. Also: a stale dhCommentPanelVisible (panel
-// closed but flag stuck) no longer blocks all gestures, and a failed
-// non-default gesture action toasts instead of failing silently.
-// (5) Media saving fully per DYKiller: candidate selection replaced
-// with DKSelect equivalents (image rank jpeg>heic/png>webp, exclude
-// .image/dy-water/-download-webp; video gears sorted area->bitrate,
-// isH265 0/1 only, bytevc2 excluded by URLKey, dedupe, h264URL then
-// playURL; album current index 1-based confirmed; clipType==4 ->
-// video; animated aweme -> LivePhoto; comment images origin->medium;
-// sticker deep key collection; network GIF first + strict block-walk
-// validation, then local transcode). The downloader now tries each
-// candidate URL in order (single pipeline, no parallel old path).
-// Diagnosis records the candidate tag + tried count per save.
-// (6) All new v1.16 features are gesture-triggerable: the action
-// picker gains 全屏显示/显示视频时长/发布时间与地区/切换评论排序/
-// 评论排序开关/正文展开开关/顶部频道开关/底栏开关;
-// toggles flip the switch and toast the result.
-// Share-hide code untouched (user confirmed working in v1.9).
-// v1.15 changes (from the user's 2026-12-04 19:12 request — 4 items):
-// (1) Comment sort rebuilt as a clean implementation: the session
-// is keyed by the panel's aweme id (DHSortEnsureSessionForVM), so
-// switching videos resets the cache and the persisted mode keeps
-// applying until the user picks another. DY778 was cloned in full
-// and searched end-to-end — it has NO sort code at all (see
-// V115_CHECK.md), so there was nothing to copy; the engine is
-// DouyinHelper's own DHReorderedSections etc., de-patched.
-// (2) Settings page rebuilt DY778-style: 11 grouped sections +
-// nav sub-pages (share-menu slimming), switch/choice/mode rows,
-// theme + accent, all switches in NSUserDefaults.
-// (3) DY778 appearance (theme + accent structure) copied.
-// (4) DYKiller copied: share-panel slimming, message list-top,
-// profile slimming, sidebar-swipe block, bottom-bar removal,
-// feature enhancements (progress / Dynamic Island / long-press
-// copy), media saving (video candidate priority, codec precheck,
-// audio mix-in, HEIF decoder first, strict GIF validation,
-// native watermark removal). Deferred: duration display,
-// publish time/region; not copied: fullscreen intercept,
-// double-tap-to-comment. Share-hide code untouched (user
-// confirmed working in v1.9).
-// v1.14 changes (on v1.13, from the user's 2026-12-04 18:28
-// feedback — three items, the third added 18:37):
-// (1) Sort menu back to the v1.8 menu: the v1.7/v1.8
-// UIAlertController actionSheet (title "评论排序", 5 grey capsule
-// rows, centred text) is the look the user liked — on this device
-// the sheet rendered as a floating block, not a bottom sheet
-// (v1.9 commit message), so v1.14 rebuilds that LOOK as a custom
-// panel instead of re-using UIAlertController: 210pt wide, 24pt
-// corners, true liquid glass (material from the key window's
-// trait, dark/light adaptive, never an opaque light card),
-// title 15pt bold, 5 rows as visibly GREY rounded-rect capsules
-// (systemGray5, 42pt high, 8pt gaps, 15pt centred text, current
-// row marked by "✓ " + bold only — no blue tint, no full-pill
-// stadium shape; that was the v1.13 rebuild, now removed).
-// Only two things change vs the v1.8 look: the panel is anchored
-// BELOW the sort button (right edge aligned, by converting the
-// button's own rect — v1.13's fix for the floating-mid-screen
-// bug), and it carries a small glass triangle on its top edge
-// with the tip pointing UP at the button (flipped from the
-// previous version, whose tip direction was wrong); when the
-// panel flips above the button the triangle moves to the bottom
-// edge pointing down. Sort button dark/light adaptation and the
-// settings/diagnosis appearance matching are untouched.
-// (2) Save functions per DY778 (https://github.com/jijiang2333/
-// DY778): this time the repo was cloned in full and searched
-// end-to-end (see V114_CHECK.md for the evidence table). DY778
-// has NO watermark-free video/image save-to-album code at all —
-// no downloadURL/playURL/h264 handling, no PHPhotoLibrary /
-// UIImageWriteToSavedPhotosAlbum / 相册, no 去水印/无水印, no
-// sticker-to-GIF transcode (its GIF code only reads frame delays
-// for display). The only download machinery is DY778ArchiveDownload
-// (DY778Recall.m, NSURLSessionDownloadDelegate) which downloads
-// recalled CHAT message attachments into a local archive for the
-// anti-recall viewer — and it explicitly does NOT download videos
-// (DY778RadarSettings.m: "仅保存文字和作品链接，不下载视频").
-// What IS adopted from DY778 for the save pipeline: (a) its
-// download-completion pattern — the temp file gets
-// NSFileProtectionCompleteUntilFirstUserAuthentication after the
-// move, and the temp extension is sanitised the DY778 way
-// (alphanumeric, <= 8 chars); (b) its image-URL key priority
-// (DY778Avatar.m / DY778FansModel.m: originURLList, URLList,
-// urlList, url_list, URLListArray, url, URL, downloadURLList) —
-// url_list / URLListArray / downloadURLList are added as extra
-// fallbacks in DHAlbumImageURLString. DY778's session config
-// (ephemeral, 30s/90s timeouts, 32 MB cap) is NOT adopted: it is
-// for <=32 MB chat previews and would break large video downloads.
-// The save pipeline itself (video-first resolve, AVIF vvic,
-// screen-image fallback, sticker decode-frames -> rebuild GIF)
-// stays on the v1.13 route, which is the only tested one.
-// (3) Comments stop following the video ("切视频还是同一个评论"):
-// root cause — the comment list VC / VM is REUSED across videos,
-// so viewDidLoad (which reset the sort cache) does not fire on
-// the next open, only viewDidAppear does, and dhOriginalSections
-// kept the previous video's comments for the write-back path.
-// Fix on both paths: (a) entry — opening comments now SIMULATES
-// A TAP on the current playing page's right-rail comment button
-// (DHOpenCommentBySimulatedTap, same idea as v1.8's share opener:
-// class name with "Comment" in the right column, then a control
-// whose action mentions "comment", then the second action button
-// down the rail skipping the avatar; tap via the button's
-// viewModel onCommentButtonClicked: or sendActions), with
-// performCommentAction only as the fallback when no button is
-// found — showCommentPanelWithParams: and the interactor path are
-// gone; (b) write-back — DHResetCommentSortCache runs on EVERY
-// viewDidAppear (and viewDidLoad), and DHApplySortToViewModel
-// treats a current list sharing NO section object with the cached
-// original as a different video's list and re-captures instead of
-// merging. The "打开评论探查" probe records the method, the video
-// id at tap time, and the count + panel aweme id when the panel
-// opens / the first page loads.
-// Share hide/widen untouched (user-confirmed working) —
-// regression only.
-// v1.13 changes (on v1.12, from the user's 09:58:16 UTC report —
-// still headed v1.9 but with v1.12 hex/ct probe fields — plus the
-// download-toast video and the sort-panel/button/settings dark-mode
-// follow-ups; DY778 https://github.com/jijiang2333/DY778 was
-// reviewed first as a reference: it covers message recall / live
-// helpers / playback only (tested on Douyin 39.9.0), with NO comment
-// sorting, NO share-panel work, NO watermark-free save, NO AVIF and
-// NO sticker-to-GIF code — its GIF code only reads frame delays for
-// display, and its toast is a dark capsule with no red progress bar,
-// so none of its code is adopted for the v1.13 focus items; the
-// user's video is the authority for the toast):
-// (A) AVIF still failing (73563 bytes, ct=image/vvic, hex ftyp
-// vvic, ImageIO 0 frames, YYImageDecoder 0 frames, PH 3302): the
-// sniff table only knew ftypavif/avis, not vvic — now recognised as
-// AVIF; the failure probe records the ImageIO verdict and the first
-// 64 bytes, and the recovery chain gains a last resort: the image
-// already displayed on screen (the album page's UIImageView holds a
-// decoded image even when the downloaded bytes decode to nothing).
-// (B) Stickers still not GIF: the original file is HEIF this time
-// (121665 bytes, ct=image/heif) — the v1.12 webp/avif-only
-// pre-transcode gate missed it. The gate now covers heic too, so
-// webp/avif/heic all go decode-frames -> rebuild-GIF first; a batch
-// that lands as GIF reports "已保存 GIF", and a 1-frame original
-// says so in the probe instead of pretending it is a GIF.
-// (C) Download capsule restyled to the user's video: top-centre
-// white translucent capsule, spinner + "正在保存 x/y  NN%", red
-// progress bar at the capsule bottom, batch counts by total;
-// finish is a green check + "已保存" (GIF batches: "已保存 GIF"),
-// failure "✕ 保存失败" + short reason, still auto-dismissing.
-// (D) Sort panel rebuilt: true liquid glass (material style picked
-// from the key window's trait, so it stays dark glass in dark mode
-// even inside Douyin's light-forced hierarchies), anchored below
-// the button by converting the button's own rect, capsule rows
-// (210pt, 40pt rows, 14pt, current row ✓ + bold + blue tint),
-// small title, and a small glass triangle pointing at the button
-// (flips down when the panel flips above). The sort button itself
-// follows the window trait too (dark glass + white icon in dark
-// mode, light glass + black icon in light mode). Settings page,
-// gesture picker and diagnosis page force their appearance to the
-// window trait as well. Share hide/widen untouched (user-confirmed
-// working) — regression only.
-// v1.12 changes (on v1.11, from the user's v1.9 diagnosis report —
-// the report itself is v1.9, so v1.10/v1.11 fixes are NOT yet
-// confirmed by the user; nothing from v1.10/v1.11 is reverted):
-// (A) Stickers still not GIF: v1.9 report shows a sticker saved as
-// the ORIGINAL animated webp (287868 bytes, format=webp, 已保存到
-// 相册) — the download pipeline saves the file directly first,
-// and Photos accepts a .webp file, so the v1.11 transcode fallback
-// never runs. Now, for label 表情包 + webp/avif, the pipeline
-// transcodes to a real GIF BEFORE the direct save (ImageIO first,
-// then Douyin's bundled YYImageDecoder frame data — DYYY's
-// convertWebpToGifSafely route — because ImageIO may expose only
-// the first frame of an animated webp). Only when nothing can
-// decode the bytes at all does it fall through to the direct save,
-// and the probe records why the GIF route died. The "表情格式探查"
-// line now records original format, frame count, per-frame delays,
-// transcoded GIF bytes and the Photos result.
-// (B) Image save still failing (v1.9 report: 48539 bytes,
-// format=?, PHPhotosError 3302): the sniff table did not know AVIF
-// (ftypavif — now added), and the probe only said "格式=?". The
-// failure probe now records the first 16 bytes as hex and the HTTP
-// Content-Type, plus the FULL PH error description; the recovery
-// chain is ImageIO decode -> YYImageDecoder frames -> Content-Type
-// extension retry (a file with no/wrong extension is what 3302
-// often means) -> single decoded frame -> one precise reason with
-// hex head. Nothing in the share hide/widen code is touched.
-// v1.11 changes:
-// (A) Image save failure: the download pipeline saved a downloaded
-// image with PHAssetCreationRequest fileURL and, on rejection, fell
-// back to UIImage imageWithData: — which cannot decode webp (Douyin's
-// usual image/sticker format), so webp images always ended in
-// "存相册失败". Now the failure path records the FULL chain in the
-// diagnosis (URL head, HTTP status, bytes, sniffed format, PH error
-// code + description) and recovers in order: GIF retry (v1.8) ->
-// ImageIO transcode (animated -> rebuilt GIF with per-frame delays,
-// single frame -> JPEG) -> UIImage single-frame fallback -> one
-// precise failure reason. DHSaveImageDataToPhotos transcodes webp
-// the same way instead of refusing it outright.
-// (B) Failure capsule auto-dismisses (2.5s) like success — it used
-// to stay until tapped.
-// (C) Animated stickers STILL single-frame in v1.10: the view's image
-// object often has no animatedImageData/bd_webURL (the original file
-// lives only in the comment model). DHSaveStickerView now tries the
-// comment model's sticker URL fields FIRST (sticker.animateURLModel /
-// staticURLModel / thumbnailURLModel / animate_url / static_url,
-// decoratedEmojiInfo), resolved from the long-pressed comment captured
-// in elementShouldShow / DHHandleCommentLongPressSave and from the
-// sticker view's superview chain; animatedImageData, bd_webURL and
-// frame rebuild follow. The entry probe records view/image class,
-// animatedImageData bytes, bd_webURL, frame count and model URLs.
-// If every original-file route is empty, the probe says so plainly
-// ("原文件无处可取") and a single-frame save toasts
-// "已存为静态图（原动图取不到）" instead of pretending it is the GIF.
-// v1.10 changes:
-// (A) Album/download resolution REBUILD (v1.9 still misjudged:
-// "保存当前图片" on an album post downloaded the NEXT video, or
-// said "这条不是图文" on a normal video). Root cause: v1.9's
-// DHCurrentPlayInteractionVC matched the class name EXACTLY, but
-// the live controller is a subclass, so the match missed and the
-// DHFindViewControllerNamed fallback returned the FIRST interaction
-// VC in the window tree — a preloaded neighbour cell. The hook's
-// own self is now source 0 (double-tap self IS the current base
-// VC; speed/panel self IS the firing cell's controller), the
-// gesture view's responder chain is source 1, and the window-wide
-// finder is never an aweme source any more. Decision order in
-// downloadAweme: is now STRICT album first (only _albumImages /
-// albumImages — the widened `images` list can be non-empty on a
-// plain video), then video URL, then the widened album list.
-// (B) Long-press speed is confined to a small central rectangle
-// (middle 30% wide, middle 20% high). Douyin's own speed hot area
-// is a big U-shape around the edges, so configured long-presses
-// almost always lost to native speed. Only a press inside the
-// central rect starts native speed; outside it the press follows
-// the four-zone config (custom action runs, default falls through
-// to the long-press menu — speed is never started there).
-// (C) GIF stickers: the old rebuild read `image.images`, which is
-// nil for YYImage/BDImage (frames live in `animatedImageData`),
-// so every GIF fell through to the single-frame PNG branch.
-// DHSaveStickerView now saves the ORIGINAL bytes first
-// (`animatedImageData`, else `bd_webURL` download — DYYY's
-// saveAnimatedSticker / saveHeifSticker read the same selectors),
-// stored with an explicit GIF UTI (DYYY saveGifToPhotoLibrary);
-// frame rebuild is only the last fallback, now with per-frame
-// delays via animatedImageDurationAtIndex:.
-// v1.9 changes:
-// (A) Gesture action picker: centered liquid-glass dialog (not a
-// bottom sheet, not an actionSheet) — screen-centered, side margins,
-// systemMaterial blur, 24pt corners, scrollable rows, ✓ on current.
-// (B) Sticker save: the UIMenu "保存到相册" item no longer requires
-// a captured sticker view to be added, and a "保存表情包" capsule
-// button is placed next to the "添加到表情" bubble when it appears.
-// (C) Download progress capsule + all toasts move to the TOP
-// (below the status bar), still 30pt liquid-glass capsules.
-// (D) Download REBUILD (user screenshot: one normal video was told
-// "这条不是图文" AND "没有可下载的视频" — contradictory, so the
-// resolved aweme was not the current video). DHCurrentAweme now
-// resolves via the CURRENT AWEPlayInteractionViewController's
-// awemeModel first (DYYY: [vc awemeModel]), then interactionView,
-// then the interactor, and VALIDATES each candidate (has a video
-// URL or an album); a candidate that has neither is rejected and
-// the next source is tried. Decision order in downloadAweme: is now
-// video-URL first, album second — never "not an album" before
-// checking video. Every failure names its own cause
-// (没取到当前视频 / 取到的不是当前视频 / 视频地址为空).
-// Every trigger records a resolve probe (awemeId, author,
-// awemeType, video nil?, URL-list counts, album counts,
-// currentImageIndex) in dhDownloadResolveProbe.
-// (E) Sort panel: back to a custom panel, but anchored BELOW the
-// sort button (right-aligned to it), smaller (210pt wide, 40pt
-// rows, 15pt text), liquid glass, centered text, ✓ on current.
-// The sort button itself is one size smaller (anchor*0.85,
-// clamped 24-28pt).
-// v1.8 changes (see DYYY_CHECK_v18.md / TWEAK_CHECK_v18.md):
-// (A) Gesture action picker: dhPickGestureForZone no longer uses a
-// 15-row UIAlertController actionSheet (too tall, top cut off).
-// It now opens a custom bottom sheet: max 60% of screen height,
-// scrollable UITableView, current action marked ✓, tap to pick
-// and dismiss.
-// (B) Open comment: DHPerformGestureAction "comment" no longer
-// trusts the global dhInteractor (last-wins, can be a stale
-// video's interactor). It finds the CURRENT
-// AWEPlayInteractionViewController via the responder chain from
-// the gesture root view and calls DYYY's performCommentAction
-// (no params — the receiver IS the current video's controller);
-// interactor onCommentButtonClicked: is only a fallback when its
-// model is the current aweme. Every open records awemeId +
-// method in dhCommentOpenProbe.
-// (C) Open share: "share" now simulates tapping the share button
-// below the favorite button in the right column: the share
-// element view is found in the current interaction VC's right
-// container (class name contains "Share") and its viewModel's
-// onShareButtonTapped: is invoked with the button view itself;
-// a UIControl whose action contains "Share" is the second try.
-// showSharePanel (DYYY) / transferToShareList /
-// onShareButtonTapped: are fallbacks only. Method used + avatar
-// bar probe are recorded.
-// (D) Download / save-current-image per DYYY: the album branch in
-// downloadAweme: is NO LONGER gated by the "图文保存全部图片"
-// switch (that switch only controls save-all); a gesture download
-// on an album always saves the current image. DHAlbumImagesOfAweme
-// also tries the "_albumImages" ivar (DYYY's prefer-ivar read).
-// Video address stays h264URL.originURLList first (DYYY).
-// (E) GIF stickers: downloaded files are magic-byte sniffed
-// (GIF8 / RIFF-WEBP / PNG / JPEG / ftyp-heic) so a GIF URL with
-// no .gif suffix is no longer saved as a .jpg static image; the
-// PHAssetCreationRequest failure fallback retries a GIF file
-// once before degrading to a single decoded frame. Sticker
-// format + size are recorded in dhStickerProbe.
-// v1.7 changes:
-// (A) Share scan: DHCollectButtonViews only collects real buttons
-// (UIControl / AWEButton) — a container whose first UILabel reads
-// "建群"/"分别发送" no longer swallows the scan; the bottomButtons
-// pairing loop only accepts a title containing "建群" as the
-// create-group button. Apply still runs on every layout.
-// (B) Gestures: "打开分享" now opens the contact panel directly via
-// AWEIMShareServiceUtils +transferToShareListWithModel: (aweme),
-// falling back to onShareButtonTapped:; the avatar bar is probed
-// 0.8s after opening.
-// (C) Live Photo counts as 1: finish capsule says "✓ 已保存 1 张实况
-// 照片", update capsule never shows "第 x/2 张" for a pair.
-// (D) Comment sticker save: elementShouldShow now reads
-// commentPageContext.params.selectdComment (fallbacks:
-// param.selectdComment, params.mainComment) and also shows for
-// decoratedEmojiInfo; the UIMenu fallback no longer requires
-// DHPanelShowing().
-// (E) Albums: video==nil + any non-empty image list (albumImages /
-// images / album / imageList) counts as an album; a gesture
-// download on an album saves the CURRENT image (currentImageIndex
-// 1-based, first image as fallback), never "没有可下载的视频".
-// (F) Comment counts: no reorder until the first page has loaded
-// (0.5s after viewDidAppear, or the section count unchanged
-// across two applies, with a deferred re-apply); default/likes
-// write-backs must match the original comment count, filter
-// write-backs must be a subset of the loaded original list; every
-// write-back records 原始/当前/写回 counts; a filter matching
-// fewer than 3 loaded comments toasts once.
-// (G) Sort: button icon shrunk to 0.45x; the panel is back to a
-// UIAlertController actionSheet with iOS 27 liquid glass
-// (systemMaterial, 24pt corners, labelColor actions, centered,
-// iPad popover anchored to the button). The v1.6 custom small
-// panel (DHSortPanelHelper / DHDismissSortPanel) is deleted.
-// (H) Download prompts are one 30pt liquid-glass capsule
-// (systemMaterial, cornerRadius = height/2, width fits the text,
-// 200-280pt): one line of small text + a thin progress bar tucked
-// at the capsule bottom. No cancel/retry/close buttons — tap the
-// capsule to dismiss, success auto-dismisses. This supersedes
-// the v1.6 104pt card and the "≤300 wide, ~76 high" draft size.
-// v1.6 changes (see SHARE_CHECK_v16.md / SAVE_CHECK_v16.md /
-// GESTURE_UI_CHECK_v16.md; DYYY re-cloned to ~/workspace/douyin/dyyy-ref/
-// and re-verified before writing):
-// (A) Share: the v1.5 gate (bottomButtons/sendButton/bottomButtonView
-// non-nil) is deleted — AWESharePanelViewController has none of the
-// three, so the gate could never pass on the real outer panel.
-// DHApplyShareButtonsFrom now scans the whole panel view tree by
-// title on every scan and records a button census (titles, classes,
-// frames, hidden, superview chains, avatar-bar presence) on every
-// scan. Triggers are the panel VC's viewDidAppear/viewDidLayoutSubviews
-// (inherited from AWEIMComponentViewController) and the outer
-// container's viewDidLayoutSubviews via presentedController. The tick
-// L1 finds the panel VC first; L2 reads presentedController for the
-// outer container (contentViewController only for the half-screen
-// container). setBottomButtons: keeps a filter-out-"建群" backup for
-// the half-screen flow only (mutableCopy, then %orig with the new
-// array). Disarm reason + arming source are recorded.
-// (B) Gestures: long-press dedupe is per zone+action, 0.4s window,
-// DHPerformGestureAction returns BOOL and a failed action does not
-// occupy the window; deduped presses are counted. DHPanelShowing
-// uses dhCommentPanelVisible + isCommentPanelShowing on both feed
-// VCs + exact panel class names, with a 0.35s close-animation grace.
-// Double-tap records a fresh tap point at click time (0.5s valid),
-// counts no-point / bad-rootView cases, and all three entries convert
-// their points into rootView coordinates. DHPointHitsControl only
-// blocks on the hit view itself or its direct UIControl parent.
-// Every gesture is logged in a last-10 event ring.
-// (C) Saves: downloadAweme: checks album (awemeType==68) BEFORE the
-// video==nil short-circuit (v1.5 never reached the album branch for
-// pure albums). DHCurrentAweme cross-checks the interactor model
-// against the play-interaction VC model and records which source won.
-// Failures toast a specific reason (aweme nil / no video: live or ad /
-// addresses empty / expired / HTTP / photo permission denied) and
-// photo permission is checked with requestAuthorization first.
-// Comment long-press: SaveImageElement.elementShouldShow is widened
-// (image/sticker/live-photo => YES); sub-comment fallback no longer
-// silently saves the main comment; address chains add aiUrl and
-// thumbnailURLModel; the preview-page index comes from the cached
-// preview container/cell instead of DHFindVC (which could never find
-// the NSObject cell VC). Comment preview page
-// (AWECommentMediaFeedViewController) gets a save button for the
-// current image; home albums get a "保存当前图片" gesture action
-// using currentImageIndex (1-based, DYYY-verified). Live Photos are
-// synthesised for real: photo re-encoded to JPEG with the MakerApple
-// "17" content identifier, video transcoded to .mov with the same
-// identifier + still-image-time metadata, then Photo + PairedVideo in
-// one PHAssetCreationRequest (DYYY useAssetWriter, re-verified).
-// Sticker long-press in comments is captured via
-// CommentCellStickerComponent.handleLongPressWithGes: and a global
-// UIMenu hook appends "保存到相册" when the menu has "添加到表情".
-// (D) Sort button: frosted rounded container (UIVisualEffectView,
-// systemMaterial) sized to the anchor button; sort panel is a custom
-// small panel under the button (right-aligned, ~176-192pt wide,
-// 37pt rows, 15pt font, flips above when space is short) instead of
-// a UIAlertController actionSheet (whose popover anchor is dead code
-// on iPhone).
-// (E) Downloads run on a dedicated NSURLSession with
-// NSURLSessionDownloadDelegate (progress callbacks), shown in one
-// draggable progress card per batch (UIProgressView + percent +
-// NSByteCountFormatter size/speed/ETA + cancel), two phases
-// (downloading / saving to Photos), max 3 concurrent per batch;
-// success auto-dismisses in 1.5-2s, failure stays with retry/close.
-
-// (A) Share: 11 trigger points — factory +shareListViewControllerWithModel:
-// (records the VC class actually built), +transferToShareListWithModel:,
-// -p_openSharePanelWithTransferModel:config:, half-screen container
-// initWithRootViewController: / viewDidAppear: / viewWillLayoutSubviews
-// (it has NO viewDidLayoutSubviews — never hook a method that does not
-// exist), outer container viewDidLayoutSubviews, panel VC viewDidAppear:,
-// plus a 0.5s keyWindow tick (four-level funnel, 3-miss disarm, 60s cap,
-// main queue only, no NSTimer). Probe is now written on every scan
-// attempt (gate pass/fail, per-attribute gate results, factory VC class,
-// titleLabel.text, parent chain, appear/layout counters, startup stamp).
-// Widening converts both buttons into bottomButtonView coordinates
-// first (they may live in different superviews), then converts back.
-// (B) Download: aweme now comes from dhInteractor.model (the long-press
-// entries' rootView is a plain container view with no model, so the old
-// code silently returned on aweme==nil). Video URL is h264URL.
-// originURLList first (DYYY: no playwm->play replacement anywhere —
-// h264URL itself is the watermark-free address); HTTP status is
-// checked; UISaveVideoAtPathToSavedPhotosAlbum runs on the main queue;
-// success/failure always toast + go to the diagnosis probe. Album
-// (awemeType==68) saves every image, watermarkFreeUrlList first.
-// (C) Four new watermark-free saves, all switches in the settings
-// second page: album images (gesture "强行下载视频"档, same slot),
-// comment images (SaveImageElement hook, params.selectdComment only —
-// context.selectdComment does NOT exist in 41.4.0), comment stickers
-// (same element, sticker first), chat stickers (emoticon preview
-// button + long-press bubble menu item; only the two overloads WITH
-// menuPanelOptions exist — the legacy one does not, and is not hooked).
-// (D) Comment-sort perf: default mode skips reorder; re-sort only when
-// the mode changed or sections grew; model reads cached per pass;
-// sort button positioned once; share scan no longer runs on every VC
-// layout (class-name prefilter); diag button installed once; closing
-// the comment panel never triggers a full re-sort.
-// (E) Gestures: a configured non-default action that actually runs
-// fires one medium haptic (switch in settings, default on).
-// v1.4 changes (see GESTURE_CHECK_v14.md / SHARE_CHECK_v14.md /
-// SETTINGS_CELL_CHECK_v14.md):
-// (A) Sort button is now a 28x28 SF Symbol icon (arrow.up.arrow.down,
-// labelColor), placed left of the SECOND-rightmost top-row button so
-// it can no longer cover the expand button (v1.3 placed a 64pt-wide
-// text button immediately left of the close button, overlapping it).
-// (B) DHSettingsViewController beautified: grouped card header with
-// icon + name + version, SF Symbol icons per row, subtitles, section
-// footers; no NSUserDefaults keys or logic changed.
-// (C) Settings top row is now a real card row: a DHSettingsRowCell
-// (plain cell + inset BGCardSolid container, 10pt top-only rounded
-// mask, chevron inside the container) and the first native row's
-// cornerType is reset to 0 so its top corners are not rounded twice.
-// (D) Gestures: AWEDPlayerInteractionView.handleResponse* are empty
-// stubs (single-instruction branch to a hasResponded query) and were
-// never the entry point. True double-tap entry is
-// AWEAwemeBaseViewController._onVideoPlayerViewDoubleClicked: (the
-// single-tap recognizer synthesises double-tap in software); true
-// long-press entries are AWEPlayInteractionSpeedController.
-// handleLongPressFastSpeedStart: and
-// AWEPlayInteractionLongPressPanelController.showDislikeOnVideo:.
-// v1.4 hooks those three and performs the configured action there
-// (v1.3 only swallowed the long-press without acting). Per-entry
-// trigger counts go to the diagnosis report.
-// (E) Share: exact-title matching is proven impossible — "建群并发送"
-// does not exist in the binary (only the confirm dialog
-// "确认建群并发送") and the send title is rewritten from a
-// customSendButtonMultiTitle template on every selection change.
-// v1.4 identifies the pair by identity instead: vc.sendButton +
-// the other element of bottomButtons, with normalised/contains
-// title matching as a check, and adds a full button-list probe to
-// the diagnosis report (see SHARE_CHECK_v14.md §6).
-// v1.3 changes (see SETTINGS_ROW_CHECK_v13.md / COMMENT_VM_CHECK_v13.md):
-// (A) Settings entry is now a top row, not a footer: %hook
-// AWESettingBaseViewController dataSource methods (numberOfRows /
-// cellForRow / didSelect / willDisplay / didEndDisplaying), gated by
-// isMemberOfClass:[AWESettingsTableViewController class]; section 0
-// gains one row "DouyinHelper >" that pushes DHSettingsViewController.
-// The footer (DHInstallSettingsFooter etc.) is deleted entirely.
-// (B) Comment sort now reads two levels: section VM -> modelsArray ->
-// AWECommentModel directly, or AWECommentCellViewModel.commentModel.
-// Both shapes are accepted; stats go to the diagnosis report.
-// (C) Share buttons are found by a throttled whole-view scan in
-// UIViewController viewDidLayoutSubviews/viewDidAppear, no longer
-// only by class name (AWEIMShareContactListViewController kept as
-// a fallback hook). (D) Gesture diagnosis counts interceptions and
-// records the block reason. (E) Diagnosis records the last 30 real
-// pages, settings section info, comment probe stats, gesture counts.
-// v1.2 fixes: (A) DHApplySortToViewModel merges new sections from
-// the current array into dhOriginalSections before reordering, so a
-// new page loaded via replace/setter can never be truncated back to
-// the old (smaller) original array; (B) DHApplyCurrentSort no longer
-// relies on KVC for "viewModel" — the VM seen by DHApplySortToViewModel
-// is remembered (dhCurrentVM) and ivar fallbacks are tried, with a
-// 0.3s retry when the VM is not reachable yet.
-// v1.1 fixes (DIAGNOSIS_v1.md section 5 P0/P1): %ctor with NSLog class checks;
-// sort button defaults to visible when the tab is unknown and is
-// positioned only after layout; share buttons found by walking
-// bottomButtonView subviews, not only bottomButtons; settings footer
-// finds the UITableView by walking the view hierarchy and is
-// re-installed after viewDidAppear + 0.5s; sort gate relaxed and
-// bdv_replaceBySectionViewModels:sync: / setSectionViewModelsArray:
-// are hooked too (both confirmed in AWEBaseListViewModel.h).
-// 1. Comment sort: sort button on the comment panel top row, 5 modes,
-//    persisted, re-applied on new pages.
-// 2. Share: hide "建群并发送", widen "分别发送" to full width.
-// 3. Four-zone gestures: 4 zones x double-tap/long-press = 8 mappings.
-// 4. All switches live together in Douyin's own Settings page
-//    (top row "DouyinHelper >", pushed from AWESettingBaseViewController
-//    — see v1.3 notes above; the footer route is deleted).
-//
-// Rules: every Douyin class is reached via NSClassFromString / %hook only.
-// Nothing here shows a diagnostic popup. Anything the runtime cannot
-// provide is skipped silently (never crash).
+// DouyinHelper — Douyin enhancements (Theos tweak).
+// Version history lives in git; inline comments explain why each hook exists.
+// Rules: every Douyin class is reached via NSClassFromString / %hook only;
+// anything the runtime cannot provide is skipped silently (never crash).
 
 // ---------- forward declarations ----------
 static NSString *DHSortMode(void);
@@ -1026,8 +168,6 @@ static BOOL DHPrivacyShouldBlockProfileRecordURLString(NSString *urlString);
 static void DHPrivacyNoteVisitBlocked(NSString *source);
 static void DHPrivacyNoteReadBlocked(NSString *source);
 static BOOL DHPrivacyIsBlockObject(id object);
-// v1.34 (badge): read-receipt probe report (defined in the privacy section).
-static NSString *DHReadReceiptProbeReport(void);
 // v1.18 (item 13): global scale.
 static void DHGlobalScaleRefreshAll(void);
 static void DHGlobalScaleApplyStack(UIView *stack);
@@ -1289,7 +429,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.7-22"
+#define DH_PLUGIN_VERSION @"1.7-23"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1572,13 +712,6 @@ static NSString *dhGlobalScaleProbe = nil;
 // v1.33: tab badge probe only — the DUXBadge text read when the
 // message list appears (evidence that local clearing works).
 static NSString *dhBadgeTabProbe = nil;
-// v1.34 (badge): read-receipt probe storage (helpers defined in
-// the privacy section, below the diagnostic builder).
-static NSMutableDictionary *dhReadProbeCounts = nil;
-static NSMutableDictionary *dhReadProbeTimes = nil;
-static NSMutableArray *dhReadProbeNetURLs = nil;
-static NSObject *dhReadProbeLock = nil;
-static NSString *dhReadProbeInstall = nil;
 // v1.30 (black cover): comment-panel HUD top black cover, re-added
 // from v1.25 — lost in the v1.26 revert to the v1.24 baseline
 // (which never had it). Hide when the panel opens, restore when
@@ -2064,6 +1197,15 @@ static BOOL DHAdSkipEnabled(void) {
     if (DHPrefObject(@"DouyinHelperAdSkip") == nil) return NO;
     return DHPrefBool(@"DouyinHelperAdSkip");
 }
+// v1.7-23: how many times each ad segment is skipped (0 = every time).
+static NSInteger DHAdSkipTimes(void) {
+    id v = DHPrefObject(@"DouyinHelperAdSkipTimes");
+    return [v respondsToSelector:@selector(integerValue)] ? MAX(0, [v integerValue]) : 1;
+}
+static NSString *DHAdSkipTimesName(void) {
+    NSInteger n = DHAdSkipTimes();
+    return n == 0 ? @"每次都跳" : [NSString stringWithFormat:@"%ld 次", (long)n];
+}
 static NSString *DHAdSkipDefaultKeywords(void) { return @"广告 推广 赞助 恰饭 植入 安利 口播 软广 商务合作 品牌合作"; }
 static NSArray<NSString *> *DHAdSkipKeywords(void) {
     id v = DHPrefObject(@"DouyinHelperAdSkipKeywords");
@@ -2325,10 +1467,9 @@ static NSArray<NSString *> *DHHookTargetNames(void) {
 // Everything the user used to need ClassInspector for, collected by
 // the plugin itself. Shown only when the floating "诊" button is
 // tapped; the Copy button puts the whole report on the clipboard.
-static NSString *DHAdSkipProbeReport(void);   // v1.7-19
 static NSTimer *dhAdSkipTimer = nil;
 static __weak UIViewController *dhAdSkipPlayer = nil;
-static NSMutableSet<NSString *> *dhAdSkipDone = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *dhAdSkipDone = nil;   // segment -> times skipped
 static NSInteger dhAdSkipCount = 0;
 static NSString *dhAdSkipProbe = nil;
 static NSString *DHDiagnosisReport(void) {
@@ -2449,8 +1590,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）"];
-    [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，已跳 %ld 次，最近：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）"];
-    @try { [r appendFormat:@"\n【插播广告探查（v1.7-19）】\n%@\n", DHAdSkipProbeReport()]; } @catch (NSException *e) { [r appendString:@"\n【插播广告探查】异常\n"]; }
+    [r appendFormat:@"\n【跳过插播广告】%@，关键词=%@，每段 %@，已跳 %ld 次，最近：%@\n", DHAdSkipEnabled() ? @"开" : @"关", [DHAdSkipKeywords() componentsJoinedByString:@" "], DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）"];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
         NSMutableArray *hm = [NSMutableArray array];
@@ -2510,7 +1650,6 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
-    [r appendFormat:@"已读回执探查: %@\n  %@\n", dhReadProbeInstall ?: @"（未安装）", DHReadReceiptProbeReport()];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -14054,6 +13193,9 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         if (indexPath.row == 12) {
             return DHSettingsNavCell(tableView, @"广告章节关键词", [DHAdSkipKeywords() componentsJoinedByString:@" "], @"text.magnifyingglass");
         }
+        if (indexPath.row == 13) {   // v1.7-23
+            return DHSettingsNavCell(tableView, @"每段跳过次数", DHAdSkipTimesName(), @"repeat");
+        }
         NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名", @"显示发布时间", @"显示地区"];
         NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
         NSArray *tags = @[@204, @205, @206, @207, @208, @209, @228, @229];
@@ -14254,6 +13396,24 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         [weakSelf.tableView reloadData];
     }];
 }
+- (void)dhPickAdSkipTimes {   // v1.7-23
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"每段跳过次数" message:@"同一段广告跳过几次后就不再跳（拖回去重看也算一次）。填 0 = 每次都跳。" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.placeholder = @"1";
+        tf.text = [NSString stringWithFormat:@"%ld", (long)DHAdSkipTimes()];
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *text = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (text.length) [DHDefaults() setObject:@(MIN(99, MAX(0, text.integerValue))) forKey:@"DouyinHelperAdSkipTimes"];
+        else [DHDefaults() removeObjectForKey:@"DouyinHelperAdSkipTimes"];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
+        [weakSelf.tableView reloadData];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
 - (void)dhPickAdSkipKeywords {   // v1.7-22
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"广告章节关键词" message:@"章节名包含任一关键词就跳过，用空格或逗号隔开。不填恢复默认。" preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
@@ -14417,6 +13577,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         else if (indexPath.row == 9) [self dhPickPublishFormat];
         else if (indexPath.row == 10) [self dhPickPublishFontSize];
         else if (indexPath.row == 12) [self dhPickAdSkipKeywords];   // v1.7-22
+        else if (indexPath.row == 13) [self dhPickAdSkipTimes];      // v1.7-23
     } else if (indexPath.section == 9) {
         [self dhPickGestureForZone:(indexPath.row / 2 + 1) isLongPress:(indexPath.row % 2) == 1];
     } else if (indexPath.section == 10) {
@@ -14497,7 +13658,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"发布信息", @"f": @"显示在视频左下角，播放页立即生效。", @"i": DHRows(7, @[@7, @8, @9, @10])},
             @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。全屏观看按钮：隐藏只是看不见、点原位置照样进横屏；移除连按钮一起去掉。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2], @[@11, @6]]},
             @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
-            @{@"t": @"插播广告", @"f": @"进度条上有章节节点的视频，章节名含关键词的那一段播到就跳过，每段只跳一次，拖回去还能看。", @"i": DHRows(7, @[@11, @12])},
+            @{@"t": @"插播广告", @"f": @"进度条上有章节节点的视频，章节名含关键词的那一段播到就跳过，同一段跳满设定次数后就不再跳，拖回去照常播放。", @"i": DHRows(7, @[@11, @12, @13])},
             @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4])},
         ];
         case 2: return @[
@@ -18916,70 +18077,6 @@ static void DHPrivacyNoteReadBlocked(NSString *source) {
     dhPrivacyReadBlockedCount++;
     dhPrivacyReadBlockedProbe = [NSString stringWithFormat:@"已拦截 %ld 次，最近：%@", (long)dhPrivacyReadBlockedCount, source];
 }
-// v1.34 (badge): read-receipt probe — RECORD ONLY, never blocks.
-// v1.33 blocked the two pigeon send methods and they never fired
-// (0 interceptions; the other side still shows 已读), so the
-// receipt goes another way. Each candidate call notes name +
-// count + last time; %orig always runs. The next diagnostic
-// names the real send path; the block lands in v1.36
-// (TIMX runTaskWithTaskId:).
-static void DHReadProbeInitIfNeeded(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        dhReadProbeCounts = [NSMutableDictionary dictionary];
-        dhReadProbeTimes = [NSMutableDictionary dictionary];
-        dhReadProbeNetURLs = [NSMutableArray array];
-        dhReadProbeLock = [NSObject new];
-    });
-}
-static void DHNoteReadReceiptProbe(NSString *name) {
-    DHReadProbeInitIfNeeded();
-    @synchronized (dhReadProbeLock) {
-        NSInteger c = [dhReadProbeCounts[name] integerValue] + 1;
-        dhReadProbeCounts[name] = @(c);
-        dhReadProbeTimes[name] = [NSString stringWithFormat:@"%.1fs", [[NSDate date] timeIntervalSince1970] - dhStartupTime];
-    }
-}
-static void DHNoteReadReceiptNetURL(NSString *urlString) {
-    if (![urlString isKindOfClass:[NSString class]] || urlString.length == 0) return;
-    if ([[urlString lowercaseString] rangeOfString:@"read"].location == NSNotFound) return;
-    NSString *path = urlString;
-    NSRange q = [path rangeOfString:@"?"];
-    if (q.location != NSNotFound) path = [path substringToIndex:q.location];
-    if (path.length > 160) path = [path substringFromIndex:path.length - 160];
-    DHReadProbeInitIfNeeded();
-    @synchronized (dhReadProbeLock) {
-        [dhReadProbeNetURLs addObject:[NSString stringWithFormat:@"%.1fs %@", [[NSDate date] timeIntervalSince1970] - dhStartupTime, path]];
-        while (dhReadProbeNetURLs.count > 3) [dhReadProbeNetURLs removeObjectAtIndex:0];
-    }
-}
-static NSString *DHReadReceiptProbeReport(void) {
-    DHReadProbeInitIfNeeded();
-    NSArray *names = @[
-        @"TIMX.runTaskWithTaskId:",
-        @"TIMX.addTask:withId:",
-        @"NewMsg.markConversationRead",
-        @"NewMsg.msg_markMessageRead:",
-        @"NewMsg.p_recordReadIndex:ofConvID:",
-        @"NewMsg.p_publishLoadedMessageReadIndex",
-        @"NewMsg.sendUserAction:extra:completion:",
-        @"IESIM.markMessageRead",
-        @"IESIM.markAllMessagesReadBeforeMessage:",
-        @"PigeonMgr.markAllMessagesAsRead",
-        @"PigeonClient.sendReadMesssage",
-        @"PigeonClient.markAllMessagesAsRead"
-    ];
-    NSMutableArray *lines = [NSMutableArray array];
-    @synchronized (dhReadProbeLock) {
-        for (NSString *n in names) {
-            NSInteger c = [dhReadProbeCounts[n] integerValue];
-            NSString *t = dhReadProbeTimes[n];
-            [lines addObject:[NSString stringWithFormat:@"%@ %ld次%@", n, (long)c, t ? [@" 最近" stringByAppendingString:t] : @""]];
-        }
-        for (NSString *u in dhReadProbeNetURLs) [lines addObject:[@"网络read: " stringByAppendingString:u]];
-    }
-    return [lines componentsJoinedByString:@"\n  "];
-}
 // v1.33 (badge): direction change — NO data-layer patch set any
 // more. Blocking markConversationRead / markMessageRead /
 // markAllMessagesAsRead also blocked local unread clearing, so
@@ -19057,7 +18154,6 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 
 %hook AWENetworkService
 + (id)postWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
-    DHNoteReadReceiptNetURL(URLString);
     if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
         DHPrivacyNoteVisitBlocked(@"AWENetworkService.post");
         if (DHPrivacyIsBlockObject(completion)) {
@@ -19068,7 +18164,6 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     return %orig;
 }
 + (id)getWithURLString:(NSString *)URLString params:(id)params completion:(id)completion {
-    DHNoteReadReceiptNetURL(URLString);
     if (DHPrivacyShouldBlockProfileRecordURLString(URLString)) {
         DHPrivacyNoteVisitBlocked(@"AWENetworkService.get");
         if (DHPrivacyIsBlockObject(completion)) {
@@ -19105,82 +18200,13 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
 }
 %end
-// v1.36 (badge): BLOCK runTaskWithTaskId: when the switch
-// is on — the probe count below only counts runs that
-// actually executed, so a blocked run shows 0 here while
-// the 屏蔽聊天已读 line counts the block. addTask:withId:
-// stays record-only (enqueue only; the class has no other
-// executor, so a queued task never sends while runTask is
-// blocked). Upstream mark* / sendUserAction / IESIM hooks
-// stay record-only — local clearing must keep running.
-// v1.35 (badge): crash fix — sendUserAction: first arg is
-// really NSInteger (v1.34 declared it id; ARC retained the
-// small integer and crashed on chat entry); p_publishLoaded-
-// MessageReadIndex: takes an NSInteger arg (v1.34 hooked a
-// no-arg selector that does not exist). Read-receipt probe
-// group DHG32 — RECORD ONLY.
-// Every hook calls %orig and just notes the call; nothing is
-// blocked here. The two pigeon send blocks above stay as they
-// are (they never fired, but blocking them is harmless). Once
-// a diagnostic shows which candidate actually runs when
-// entering an unread chat, a later version blocks that one.
+// Read receipt: TIMX runTaskWithTaskId: is the call that actually sends
+// it (found on device, v1.36); blocked while 屏蔽聊天已读 is on. Local
+// unread clearing is left to Douyin.
 %group DHG32
 %hook TIMXMarkReadSendToServerManager
 - (void)runTaskWithTaskId:(id)taskId {
     if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
-    DHNoteReadReceiptProbe(@"TIMX.runTaskWithTaskId:");
-    %orig;
-}
-- (void)addTask:(id)task withId:(id)taskId {
-    DHNoteReadReceiptProbe(@"TIMX.addTask:withId:");
-    %orig;
-}
-%end
-%hook AWEIMNewMessageDataController
-- (void)markConversationRead {
-    DHNoteReadReceiptProbe(@"NewMsg.markConversationRead");
-    %orig;
-}
-- (void)msg_markMessageRead:(id)message {
-    DHNoteReadReceiptProbe(@"NewMsg.msg_markMessageRead:");
-    %orig;
-}
-- (void)p_recordReadIndex:(NSInteger)readIndex ofConvID:(id)convID {
-    DHNoteReadReceiptProbe(@"NewMsg.p_recordReadIndex:ofConvID:");
-    %orig;
-}
-- (void)p_publishLoadedMessageReadIndex:(NSInteger)readIndex {
-    DHNoteReadReceiptProbe(@"NewMsg.p_publishLoadedMessageReadIndex");
-    %orig;
-}
-- (void)sendUserAction:(NSInteger)action extra:(id)extra completion:(id)completion {
-    DHNoteReadReceiptProbe(@"NewMsg.sendUserAction:extra:completion:");
-    %orig;
-}
-%end
-%hook IESIMMessageDataManager
-- (void)markMessageRead {
-    DHNoteReadReceiptProbe(@"IESIM.markMessageRead");
-    %orig;
-}
-- (void)markAllMessagesReadBeforeMessage:(id)message {
-    DHNoteReadReceiptProbe(@"IESIM.markAllMessagesReadBeforeMessage:");
-    %orig;
-}
-%end
-%hook BDECPigeonConversationManager
-- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSUInteger)mode completion:(id)completion {
-    DHNoteReadReceiptProbe(@"PigeonMgr.markAllMessagesAsRead");
-    %orig;
-}
-%end
-%hook BDECPigeonClient
-- (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
-    DHNoteReadReceiptProbe(@"PigeonClient.sendReadMesssage");
-    %orig;
-}
-- (void)markAllMessagesAsReadInConversation:(id)conversation mode:(NSUInteger)mode completion:(id)completion {
-    DHNoteReadReceiptProbe(@"PigeonClient.markAllMessagesAsRead");
     %orig;
 }
 %end
@@ -19753,17 +18779,10 @@ static void DHGapPoke(UIView *v) {
     __weak UIView *wl = label;
     dispatch_async(dispatch_get_main_queue(), ^{ UIView *l = wl; if (l.window) DHGapMeasureSoon(l); });
 }
-// ---------- v1.7-19: probe for in-video ad segments (progress-bar nodes) ----------
-// Read-only: dumps the current work's chapter / node data, the player
-// controllers' time + seek API and the progress slider's node fields, so
-// the skip can be built on real names. Nothing here changes playback.
-static BOOL DHAdProbeNameHit(NSString *n) {
-    static NSRegularExpression *re = nil;
-    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"chapter|keypoint|key_point|node|segment|insert|midroll|commerc|soft|brand|sponsor|highlight|mark|point|^ad|Ad[A-Z]|seek|currentTime|playbackTime|duration" options:NSRegularExpressionCaseInsensitive error:nil];
-    return n.length && [re firstMatchInString:n options:0 range:NSMakeRange(0, n.length)] != nil;
-}
-// v1.7-21: read a key only when it is a declared strong/copy object property
-static id DHAdProbeSafeGet(id obj, NSString *key) {
+// ---------- in-video ad skip helpers ----------
+// Read a key only when it is a declared strong/copy object property (an
+// assign pointer to a freed object is a hard crash @try cannot catch).
+static id DHAdSkipSafeGet(id obj, NSString *key) {
     if (!obj || !key.length) return nil;
     objc_property_t pr = class_getProperty([obj class], key.UTF8String);
     if (!pr) return nil;
@@ -19772,159 +18791,20 @@ static id DHAdProbeSafeGet(id obj, NSString *key) {
     if (![attr hasPrefix:@"T@"] || !([attr containsString:@",&"] || [attr containsString:@",C"])) return nil;
     return DHValueForKeySafe(obj, key);
 }
-static NSString *DHAdProbeValue(id v) {
-    if (!v || v == [NSNull null]) return nil;
-    if ([v isKindOfClass:[NSString class]]) { NSString *t = v; return t.length > 60 ? [[t substringToIndex:60] stringByAppendingString:@"…"] : t; }
-    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
-    if ([v isKindOfClass:[NSArray class]]) return [NSString stringWithFormat:@"%@[%lu]", NSStringFromClass([v class]), (unsigned long)[(NSArray *)v count]];
-    return NSStringFromClass([v class]);
-}
-// properties of obj (up to NSObject); all = YES lists every one, else only name hits
-static void DHAdProbeProps(id obj, BOOL all, NSMutableArray *out, NSUInteger cap) {
-    for (Class c = [obj class]; c && c != [NSObject class] && out.count < cap; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        objc_property_t *props = class_copyPropertyList(c, &n);
-        for (unsigned int i = 0; i < n && out.count < cap; i++) {
-            NSString *name = [NSString stringWithUTF8String:property_getName(props[i])];
-            if (!all && !DHAdProbeNameHit(name)) continue;
-            // v1.7-21: calling an arbitrary getter crashed the diag page
-            // (an assign/unsafe pointer to a freed object is a hard crash
-            // @try cannot catch). Only strong/copy objects and plain
-            // numbers are read; everything else shows its type only.
-            const char *ac = property_getAttributes(props[i]);
-            NSString *attr = ac ? [NSString stringWithUTF8String:ac] : @"";
-            unichar t = attr.length > 1 ? [attr characterAtIndex:1] : 0;
-            BOOL readable = NO;
-            if (t == '@') readable = [attr containsString:@",&"] || [attr containsString:@",C"];
-            else if (t && strchr("cislqCISLQfdB", (char)t)) readable = YES;
-            NSString *val = readable ? DHAdProbeValue(DHValueForKeySafe(obj, name)) : [NSString stringWithFormat:@"(%@)", [[attr componentsSeparatedByString:@","] firstObject] ?: @"?"];
-            if (!val && !all) continue;
-            [out addObject:[NSString stringWithFormat:@"%@=%@", name, val ?: @"nil"]];
-        }
-        if (props) free(props);
-    }
-}
-static void DHAdProbeMethods(Class cls, NSMutableArray *out, NSUInteger cap) {
-    for (Class c = cls; c && c != [NSObject class] && c != [UIViewController class] && c != [UIView class] && out.count < cap; c = class_getSuperclass(c)) {
-        unsigned int n = 0;
-        Method *ms = class_copyMethodList(c, &n);
-        for (unsigned int i = 0; i < n && out.count < cap; i++) {
-            NSString *name = NSStringFromSelector(method_getName(ms[i]));
-            if (DHAdProbeNameHit(name) && ![out containsObject:name]) [out addObject:name];
-        }
-        if (ms) free(ms);
-    }
-}
-// v1.7-20: only the cell that covers the screen centre counts, so a
-// preloaded neighbour or a page pushed on top is never probed.
-static BOOL DHAdProbeOnCentre(UIViewController *vc) {
+// Only the controller covering the screen centre counts, so a preloaded
+// neighbour or a page pushed on top is never used.
+static BOOL DHAdSkipOnCentre(UIViewController *vc) {
     if (!vc.isViewLoaded || !vc.view.window || vc.view.hidden) return NO;
     UIWindow *w = vc.view.window;
     CGRect f = [vc.view convertRect:vc.view.bounds toView:nil];
     return CGRectContainsPoint(f, CGPointMake(CGRectGetMidX(w.bounds), CGRectGetMidY(w.bounds)));
 }
-static void DHAdProbeCollectVCs(UIViewController *vc, NSMutableArray *out, NSInteger depth) {
+static void DHAdSkipCollectVCs(UIViewController *vc, NSMutableArray *out, NSInteger depth) {
     if (!vc || depth > 18 || out.count >= 4) return;
     NSString *cn = NSStringFromClass([vc class]);
-    if (([cn rangeOfString:@"PlayVideo"].location != NSNotFound || [cn rangeOfString:@"Player"].location != NSNotFound || [cn rangeOfString:@"PlayInteraction"].location != NSNotFound) && DHAdProbeOnCentre(vc) && ![out containsObject:vc]) [out addObject:vc];
-    for (UIViewController *ch in vc.childViewControllers) DHAdProbeCollectVCs(ch, out, depth + 1);
-    if (vc.presentedViewController) DHAdProbeCollectVCs(vc.presentedViewController, out, depth + 1);
-}
-static void DHAdProbeCollectSliders(UIView *v, NSMutableArray *out, NSInteger depth) {
-    if (!v || depth > 40 || out.count >= 3 || v.hidden) return;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn rangeOfString:@"Slider"].location != NSNotFound || [cn rangeOfString:@"Chapter"].location != NSNotFound) {
-        CGRect f = [v convertRect:v.bounds toView:nil];
-        if (CGRectIntersectsRect(f, v.window.bounds)) { [out addObject:v]; return; }
-    }
-    for (UIView *s in v.subviews) DHAdProbeCollectSliders(s, out, depth + 1);
-}
-static NSString *dhAdProbeCache = nil;      // v1.7-20: last on-screen video's probe
-static NSString *dhAdProbeCacheId = nil;
-static NSString *DHAdSkipProbeBuild(void) {
-    NSMutableString *r = [NSMutableString string];
-    UIWindow *win = DHKeyWindow();
-    NSMutableArray *vcs = [NSMutableArray array];
-    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
-    id aweme = nil;
-    for (UIViewController *vc in vcs) { aweme = DHValueForAwemeModel(vc); if (aweme) break; }
-    if (!aweme) return nil;
-    id aid = DHValueForKeySafe(aweme, @"awemeId");
-    dhAdProbeCacheId = [aid isKindOfClass:[NSString class]] ? aid : nil;
-    [r appendFormat:@"作品 %@（%@）记录于 %@\n", aid ?: @"?", NSStringFromClass([aweme class]), [NSDate date]];
-    NSMutableArray *hits = [NSMutableArray array];
-    DHAdProbeProps(aweme, NO, hits, 40);
-    [r appendFormat:@"作品字段命中: %@\n", hits.count ? [hits componentsJoinedByString:@"；"] : @"无"];
-    for (NSString *key in @[@"chapterList", @"chapterInfo", @"keyPointList", @"videoChapterList"]) {
-        id list = DHAdProbeSafeGet(aweme, key);
-        if (!list) continue;
-        NSArray *arr = [list isKindOfClass:[NSArray class]] ? list : @[list];
-        [r appendFormat:@"%@: %lu 个\n", key, (unsigned long)arr.count];
-        for (NSUInteger i = 0; i < arr.count && i < 8; i++) {
-            NSMutableArray *props = [NSMutableArray array];
-            DHAdProbeProps(arr[i], YES, props, 24);
-            [r appendFormat:@"  #%lu %@: %@\n", (unsigned long)i, NSStringFromClass([arr[i] class]), [props componentsJoinedByString:@"；"]];
-        }
-    }
-    for (UIViewController *vc in vcs) {
-        NSMutableArray *ms = [NSMutableArray array];
-        DHAdProbeMethods([vc class], ms, 30);
-        NSMutableArray *ps = [NSMutableArray array];
-        DHAdProbeProps(vc, NO, ps, 12);
-        [r appendFormat:@"播放 VC %@\n  方法: %@\n  字段: %@\n", NSStringFromClass([vc class]), [ms componentsJoinedByString:@" "], [ps componentsJoinedByString:@"；"]];
-        for (NSString *key in @[@"player", @"playerController", @"videoPlayer", @"playController"]) {
-            id pl = DHAdProbeSafeGet(vc, key);
-            if (!pl) continue;
-            NSMutableArray *pm = [NSMutableArray array];
-            DHAdProbeMethods([pl class], pm, 30);
-            [r appendFormat:@"  %@=%@ 方法: %@\n", key, NSStringFromClass([pl class]), [pm componentsJoinedByString:@" "]];
-        }
-    }
-    if (!vcs.count) [r appendString:@"播放 VC: 没找到\n"];
-    NSMutableArray *sliders = [NSMutableArray array];
-    DHAdProbeCollectSliders(win, sliders, 0);
-    for (UIView *sl in sliders) {
-        NSMutableArray *ps = [NSMutableArray array];
-        DHAdProbeProps(sl, NO, ps, 16);
-        NSMutableArray *ms = [NSMutableArray array];
-        DHAdProbeMethods([sl class], ms, 20);
-        NSMutableArray *subs = [NSMutableArray array];
-        for (UIView *s in sl.subviews) if (!s.hidden && s.bounds.size.width < 12 && s.bounds.size.width > 0) [subs addObject:[NSString stringWithFormat:@"%@ x%.0f", NSStringFromClass([s class]), CGRectGetMidX(s.frame)]];
-        [r appendFormat:@"进度条 %@ 宽%.0f\n  字段: %@\n  方法: %@\n  小节点: %@\n", NSStringFromClass([sl class]), sl.bounds.size.width, [ps componentsJoinedByString:@"；"], [ms componentsJoinedByString:@" "], subs.count ? [subs componentsJoinedByString:@"，"] : @"无"];
-    }
-    if (!sliders.count) [r appendString:@"进度条: 屏上没找到\n"];
-    return r;
-}
-// feed tick: rebuild only when the on-screen video changed
-// v1.7-21: crash guard. A flag is set while a probe runs; if the app dies
-// mid-probe the flag survives and the probe stays off from then on.
-static BOOL DHAdProbeBlocked(void) { return [DHDefaults() boolForKey:@"DouyinHelperAdProbeRunning"]; }
-static void DHAdProbeMark(BOOL running) {
-    if (running) [DHDefaults() setBool:YES forKey:@"DouyinHelperAdProbeRunning"];
-    else [DHDefaults() removeObjectForKey:@"DouyinHelperAdProbeRunning"];
-    [DHDefaults() synchronize];
-}
-static void DHAdSkipProbeTick(void) {
-    if (DHAdProbeBlocked()) return;
-    UIWindow *win = DHKeyWindow();
-    NSMutableArray *vcs = [NSMutableArray array];
-    DHAdProbeCollectVCs(win.rootViewController, vcs, 0);
-    id aweme = nil;
-    for (UIViewController *vc in vcs) { aweme = DHValueForAwemeModel(vc); if (aweme) break; }
-    id aid = aweme ? DHValueForKeySafe(aweme, @"awemeId") : nil;
-    if (!aid || (dhAdProbeCache && [aid isEqual:dhAdProbeCacheId])) return;
-    DHAdProbeMark(YES);
-    @try { NSString *b = DHAdSkipProbeBuild(); if (b) dhAdProbeCache = b; } @catch (NSException *e) { }
-    DHAdProbeMark(NO);
-}
-static NSString *DHAdSkipProbeReport(void) {
-    if (DHAdProbeBlocked()) return dhAdProbeCache ?: @"上次探查时闪退，探查已自动关闭（其余诊断正常）";
-    NSString *live = nil;
-    DHAdProbeMark(YES);
-    @try { live = DHAdSkipProbeBuild(); } @catch (NSException *e) { }
-    DHAdProbeMark(NO);
-    if (live) return live;
-    return dhAdProbeCache ?: @"还没记录到视频（在首页停在带插播节点的视频上 3 秒，再打开诊断）";
+    if (([cn rangeOfString:@"PlayVideo"].location != NSNotFound || [cn rangeOfString:@"Player"].location != NSNotFound || [cn rangeOfString:@"PlayInteraction"].location != NSNotFound) && DHAdSkipOnCentre(vc) && ![out containsObject:vc]) [out addObject:vc];
+    for (UIViewController *ch in vc.childViewControllers) DHAdSkipCollectVCs(ch, out, depth + 1);
+    if (vc.presentedViewController) DHAdSkipCollectVCs(vc.presentedViewController, out, depth + 1);
 }
 
 // ---------- v1.7-22: skip in-video ad chapters ----------
@@ -19935,9 +18815,9 @@ static NSString *DHAdSkipProbeReport(void) {
 // Each segment is skipped once per video, so dragging back still plays it.
 static UIViewController *DHAdSkipFindPlayer(void) {
     UIViewController *c = dhAdSkipPlayer;
-    if (c && DHAdProbeOnCentre(c)) return c;
+    if (c && DHAdSkipOnCentre(c)) return c;
     NSMutableArray *vcs = [NSMutableArray array];
-    DHAdProbeCollectVCs(DHKeyWindow().rootViewController, vcs, 0);
+    DHAdSkipCollectVCs(DHKeyWindow().rootViewController, vcs, 0);
     for (UIViewController *vc in vcs) {
         if ([vc respondsToSelector:NSSelectorFromString(@"seekToTime:completion:")] && [vc respondsToSelector:NSSelectorFromString(@"currentPlaybackTime")]) { dhAdSkipPlayer = vc; return vc; }
     }
@@ -19962,7 +18842,7 @@ static void DHAdSkipTick(void) {
     UIViewController *player = DHAdSkipFindPlayer();
     if (!player) return;
     id aweme = DHAdSkipAwemeNear(player);
-    NSArray *chapters = DHAdProbeSafeGet(aweme, @"chapterList");
+    NSArray *chapters = DHAdSkipSafeGet(aweme, @"chapterList");
     if (![chapters isKindOfClass:[NSArray class]] || chapters.count < 2) return;
     double now = DHAdSkipNumber(player, @"currentPlaybackTime");
     if (now < 0) return;
@@ -19980,9 +18860,10 @@ static void DHAdSkipTick(void) {
         if (start < 0 || end <= start) continue;
         if (now < start || now >= end - 0.5) continue;
         NSString *key = [NSString stringWithFormat:@"%@#%.0f", aid ?: @"?", start];
-        if (!dhAdSkipDone) dhAdSkipDone = [NSMutableSet set];
-        if ([dhAdSkipDone containsObject:key]) return;
-        [dhAdSkipDone addObject:key];
+        if (!dhAdSkipDone) dhAdSkipDone = [NSMutableDictionary dictionary];
+        NSInteger done = dhAdSkipDone[key].integerValue, limit = DHAdSkipTimes();
+        if (limit > 0 && done >= limit) return;   // v1.7-23: after N skips, let it play
+        dhAdSkipDone[key] = @(done + 1);
         SEL seekSel = NSSelectorFromString(@"seekToTime:completion:");
         Method m = class_getInstanceMethod([player class], seekSel);
         char at[16] = {0};
@@ -20034,7 +18915,6 @@ static void DHBarTickTimerEnsure(void) {
         (void)timer;
         if (!dhBarFeedVisible) { DHBarTickTimerStop(); return; }
         DHGapTick();   // v1.7-13
-        DHAdSkipProbeTick();   // v1.7-20
         DHBarSweepRun();
     }];
     dhBarTickTimer = t;
@@ -20152,18 +19032,7 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     } @catch (NSException *e) { dhDSpeedInstallProbe = @"安装异常"; }
     // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
     // read-point / getter / presenter / tab-probe init any more.
-    // v1.34 (badge): read-receipt probe DHG32 — record-only hooks
-    // on every candidate send path (methods binary-verified in
-    // 41.4.0; theos skips any hook whose class/method is missing).
-    @try {
-        NSArray *probeClasses = @[@"TIMXMarkReadSendToServerManager", @"AWEIMNewMessageDataController", @"IESIMMessageDataManager", @"BDECPigeonConversationManager", @"BDECPigeonClient"];
-        NSMutableArray *probeMissing = [NSMutableArray array];
-        for (NSString *cn in probeClasses) {
-            if (!NSClassFromString(cn)) [probeMissing addObject:cn];
-        }
-        dhReadProbeInstall = [NSString stringWithFormat:@"探查hook=%@%@", probeMissing.count ? @"部分安装" : @"已安装", probeMissing.count ? [@" 未找到:" stringByAppendingString:[probeMissing componentsJoinedByString:@","]] : @""];
-        %init(DHG32);
-    } @catch (NSException *e) { dhReadProbeInstall = @"安装异常"; }
+    @try { %init(DHG32); } @catch (NSException *e) { }   // read-receipt send block
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
