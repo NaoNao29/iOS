@@ -174,6 +174,9 @@ static BOOL DHPrefBool(NSString *key);
 extern BOOL DHFullscreenOn(void);
 extern NSString *DHFullscreenStats(void);
 extern void DHFullscreenApplyToggle(void);
+// v1.9-9 (user, 2026-12-10): 广告 page, DYKiller 0.7.7 ContentFilter port (DHAdFilter.xm)
+extern NSString *DHAdFilterStats(void);
+extern void DHAdFilterPrefsChanged(void);
 static void DHNoteLastAction(NSString *desc);
 static void DHShareMenuHideRowsInView(UIView *root);
 // v1.18 (item 12): privacy.
@@ -450,7 +453,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-8"
+#define DH_PLUGIN_VERSION @"1.9-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1002,6 +1005,13 @@ static BOOL DHProgressPlayedOnlyEnabled(void) {
 static BOOL DHBlockNowPlayingEnabled(void) {
     if (DHPrefObject(@"DYGlowBlockNowPlaying") == nil) return NO;
     return DHPrefBool(@"DYGlowBlockNowPlaying");
+}
+// v1.9-9 (DYKiller 0.7.5 fix for headsets / Bluetooth): while we clear
+// the info ourselves the write paths must run, or the clear is blocked too
+static BOOL gDHClearingNowPlaying = NO;
+static NSInteger dhNowPlayingForegroundBlocked = 0;
+static BOOL DHNowPlayingBlockedNow(void) {
+    return DHBlockNowPlayingEnabled() && !([NSThread isMainThread] && gDHClearingNowPlaying);
 }
 static BOOL DHLongPressCopyNicknameEnabled(void) {
     if (DHPrefObject(@"DYGlowLongPressCopyNickname") == nil) return NO;
@@ -1685,6 +1695,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"排序会话视频: %@\n会话来源: %@\n写回跳过无变化: %ld 次\n", dhSortSessionAwemeId ?: @"（未建立）",
         dhSortSessionProbe ?: @"（未取到过 aweme id）", (long)dhSortWriteSkippedNoOp];
     [r appendFormat:@"\n【视频全屏】\n%@\n", DHFullscreenStats()];
+    [r appendFormat:@"\n【广告】\n%@\n", DHAdFilterStats()];   // v1.9-9
     [r appendString:@"\n【闪退前最后操作】\n"];
     [r appendFormat:@"最后操作: %@\n", dhLastActionProbe ?: (DHPrefObject(@"DYGlowLastActionBeforeCrash") ?: @"（本次启动未记录）")];
     [r appendString:@"\n【v1.16 新功能】\n"];
@@ -1704,10 +1715,10 @@ static NSString *DHDiagnosisReport(void) {
         dhCommentMenuProbe ? [@"\n  " stringByAppendingString:dhCommentMenuProbe] : @""];
     [r appendFormat:@"全局缩放: %@（已应用 %ld 次）\n探查: %@\n", DHGlobalScaleDisplayText(), (long)dhGlobalScaleAppliedCount, dhGlobalScaleProbe ?: @"（未应用过）"];
  [r appendString:@"\n\n"];
-[r appendFormat:@"进度条常显: %@（hook 调用 %ld 次，生效 %ld 次）\n进度条只显示已播: %@（布局 %ld 次，已淡出右侧 %ld 次）\n屏蔽灵动岛: %@（已拦截写入 %ld 次，已清空 %ld 次）\n长按复制用户名: %@（已安装 %ld 个，复制 %ld 次）\n长按复制文案: %@（已安装 %ld 个，复制 %ld 次）\n复制评论去用户名: %@（点复制 %ld 次，已去名 %ld 次）\n显示视频时长: %@（已应用 %ld 次）\n显示发布时间: %@ 显示地区: %@（已应用 %ld 次，字号 %.0f pt）\n",
+[r appendFormat:@"进度条常显: %@（hook 调用 %ld 次，生效 %ld 次）\n进度条只显示已播: %@（布局 %ld 次，已淡出右侧 %ld 次）\n屏蔽灵动岛: %@（已拦截写入 %ld 次，前台登记 %ld 次，已清空 %ld 次）\n长按复制用户名: %@（已安装 %ld 个，复制 %ld 次）\n长按复制文案: %@（已安装 %ld 个，复制 %ld 次）\n复制评论去用户名: %@（点复制 %ld 次，已去名 %ld 次）\n显示视频时长: %@（已应用 %ld 次）\n显示发布时间: %@ 显示地区: %@（已应用 %ld 次，字号 %.0f pt）\n",
 DHProgressAlwaysVisibleEnabled()? @"开": @"关", (long)dhProgressAlwaysCalls, (long)dhProgressAlwaysEffective,
 DHProgressPlayedOnlyEnabled()? @"开": @"关", (long)dhProgressPlayedCalls, (long)dhProgressPlayedFaded,
-DHBlockNowPlayingEnabled()? @"开": @"关", (long)dhNowPlayingBlockedCount, (long)dhNowPlayingClearedCount,
+DHBlockNowPlayingEnabled()? @"开": @"关", (long)dhNowPlayingBlockedCount, (long)dhNowPlayingForegroundBlocked, (long)dhNowPlayingClearedCount,
 DHLongPressCopyNicknameEnabled()? @"开": @"关", (long)dhInfoCopyInstalledNickname, (long)dhInfoCopyNicknameCount,
 DHLongPressCopyDescriptionEnabled()? @"开": @"关", (long)dhInfoCopyInstalledDescription, (long)dhInfoCopyDescriptionCount,
 DHCommentCopyWithoutNameEnabled()? @"开": @"关", (long)dhCommentCopyTappedCount, (long)dhCommentCopyStrippedCount,
@@ -6690,6 +6701,16 @@ static void DHApplyCurrentSort(void) {
         case 288: key = @"DYGlowProfileWorkTime"; break;       // v1.9-1
         case 289: key = @"DYGlowFavDefaultFolder"; break;      // v1.9-1
         case 290: key = @"DYGlowFavPlusCreate"; break;         // v1.9-1
+        // v1.9-9: 广告 page
+        case 291: key = @"DYGlowFilterSpecialCard"; break;
+        case 292: key = @"DYGlowFilterCardHotspot"; break;
+        case 293: key = @"DYGlowFilterCardCreation"; break;
+        case 294: key = @"DYGlowFilterCardEcommerce"; break;
+        case 295: key = @"DYGlowFilterCardGame"; break;
+        case 296: key = @"DYGlowFilterCardSocial"; break;
+        case 297: key = @"DYGlowFilterCardInterest"; break;
+        case 298: key = @"DYGlowFilterCardMicroApp"; break;
+        case 299: key = @"DYGlowFilterAds"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -6714,6 +6735,14 @@ static void DHApplyCurrentSort(void) {
     else if (sender.tag == 278) DHFullscreenApplyToggle();
     else if (sender.tag == 279 || sender.tag == 280 || sender.tag == 286) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
     else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
+    else if (sender.tag >= 291 && sender.tag <= 299) {
+        DHAdFilterPrefsChanged();
+        if (sender.tag == 291) {   // master locks / unlocks the kind rows
+            UIView *t = sender.superview;
+            while (t && ![t isKindOfClass:[UITableView class]]) t = t.superview;
+            [(UITableView *)t reloadData];
+        }
+    }
 }
 
 @end
@@ -7380,21 +7409,41 @@ static void DHProgressRefreshAll(void) {
 }
 static void DHClearNowPlayingIfBlocked(void) {
 if (!DHBlockNowPlayingEnabled()) return;
+if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHClearNowPlayingIfBlocked(); }); return; }
 // v1.28 (item 5): clear every tracked manager instance AND the
 // shared instance (DYKiller DKClearFeedNowPlaying shape).
-for (id inst in [DHNowPlayingManagers() allObjects]) {
+NSArray *tracked;
+@synchronized (DHNowPlayingManagers()) { tracked = [DHNowPlayingManagers() allObjects]; }
+gDHClearingNowPlaying = YES;
+for (id inst in tracked) {
 if (inst && [inst respondsToSelector:@selector(clearNowPlayingInfo)]) {
 ((void(*)(id, SEL))objc_msgSend)(inst, @selector(clearNowPlayingInfo));
 dhNowPlayingClearedCount++;
 }
 }
 Class mgrCls = NSClassFromString(@"AWEFeedBackgroundPlayManager");
-if (!mgrCls) return;
-if (![mgrCls respondsToSelector:@selector(sharedInstance)]) return;
+if (mgrCls && [mgrCls respondsToSelector:@selector(sharedInstance)]) {
 id inst = ((id(*)(id, SEL))objc_msgSend)(mgrCls, @selector(sharedInstance));
 if (inst && [inst respondsToSelector:@selector(clearNowPlayingInfo)]) {
 ((void(*)(id, SEL))objc_msgSend)(inst, @selector(clearNowPlayingInfo));
 dhNowPlayingClearedCount++;
+}
+}
+gDHClearingNowPlaying = NO;
+// v1.9-9 (DYKiller 0.7.5): once the foreground remote-control manager has
+// registered with the centre, clearing the info keeps the card (headsets /
+// Bluetooth); resign it from the centre as well
+Class centerCls = NSClassFromString(@"AWENowPlayingInfoCenter");
+Class fgCls = NSClassFromString(@"AWEPlayVideoForegroundRemoteControlManager");
+if (centerCls && fgCls && [centerCls respondsToSelector:@selector(defaultCenter)] && [fgCls respondsToSelector:@selector(sharedInstance)]) {
+id center = ((id(*)(id, SEL))objc_msgSend)(centerCls, @selector(defaultCenter));
+id fg = ((id(*)(id, SEL))objc_msgSend)(fgCls, @selector(sharedInstance));
+SEL playingSel = NSSelectorFromString(@"playingPlayer");
+SEL resignSel = NSSelectorFromString(@"resignPlayingPlayer:");
+if (center && fg && [center respondsToSelector:playingSel] && [center respondsToSelector:resignSel]) {
+id playing = ((id(*)(id, SEL))objc_msgSend)(center, playingSel);
+if (playing == fg) { ((void(*)(id, SEL, id))objc_msgSend)(center, resignSel, fg); dhNowPlayingClearedCount++; }
+}
 }
 }
 
@@ -7628,6 +7677,7 @@ static UITableViewCell *DHSettingsSwitchCell(UITableView *tv, NSString *title, N
     UISwitch *sw = (UISwitch *)cell.accessoryView;
     sw.on = on;
     sw.tag = tag;
+    sw.enabled = YES;   // v1.9-9: rows locked by a master switch disable it
     sw.onTintColor = DHIconTintColor();
     cell.backgroundColor = DHSettingsCardColor();
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -13605,7 +13655,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsNavCell(tableView, @"每段跳过次数", DHAdSkipTimesName(), @"repeat");
         }
         NSArray *titles = @[@"进度条常显", @"进度条只显示已播", @"屏蔽灵动岛", @"长按复制用户名", @"长按复制文案", @"复制评论去用户名", @"显示发布时间", @"显示地区"];
-        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛显示当前播放", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
+        NSArray *details = @[@"播放时进度条一直可见", @"进度条只显示已播放部分", @"不在灵动岛和控制中心显示当前视频，连耳机或蓝牙时同样生效，耳机按键不再控制视频；音乐播放不受影响", @"长按作者名复制用户名", @"长按视频文案复制文字", @"复制评论时去掉开头的 @昵称:", @"视频左下角显示发布时间", @"视频左下角显示发布地区"];
         NSArray *tags = @[@204, @205, @206, @207, @208, @209, @228, @229];
         NSArray *ons = @[@(DHProgressAlwaysVisibleEnabled()), @(DHProgressPlayedOnlyEnabled()), @(DHBlockNowPlayingEnabled()), @(DHLongPressCopyNicknameEnabled()), @(DHLongPressCopyDescriptionEnabled()), @(DHCommentCopyWithoutNameEnabled()), @(DHShowPublishTimeEnabled()), @(DHShowPublishRegionEnabled())];
         NSInteger i = indexPath.row > 6 ? indexPath.row - 1 : indexPath.row;
@@ -13666,6 +13716,26 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsModeCell(tableView, @"全屏观看按钮", @"横屏视频中间的「全屏观看」", @"rectangle.landscape.rotate", DHDisplayModeForKey(@"DYGlowFullscreenEntryMode"));
         }
         return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
+    } else if (indexPath.section == 13) {
+        // v1.9-9 (user, 2026-12-10): 广告 page, DYKiller 0.7.7 ContentFilter
+        // (DHAdFilter.xm). Rows 0-7 special cards (0 = master), row 8 ads.
+        if (indexPath.row == 8) return DHSettingsSwitchCell(tableView, @"抖音过滤广告", @"过滤新载入的广告作品、搜索广告卡片和开屏广告", @"megaphone", DHPrefBool(@"DYGlowFilterAds"), 299);
+        NSArray *titles = @[@"推荐过滤特殊卡片", @"推荐过滤热点", @"推荐过滤创作引导", @"推荐过滤电商卡片", @"推荐过滤游戏卡片", @"推荐过滤社交推荐", @"推荐过滤兴趣推荐卡", @"推荐过滤小程序卡片"];
+        NSArray *details = @[@"过滤首页推荐里的全部整屏卡片，含下面各类和未单独列出的新类型；打开后下面各项锁定为开启",
+            @"「抖音热点」卡片（如 24 小时精选热点），普通视频保留",
+            @"作品里程碑、发布周年、往日回忆、拍同款、道具与配乐推荐、挑战话题等发布引导",
+            @"店铺动态、商品搜索、团购 / 门店卡等购物卡片，普通带货视频保留",
+            @"小游戏与云游戏卡片（含即点即玩），普通游戏视频保留",
+            @"推荐搭子、推荐群聊等社交卡片",
+            @"「你可能感兴趣」整屏兴趣推荐卡",
+            @"小程序推荐与小程序兴趣卡片"];
+        NSArray *icons = @[@"rectangle.grid.1x2", @"flame", @"camera", @"bag", @"play.rectangle", @"person.badge.plus", @"star", @"square.grid.2x2"];
+        NSArray *keys = @[@"DYGlowFilterSpecialCard", @"DYGlowFilterCardHotspot", @"DYGlowFilterCardCreation", @"DYGlowFilterCardEcommerce", @"DYGlowFilterCardGame", @"DYGlowFilterCardSocial", @"DYGlowFilterCardInterest", @"DYGlowFilterCardMicroApp"];
+        NSInteger i = MIN(MAX(indexPath.row, 0), 7);
+        BOOL master = DHPrefBool(@"DYGlowFilterSpecialCard");
+        UITableViewCell *c = DHSettingsSwitchCell(tableView, titles[i], details[i], icons[i], (i > 0 && master) || DHPrefBool(keys[i]), 291 + i);
+        if (i > 0 && master) ((UISwitch *)c.accessoryView).enabled = NO;
+        return c;
     } else if (indexPath.section == 12) {
         // v1.18 (item 12): privacy. Copy per the user's screenshots.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
@@ -14145,6 +14215,10 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@5, @6, @7, @8, @9, @10, @11])},
             @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和四区手势照常。", @"i": @[@[@10, @7]]},
         ];
+        case 13: return @[   // v1.9-9
+            @{@"t": @"特殊卡片", @"f": @"只对首页推荐生效，从之后新载入的视频开始，已经刷到的不会消失。", @"i": DHRowRange(13, 8)},
+            @{@"t": @"广告", @"f": @"过滤新载入的广告作品、搜索广告卡片和开屏广告。进度条上的插播广告跳过在「播放与视频」里。", @"i": @[@[@13, @8]]},
+        ];
         default: return @[
             @{@"t": @"", @"f": @"诊断报告记录各功能的运行情况，出问题时复制给开发者。", @"i": DHRows(10, @[@2, @3])},
         ];
@@ -14167,7 +14241,7 @@ static NSArray<NSDictionary *> *DHSettingsMainLayout(void) {
         @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"四区手势", @"hand.tap", @2]]},
         @{@"t": @"互动", @"r": @[@[@"互动与菜单", @"bubble.left.and.bubble.right", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
         @{@"t": @"界面精简", @"r": @[@[@"页面精简", @"rectangle.3.offgrid", @4]]},
-        @{@"t": @"其他", @"r": @[@[@"隐私与弹窗", @"eye.slash", @8], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
+        @{@"t": @"其他", @"r": @[@[@"隐私与弹窗", @"eye.slash", @8], @[@"广告", @"megaphone", @13], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
     ];
 }
 static NSString *DHSettingsMainSubtitle(NSInteger page) {
@@ -14190,6 +14264,11 @@ static NSString *DHSettingsMainSubtitle(NSInteger page) {
             return [t isEqualToString:@"light"] ? @"浅色" : ([t isEqualToString:@"dark"] ? @"深色" : @"跟随系统");
         }
         case 10: return @"诊断报告 · 悬浮按钮";
+        case 13: {   // v1.9-9
+            NSInteger n = 0;
+            for (NSString *k in @[@"DYGlowFilterSpecialCard", @"DYGlowFilterCardHotspot", @"DYGlowFilterCardCreation", @"DYGlowFilterCardEcommerce", @"DYGlowFilterCardGame", @"DYGlowFilterCardSocial", @"DYGlowFilterCardInterest", @"DYGlowFilterCardMicroApp", @"DYGlowFilterAds"]) if (DHPrefBool(k)) n++;
+            return n ? [NSString stringWithFormat:@"已开启 %ld 项", (long)n] : @"特殊卡片 · 过滤广告";
+        }
         default: return [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
     }
 }
@@ -14513,7 +14592,7 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     fcard.tag = 0;
     fcard.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:fcard];
-    NSArray *entries = @[@[@"关于插件", @"info.circle", @-3], @[@"诊断报告", @"stethoscope", @-10], @[@"外观设置", @"paintpalette", @9]];
+    NSArray *entries = @[@[@"关于插件", @"info.circle", @-3], @[@"诊断", @"stethoscope", @10], @[@"外观设置", @"paintpalette", @9]];
     NSMutableArray *btns = [NSMutableArray array];
     for (NSInteger i = 0; i < (NSInteger)entries.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -14613,7 +14692,7 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
 - (void)dhQuickEntry:(UIButton *)b {
     NSInteger i = b.tag - 9100;
     if (i == 0) [self dhOpenRow:@[@"关于插件", @"info.circle", @-3]];
-    else if (i == 1) DHShowDiagnosis();
+    else if (i == 1) [self dhOpenRow:@[@"诊断", @"stethoscope", @10]];   // v1.9-9: the 诊断 page, not the bare report
     else [self dhOpenRow:@[@"外观与呼出", @"paintpalette", @9]];
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)tf {
@@ -14651,7 +14730,9 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
         BOOL first = YES;
         for (NSArray *r in g[@"r"]) {
             NSInteger pg = [r[2] integerValue];
-            if (floating && (pg == 9 || pg == -10 || pg == -3)) continue;
+            // v1.9-9 (user, 2026-12-10): 广告 takes 诊断's old list slot (right
+            // under 隐私与弹窗); 诊断 takes the quick row's middle slot
+            if (floating && (pg == 9 || pg == 10 || pg == -10 || pg == -3)) continue;
             [out addObject:@{@"t": first ? g[@"t"] : @"", @"r": r}];
             first = NO;
         }
@@ -18084,8 +18165,8 @@ return t;
 }
 
 static BOOL DHNowPlayingTrackAndBlock(id manager) {
-if (manager) [DHNowPlayingManagers() addObject:manager];
-return DHBlockNowPlayingEnabled();
+if (manager) { @synchronized (DHNowPlayingManagers()) { [DHNowPlayingManagers() addObject:manager]; } }
+return DHNowPlayingBlockedNow();
 }
 
 %hook AWEFeedBackgroundPlayManager
@@ -18105,21 +18186,35 @@ if (DHNowPlayingTrackAndBlock(self)) { dhNowPlayingBlockedCount++; return;}
 
 %hook AWEAwemeBackgroundPlayModule
 - (void)refreshNowPlayingInfoIfNeeded {
-if (DHBlockNowPlayingEnabled()) { dhNowPlayingBlockedCount++; return;}
+if (DHNowPlayingBlockedNow()) { dhNowPlayingBlockedCount++; return;}
 %orig;
 }
 - (void)updateNowPlayingInfoAfterSetModel {
-if (DHBlockNowPlayingEnabled()) { dhNowPlayingBlockedCount++; return;}
+if (DHNowPlayingBlockedNow()) { dhNowPlayingBlockedCount++; return;}
 %orig;
 }
 - (void)updateNowPlayingInfoPlayback {
-if (DHBlockNowPlayingEnabled()) { dhNowPlayingBlockedCount++; return;}
+if (DHNowPlayingBlockedNow()) { dhNowPlayingBlockedCount++; return;}
 %orig;
 }
 - (BOOL)updateNowPlayingInfoWhenResiginActive {
-if (DHBlockNowPlayingEnabled()) { dhNowPlayingBlockedCount++; return NO;}
+if (DHNowPlayingBlockedNow()) { dhNowPlayingBlockedCount++; return NO;}
 return %orig;
 }
+%end
+
+// v1.9-9 (DYKiller 0.7.5, Issue #75 #90 #92): with headphones or a
+// Bluetooth speaker connected the foreground remote-control manager
+// registers the video with the Now Playing centre itself; once registered
+// the system keeps the card even after the info is cleared, so stop the
+// registration. Installed only when the method exists.
+%group DHNowPlayingFG
+%hook AWEPlayVideoForegroundRemoteControlManager
+- (void)setupPlayingPlayer {
+if (DHNowPlayingBlockedNow()) { dhNowPlayingForegroundBlocked++; return; }
+%orig;
+}
+%end
 %end
 
 
@@ -20410,6 +20505,9 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     %init(DHG20);
     %init(DHG21);
     %init(DHG22);
+    if (class_getInstanceMethod(NSClassFromString(@"AWEPlayVideoForegroundRemoteControlManager"), @selector(setupPlayingPlayer))) {
+        %init(DHNowPlayingFG);
+    }
     // v1.59: DPlayer speed path, only when the class + method exist.
     @try {
         Class dsCls = NSClassFromString(@"AWEDSpeedCoreContainer");
