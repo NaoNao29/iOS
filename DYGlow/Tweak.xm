@@ -450,7 +450,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-7"
+#define DH_PLUGIN_VERSION @"1.9-8"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -10623,15 +10623,23 @@ static BOOL DHBarHasPill(UIView *top) {
 // video it was seen on; it pairs only with that video's publish line, and
 // its row must still be a 相关搜索 / 合集 / 上升热点 element.
 static char kDHGapBarVideoKey;
-static id DHAdSkipAwemeNear(UIViewController *player);
+// v1.9-8 (device, 2026-12-10: plain video shifted, 相关搜索 / 合集 not):
+// the v1.9-4 key went through DHAdSkipAwemeNear, which also reads the
+// parents' childViewControllers, i.e. the neighbouring cells, so a bar or
+// label could get the next video's id. The key now comes only from the
+// view's own controller and its parents, never from siblings.
 static NSString *DHGapVideoKey(UIView *v) {
     if (!v) return nil;
     Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
     for (UIResponder *r = v; r; r = r.nextResponder) {
         if ((picCls && [r isKindOfClass:picCls]) || [NSStringFromClass([r class]) isEqualToString:@"AWEAwemeBaseViewController"]) {
-            id a = DHAdSkipAwemeNear((UIViewController *)r);
-            NSString *k = a ? DHAwemeID(a) : nil;
-            return (k.length && ![k isEqualToString:@"?"]) ? k : nil;
+            for (UIViewController *p = (UIViewController *)r; p; p = p.parentViewController) {
+                id a = DHValueForAwemeModel(p);
+                if (!a) continue;
+                NSString *k = DHAwemeID(a);
+                return (k.length && ![k isEqualToString:@"?"]) ? k : nil;
+            }
+            return nil;
         }
     }
     return nil;   // no owner in the chain (a bar outside the cell)
@@ -10679,8 +10687,9 @@ static void DHBarClearFromAnchor(UIView *anchor, NSInteger kind) {
         objc_setAssociatedObject(top, &kDHGapBarKindKey, @(kind), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // v1.9-4: the video it belongs to; a bar outside the cell takes the
         // on-screen video's (only when it is on screen itself)
+        // v1.9-8: no borrowed key from the on-screen label (it could be
+        // stale); a bar without its own key pairs only on screen at rest
         NSString *vk = DHGapVideoKey(top);
-        if (!vk && CGRectIntersectsRect(win.bounds, [top convertRect:top.bounds toView:win])) vk = DHGapVideoKey(DHGapCurrentLabel(nil, NO));
         NSString *oldVk = objc_getAssociatedObject(top, &kDHGapBarVideoKey);
         objc_setAssociatedObject(top, &kDHGapBarVideoKey, vk, OBJC_ASSOCIATION_COPY_NONATOMIC);
         BOOL moved = !(oldVk == vk || [oldVk isEqualToString:vk]) || oldKind.integerValue != kind;
@@ -19745,6 +19754,10 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         // v1.9-4: same video, and the row still is one of our bars
         NSString *bvk = objc_getAssociatedObject(b, &kDHGapBarVideoKey);
         if (labelVk && bvk && ![labelVk isEqualToString:bvk]) { dropVideo++; continue; }
+        if (!labelVk || !bvk) {   // v1.9-8: unknown video: only the resting on-screen pair
+            CGRect wf = [b convertRect:b.bounds toView:win];
+            if (!rest || !CGRectIntersectsRect(CGRectInset(win.bounds, 0, 1), wf)) { dropVideo++; continue; }
+        }
         NSInteger lk = DHGapLiveKind(b);
         if (lk == DHBarKindNone) { [gDHGapClearedBars removeObject:b]; dropKind++; continue; }
         if (gapCell && ![b isDescendantOfView:gapCell] && !rest) continue;
