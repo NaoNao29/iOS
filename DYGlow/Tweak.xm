@@ -32,7 +32,6 @@ static NSString *dhFavPlusTapProbe = nil;   // v1.9-10
 static UIButton *gDHFavOwnPlusStrong = nil;   // v1.9-10: the one own +
 static __weak UIButton *dhFavOwnPlus = nil;
 static __weak UIView *dhFavOwnTab = nil;
-static NSString *DHFavCountText(void);
 static NSString *dhProfileTagProbe = nil;
 static NSInteger dhWorkTimeApplied = 0;
 static NSInteger dhWorkTimeSeen = 0;
@@ -457,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-6"
+#define DH_PLUGIN_VERSION @"2.0-2"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1681,7 +1680,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
     [r appendFormat:@"  停稳复核: %@\n  数据探查·相关搜索: %@\n  数据探查·合集: %@\n  数据探查·上升热点: %@\n  数据探查·无条: %@\n  相关搜索按数据排除: %ld 次\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataColl ?: @"（还没遇到）", dhGapDataHot ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）", (long)dhGapDataDropped];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n收藏加号点击: %@\n默认选中收藏夹: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhFavPlusTapProbe ?: @"（还没点过）", dhFavDefaultProbe ?: @"（还没进过收藏页）", dhProfileTagProbe ?: @"（还没遇到）"];
+    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏加号点击: %@\n默认选中收藏夹: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", dhFavPlusTapProbe ?: @"（还没点过）", dhFavDefaultProbe ?: @"（还没进过收藏页）", dhProfileTagProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
@@ -19079,26 +19078,6 @@ static UIView *DHFavChipOf(UIView *label) {
     if (!v || v.bounds.size.width > 240 || v.bounds.size.height > 60) return nil;
     return v;
 }
-// v1.9-5 (user, 2026-12-10): 我的收藏夹 / 视频 and our + flash together.
-// Counters per page entry show which happens: the chip cells get reused
-// (header reload), our + gets rebuilt, our pass loses the 收藏 tab, or a
-// chip's hidden flips.
-enum { DHFavCntReuse = 0, DHFavCntPlusNew, DHFavCntTabLost, DHFavCntHideFlip, DHFavCntPass, DHFavCntN };
-static NSInteger gDHFavCnt[DHFavCntN];
-static NSInteger gDHFavCntLast[DHFavCntN];
-static void DHFavCount(NSInteger which) {
-    if (which >= 0 && which < DHFavCntN) gDHFavCnt[which]++;   // v1.9-7: counted per page entry (DHFavCountEntry), no rolling window
-}
-// v1.9-7: the flash is in the first second or two after entering, so
-// entering the page starts a fresh window.
-static void DHFavCountEntry(void) {
-    for (NSInteger i = 0; i < DHFavCntN; i++) { gDHFavCntLast[i] = gDHFavCnt[i]; gDHFavCnt[i] = 0; }
-}
-static NSString *DHFavCountText(void) {
-    return [NSString stringWithFormat:@"这次进入收藏页以来：分类格复用 %ld · 加号重建 %ld · 丢收藏标签 %ld · 分类显隐切换 %ld · 处理 %ld 轮；上一次进入：分类格复用 %ld · 加号重建 %ld · 丢收藏标签 %ld · 分类显隐切换 %ld · 处理 %ld 轮",
-        (long)gDHFavCnt[DHFavCntReuse], (long)gDHFavCnt[DHFavCntPlusNew], (long)gDHFavCnt[DHFavCntTabLost], (long)gDHFavCnt[DHFavCntHideFlip], (long)gDHFavCnt[DHFavCntPass],
-        (long)gDHFavCntLast[DHFavCntReuse], (long)gDHFavCntLast[DHFavCntPlusNew], (long)gDHFavCntLast[DHFavCntTabLost], (long)gDHFavCntLast[DHFavCntHideFlip], (long)gDHFavCntLast[DHFavCntPass]];
-}
 static void DHFavSetMask(UIView *v, BOOL on) {
     CALayer *old = objc_getAssociatedObject(v, &kDHFavMaskKey);
     if (on) {
@@ -19268,7 +19247,6 @@ static BOOL DHFavOnScreen(UIView *v) {
 // dropped when the item count changes).
 static char kDHFavRowMapKey, kDHFavRowSigKey;
 static BOOL gDHFavLayoutBypass = NO;
-static NSInteger gDHFavLayoutApplied = 0;
 static NSIndexSet *DHFavRowRemovedValid(UICollectionView *cv) {
     NSMutableDictionary *m = objc_getAssociatedObject(cv, &kDHFavRowMapKey);
     if (m.count < 2) return nil;
@@ -19289,19 +19267,6 @@ static NSString *DHFavRowSig(UICollectionView *cv) {
     [rm enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) { (void)stop; [sig appendFormat:@"%lu,", (unsigned long)idx]; }];
     return sig;
 }
-// v2.0-6 (diag 2026-12-11: 分类 4 个 · 我的收藏夹 没找到): the row had
-// already scrolled to the chip it opens on; once the row got shorter the
-// offset sat past its end, so only hidden chips were laid out there and
-// the row looked empty. The offset is kept inside the content, as a
-// scroll view does on its own.
-static void DHFavRowClampOffset(UICollectionView *c) {
-    if (c.isDragging || c.isDecelerating || !DHFavRowRemovedValid(c)) return;
-    UIEdgeInsets ins = c.adjustedContentInset;
-    CGFloat minX = -ins.left;
-    CGFloat maxX = MAX(minX, c.contentSize.width + ins.right - c.bounds.size.width);
-    CGFloat x = c.contentOffset.x, nx = MIN(MAX(x, minX), maxX);
-    if (fabs(nx - x) > 0.5) [c setContentOffset:CGPointMake(nx, c.contentOffset.y) animated:NO];
-}
 static void DHFavRowSchedule(UICollectionView *cv) {
     __weak UICollectionView *w = cv;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -19309,12 +19274,9 @@ static void DHFavRowSchedule(UICollectionView *cv) {
         if (!c) return;
         NSString *sig = DHFavRowSig(c);
         NSString *old = objc_getAssociatedObject(c, &kDHFavRowSigKey) ?: @"";
-        if (![sig isEqualToString:old]) {
-            objc_setAssociatedObject(c, &kDHFavRowSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [c.collectionViewLayout invalidateLayout];
-            [c layoutIfNeeded];
-        }
-        DHFavRowClampOffset(c);
+        if ([sig isEqualToString:old]) return;
+        objc_setAssociatedObject(c, &kDHFavRowSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [c.collectionViewLayout invalidateLayout];
     });
 }
 static void DHFavRowRecord(UICollectionViewCell *cell, NSString *key) {
@@ -19369,19 +19331,27 @@ static NSArray<NSNumber *> *DHFavRowShifts(UICollectionViewLayout *L, NSIndexSet
 static UICollectionViewLayoutAttributes *DHFavRowAdjusted(UICollectionViewLayoutAttributes *a, NSIndexSet *rm, NSArray<NSNumber *> *shifts) {
     if (!a || a.representedElementCategory != UICollectionElementCategoryCell || a.indexPath.section != 0 || (NSUInteger)a.indexPath.item >= shifts.count) return a;
     UICollectionViewLayoutAttributes *b = [a copy];
-    // v2.0-6: a removed item moves with the items around it too, so a
-    // scroll to it (the native row scrolls to the chip it opens on) lands
-    // inside the shortened row
-    CGRect f = b.frame;
-    f.origin.x -= shifts[(NSUInteger)a.indexPath.item].doubleValue;
-    b.frame = f;
     if ([rm containsIndex:(NSUInteger)a.indexPath.item]) {
         b.hidden = YES;
         b.alpha = 0;
+    } else {
+        CGRect f = b.frame;
+        f.origin.x -= shifts[(NSUInteger)a.indexPath.item].doubleValue;
+        b.frame = f;
     }
     return b;
 }
 
+// v2.0-2 (user, 2026-12-11): with 作品 / 日常 removed from the profile tabs,
+// 收藏 is the page shown first but never gets selected, so Douyin leaves
+// 我的收藏夹 / 视频 out of the chip row until a page switch. The first
+// visit taps 收藏 once, as a hand tap would.
+static void DHFavKickTab(UIView *favTab) {
+    UIView *v = favTab;
+    for (NSInteger i = 0; i < 6 && v; i++, v = v.superview) {
+        if ([v isKindOfClass:[UIControl class]]) { [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside]; return; }
+    }
+}
 static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     if (!root.window) return;
     NSMutableArray<UIView *> *texts = [NSMutableArray array];
@@ -19504,6 +19474,12 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
             }
         }
     }
+    // v2.0-2: first visit, 收藏 shown without being selected (see DHFavKickTab)
+    static char kDHFavKickKey;
+    if (owner && favTab && !folderChip && DHFavOnScreen(root) && [objc_getAssociatedObject(owner, &kDHFavKickKey) integerValue] != gDHFavVisitSeq) {
+        objc_setAssociatedObject(owner, &kDHFavKickKey, @(gDHFavVisitSeq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        @try { DHFavKickTab(favTab); } @catch (NSException *e) {}
+    }
     // + beside 收藏 → 创建收藏夹; the floating button goes away
     BOOL plusOn = DHPrefBool(@"DYGlowFavPlusCreate");
     UIView *create = nil;
@@ -19518,8 +19494,6 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         dhFavCreateView = create;
         DHFavSetRemoved(create, plusOn);
     }
-    DHFavCount(DHFavCntPass);
-    if (!favTab) DHFavCount(DHFavCntTabLost);
     UIView *plus = nil;
     if (favTab) {
         CGRect tf = [favTab convertRect:favTab.bounds toView:nil];
@@ -19563,7 +19537,6 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     for (UIView *s in favTab.superview.subviews) if (s.tag == 7789 && s != own) [s removeFromSuperview];   // leftovers of older builds
     if (plusOn && !plus && favTab && favTab.superview) {
         if (!own) {
-            DHFavCount(DHFavCntPlusNew);
             own = [UIButton buttonWithType:UIButtonTypeCustom];
             own.tag = 7789;
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
@@ -19591,14 +19564,8 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         break;
     }
     NSUInteger rows = 0; { NSMutableSet *rs = [NSMutableSet set]; for (UIView *c in chips) if (c.superview) [rs addObject:[NSValue valueWithNonretainedObject:c.superview]]; rows = rs.count; }
-    NSString *rowPos = @"看不出";
-    if ([folderChip.superview isKindOfClass:[UICollectionView class]]) {
-        UICollectionView *cv = (UICollectionView *)folderChip.superview;
-        BOOL vis = CGRectIntersectsRect(folderChip.frame, cv.bounds);
-        rowPos = [NSString stringWithFormat:@"偏移 %.0f%@ · 布局 %@ · 布局移除 %lu 个 · 布局生效 %ld 次", cv.contentOffset.x, vis ? @"" : @"，我的收藏夹在可见区外", NSStringFromClass([cv.collectionViewLayout class]), (unsigned long)DHFavRowRemovedValid(cv).count, (long)gDHFavLayoutApplied];
-    }
-    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个 %lu 行 · 当前选中 %@ · 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@ · 分类行 %@", (unsigned long)chips.count, (unsigned long)rows, selName, folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
-        favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : (own ? @"自绘" : @"没找到"), create ? NSStringFromClass([create class]) : @"没找到", rowPos];
+    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个 %lu 行 · 当前选中 %@ · 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count, (unsigned long)rows, selName, folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
+        favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : (own ? @"自绘" : @"没找到"), create ? NSStringFromClass([create class]) : @"没找到"];
 }
 static NSHashTable<UIViewController *> *gDHFavPages = nil;
 static UIView *DHFavScopeRoot(UIViewController *vc) {
@@ -19622,10 +19589,6 @@ static void DHFavSchedule(UIViewController *vc) {
     });
 }
 %hook AWEFavoriteV2ViewController_New
-- (void)viewWillAppear:(BOOL)animated {
-    DHFavCountEntry();
-    %orig;
-}
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     DHFavSchedule((UIViewController *)self);
@@ -19718,7 +19681,6 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
 %hook AWEProfileBaseHeaderSegmentCell
 - (void)setHidden:(BOOL)hidden {
     if ([objc_getAssociatedObject(self, &kDHFavRemovedKey) boolValue]) hidden = YES;
-    if (hidden != ((UIView *)self).hidden) DHFavCount(DHFavCntHideFlip);
     %orig(hidden);
 }
 - (void)applyLayoutAttributes:(UICollectionViewLayoutAttributes *)attrs {
@@ -19730,7 +19692,6 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
 }
 - (void)prepareForReuse {
     %orig;
-    DHFavCount(DHFavCntReuse);
     objc_setAssociatedObject(self, &kDHFavChipKeyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // v1.9-7 (user, 2026-12-10): flashes even with 默认选中 off. A reused
     // cell kept the 隐藏 / 移除 / shift of the chip it showed before (e.g.
@@ -19772,9 +19733,8 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:base.count];
     for (UICollectionViewLayoutAttributes *a in base) {
         UICollectionViewLayoutAttributes *b = DHFavRowAdjusted(a, rm, shifts);
-        if (b == a || CGRectIntersectsRect(b.frame, rect)) [out addObject:b];
+        if (b == a || b.hidden || CGRectIntersectsRect(b.frame, rect)) [out addObject:b];
     }
-    gDHFavLayoutApplied++;
     return out;
 }
 - (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
