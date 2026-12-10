@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-5"
+#define DH_PLUGIN_VERSION @"2.0-6"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -14418,6 +14418,12 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     return fade;
 }
 
+// v2.0-6 (user, 2026-12-11): live search in the two-finger panel, and no
+// gap above the rows while the keyboard is up (UITableViewController
+// scrolls the table to keep the editing search field in view, and the
+// header is pinned to the offset, so only the rows moved down).
+static char kDHPanelQueryKey, kDHPanelResultsKey, kDHPanelIndexKey;
+static BOOL gDHPanelSearchEditing = NO;
 @implementation DHSettingsMainViewController
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -14435,6 +14441,7 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    objc_setAssociatedObject(self, &kDHPanelIndexKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // v2.0-6
     if (DHSettingsIsFloating(self)) [self dhBuildFloatingChrome];   // counts + theme colour
     [self.tableView reloadData];   // subtitles reflect changes made in sub-pages
 }
@@ -14561,6 +14568,9 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     search.returnKeyType = UIReturnKeySearch;
     search.leftView.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
     search.delegate = self;
+    // v2.0-6 (user, 2026-12-11): results follow the typing, in the panel
+    [search addTarget:self action:@selector(dhSearchChanged:) forControlEvents:UIControlEventEditingChanged];
+    search.text = objc_getAssociatedObject(self, &kDHPanelQueryKey);
     // v1.7-4: same glass card as the rows, so the search row matches them
     search.backgroundColor = [UIColor clearColor];
     search.layer.borderWidth = 0;
@@ -14698,7 +14708,14 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     for (UIView *v in @[hb ?: h, fb ?: f, h, f]) [tv bringSubviewToFront:v];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)sv {
-    if (sv == self.tableView) [self dhPinChrome];
+    if (sv != self.tableView) return;
+    // v2.0-6: while the search field edits, the table's own keyboard scroll
+    // pulled the rows down; a scroll that is not the user's stays at the top
+    if (gDHPanelSearchEditing && !sv.isDragging && !sv.isDecelerating && !sv.isTracking) {
+        CGFloat top = -sv.adjustedContentInset.top;
+        if (sv.contentOffset.y < top - 0.5) sv.contentOffset = CGPointMake(sv.contentOffset.x, top);
+    }
+    [self dhPinChrome];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -14720,18 +14737,49 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     else [self dhOpenRow:@[@"外观与呼出", @"paintpalette", @9]];
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)tf {
+    // v2.0-6: the results are already in the panel; return only closes the keyboard
     [tf resignFirstResponder];
-    NSString *q = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    if (!q.length) return YES;
-    NSMutableArray *pairs = [NSMutableArray array];
-    for (NSDictionary *d in DHSettingsSearchIndex()) {
-        if ([d[@"t"] localizedCaseInsensitiveContainsString:q] || [d[@"d"] localizedCaseInsensitiveContainsString:q] || [d[@"c"] localizedCaseInsensitiveContainsString:q]) [pairs addObject:d[@"p"]];
-    }
-    DHSettingsListViewController *list = [[DHSettingsListViewController alloc] init];
-    list.pageTitle = [NSString stringWithFormat:@"搜索 “%@”", q];
-    list.groups = @[@{@"t": pairs.count ? [NSString stringWithFormat:@"%lu 个结果", (unsigned long)pairs.count] : @"", @"f": pairs.count ? @"" : @"没有找到相关设置，换个词试试。", @"i": pairs}];
-    [self.navigationController pushViewController:list animated:YES];
+    [self dhSearchChanged:tf];
     return YES;
+}
+- (BOOL)textFieldShouldClear:(UITextField *)tf {
+    __weak DHSettingsMainViewController *ws = self;
+    __weak UITextField *wtf = tf;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (ws && wtf) [ws dhSearchChanged:wtf]; });
+    return YES;
+}
+- (void)textFieldDidBeginEditing:(UITextField *)tf {
+    (void)tf;
+    gDHPanelSearchEditing = YES;
+}
+- (void)textFieldDidEndEditing:(UITextField *)tf {
+    (void)tf;
+    gDHPanelSearchEditing = NO;
+}
+- (NSArray<NSDictionary *> *)dhResults {
+    return objc_getAssociatedObject(self, &kDHPanelResultsKey);
+}
+- (void)dhSearchChanged:(UITextField *)tf {
+    NSString *q = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    objc_setAssociatedObject(self, &kDHPanelQueryKey, tf.text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSArray<NSDictionary *> *res = nil;
+    if (q.length) {
+        NSArray<NSDictionary *> *index = objc_getAssociatedObject(self, &kDHPanelIndexKey);
+        if (!index) { index = DHSettingsSearchIndex(); objc_setAssociatedObject(self, &kDHPanelIndexKey, index, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        NSMutableArray *hits = [NSMutableArray array];
+        for (NSDictionary *d in index) {
+            if ([d[@"t"] localizedCaseInsensitiveContainsString:q] || [d[@"d"] localizedCaseInsensitiveContainsString:q] || [d[@"c"] localizedCaseInsensitiveContainsString:q]) [hits addObject:d];
+        }
+        res = hits;
+    }
+    BOOL was = [self dhResults] != nil;
+    objc_setAssociatedObject(self, &kDHPanelResultsKey, res, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self.tableView reloadData];
+    if (was != (res != nil) || res) {
+        UITableView *tv = self.tableView;
+        tv.contentOffset = CGPointMake(tv.contentOffset.x, -tv.adjustedContentInset.top);
+        [self dhPinChrome];
+    }
 }
 - (void)dhDone {
     UINavigationController *nav = self.navigationController;
@@ -14771,14 +14819,16 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     // v1.68 (item 6): iOS 15 adds 22pt of padding above every section
     // header; with one card per section that made the gaps ~35pt.
     if ([self dhCards]) { if (@available(iOS 15.0, *)) tableView.sectionHeaderTopPadding = 0; }
+    NSArray *res = [self dhResults];
+    if (res) return (NSInteger)MAX((NSUInteger)1, res.count);   // v2.0-6
     return (NSInteger)([self dhCards] ? [self dhFlat].count : DHSettingsMainLayout().count);
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if ([self dhCards]) return 1;
+    if ([self dhCards] || [self dhResults]) return 1;
     return (NSInteger)[DHSettingsMainLayout()[section][@"r"] count];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if ([self dhCards]) return nil;
+    if ([self dhCards] || [self dhResults]) return nil;
     return DHSettingsMainLayout()[section][@"t"];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -14811,6 +14861,41 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
     return v;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray<NSDictionary *> *res = [self dhResults];
+    if (res) {
+        // v2.0-6: a live search result, same card as the category rows
+        static NSString *rid = @"DHSearchResultCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:rid];
+        if (!cell) {
+            cell = [[DHFixedCornerCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:rid];
+            if (@available(iOS 14.0, *)) cell.backgroundConfiguration = [UIBackgroundConfiguration clearConfiguration];
+        }
+        cell.backgroundView = DHPanelCardBackgroundViewR(14);
+        cell.backgroundColor = [UIColor clearColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        cell.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+        if (!res.count) {
+            cell.textLabel.text = @"没有找到相关设置";
+            cell.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+            cell.detailTextLabel.text = @"";
+            cell.imageView.image = DHFixedBoxSymbol(@"magnifyingglass", 16, 24);
+            cell.accessoryView = nil;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            NSDictionary *d = res[(NSUInteger)indexPath.section];
+            cell.textLabel.text = d[@"t"];
+            cell.textLabel.textColor = [UIColor whiteColor];
+            cell.detailTextLabel.text = d[@"c"];
+            cell.imageView.image = DHFixedBoxSymbol(@"magnifyingglass", 16, 24);
+            UIImageView *chev = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]]];
+            chev.tintColor = [UIColor colorWithWhite:1 alpha:0.4];
+            cell.accessoryView = chev;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+        cell.imageView.tintColor = DHIconTintColor();
+        return cell;
+    }
     NSArray *row = [self dhRow:indexPath];
     if ([self dhCards]) {
         static NSString *cid = @"DHCardCell";
@@ -14838,6 +14923,18 @@ static UIVisualEffectView *DHSoftFadeBand(BOOL fromTop, CGFloat strength) {
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSArray<NSDictionary *> *res = [self dhResults];
+    if (res) {
+        // v2.0-6: the setting itself, on its own page
+        if ((NSUInteger)indexPath.section >= res.count) return;
+        NSDictionary *d = res[(NSUInteger)indexPath.section];
+        DHSettingsListViewController *list = [[DHSettingsListViewController alloc] init];
+        list.pageTitle = d[@"c"];
+        list.groups = @[@{@"t": @"", @"f": @"", @"i": @[d[@"p"]]}];
+        [self.view endEditing:YES];
+        [self.navigationController pushViewController:list animated:YES];
+        return;
+    }
     [self dhOpenRow:[self dhRow:indexPath]];
 }
 - (void)dhOpenRow:(NSArray *)row {
@@ -19192,6 +19289,19 @@ static NSString *DHFavRowSig(UICollectionView *cv) {
     [rm enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) { (void)stop; [sig appendFormat:@"%lu,", (unsigned long)idx]; }];
     return sig;
 }
+// v2.0-6 (diag 2026-12-11: 分类 4 个 · 我的收藏夹 没找到): the row had
+// already scrolled to the chip it opens on; once the row got shorter the
+// offset sat past its end, so only hidden chips were laid out there and
+// the row looked empty. The offset is kept inside the content, as a
+// scroll view does on its own.
+static void DHFavRowClampOffset(UICollectionView *c) {
+    if (c.isDragging || c.isDecelerating || !DHFavRowRemovedValid(c)) return;
+    UIEdgeInsets ins = c.adjustedContentInset;
+    CGFloat minX = -ins.left;
+    CGFloat maxX = MAX(minX, c.contentSize.width + ins.right - c.bounds.size.width);
+    CGFloat x = c.contentOffset.x, nx = MIN(MAX(x, minX), maxX);
+    if (fabs(nx - x) > 0.5) [c setContentOffset:CGPointMake(nx, c.contentOffset.y) animated:NO];
+}
 static void DHFavRowSchedule(UICollectionView *cv) {
     __weak UICollectionView *w = cv;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -19199,9 +19309,12 @@ static void DHFavRowSchedule(UICollectionView *cv) {
         if (!c) return;
         NSString *sig = DHFavRowSig(c);
         NSString *old = objc_getAssociatedObject(c, &kDHFavRowSigKey) ?: @"";
-        if ([sig isEqualToString:old]) return;
-        objc_setAssociatedObject(c, &kDHFavRowSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [c.collectionViewLayout invalidateLayout];
+        if (![sig isEqualToString:old]) {
+            objc_setAssociatedObject(c, &kDHFavRowSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [c.collectionViewLayout invalidateLayout];
+            [c layoutIfNeeded];
+        }
+        DHFavRowClampOffset(c);
     });
 }
 static void DHFavRowRecord(UICollectionViewCell *cell, NSString *key) {
@@ -19256,13 +19369,15 @@ static NSArray<NSNumber *> *DHFavRowShifts(UICollectionViewLayout *L, NSIndexSet
 static UICollectionViewLayoutAttributes *DHFavRowAdjusted(UICollectionViewLayoutAttributes *a, NSIndexSet *rm, NSArray<NSNumber *> *shifts) {
     if (!a || a.representedElementCategory != UICollectionElementCategoryCell || a.indexPath.section != 0 || (NSUInteger)a.indexPath.item >= shifts.count) return a;
     UICollectionViewLayoutAttributes *b = [a copy];
+    // v2.0-6: a removed item moves with the items around it too, so a
+    // scroll to it (the native row scrolls to the chip it opens on) lands
+    // inside the shortened row
+    CGRect f = b.frame;
+    f.origin.x -= shifts[(NSUInteger)a.indexPath.item].doubleValue;
+    b.frame = f;
     if ([rm containsIndex:(NSUInteger)a.indexPath.item]) {
         b.hidden = YES;
         b.alpha = 0;
-    } else {
-        CGRect f = b.frame;
-        f.origin.x -= shifts[(NSUInteger)a.indexPath.item].doubleValue;
-        b.frame = f;
     }
     return b;
 }
@@ -19657,7 +19772,7 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:base.count];
     for (UICollectionViewLayoutAttributes *a in base) {
         UICollectionViewLayoutAttributes *b = DHFavRowAdjusted(a, rm, shifts);
-        if (b == a || b.hidden || CGRectIntersectsRect(b.frame, rect)) [out addObject:b];
+        if (b == a || CGRectIntersectsRect(b.frame, rect)) [out addObject:b];
     }
     gDHFavLayoutApplied++;
     return out;
