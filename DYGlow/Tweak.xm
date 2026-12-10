@@ -449,7 +449,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-3"
+#define DH_PLUGIN_VERSION @"1.9-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -10646,6 +10646,43 @@ static BOOL DHBarHasPill(UIView *top) {
     if (!top || top.bounds.size.width < 1 || top.bounds.size.height < 1) return NO;
     return DHBarPillIn(top, top, 0);
 }
+// v1.9-4 (user, 2026-12-10): Douyin reuses bottom-bar views across videos.
+// A bar registered once kept counting after it showed something else
+// (plain video shifted), and a reused bar moved to a new 相关搜索 video
+// never re-measured (not shifted). Each registered bar now carries the
+// video it was seen on; it pairs only with that video's publish line, and
+// its row must still be a 相关搜索 / 合集 / 上升热点 element.
+static char kDHGapBarVideoKey;
+static id DHAdSkipAwemeNear(UIViewController *player);
+static NSString *DHGapVideoKey(UIView *v) {
+    if (!v) return nil;
+    Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
+    for (UIResponder *r = v; r; r = r.nextResponder) {
+        if ((picCls && [r isKindOfClass:picCls]) || [NSStringFromClass([r class]) isEqualToString:@"AWEAwemeBaseViewController"]) {
+            id a = DHAdSkipAwemeNear((UIViewController *)r);
+            NSString *k = a ? DHAwemeID(a) : nil;
+            return (k.length && ![k isEqualToString:@"?"]) ? k : nil;
+        }
+    }
+    return nil;   // no owner in the chain (a bar outside the cell)
+}
+// only a declared strong/copy `element` property is read (KVC on an
+// arbitrary view can hit a dangling assign pointer)
+static id DHAdSkipSafeGet(id obj, NSString *key);
+static id DHGapElementOf(UIView *v) { return DHAdSkipSafeGet(v, @"element"); }
+// -1 = no element row found (unknown); else the row's live DHBarKind
+static NSInteger DHGapLiveKind(UIView *top) {
+    NSInteger i = 0;
+    for (UIView *u = top; u && i < 5; u = u.superview, i++) {
+        if (DHGapElementOf(u)) return DHBarKindOfRow(u);
+    }
+    for (UIView *c in top.subviews) {
+        if (DHGapElementOf(c)) return DHBarKindOfRow(c);
+        for (UIView *c2 in c.subviews) if (DHGapElementOf(c2)) return DHBarKindOfRow(c2);
+    }
+    return -1;
+}
+static UIView *DHGapCurrentLabel(UIView *set, BOOL write);
 static void DHBarClearFromAnchor(UIView *anchor, NSInteger kind) {
     UIWindow *win = anchor.window;
     if (!win || kind == DHBarKindNone) return;
@@ -10668,8 +10705,16 @@ static void DHBarClearFromAnchor(UIView *anchor, NSInteger kind) {
         if (!gDHGapClearedBars) gDHGapClearedBars = [NSHashTable weakObjectsHashTable];
         BOOL isNew = ![gDHGapClearedBars containsObject:top];
         [gDHGapClearedBars addObject:top];
+        NSNumber *oldKind = objc_getAssociatedObject(top, &kDHGapBarKindKey);
         objc_setAssociatedObject(top, &kDHGapBarKindKey, @(kind), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (isNew) DHGapPoke(top);
+        // v1.9-4: the video it belongs to; a bar outside the cell takes the
+        // on-screen video's (only when it is on screen itself)
+        NSString *vk = DHGapVideoKey(top);
+        if (!vk && CGRectIntersectsRect(win.bounds, [top convertRect:top.bounds toView:win])) vk = DHGapVideoKey(DHGapCurrentLabel(nil, NO));
+        NSString *oldVk = objc_getAssociatedObject(top, &kDHGapBarVideoKey);
+        objc_setAssociatedObject(top, &kDHGapBarVideoKey, vk, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        BOOL moved = !(oldVk == vk || [oldVk isEqualToString:vk]) || oldKind.integerValue != kind;
+        if (isNew || moved) DHGapPoke(top);
     }
 }
 
@@ -19682,9 +19727,16 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     // or text guessing any more
     BOOL rest = gapCell && DHGapOnScreen(label) && DHGapCellAtRest(gapCell, win);   // v1.7-16
     NSMutableArray<UIView *> *views = [NSMutableArray array];
+    NSString *labelVk = DHGapVideoKey(label);
+    NSInteger dropVideo = 0, dropKind = 0;
     for (UIView *b in [gDHGapClearedBars allObjects]) {
         if (b.window != win || DHGapChainHidden(b)) continue;
         if (!DHBarHasPill(b)) continue;   // v1.8-1: pill gone (grey or cleared)
+        // v1.9-4: same video, and the row still is one of our bars
+        NSString *bvk = objc_getAssociatedObject(b, &kDHGapBarVideoKey);
+        if (labelVk && bvk && ![labelVk isEqualToString:bvk]) { dropVideo++; continue; }
+        NSInteger lk = DHGapLiveKind(b);
+        if (lk == DHBarKindNone) { [gDHGapClearedBars removeObject:b]; dropKind++; continue; }
         if (gapCell && ![b isDescendantOfView:gapCell] && !rest) continue;
         [views addObject:b];
     }
@@ -19755,7 +19807,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         DHGapSetExtra(prevRight, 0);
         objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
+        dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（视频 %@，别的视频的条 %ld 个，已不是条 %ld 个，候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", labelVk ?: @"?", (long)dropVideo, (long)dropKind, (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
     // v1.7-8: the block can already carry a transform (our own ×0.95
@@ -19774,7 +19826,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     DHGapSetExtra(right, want);   // v1.7-9 (item 1): right column follows
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapRightKey, want > 0 ? right : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dhBarGapProbe = [NSString stringWithFormat:@"原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@ 顶y%.0f）", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class]), barTop];
+    dhBarGapProbe = [NSString stringWithFormat:@"视频 %@ · 原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@ 顶y%.0f）", labelVk ?: @"?", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class]), barTop];
     {
         NSInteger kind = [objc_getAssociatedObject(barRow, &kDHGapBarKindKey) integerValue];
         if (kind == DHBarKindRelated) dhBarGapProbeRelated = dhBarGapProbe;
