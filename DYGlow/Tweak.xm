@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-1"
+#define DH_PLUGIN_VERSION @"2.0-2"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -18896,7 +18896,43 @@ static __weak UIView *dhFavFolderChip = nil;   // v2.0-0
 // any more (a chip switch rebuilds the fav VC while another is still on
 // screen, so it is not a new visit)
 static NSInteger gDHFavVisitSeq = 1;
+// v2.0-2 (user, 2026-12-10: nothing looked selected, list stayed on 合集):
+// the segment cells do not keep isSelected in step, so a chip counts as
+// selected when its text is clearly brighter than its siblings' (the
+// selected chip has white text, the others grey). isSelected is only the
+// fallback when the row shows no contrast.
+static CGFloat DHFavChipBright(UIView *chip) {
+    NSMutableArray *st = [NSMutableArray arrayWithObject:chip];
+    NSInteger g = 0;
+    while (st.count && g++ < 40) {
+        UIView *v = st.firstObject; [st removeObjectAtIndex:0];
+        if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length) {
+            CGFloat w = 0, a = 0;
+            if (![((UILabel *)v).textColor getWhite:&w alpha:&a]) {
+                CGFloat r = 0, gg = 0, b = 0;
+                if (![((UILabel *)v).textColor getRed:&r green:&gg blue:&b alpha:&a]) return -1;
+                w = (r + gg + b) / 3;
+            }
+            return w * a * v.alpha;
+        }
+        for (UIView *c in v.subviews) [st addObject:c];
+    }
+    return -1;
+}
 static BOOL DHFavChipSelected(UIView *chip) {
+    if (chip && chip.superview) {
+        CGFloat mine = DHFavChipBright(chip), lo = 9, hi = -1;
+        for (UIView *o in chip.superview.subviews) {
+            if (o == chip || ![o isKindOfClass:[chip class]]) continue;
+            CGFloat b = DHFavChipBright(o);
+            if (b < 0) continue;
+            lo = MIN(lo, b); hi = MAX(hi, b);
+        }
+        if (mine >= 0 && hi >= 0) {
+            CGFloat top = MAX(mine, hi), bot = MIN(mine, lo);
+            if (top - bot > 0.12) return mine > top - 0.06;
+        }
+    }
     if ([chip isKindOfClass:[UICollectionViewCell class]]) return ((UICollectionViewCell *)chip).isSelected;
     if ([chip isKindOfClass:[UIControl class]]) return ((UIControl *)chip).isSelected;
     return NO;
@@ -18913,7 +18949,7 @@ static BOOL DHFavSelectChip(UIView *chip) {
         UICollectionView *cv = (UICollectionView *)a;
         NSIndexPath *ip = cv ? [cv indexPathForCell:cc] : nil;
         if (ip) {
-            if (cc.isSelected) return YES;
+            // v2.0-2: always select for real (isSelected can be stale)
             [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
             if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
             return YES;
@@ -19042,7 +19078,7 @@ static BOOL DHFavFireTap(UIView *v) {
     DHFavApplyAll();   // fresh 我的收藏夹 chip
     UIView *tab = dhFavOwnTab;
     BOOL switched = dhFavFolderChip == nil && tab && DHFavFireTap(tab);
-    BOOL chose = DHFavSelectChip(dhFavFolderChip);
+    BOOL chose = dhFavFolderChip && (DHFavChipSelected(dhFavFolderChip) || DHFavSelectChip(dhFavFolderChip));
     dhFavPlusTapProbe = [NSString stringWithFormat:@"没现成入口 → %@%@，再找", switched ? @"切到收藏 " : @"", chose ? @"选中我的收藏夹" : @"没找到我的收藏夹"];
     DHFavPlusRetry(0);
 }
@@ -19118,6 +19154,12 @@ static DHFavPlusHelper *DHFavPlusHelperShared(void) {
     if (!h) h = [[DHFavPlusHelper alloc] init];
     return h;
 }
+static BOOL DHFavOnScreen(UIView *v) {
+    if (!v.window || v.hidden) return NO;
+    for (UIView *s = v.superview; s; s = s.superview) if (s.hidden || s.alpha < 0.01) return NO;
+    CGRect f = [v convertRect:v.bounds toView:nil];
+    return CGRectIntersectsRect(CGRectInset(f, 1, 1), v.window.bounds);
+}
 static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     if (!root.window) return;
     NSMutableArray<UIView *> *texts = [NSMutableArray array];
@@ -19138,17 +19180,26 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         UIView *chip = DHFavChipOf(v);
         if (!chip || [chips containsObject:chip]) continue;
         [chips addObject:chip];
-        if (folder) folderChip = chip;
+        // v2.0-2 (diag: 分类 10 个): reused / off-screen rows hold their own
+        // 我的收藏夹 cell; only the one on screen counts
+        if (folder && (!folderChip || DHFavOnScreen(chip))) folderChip = chip;
         chipMode[[NSValue valueWithNonretainedObject:chip]] = @(key ? DHDisplayModeForKey(key) : 0);
     }
     // chips: 隐藏 / 移除, then close the gaps a removed chip leaves
     NSArray<UIView *> *sorted = [chips sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        // v2.0-2: row by row, then left to right
+        uintptr_t ra = (uintptr_t)(__bridge void *)a.superview, rb = (uintptr_t)(__bridge void *)b.superview;
+        if (ra != rb) return ra < rb ? NSOrderedAscending : NSOrderedDescending;
         CGFloat xa = a.center.x - a.transform.tx, xb = b.center.x - b.transform.tx;
         return xa < xb ? NSOrderedAscending : (xa > xb ? NSOrderedDescending : NSOrderedSame);
     }];
-    CGFloat shift = 0;
+    // v2.0-2 (user, 2026-12-10: whole row gone on first entry): the shift
+    // ran across every row found, so one row's removed chips pushed
+    // another row's chips away. Now each row (superview) has its own.
+    NSMapTable *rowShift = [NSMapTable strongToStrongObjectsMapTable];
     for (NSUInteger i = 0; i < sorted.count; i++) {
         UIView *c = sorted[i];
+        CGFloat shift = [[rowShift objectForKey:c.superview ?: (id)[NSNull null]] doubleValue];
         NSInteger m = [chipMode[[NSValue valueWithNonretainedObject:c]] integerValue];
         DHFavSetMask(c, m == 1);
         DHFavSetRemoved(c, m == 2);
@@ -19157,6 +19208,7 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
             if (i + 1 < sorted.count && sorted[i + 1].superview == c.superview) {
                 UIView *n = sorted[i + 1];
                 shift += (n.center.x - n.transform.tx) - (c.center.x - c.transform.tx);
+                if (c.superview) [rowShift setObject:@(shift) forKey:c.superview];
             }
         } else {
             DHFavSetShift(c, -shift);
@@ -19178,13 +19230,31 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     // selected (at most 4 tries, 0.4s apart).
     if (folderChip || favTab) dhFavFolderChip = folderChip;   // a reused chip cell may show another chip now
     static char kDHFavDefaultTriesKey, kDHFavDefaultAtKey;
-    if (owner && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && [objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) integerValue] != gDHFavVisitSeq) {
+    // v2.0-2: a selected chip that is 隐藏 / 移除 leaves the list on content
+    // the user turned off, so 我的收藏夹 is selected then too (once per visit
+    // per chip state, same retry limit)
+    BOOL hiddenSelected = NO;
+    for (UIView *c in chips) {
+        if (c.superview != folderChip.superview || c == folderChip) continue;
+        NSInteger m = [chipMode[[NSValue valueWithNonretainedObject:c]] integerValue];
+        if (m != 0 && DHFavChipSelected(c)) { hiddenSelected = YES; break; }
+    }
+    if (folderChip && !DHPrefBool(@"DYGlowFavDefaultFolder") && !hiddenSelected) dhFavDefaultProbe = @"开关关着（设置里「默认选中我的收藏夹」）";
+    if (hiddenSelected && !DHFavChipSelected(folderChip) && [objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) integerValue] == gDHFavVisitSeq) {
+        static char kDHFavHiddenFixKey;
+        if ([objc_getAssociatedObject(owner, &kDHFavHiddenFixKey) integerValue] != gDHFavVisitSeq) {
+            objc_setAssociatedObject(owner, &kDHFavHiddenFixKey, @(gDHFavVisitSeq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(owner, &kDHFavDefaultDoneKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (owner && folderChip && (DHPrefBool(@"DYGlowFavDefaultFolder") || hiddenSelected) && [objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) integerValue] != gDHFavVisitSeq) {
         NSInteger tries = [objc_getAssociatedObject(owner, &kDHFavDefaultTriesKey) integerValue];
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (DHFavChipSelected(folderChip) || tries >= 4) {
             objc_setAssociatedObject(owner, &kDHFavDefaultDoneKey, @(gDHFavVisitSeq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            dhFavDefaultProbe = [NSString stringWithFormat:@"%@（试了 %ld 次）", DHFavChipSelected(folderChip) ? @"已选中我的收藏夹" : @"试满仍没选中", (long)tries];
+            dhFavDefaultProbe = [NSString stringWithFormat:@"%@（试了 %ld 次%@）", DHFavChipSelected(folderChip) ? @"已选中我的收藏夹" : @"试满仍没选中", (long)tries, hiddenSelected ? @"，原先选的是被隐藏的分类" : @""];
         } else if (now - [objc_getAssociatedObject(owner, &kDHFavDefaultAtKey) doubleValue] >= 0.4) {
             objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(owner, &kDHFavDefaultAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -19275,8 +19345,15 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         gDHFavOwnPlusStrong = nil;
         own = nil;
     }
-    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个（%@）· 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count,
-        [[sorted valueForKey:@"class"] componentsJoinedByString:@","] ?: @"", folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
+    NSString *selName = @"看不出";
+    for (UIView *c in chips) {
+        if (c.superview != folderChip.superview || !DHFavChipSelected(c)) continue;
+        NSMutableArray *tl = [NSMutableArray array]; NSInteger bb = 60; DHFavCollect(c, 0, &bb, tl);
+        selName = tl.count ? (DHFavTextOf(tl.firstObject) ?: @"?") : @"?";
+        break;
+    }
+    NSUInteger rows = 0; { NSMutableSet *rs = [NSMutableSet set]; for (UIView *c in chips) if (c.superview) [rs addObject:[NSValue valueWithNonretainedObject:c.superview]]; rows = rs.count; }
+    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个 %lu 行 · 当前选中 %@ · 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count, (unsigned long)rows, selName, folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
         favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : (own ? @"自绘" : @"没找到"), create ? NSStringFromClass([create class]) : @"没找到"];
 }
 static NSHashTable<UIViewController *> *gDHFavPages = nil;
