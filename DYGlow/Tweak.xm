@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-10"
+#define DH_PLUGIN_VERSION @"2.0-0"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -665,6 +665,9 @@ static NSString *dhBarGapProbeRelated = nil;   // v1.7-10: last 相关搜索 res
 static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhBarGapProbeHot = nil;   // v1.8-0: last 上升热点 result
 static NSString *dhGapIndProbe = nil;   // v1.9-10: 图文 page indicator
+static NSString *dhGapDataWith = nil, *dhGapDataWithout = nil;   // v2.0-0: video data probe (plan B)
+static NSString *dhGapSettleProbe = nil;   // v2.0-0
+static NSString *dhFavDefaultProbe = nil;   // v2.0-0
 static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised
 static NSString *dhShareLiveWMProbe = nil;
 static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
@@ -1675,8 +1678,9 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
+    [r appendFormat:@"  停稳复核: %@\n  数据探查·有条: %@\n  数据探查·无条: %@\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n收藏加号点击: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhFavPlusTapProbe ?: @"（还没点过）", dhProfileTagProbe ?: @"（还没遇到）"];
+    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n收藏加号点击: %@\n默认选中收藏夹: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhFavPlusTapProbe ?: @"（还没点过）", dhFavDefaultProbe ?: @"（还没进过收藏页）", dhProfileTagProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
@@ -7970,18 +7974,31 @@ static void DHCollectButtons(UIView *view, NSMutableArray<UIButton *> *out) {
 static NSArray<UIButton *> *DHFindTopRowButtons(UIView *rootView) {
     NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
     DHCollectButtons(rootView, buttons);
+    // v2.0-0 (user, 2026-12-10, comments opened from a search result): the
+    // test used each button's frame in its own superview, so a button deep
+    // in a comment cell (展开回复 etc., local y near 0) counted as top row
+    // and the sort button sat beside it. Frames are now in the sheet's own
+    // coordinates, and only visible buttons in the right half count.
     NSMutableArray<UIButton *> *top = [NSMutableArray array];
+    NSMutableDictionary<NSValue *, NSValue *> *rf = [NSMutableDictionary dictionary];
+    CGFloat w = rootView.bounds.size.width;
     for (UIButton *b in buttons) {
         if (b.tag == kDHSortButtonTag) continue;
         if (b == dhSortButton) continue;
         if (dhSortButtonContainer && [b isDescendantOfView:dhSortButtonContainer]) continue;
         if (b.frame.size.width <= 0 || b.frame.size.height <= 0) continue;
-        if (b.frame.origin.y > 120 || b.frame.size.height > 80) continue;
+        if (b.hidden || b.alpha < 0.05) continue;
+        CGRect f = [b convertRect:b.bounds toView:rootView];
+        if (CGRectGetMinY(f) < -4 || CGRectGetMinY(f) > 120 || f.size.height > 80) continue;
+        if (w > 0 && CGRectGetMidX(f) < w * 0.5) continue;
+        rf[[NSValue valueWithNonretainedObject:b]] = [NSValue valueWithCGRect:f];
         [top addObject:b];
     }
     return [top sortedArrayUsingComparator:^NSComparisonResult(UIButton *a, UIButton *b) {
-        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedAscending;
-        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedDescending;
+        CGFloat xa = CGRectGetMinX([rf[[NSValue valueWithNonretainedObject:a]] CGRectValue]);
+        CGFloat xb = CGRectGetMinX([rf[[NSValue valueWithNonretainedObject:b]] CGRectValue]);
+        if (xa > xb) return NSOrderedAscending;
+        if (xa < xb) return NSOrderedDescending;
         return NSOrderedSame;
     }];
 }
@@ -15220,13 +15237,15 @@ static void DHCollectImageViews(UIView *v, NSInteger depth, NSMutableArray<UIIma
         } else {
             self.dhChevronFrame = f;
             self.dhChevron.image = iv.image;
-            self.dhChevron.tintColor = iv.tintColor;
-            self.dhValue.textColor = iv.tintColor;
+            // v2.0-0 (user, 2026-12-10, IMG_2299): a non-template chevron
+            // leaves tintColor at the default blue; use a dim text colour
+            self.dhChevron.tintColor = [title.textColor colorWithAlphaComponent:0.35];
+            self.dhValue.textColor = [title.textColor colorWithAlphaComponent:0.35];
         }
     }
     if (bestLeft) {
         self.dhIconFrame = [bestLeft convertRect:bestLeft.bounds toView:nc];
-        self.dhIcon.tintColor = bestLeft.tintColor ?: title.textColor;
+        self.dhIcon.tintColor = title.textColor;   // v2.0-0: was bestLeft.tintColor (blue)
         CGFloat side = MIN(self.dhIconFrame.size.width, self.dhIconFrame.size.height);
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:side * 0.82 weight:UIImageSymbolWeightRegular];
         self.dhIcon.preferredSymbolConfiguration = cfg;
@@ -18871,6 +18890,36 @@ static void DHWorkTimeRefreshAll(void) {
 // found goes to the diag line 收藏页 / 标签行.
 static char kDHFavMaskKey, kDHFavRemovedKey, kDHFavShiftKey, kDHFavDefaultDoneKey;
 static __weak UIView *dhFavCreateView = nil;
+static __weak UIView *dhFavFolderChip = nil;   // v2.0-0
+// v2.0-0: a visit to the 收藏 page starts when no fav page is on screen
+// any more (a chip switch rebuilds the fav VC while another is still on
+// screen, so it is not a new visit)
+static NSInteger gDHFavVisitSeq = 1;
+static BOOL DHFavChipSelected(UIView *chip) {
+    if ([chip isKindOfClass:[UICollectionViewCell class]]) return ((UICollectionViewCell *)chip).isSelected;
+    if ([chip isKindOfClass:[UIControl class]]) return ((UIControl *)chip).isSelected;
+    return NO;
+}
+static BOOL DHFavFireTap(UIView *v);
+static void DHFavPlusRetry(NSInteger n);
+static void DHFavSchedule(UIViewController *vc);
+static BOOL DHFavSelectChip(UIView *chip) {
+    if (!chip) return NO;
+    if ([chip isKindOfClass:[UICollectionViewCell class]]) {
+        UICollectionViewCell *cc = (UICollectionViewCell *)chip;
+        UIView *a = cc.superview;
+        while (a && ![a isKindOfClass:[UICollectionView class]]) a = a.superview;
+        UICollectionView *cv = (UICollectionView *)a;
+        NSIndexPath *ip = cv ? [cv indexPathForCell:cc] : nil;
+        if (ip) {
+            if (cc.isSelected) return YES;
+            [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+            if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+            return YES;
+        }
+    }
+    return DHFavFireTap(chip);
+}
 static __weak UIView *dhFavPlusView = nil;
 static NSString *DHFavTextOf(UIView *v) {
     if ([v isKindOfClass:[UILabel class]]) {
@@ -18986,16 +19035,25 @@ static BOOL DHFavFireTap(UIView *v) {
     if (create && DHFavFireTap(create)) { dhFavPlusTapProbe = @"已触发创建收藏夹"; return; }
     UIView *plus = dhFavPlusView;
     if (plus && DHFavFireTap(plus)) { dhFavPlusTapProbe = @"已触发原生加号"; return; }
-    // v1.9-10: the 创建收藏夹 entry only exists on the 收藏 tab; switch there
-    // first, then try again once it has laid out
+    // v2.0-0 (user, 2026-12-10: toast 没找到创建收藏夹入口): the entry only
+    // exists inside the 我的收藏夹 chip of the 收藏 tab. Switch tab when
+    // needed, select 我的收藏夹, then look for it a few times.
+    DHFavApplyAll();   // fresh 我的收藏夹 chip
     UIView *tab = dhFavOwnTab;
-    BOOL switched = tab && DHFavFireTap(tab);
-    dhFavPlusTapProbe = switched ? @"先切到收藏，再找创建入口" : @"没找到创建入口，也切不到收藏";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    BOOL switched = dhFavFolderChip == nil && tab && DHFavFireTap(tab);
+    BOOL chose = DHFavSelectChip(dhFavFolderChip);
+    dhFavPlusTapProbe = [NSString stringWithFormat:@"没现成入口 → %@%@，再找", switched ? @"切到收藏 " : @"", chose ? @"选中我的收藏夹" : @"没找到我的收藏夹"];
+    DHFavPlusRetry(0);
+}
+static void DHFavPlusRetry(NSInteger n) {
+    NSArray *delays = @[@0.3, @0.35, @0.45, @0.6];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([delays[n] doubleValue] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DHFavApplyAll();
+        if (!DHFavChipSelected(dhFavFolderChip)) (void)DHFavSelectChip(dhFavFolderChip);
         UIView *c = dhFavCreateView;
-        if (c && DHFavFireTap(c)) { dhFavPlusTapProbe = @"切到收藏后已触发创建收藏夹"; return; }
-        dhFavPlusTapProbe = @"切到收藏后仍没找到创建入口";
+        if (c && DHFavFireTap(c)) { dhFavPlusTapProbe = [NSString stringWithFormat:@"第 %ld 次再找时已触发创建收藏夹", (long)n + 1]; return; }
+        if (n + 1 < (NSInteger)delays.count) { DHFavPlusRetry(n + 1); return; }
+        dhFavPlusTapProbe = [NSString stringWithFormat:@"找了 %lu 次仍没有创建入口（我的收藏夹 %@）", (unsigned long)delays.count, dhFavFolderChip ? (DHFavChipSelected(dhFavFolderChip) ? @"已选中" : @"没选中") : @"没找到"];
         DHShowToast(@"没找到创建收藏夹入口");
     });
 }
@@ -19112,21 +19170,30 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     for (UIViewController *p = vc; p; p = p.parentViewController) {
         if ([NSStringFromClass([p class]) containsString:@"ProfileBaseContainer"]) { owner = p; break; }
     }
-    if (owner && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && ![objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) boolValue]) {
-        objc_setAssociatedObject(owner, &kDHFavDefaultDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        BOOL done = NO;
-        if ([folderChip isKindOfClass:[UICollectionViewCell class]]) {
-            UICollectionViewCell *cc = (UICollectionViewCell *)folderChip;
-            UIView *a = cc.superview;
-            while (a && ![a isKindOfClass:[UICollectionView class]]) a = a.superview;
-            UICollectionView *cv = (UICollectionView *)a;
-            NSIndexPath *ip = cv ? [cv indexPathForCell:cc] : nil;
-            if (ip && !cc.isSelected) {
-                if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+    // v2.0-0 (user, 2026-12-10: not defaulting): the profile container
+    // lives for the whole session, so "once per container" ran only on the
+    // first visit, and the flag was set before the selection took. Now
+    // once per visit (gDHFavVisitSeq), retried until the chip shows
+    // selected (at most 4 tries, 0.4s apart).
+    if (folderChip || favTab) dhFavFolderChip = folderChip;   // a reused chip cell may show another chip now
+    static char kDHFavDefaultTriesKey, kDHFavDefaultAtKey;
+    if (owner && folderChip && DHPrefBool(@"DYGlowFavDefaultFolder") && [objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) integerValue] != gDHFavVisitSeq) {
+        NSInteger tries = [objc_getAssociatedObject(owner, &kDHFavDefaultTriesKey) integerValue];
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (DHFavChipSelected(folderChip) || tries >= 4) {
+            objc_setAssociatedObject(owner, &kDHFavDefaultDoneKey, @(gDHFavVisitSeq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            dhFavDefaultProbe = [NSString stringWithFormat:@"%@（试了 %ld 次）", DHFavChipSelected(folderChip) ? @"已选中我的收藏夹" : @"试满仍没选中", (long)tries];
+        } else if (now - [objc_getAssociatedObject(owner, &kDHFavDefaultAtKey) doubleValue] >= 0.4) {
+            objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(owner, &kDHFavDefaultAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            BOOL ok = DHFavSelectChip(folderChip);
+            dhFavDefaultProbe = [NSString stringWithFormat:@"第 %ld 次选中%@（%@）", (long)tries + 1, ok ? @"" : @"失败", NSStringFromClass([folderChip class])];
+            if (vc) {
+                __weak UIViewController *wvc = vc;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ UIViewController *v = wvc; if (v) DHFavSchedule(v); });
             }
-            done = ip != nil;
         }
-        if (!done) (void)DHFavFireTap(folderChip);
     }
     // + beside 收藏 → 创建收藏夹; the floating button goes away
     BOOL plusOn = DHPrefBool(@"DYGlowFavPlusCreate");
@@ -19240,6 +19307,18 @@ static void DHFavSchedule(UIViewController *vc) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     DHFavSchedule((UIViewController *)self);
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    // v2.0-0: a new visit once no fav page is on screen any more
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (UIViewController *p in [gDHFavPages allObjects]) {
+            if (!p.isViewLoaded || !p.view.window || p.view.hidden) continue;
+            CGRect f = [p.view convertRect:p.view.bounds toView:nil];
+            if (CGRectIntersectsRect(CGRectInset(f, 2, 2), p.view.window.bounds)) return;
+        }
+        gDHFavVisitSeq++;
+    });
 }
 - (void)viewDidLayoutSubviews {
     %orig;
@@ -19945,6 +20024,19 @@ static UIView *DHGapFindIndicator(UIView *root, UIView *cs, UIView *block, UIVie
     }
     return nil;
 }
+// v2.0-0 (plan A): undo every shift this label put on (block, right
+// column, 图文 indicator)
+static char kDHGapAppliedVkKey;
+static void DHGapResetLabel(UIView *label) {
+    DHGapSetExtra(objc_getAssociatedObject(label, &kDHBarGapShiftKey), 0);
+    DHGapSetExtra(objc_getAssociatedObject(label, &kDHBarGapRightKey), 0);
+    DHGapSetIndTy(objc_getAssociatedObject(label, &kDHGapIndViewKey), 0);
+    objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void DHGapDataProbe(UIView *label, BOOL hasBar);   // v2.0-0 (plan B)
 static void DHTightenPublishBarGapCore(UIView *label) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -19970,6 +20062,12 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     BOOL rest = gapCell && DHGapOnScreen(label) && DHGapCellAtRest(gapCell, win);   // v1.7-16
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     NSString *labelVk = DHGapVideoKey(label);
+    // v2.0-0 (plan A): a reused cell carries the last video's shift; when
+    // the label now shows another video, drop it before measuring
+    {
+        NSString *applied = objc_getAssociatedObject(label, &kDHGapAppliedVkKey);
+        if (applied && labelVk && ![applied isEqualToString:labelVk]) DHGapResetLabel(label);
+    }
     NSInteger dropVideo = 0, dropKind = 0;
     for (UIView *b in [gDHGapClearedBars allObjects]) {
         if (b.window != win || DHGapChainHidden(b)) continue;
@@ -20055,6 +20153,8 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (rest) DHGapDataProbe(label, bar != nil);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（视频 %@，别的视频的条 %ld 个，已不是条 %ld 个，候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", labelVk ?: @"?", (long)dropVideo, (long)dropKind, (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
@@ -20106,6 +20206,8 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     DHGapSetExtra(right, want);   // v1.7-9 (item 1): right column follows
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapRightKey, want > 0 ? right : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(label, &kDHGapAppliedVkKey, want > 0 ? labelVk : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (rest) DHGapDataProbe(label, YES);
     dhBarGapProbe = [NSString stringWithFormat:@"视频 %@ · 原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@ 顶y%.0f）", labelVk ?: @"?", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class]), barTop];
     {
         NSInteger kind = [objc_getAssociatedObject(barRow, &kDHGapBarKindKey) integerValue];
@@ -20194,6 +20296,28 @@ static void DHSchedulePublishBarGap(UIView *label) {
 // ×0.95 scale has settled, and nothing re-ran it until the cell laid out
 // again (hence "swipe away and back fixes it"). When a feed video
 // becomes the current one, re-measure now and after it settles.
+// v2.0-0 (plan A, user 2026-12-10: "sometimes wrong until I swipe
+// again"): the fixed delays ran from the moment the VC appeared, often
+// mid-swipe. Now: one pass at once, then wait for the cell to rest and
+// re-check at rest +0 / 0.35 / 0.9 / 1.8s (the "swipe again", done
+// automatically). A newer round cancels the older one.
+static char kDHGapSettleGenKey;
+static void DHGapSettleStep(UIView *label, NSInteger gen, NSInteger polls) {
+    __weak UIView *wl = label;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *l = wl;
+        if (!l.window || [objc_getAssociatedObject(l, &kDHGapSettleGenKey) integerValue] != gen) return;
+        UIView *c = DHGapCellOf(l);
+        if (c && !DHGapCellAtRest(c, l.window) && polls + 1 < 25) { DHGapSettleStep(l, gen, polls + 1); return; }
+        if (DHGapOnScreen(l)) dhGapSettleProbe = [NSString stringWithFormat:@"等停稳 %ld 次（%@）后复核 4 次", (long)(polls + 1), polls + 1 >= 25 ? @"超时" : @"已停稳"];
+        for (NSNumber *d in @[@0.0, @0.35, @0.9, @1.8]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *l2 = wl;
+                if (l2.window && [objc_getAssociatedObject(l2, &kDHGapSettleGenKey) integerValue] == gen) DHGapMeasureSoon(l2);
+            });
+        }
+    });
+}
 static void DHGapRefreshForController(UIViewController *vc) {
     if (!vc.isViewLoaded || !vc.view.window) return;
     UIView *cell = DHGapCellOf(vc.view);
@@ -20207,14 +20331,10 @@ static void DHGapRefreshForController(UIViewController *vc) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - [objc_getAssociatedObject(label, &kDHGapRefreshAtKey) doubleValue] < 0.25) return;
     objc_setAssociatedObject(label, &kDHGapRefreshAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak UIView *wl = label;
-    NSArray<NSNumber *> *delays = @[@0.05, @0.3, @0.8, @1.6];   // v1.7-13: + late bars
-    for (NSNumber *d in delays) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIView *l = wl;
-            if (l.window) DHGapMeasureSoon(l);
-        });
-    }
+    NSInteger gen = [objc_getAssociatedObject(label, &kDHGapSettleGenKey) integerValue] + 1;
+    objc_setAssociatedObject(label, &kDHGapSettleGenKey, @(gen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DHGapMeasureSoon(label);
+    DHGapSettleStep(label, gen, 0);
 }
 // v1.7-18: a cleared bar appeared, moved or went away: re-measure its own
 // video, or the video on screen when the bar lives outside any feed cell
@@ -20236,6 +20356,51 @@ static id DHAdSkipSafeGet(id obj, NSString *key) {
     NSString *attr = ac ? [NSString stringWithUTF8String:ac] : @"";
     if (![attr hasPrefix:@"T@"] || !([attr containsString:@",&"] || [attr containsString:@",C"])) return nil;
     return DHValueForKeySafe(obj, key);
+}
+// v2.0-0 (plan B probe): which fields of the video's own data tell that it
+// has a 相关搜索 / 合集 / 热点 bar. Names only, strong object properties
+// through DHAdSkipSafeGet, plain number / BOOL properties read directly.
+// One line for a video with a bar, one for a video without.
+static void DHGapDataProbe(UIView *label, BOOL hasBar) {
+    if (!DHGapOnScreen(label)) return;
+    NSString *vk = DHGapVideoKey(label) ?: @"?";
+    static NSString *lastWith = nil, *lastWithout = nil;
+    if ([vk isEqualToString:hasBar ? lastWith : lastWithout]) return;
+    id a = DHGapAwemeOf(label);
+    if (!a) return;
+    NSArray *words = @[@"related", @"search", @"mix", @"hot", @"anchor", @"spot", @"collection", @"playlet", @"series", @"album"];
+    NSMutableArray *parts = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (Class c = [a class]; c && c != [NSObject class] && parts.count < 40; c = class_getSuperclass(c)) {
+        unsigned int n = 0;
+        objc_property_t *props = class_copyPropertyList(c, &n);
+        for (unsigned int i = 0; i < n && parts.count < 40; i++) {
+            NSString *name = [NSString stringWithUTF8String:property_getName(props[i])];
+            if (!name.length || [seen containsObject:name]) continue;
+            [seen addObject:name];
+            NSString *low = name.lowercaseString;
+            BOOL hit = NO;
+            for (NSString *w in words) if ([low containsString:w]) { hit = YES; break; }
+            if (!hit) continue;
+            const char *ac = property_getAttributes(props[i]);
+            NSString *attr = ac ? [NSString stringWithUTF8String:ac] : @"";
+            if ([attr hasPrefix:@"T@"]) {
+                id v = DHAdSkipSafeGet(a, name);
+                if (!v) continue;
+                NSString *desc = NSStringFromClass([v class]);
+                if ([v isKindOfClass:[NSArray class]]) desc = [NSString stringWithFormat:@"数组%lu", (unsigned long)[(NSArray *)v count]];
+                else if ([v isKindOfClass:[NSString class]]) desc = [(NSString *)v length] ? @"字符串" : @"空串";
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", name, desc]];
+            } else if (attr.length > 1 && strchr("cBiqlsCIQLS", [attr characterAtIndex:1])) {
+                id v = nil;
+                @try { v = [a valueForKey:name]; } @catch (NSException *e) { v = nil; }
+                if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v longLongValue] != 0) [parts addObject:[NSString stringWithFormat:@"%@=%@", name, v]];
+            }
+        }
+        if (props) free(props);
+    }
+    NSString *line = [NSString stringWithFormat:@"视频 %@ · %@", vk, parts.count ? [parts componentsJoinedByString:@" "] : @"（没有相关字段有值）"];
+    if (hasBar) { lastWith = vk; dhGapDataWith = line; } else { lastWithout = vk; dhGapDataWithout = line; }
 }
 // Only the controller covering the screen centre counts, so a preloaded
 // neighbour or a page pushed on top is never used.
