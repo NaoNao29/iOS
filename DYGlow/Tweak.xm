@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-3"
+#define DH_PLUGIN_VERSION @"2.0-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19160,6 +19160,113 @@ static BOOL DHFavOnScreen(UIView *v) {
     CGRect f = [v convertRect:v.bounds toView:nil];
     return CGRectIntersectsRect(CGRectInset(f, 1, 1), v.window.bounds);
 }
+// v2.0-5 (user, 2026-12-10: native row untouched, only drop 合集 /
+// 特效与模板 / 地点 / 团购): the old 移除 hid the cell and moved the cells
+// after it with a transform, while the row still laid out and scrolled by
+// its native frames, so on the first entry the chips left sat outside the
+// visible part. Now the row's own flow layout leaves the removed items out:
+// they stay hidden at their place, the items after them move left by the
+// room they took, and the content size shrinks by the same. Which item is
+// which chip is learnt from its cell (item -> key, per collection view,
+// dropped when the item count changes).
+static char kDHFavRowMapKey, kDHFavRowSigKey;
+static BOOL gDHFavLayoutBypass = NO;
+static NSInteger gDHFavLayoutApplied = 0;
+static NSIndexSet *DHFavRowRemovedValid(UICollectionView *cv) {
+    NSMutableDictionary *m = objc_getAssociatedObject(cv, &kDHFavRowMapKey);
+    if (m.count < 2) return nil;
+    @try {
+        if (cv.numberOfSections != 1 || [cv numberOfItemsInSection:0] != [m[@"n"] integerValue]) return nil;
+    } @catch (NSException *e) { return nil; }
+    NSMutableIndexSet *rm = [NSMutableIndexSet indexSet];
+    for (id k in m) {
+        if (![k isKindOfClass:[NSNumber class]]) continue;
+        NSString *key = m[k];
+        if ([key isKindOfClass:[NSString class]] && key.length && DHDisplayModeForKey(key) == 2) [rm addIndex:[(NSNumber *)k unsignedIntegerValue]];
+    }
+    return rm.count ? rm : nil;
+}
+static NSString *DHFavRowSig(UICollectionView *cv) {
+    NSIndexSet *rm = DHFavRowRemovedValid(cv);
+    NSMutableString *sig = [NSMutableString string];
+    [rm enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) { (void)stop; [sig appendFormat:@"%lu,", (unsigned long)idx]; }];
+    return sig;
+}
+static void DHFavRowSchedule(UICollectionView *cv) {
+    __weak UICollectionView *w = cv;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UICollectionView *c = w;
+        if (!c) return;
+        NSString *sig = DHFavRowSig(c);
+        NSString *old = objc_getAssociatedObject(c, &kDHFavRowSigKey) ?: @"";
+        if ([sig isEqualToString:old]) return;
+        objc_setAssociatedObject(c, &kDHFavRowSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [c.collectionViewLayout invalidateLayout];
+    });
+}
+static void DHFavRowRecord(UICollectionViewCell *cell, NSString *key) {
+    if (![cell.superview isKindOfClass:[UICollectionView class]] || !key) return;
+    UICollectionView *cv = (UICollectionView *)cell.superview;
+    @try {
+        NSIndexPath *ip = [cv indexPathForCell:cell];
+        if (!ip || ip.section != 0 || cv.numberOfSections != 1) return;
+        NSInteger n = [cv numberOfItemsInSection:0];
+        NSMutableDictionary *m = objc_getAssociatedObject(cv, &kDHFavRowMapKey);
+        if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &kDHFavRowMapKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        if ([m[@"n"] integerValue] != n || !m[@"n"]) { [m removeAllObjects]; m[@"n"] = @(n); }
+        if ([m[@(ip.item)] isEqual:key]) return;
+        m[@(ip.item)] = key;
+    } @catch (NSException *e) { return; }
+    DHFavRowSchedule(cv);
+}
+// x shift per item (removed items keep 0 and are hidden), or nil when the
+// row is not one line laid out left to right
+static NSArray<NSNumber *> *DHFavRowShifts(UICollectionViewLayout *L, NSIndexSet *rm, CGFloat *total) {
+    UICollectionView *cv = L.collectionView;
+    NSInteger n = [cv numberOfItemsInSection:0];
+    if (n <= 0 || n > 64) return nil;
+    BOOL prev = gDHFavLayoutBypass;
+    gDHFavLayoutBypass = YES;
+    NSMutableArray<NSValue *> *fr = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+    @try {
+        for (NSInteger i = 0; i < n; i++) {
+            UICollectionViewLayoutAttributes *a = [L layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:i inSection:0]];
+            if (!a) break;
+            [fr addObject:[NSValue valueWithCGRect:a.frame]];
+        }
+    } @catch (NSException *e) { }
+    gDHFavLayoutBypass = prev;
+    if ((NSInteger)fr.count != n) return nil;
+    for (NSInteger i = 1; i < n; i++) {
+        CGRect a = fr[i - 1].CGRectValue, b = fr[i].CGRectValue;
+        if (CGRectGetMinX(b) < CGRectGetMinX(a) || fabs(CGRectGetMidY(b) - CGRectGetMidY(a)) > 2) return nil;
+    }
+    CGFloat s = 0;
+    NSMutableArray<NSNumber *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
+    for (NSInteger i = 0; i < n; i++) {
+        [out addObject:@(s)];
+        if (![rm containsIndex:(NSUInteger)i]) continue;
+        CGRect f = fr[i].CGRectValue;
+        if (i + 1 < n) s += CGRectGetMinX(fr[i + 1].CGRectValue) - CGRectGetMinX(f);
+        else s += CGRectGetMaxX(f) - (i > 0 ? CGRectGetMaxX(fr[i - 1].CGRectValue) : CGRectGetMinX(f));
+    }
+    if (total) *total = s;
+    return out;
+}
+static UICollectionViewLayoutAttributes *DHFavRowAdjusted(UICollectionViewLayoutAttributes *a, NSIndexSet *rm, NSArray<NSNumber *> *shifts) {
+    if (!a || a.representedElementCategory != UICollectionElementCategoryCell || a.indexPath.section != 0 || (NSUInteger)a.indexPath.item >= shifts.count) return a;
+    UICollectionViewLayoutAttributes *b = [a copy];
+    if ([rm containsIndex:(NSUInteger)a.indexPath.item]) {
+        b.hidden = YES;
+        b.alpha = 0;
+    } else {
+        CGRect f = b.frame;
+        f.origin.x -= shifts[(NSUInteger)a.indexPath.item].doubleValue;
+        b.frame = f;
+    }
+    return b;
+}
+
 static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     if (!root.window) return;
     NSMutableArray<UIView *> *texts = [NSMutableArray array];
@@ -19168,6 +19275,7 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     NSDictionary *keys = @{@"合集": @"DYGlowFavChipCollection", @"特效与模板": @"DYGlowFavChipEffect", @"地点": @"DYGlowFavChipPlace", @"团购": @"DYGlowFavChipGroupon"};
     NSMutableArray<UIView *> *chips = [NSMutableArray array];
     NSMutableDictionary *chipMode = [NSMutableDictionary dictionary];
+    NSMutableDictionary *chipKey = [NSMutableDictionary dictionary];   // v2.0-5
     UIView *folderChip = nil, *createLabel = nil, *favTab = nil;
     for (UIView *v in texts) {
         NSString *t = [DHFavTextOf(v) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -19184,6 +19292,7 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         // 我的收藏夹 cell; only the one on screen counts
         if (folder && (!folderChip || DHFavOnScreen(chip))) folderChip = chip;
         chipMode[[NSValue valueWithNonretainedObject:chip]] = @(key ? DHDisplayModeForKey(key) : 0);
+        chipKey[[NSValue valueWithNonretainedObject:chip]] = key ?: @"";
     }
     // chips: 隐藏 / 移除, then close the gaps a removed chip leaves
     NSArray<UIView *> *sorted = [chips sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
@@ -19202,6 +19311,17 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         CGFloat shift = [[rowShift objectForKey:c.superview ?: (id)[NSNull null]] doubleValue];
         NSInteger m = [chipMode[[NSValue valueWithNonretainedObject:c]] integerValue];
         DHFavSetMask(c, m == 1);
+        // v2.0-5 (user, 2026-12-10: leave the native row alone, only drop
+        // the four chips): a row that is a collection view is laid out by
+        // its own layout with the removed chips taken out (see
+        // DHFavRowShifts), so no hide / shift here
+        if ([c.superview isKindOfClass:[UICollectionView class]]) {
+            DHFavSetRemoved(c, NO);
+            DHFavSetShift(c, 0);
+            if ([c isKindOfClass:[UICollectionViewCell class]]) DHFavRowRecord((UICollectionViewCell *)c, chipKey[[NSValue valueWithNonretainedObject:c]] ?: @"");
+            DHFavRowSchedule((UICollectionView *)c.superview);
+            continue;
+        }
         DHFavSetRemoved(c, m == 2);
         if (m == 2) {
             DHFavSetShift(c, 0);
@@ -19356,8 +19476,14 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         break;
     }
     NSUInteger rows = 0; { NSMutableSet *rs = [NSMutableSet set]; for (UIView *c in chips) if (c.superview) [rs addObject:[NSValue valueWithNonretainedObject:c.superview]]; rows = rs.count; }
-    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个 %lu 行 · 当前选中 %@ · 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count, (unsigned long)rows, selName, folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
-        favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : (own ? @"自绘" : @"没找到"), create ? NSStringFromClass([create class]) : @"没找到"];
+    NSString *rowPos = @"看不出";
+    if ([folderChip.superview isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)folderChip.superview;
+        BOOL vis = CGRectIntersectsRect(folderChip.frame, cv.bounds);
+        rowPos = [NSString stringWithFormat:@"偏移 %.0f%@ · 布局 %@ · 布局移除 %lu 个 · 布局生效 %ld 次", cv.contentOffset.x, vis ? @"" : @"，我的收藏夹在可见区外", NSStringFromClass([cv.collectionViewLayout class]), (unsigned long)DHFavRowRemovedValid(cv).count, (long)gDHFavLayoutApplied];
+    }
+    dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个 %lu 行 · 当前选中 %@ · 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@ · 分类行 %@", (unsigned long)chips.count, (unsigned long)rows, selName, folderChip ? NSStringFromClass([folderChip class]) : @"没找到",
+        favTab ? @"找到" : @"没找到", plus ? NSStringFromClass([plus class]) : (own ? @"自绘" : @"没找到"), create ? NSStringFromClass([create class]) : @"没找到", rowPos];
 }
 static NSHashTable<UIViewController *> *gDHFavPages = nil;
 static UIView *DHFavScopeRoot(UIViewController *vc) {
@@ -19459,6 +19585,11 @@ static NSString *DHFavChipKeyFor(UIView *cell) {
 }
 static void DHFavChipSync(UICollectionViewCell *cell) {
     NSString *key = DHFavChipKeyFor(cell);
+    BOOL inRow = [cell.superview isKindOfClass:[UICollectionView class]];   // v2.0-5
+    if (inRow) {
+        NSArray *kc0 = objc_getAssociatedObject(cell, &kDHFavChipKeyKey);
+        if ([kc0 isKindOfClass:[NSArray class]] && kc0.count == 2) DHFavRowRecord(cell, kc0[1]);
+    }
     if (!key) {
         // v2.0-3: a cell that now shows 我的收藏夹 / 视频 drops what it kept
         NSArray *kc = objc_getAssociatedObject(cell, &kDHFavChipKeyKey);
@@ -19467,7 +19598,7 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
     }
     NSInteger m = DHDisplayModeForKey(key);
     DHFavSetMask(cell, m == 1);
-    DHFavSetRemoved(cell, m == 2);
+    DHFavSetRemoved(cell, m == 2 && !inRow);
 }
 %hook AWEProfileBaseHeaderSegmentCell
 - (void)setHidden:(BOOL)hidden {
@@ -19504,6 +19635,58 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
 - (void)setHidden:(BOOL)hidden {
     if ([objc_getAssociatedObject(self, &kDHFavRemovedKey) boolValue]) hidden = YES;
     %orig(hidden);
+}
+%end
+%hook UICollectionViewFlowLayout
+// v2.0-5: only collection views that hold 收藏 chips with a removed one
+// (an associated map); every other layout returns %orig at once
+- (NSArray *)layoutAttributesForElementsInRect:(CGRect)rect {
+    if (gDHFavLayoutBypass) return %orig;
+    UICollectionView *cv = ((UICollectionViewLayout *)self).collectionView;
+    if (!cv || !objc_getAssociatedObject(cv, &kDHFavRowMapKey)) return %orig;
+    NSIndexSet *rm = DHFavRowRemovedValid(cv);
+    if (!rm) return %orig;
+    CGFloat total = 0;
+    NSArray<NSNumber *> *shifts = DHFavRowShifts((UICollectionViewLayout *)self, rm, &total);
+    if (!shifts) return %orig;
+    gDHFavLayoutBypass = YES;
+    NSArray *base = nil;
+    @try { base = %orig(CGRectMake(rect.origin.x, rect.origin.y, rect.size.width + total, rect.size.height)); } @catch (NSException *e) { base = nil; }
+    gDHFavLayoutBypass = NO;
+    if (!base) return %orig;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:base.count];
+    for (UICollectionViewLayoutAttributes *a in base) {
+        UICollectionViewLayoutAttributes *b = DHFavRowAdjusted(a, rm, shifts);
+        if (b == a || b.hidden || CGRectIntersectsRect(b.frame, rect)) [out addObject:b];
+    }
+    gDHFavLayoutApplied++;
+    return out;
+}
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (gDHFavLayoutBypass) return %orig;
+    UICollectionView *cv = ((UICollectionViewLayout *)self).collectionView;
+    if (!cv || !objc_getAssociatedObject(cv, &kDHFavRowMapKey)) return %orig;
+    NSIndexSet *rm = DHFavRowRemovedValid(cv);
+    if (!rm) return %orig;
+    NSArray<NSNumber *> *shifts = DHFavRowShifts((UICollectionViewLayout *)self, rm, NULL);
+    if (!shifts) return %orig;
+    gDHFavLayoutBypass = YES;
+    UICollectionViewLayoutAttributes *a = nil;
+    @try { a = %orig; } @catch (NSException *e) { a = nil; }
+    gDHFavLayoutBypass = NO;
+    return DHFavRowAdjusted(a, rm, shifts);
+}
+- (CGSize)collectionViewContentSize {
+    CGSize sz = %orig;
+    if (gDHFavLayoutBypass) return sz;
+    UICollectionView *cv = ((UICollectionViewLayout *)self).collectionView;
+    if (!cv || !objc_getAssociatedObject(cv, &kDHFavRowMapKey)) return sz;
+    NSIndexSet *rm = DHFavRowRemovedValid(cv);
+    if (!rm) return sz;
+    CGFloat total = 0;
+    if (!DHFavRowShifts((UICollectionViewLayout *)self, rm, &total)) return sz;
+    sz.width = MAX(0, sz.width - total);
+    return sz;
 }
 %end
 
