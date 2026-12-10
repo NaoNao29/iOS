@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-2"
+#define DH_PLUGIN_VERSION @"2.0-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -19239,6 +19239,7 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         NSInteger m = [chipMode[[NSValue valueWithNonretainedObject:c]] integerValue];
         if (m != 0 && DHFavChipSelected(c)) { hiddenSelected = YES; break; }
     }
+    if (!folderChip && favTab && !dhFavDefaultProbe) dhFavDefaultProbe = [NSString stringWithFormat:@"等我的收藏夹出现（找到分类 %lu 个）", (unsigned long)chips.count];
     if (folderChip && !DHPrefBool(@"DYGlowFavDefaultFolder") && !hiddenSelected) dhFavDefaultProbe = @"开关关着（设置里「默认选中我的收藏夹」）";
     if (hiddenSelected && !DHFavChipSelected(folderChip) && [objc_getAssociatedObject(owner, &kDHFavDefaultDoneKey) integerValue] == gDHFavVisitSeq) {
         static char kDHFavHiddenFixKey;
@@ -19258,8 +19259,10 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
         } else if (now - [objc_getAssociatedObject(owner, &kDHFavDefaultAtKey) doubleValue] >= 0.4) {
             objc_setAssociatedObject(owner, &kDHFavDefaultTriesKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(owner, &kDHFavDefaultAtKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            BOOL ok = DHFavSelectChip(folderChip);
-            dhFavDefaultProbe = [NSString stringWithFormat:@"第 %ld 次选中%@（%@）", (long)tries + 1, ok ? @"" : @"失败", NSStringFromClass([folderChip class])];
+            BOOL ok = NO;
+            NSString *err = @"";
+            @try { ok = DHFavSelectChip(folderChip); } @catch (NSException *e) { err = [NSString stringWithFormat:@"，出错 %@", e.name]; }
+            dhFavDefaultProbe = [NSString stringWithFormat:@"第 %ld 次选中%@（%@%@%@）", (long)tries + 1, ok ? @"" : @"失败", NSStringFromClass([folderChip class]), DHFavOnScreen(folderChip) ? @"" : @"，不在屏幕上", err];
             if (vc) {
                 __weak UIViewController *wvc = vc;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ UIViewController *v = wvc; if (v) DHFavSchedule(v); });
@@ -19412,9 +19415,27 @@ static void DHFavSchedule(UIViewController *vc) {
 // setHidden: keeps a removed chip / the 创建收藏夹 button
 // (AFDSuspendedShadowButton) hidden.
 static char kDHFavChipKeyKey;
+// v2.0-3 (user, 2026-12-10: row empty only on the first entry): the
+// chip key was cached per cell, but on the first load the header fills
+// its cells again with other chips without a reuse, so the 我的收藏夹 /
+// 视频 cells kept the cached 合集 key and hid themselves (and fought the
+// page pass: 分类显隐切换 12). The cache now holds the text it was read
+// from and is read again when the cell's text changes.
+static NSString *DHFavChipTextSig(UIView *cell) {
+    NSMutableArray<UIView *> *texts = [NSMutableArray array];
+    NSInteger budget = 60;
+    DHFavCollect(cell, 0, &budget, texts);
+    NSMutableString *sig = [NSMutableString string];
+    for (UIView *v in texts) { NSString *t = DHFavTextOf(v); if (t.length) [sig appendFormat:@"%@|", t]; }
+    return sig;
+}
 static NSString *DHFavChipKeyFor(UIView *cell) {
-    NSString *k = objc_getAssociatedObject(cell, &kDHFavChipKeyKey);
-    if (k) return k.length ? k : nil;
+    NSArray *cached = objc_getAssociatedObject(cell, &kDHFavChipKeyKey);
+    NSString *sigNow = DHFavChipTextSig(cell);
+    if ([cached isKindOfClass:[NSArray class]] && cached.count == 2 && [cached[0] isEqualToString:sigNow]) {
+        NSString *k = cached[1];
+        return k.length ? k : nil;
+    }
     BOOL inFav = NO;
     UIResponder *rsp = cell.nextResponder;
     for (NSInteger i = 0; i < 40 && rsp; i++, rsp = rsp.nextResponder) {
@@ -19433,12 +19454,17 @@ static NSString *DHFavChipKeyFor(UIView *cell) {
         NSString *t = [DHFavTextOf(v) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         if (keys[t]) { found = keys[t]; break; }
     }
-    if (texts.count) objc_setAssociatedObject(cell, &kDHFavChipKeyKey, found, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (texts.count) objc_setAssociatedObject(cell, &kDHFavChipKeyKey, @[sigNow, found], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return found.length ? found : nil;
 }
 static void DHFavChipSync(UICollectionViewCell *cell) {
     NSString *key = DHFavChipKeyFor(cell);
-    if (!key) return;
+    if (!key) {
+        // v2.0-3: a cell that now shows 我的收藏夹 / 视频 drops what it kept
+        NSArray *kc = objc_getAssociatedObject(cell, &kDHFavChipKeyKey);
+        if ([kc isKindOfClass:[NSArray class]] && kc.count == 2 && [(NSString *)kc[1] length] == 0) { DHFavSetRemoved(cell, NO); DHFavSetMask(cell, NO); }
+        return;
+    }
     NSInteger m = DHDisplayModeForKey(key);
     DHFavSetMask(cell, m == 1);
     DHFavSetRemoved(cell, m == 2);
