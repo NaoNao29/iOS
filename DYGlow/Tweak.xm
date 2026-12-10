@@ -450,7 +450,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-5"
+#define DH_PLUGIN_VERSION @"1.9-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -2078,18 +2078,6 @@ static UIView *DHPanelCardBackgroundViewR(CGFloat radius) {
 static UIColor *DHPanelCellColor(void) {
     return [UIColor colorWithWhite:1 alpha:DHPanelStyle() == 1 ? 0.14 : 0.1];
 }
-// v1.9-2: glass rows sit on the dark panel and sample it, which read darker
-// than the old 0.14 white rows (user, 2026-12-09). Lay the same white tint
-// over the glass so rows keep their earlier brightness.
-static void DHGlassRowAddTint(UIView *g) {
-    if (!g || [g viewWithTag:4347]) return;
-    UIView *tint = [[UIView alloc] initWithFrame:g.bounds];
-    tint.tag = 4347;
-    tint.userInteractionEnabled = NO;
-    tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    tint.backgroundColor = DHPanelCellColor();
-    [g addSubview:tint];
-}
 // (v1.67 build fix: DHIconTile lived here but was never called; the build
 // machine runs with -Werror, so the unused static function failed the
 // build. Deleted the dead function rather than adding a fake call site.)
@@ -2154,20 +2142,10 @@ static void DHGlassWillDisplayCell(id self, SEL _cmd, UITableView *tv, UITableVi
     if (!DHSettingsIsGlass((UIViewController *)self)) return;
     if ([cell.backgroundView viewWithTag:4343] || cell.backgroundView.tag == 4343) {
         cell.backgroundColor = [UIColor clearColor];   // main-page card draws itself
-    } else if (DHPanelStyle() == 1) {
-        // v1.9-1 (user, 2026-12-09): sub-page rows are liquid glass too.
-        // Each row holds the straight middle of one glass sheet with no
-        // corners of its own, so a group reads as one card; the grouped
-        // table rounds the group's outer corners.
-        if (cell.backgroundView.tag != 4344) {
-            UIView *g = DHPanelCardBackgroundViewR(0);
-            g.layer.borderWidth = 0;
-            g.tag = 4344;
-            DHGlassRowAddTint(g);
-            cell.backgroundView = g;
-        }
-        cell.backgroundColor = [UIColor clearColor];
     } else {
+        // v1.9-6 (user, 2026-12-10): back to the original rows (the
+        // v1.9-1 glass rows looked different); the flash to dark was the
+        // bar sweep, fixed separately in v1.9-1.
         if (cell.backgroundView.tag == 4344) cell.backgroundView = nil;
         cell.backgroundColor = DHPanelCellColor();
     }
@@ -6928,15 +6906,6 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
         [row setTitleColor:self.panelThemed ? [UIColor whiteColor] : [UIColor labelColor] forState:UIControlStateNormal];
         row.backgroundColor = self.panelThemed ? DHPanelCellColor() : [UIColor systemGray5Color];
         row.layer.cornerRadius = 13;
-        if (self.panelThemed && DHPanelStyle() == 1) {
-            // v1.9-1: each option row is its own glass card (13pt)
-            UIView *g = DHPanelCardBackgroundViewR(13);
-            g.userInteractionEnabled = NO;
-            g.tag = 4346;
-            DHGlassRowAddTint(g);
-            [row insertSubview:g atIndex:0];
-            row.backgroundColor = [UIColor clearColor];
-        }
         if (self.panelThemed) row.titleLabel.adjustsFontSizeToFitWidth = YES;
         row.clipsToBounds = YES;
         [row addTarget:self action:@selector(dhPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -18818,25 +18787,23 @@ static UIView *DHFavChipOf(UIView *label) {
     return v;
 }
 // v1.9-5 (user, 2026-12-10): 我的收藏夹 / 视频 and our + flash together.
-// Counters over 10s windows show which happens: the chip cells get reused
+// Counters per page entry show which happens: the chip cells get reused
 // (header reload), our + gets rebuilt, our pass loses the 收藏 tab, or a
 // chip's hidden flips.
 enum { DHFavCntReuse = 0, DHFavCntPlusNew, DHFavCntTabLost, DHFavCntHideFlip, DHFavCntPass, DHFavCntN };
 static NSInteger gDHFavCnt[DHFavCntN];
 static NSInteger gDHFavCntLast[DHFavCntN];
-static CFTimeInterval gDHFavCntStart = 0;
 static void DHFavCount(NSInteger which) {
-    CFTimeInterval now = CACurrentMediaTime();
-    if (gDHFavCntStart == 0) gDHFavCntStart = now;
-    if (now - gDHFavCntStart >= 10) {
-        for (NSInteger i = 0; i < DHFavCntN; i++) { gDHFavCntLast[i] = gDHFavCnt[i]; gDHFavCnt[i] = 0; }
-        gDHFavCntStart = now;
-    }
-    if (which >= 0 && which < DHFavCntN) gDHFavCnt[which]++;
+    if (which >= 0 && which < DHFavCntN) gDHFavCnt[which]++;   // v1.9-7: counted per page entry (DHFavCountEntry), no rolling window
+}
+// v1.9-7: the flash is in the first second or two after entering, so
+// entering the page starts a fresh window.
+static void DHFavCountEntry(void) {
+    for (NSInteger i = 0; i < DHFavCntN; i++) { gDHFavCntLast[i] = gDHFavCnt[i]; gDHFavCnt[i] = 0; }
 }
 static NSString *DHFavCountText(void) {
-    DHFavCount(-1);
-    return [NSString stringWithFormat:@"上个10秒：分类格复用 %ld · 加号重建 %ld · 丢收藏标签 %ld · 分类显隐切换 %ld · 处理 %ld 轮",
+    return [NSString stringWithFormat:@"这次进入收藏页以来：分类格复用 %ld · 加号重建 %ld · 丢收藏标签 %ld · 分类显隐切换 %ld · 处理 %ld 轮；上一次进入：分类格复用 %ld · 加号重建 %ld · 丢收藏标签 %ld · 分类显隐切换 %ld · 处理 %ld 轮",
+        (long)gDHFavCnt[DHFavCntReuse], (long)gDHFavCnt[DHFavCntPlusNew], (long)gDHFavCnt[DHFavCntTabLost], (long)gDHFavCnt[DHFavCntHideFlip], (long)gDHFavCnt[DHFavCntPass],
         (long)gDHFavCntLast[DHFavCntReuse], (long)gDHFavCntLast[DHFavCntPlusNew], (long)gDHFavCntLast[DHFavCntTabLost], (long)gDHFavCntLast[DHFavCntHideFlip], (long)gDHFavCntLast[DHFavCntPass]];
 }
 static void DHFavSetMask(UIView *v, BOOL on) {
@@ -19110,6 +19077,10 @@ static void DHFavSchedule(UIViewController *vc) {
     });
 }
 %hook AWEFavoriteV2ViewController_New
+- (void)viewWillAppear:(BOOL)animated {
+    DHFavCountEntry();
+    %orig;
+}
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     DHFavSchedule((UIViewController *)self);
@@ -19175,6 +19146,14 @@ static void DHFavChipSync(UICollectionViewCell *cell) {
     %orig;
     DHFavCount(DHFavCntReuse);
     objc_setAssociatedObject(self, &kDHFavChipKeyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // v1.9-7 (user, 2026-12-10): flashes even with 默认选中 off. A reused
+    // cell kept the 隐藏 / 移除 / shift of the chip it showed before (e.g.
+    // 合集), so 我的收藏夹 / 视频 came up hidden or moved until the next
+    // pass. Drop that state; the cell's own chip re-applies at layout.
+    UIView *v = (UIView *)self;
+    DHFavSetRemoved(v, NO);
+    DHFavSetMask(v, NO);
+    DHFavSetShift(v, 0);
 }
 - (void)layoutSubviews {
     %orig;
