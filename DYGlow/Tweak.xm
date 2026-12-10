@@ -28,6 +28,10 @@ static NSArray<NSString *> *DHAllActions(void);
 static UIWindow *DHKeyWindow(void);
 // v1.9-1: profile work-grid time + own-profile 收藏 page options
 static NSString *dhFavProbe = nil;
+static NSString *dhFavPlusTapProbe = nil;   // v1.9-10
+static UIButton *gDHFavOwnPlusStrong = nil;   // v1.9-10: the one own +
+static __weak UIButton *dhFavOwnPlus = nil;
+static __weak UIView *dhFavOwnTab = nil;
 static NSString *DHFavCountText(void);
 static NSString *dhProfileTagProbe = nil;
 static NSInteger dhWorkTimeApplied = 0;
@@ -453,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"1.9-9"
+#define DH_PLUGIN_VERSION @"1.9-10"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -660,6 +664,7 @@ static NSString *dhBarGapProbe = nil;   // v1.68 publish line / related bar gap
 static NSString *dhBarGapProbeRelated = nil;   // v1.7-10: last 相关搜索 result
 static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhBarGapProbeHot = nil;   // v1.8-0: last 上升热点 result
+static NSString *dhGapIndProbe = nil;   // v1.9-10: 图文 page indicator
 static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised
 static NSString *dhShareLiveWMProbe = nil;
 static NSString *dhShareLiveWMProbe2 = nil;   // v1.69 last 实况照片 tap
@@ -1669,8 +1674,9 @@ static NSString *DHDiagnosisReport(void) {
     [r appendString:@"\n【v1.15 新功能】\n"];
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
+    [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
-    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhProfileTagProbe ?: @"（还没遇到）"];
+    [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n收藏加号点击: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhFavPlusTapProbe ?: @"（还没点过）", dhProfileTagProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
     [r appendFormat:@"实况照片去水印: %@（%@）；最近一次：%@，命中 %ld 次\n", DHShareLivePhotoNoWatermarkEnabled() ? @"开" : @"关", dhShareLiveWMProbe ?: @"分享面板还没打开过", dhShareLiveWMProbe2 ?: @"还没点过", (long)dhShareLiveHits];
     {
@@ -18977,11 +18983,77 @@ static BOOL DHFavFireTap(UIView *v) {
 @implementation DHFavPlusHelper
 - (void)plusTapped:(UIButton *)b {
     UIView *create = dhFavCreateView;
-    if (create && DHFavFireTap(create)) { dhFavProbe = [NSString stringWithFormat:@"%@ · 加号已触发创建", dhFavProbe ?: @""]; return; }
+    if (create && DHFavFireTap(create)) { dhFavPlusTapProbe = @"已触发创建收藏夹"; return; }
     UIView *plus = dhFavPlusView;
-    if (plus) DHFavFireTap(plus);   // nothing to create from: the plus does its own thing
+    if (plus && DHFavFireTap(plus)) { dhFavPlusTapProbe = @"已触发原生加号"; return; }
+    // v1.9-10: the 创建收藏夹 entry only exists on the 收藏 tab; switch there
+    // first, then try again once it has laid out
+    UIView *tab = dhFavOwnTab;
+    BOOL switched = tab && DHFavFireTap(tab);
+    dhFavPlusTapProbe = switched ? @"先切到收藏，再找创建入口" : @"没找到创建入口，也切不到收藏";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DHFavApplyAll();
+        UIView *c = dhFavCreateView;
+        if (c && DHFavFireTap(c)) { dhFavPlusTapProbe = @"切到收藏后已触发创建收藏夹"; return; }
+        dhFavPlusTapProbe = @"切到收藏后仍没找到创建入口";
+        DHShowToast(@"没找到创建收藏夹入口");
+    });
 }
 @end
+static BOOL DHFavChainTouchable(UIView *v) {
+    for (UIView *u = v; u; u = u.superview) {
+        if (!u.userInteractionEnabled || u.hidden || u.alpha < 0.02) return NO;
+        if ([u isKindOfClass:[UIWindow class]]) return YES;
+    }
+    return NO;
+}
+static void DHFavPlaceOwn(void) {
+    UIButton *own = dhFavOwnPlus;
+    UIView *favTab = dhFavOwnTab;
+    UIView *host = favTab.superview;
+    if (!own || !favTab || !host || !favTab.window) return;
+    UIColor *tc = [favTab isKindOfClass:[UILabel class]] ? ((UILabel *)favTab).textColor : nil;
+    UIColor *want = tc ?: [UIColor secondaryLabelColor];
+    if (![own.tintColor isEqual:want]) own.tintColor = want;
+    // v1.9-3: "收藏" and "383" are separate labels; walk right over every
+    // small neighbour (count, lock) in the tab's row, in host coordinates.
+    CGRect tabF = favTab.frame;
+    CGFloat right = CGRectGetMaxX(tabF), midY = CGRectGetMidY(tabF);
+    NSMutableArray<UIView *> *near = [NSMutableArray array];
+    UIView *top = host.superview ?: host;
+    NSMutableArray *st = [NSMutableArray arrayWithObject:top];
+    NSInteger g = 0;
+    while (st.count && g++ < 300) {
+        UIView *v = st.lastObject; [st removeLastObject];
+        if (v != top && v != own && v != favTab && v != host && !v.hidden && v.alpha > 0.05 && v.subviews.count == 0) [near addObject:v];
+        if (v != own) for (UIView *c in v.subviews) [st addObject:c];
+    }
+    BOOL grew = YES;
+    for (NSInteger pass = 0; grew && pass < 6; pass++) {
+        grew = NO;
+        for (UIView *v in near) {
+            CGRect f = [v convertRect:v.bounds toView:host];
+            if (f.size.width > 0 && f.size.width <= 80 && f.size.height <= 30 && CGRectGetMinX(f) >= right - 4
+                && CGRectGetMinX(f) - right < 14 && fabs(CGRectGetMidY(f) - midY) < 10 && CGRectGetMaxX(f) > right) { right = CGRectGetMaxX(f); grew = YES; }
+        }
+    }
+    CGRect nfHost = CGRectMake(right + 2, midY - 15, 30, 30);
+    // nearest ancestor that holds the whole + and passes touches
+    UIView *c = host;
+    for (NSInteger i = 0; c && i < 12; i++) {
+        CGRect r = [host convertRect:nfHost toView:c];
+        if (CGRectContainsRect(CGRectInset(c.bounds, -0.5, -0.5), r) && DHFavChainTouchable(c)) break;
+        if ([c isKindOfClass:[UIWindow class]]) break;
+        c = c.superview;
+    }
+    if (!c) c = host;
+    CGRect nf = [host convertRect:nfHost toView:c];
+    nf.origin.x = round(nf.origin.x); nf.origin.y = round(nf.origin.y);
+    if (own.superview != c) [c addSubview:own];
+    if (!CGRectEqualToRect(own.frame, nf)) own.frame = nf;
+    if (c.subviews.lastObject != own) [c bringSubviewToFront:own];
+    if (own.hidden) own.hidden = NO;
+}
 static DHFavPlusHelper *DHFavPlusHelperShared(void) {
     static DHFavPlusHelper *h = nil;
     if (!h) h = [[DHFavPlusHelper alloc] init];
@@ -19106,53 +19178,33 @@ static void DHFavApplyIn(UIView *root, UIViewController *vc) {
     }
     // v1.9-2 (user, 2026-12-10): 41.4.0 has no native + beside 收藏, so
     // draw our own just right of the tab title (after the lock icon).
-    UIButton *own = nil;
-    UIView *host = favTab.superview;
-    for (UIView *s in host.subviews) if (s.tag == 7789 && [s isKindOfClass:[UIButton class]]) own = (UIButton *)s;
-    if (plusOn && !plus && favTab && host) {
+    // v1.9-10 (user, 2026-12-10: + not tappable and flashing): one + for the
+    // whole app, moved (never rebuilt) to the nearest touchable ancestor
+    // whose bounds hold it (the tab's own view is narrower than the +, so
+    // touches never reached it); custom button, no system tint fade; also
+    // placed straight from the page's layout pass (DHFavPlaceOwn).
+    UIButton *own = dhFavOwnPlus;
+    for (UIView *s in favTab.superview.subviews) if (s.tag == 7789 && s != own) [s removeFromSuperview];   // leftovers of older builds
+    if (plusOn && !plus && favTab && favTab.superview) {
         if (!own) {
             DHFavCount(DHFavCntPlusNew);
-            own = [UIButton buttonWithType:UIButtonTypeSystem];
+            own = [UIButton buttonWithType:UIButtonTypeCustom];
             own.tag = 7789;
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
-            [own setImage:[UIImage systemImageNamed:@"plus" withConfiguration:cfg] forState:UIControlStateNormal];
+            UIImage *img = [[UIImage systemImageNamed:@"plus" withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+            [own setImage:img forState:UIControlStateNormal];
             [own addTarget:DHFavPlusHelperShared() action:@selector(plusTapped:) forControlEvents:UIControlEventTouchUpInside];
             own.accessibilityLabel = @"创建收藏夹";
-            [host addSubview:own];
+            gDHFavOwnPlusStrong = own;
+            dhFavOwnPlus = own;
         }
-        UIColor *tc = [favTab isKindOfClass:[UILabel class]] ? ((UILabel *)favTab).textColor : nil;
-        UIColor *want = tc ?: [UIColor secondaryLabelColor];
-        if (![own.tintColor isEqual:want]) own.tintColor = want;   // v1.9-5: no rewrite when unchanged
-        // v1.9-3: "收藏" and "383" are separate labels (the + landed on the
-        // count); walk right over every small neighbour (count, lock) in
-        // the tab's row, searched two levels up, in host coordinates.
-        CGRect tabF = favTab.frame;
-        CGFloat right = CGRectGetMaxX(tabF), midY = CGRectGetMidY(tabF);
-        NSMutableArray<UIView *> *near = [NSMutableArray array];
-        UIView *top = host.superview ?: host;
-        NSMutableArray *st = [NSMutableArray arrayWithObject:top];
-        NSInteger g = 0;
-        while (st.count && g++ < 300) {
-            UIView *v = st.lastObject; [st removeLastObject];
-            if (v != top && v != own && v != favTab && v != host && !v.hidden && v.alpha > 0.05 && v.subviews.count == 0) [near addObject:v];
-            if (v != own) for (UIView *c in v.subviews) [st addObject:c];
-        }
-        BOOL grew = YES;
-        for (NSInteger pass = 0; grew && pass < 6; pass++) {
-            grew = NO;
-            for (UIView *v in near) {
-                CGRect f = [v convertRect:v.bounds toView:host];
-                if (f.size.width > 0 && f.size.width <= 80 && f.size.height <= 30 && CGRectGetMinX(f) >= right - 4
-                    && CGRectGetMinX(f) - right < 14 && fabs(CGRectGetMidY(f) - midY) < 10 && CGRectGetMaxX(f) > right) { right = CGRectGetMaxX(f); grew = YES; }
-            }
-        }
-        CGRect nf = CGRectMake(right + 2, midY - 15, 30, 30);
-        if (!CGRectEqualToRect(own.frame, nf)) own.frame = nf;
-        if (host.subviews.lastObject != own) [host bringSubviewToFront:own];
+        dhFavOwnTab = favTab;
+        DHFavPlaceOwn();
     } else if (own && (!plusOn || plus)) {
         // v1.9-5: only when the switch is off or a native + exists; a pass
         // that misses the 收藏 tab keeps ours (removing it flashed the +)
         [own removeFromSuperview];
+        gDHFavOwnPlusStrong = nil;
         own = nil;
     }
     dhFavProbe = [NSString stringWithFormat:@"分类 %lu 个（%@）· 我的收藏夹 %@ · 收藏标签 %@ · 加号 %@ · 创建按钮 %@", (unsigned long)chips.count,
@@ -19191,6 +19243,7 @@ static void DHFavSchedule(UIViewController *vc) {
 }
 - (void)viewDidLayoutSubviews {
     %orig;
+    if (dhFavOwnPlus && dhFavOwnTab.window && dhFavOwnTab.window == ((UIViewController *)self).view.window) { @try { DHFavPlaceOwn(); } @catch (NSException *e) {} }   // v1.9-10: no 0.25s lag
     DHFavSchedule((UIViewController *)self);
 }
 %end
@@ -19817,6 +19870,81 @@ static BOOL DHGapCellAtRest(UIView *cell, UIWindow *win) {
     CGFloat h = win.bounds.size.height;
     return CGRectGetMinY(f) > -h * 0.1 && CGRectGetMinY(f) < h * 0.1;
 }
+// v1.9-10 (device, 2026-12-10, IMG_2287): on a 图文 post Douyin puts the
+// image page indicator (a row of thin segments) in the gap above the
+// 相关搜索 bar. The gap shift moved the caption onto it. The indicator is
+// now moved below the bar; a 图文 post whose indicator is not found keeps
+// Douyin's gap (no shift), so the two never overlap.
+static char kDHGapIndTyKey, kDHGapIndViewKey;
+static void DHGapSetIndTy(UIView *v, CGFloat want) {
+    if (!v) return;
+    CGFloat cur = [objc_getAssociatedObject(v, &kDHGapIndTyKey) doubleValue];
+    if (fabs(want - cur) < 0.5) return;
+    CGAffineTransform t = v.transform;
+    t.ty += want - cur;
+    v.transform = t;
+    objc_setAssociatedObject(v, &kDHGapIndTyKey, fabs(want) >= 0.5 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static id DHGapAwemeOf(UIView *v) {
+    Class picCls = NSClassFromString(@"AWEPlayInteractionViewController");
+    for (UIResponder *r = v; r; r = r.nextResponder) {
+        if ((picCls && [r isKindOfClass:picCls]) || [NSStringFromClass([r class]) isEqualToString:@"AWEAwemeBaseViewController"]) {
+            for (UIViewController *p = (UIViewController *)r; p; p = p.parentViewController) {
+                id a = DHValueForAwemeModel(p);
+                if (a) return a;
+            }
+            return nil;
+        }
+    }
+    return nil;
+}
+static BOOL DHGapIsAlbum(UIView *label) {
+    id a = DHGapAwemeOf(label);
+    return a && DHStrictAlbumImagesOfAweme(a).count > 0;
+}
+// a row of >= 2 thin segments (subviews or sublayers) at one height
+static BOOL DHGapLooksLikeIndicator(UIView *v, UIView *cs, CGRect *outF) {
+    CGRect f = [v convertRect:v.bounds toView:cs];
+    f.origin.y -= [objc_getAssociatedObject(v, &kDHGapIndTyKey) doubleValue];   // where Douyin put it
+    if (f.size.height > 24 || f.size.height < 1 || f.size.width < cs.bounds.size.width * 0.3) return NO;
+    NSInteger n = 0, thin = 0;
+    CGFloat y0 = CGFLOAT_MAX;
+    BOOL sameRow = YES;
+    NSArray *parts = v.subviews.count ? v.subviews : (v.layer.sublayers ?: @[]);
+    for (id part in parts) {
+        CGRect pf;
+        if ([part isKindOfClass:[UIView class]]) {
+            UIView *pv = part;
+            if (pv.hidden || pv.alpha < 0.05) continue;
+            pf = pv.frame;
+        } else {
+            CALayer *pl = part;
+            if (pl.hidden || pl.opacity < 0.05) continue;
+            pf = pl.frame;
+        }
+        n++;
+        if (pf.size.height >= 1 && pf.size.height <= 5 && pf.size.width >= 4) {
+            thin++;
+            if (y0 == CGFLOAT_MAX) y0 = CGRectGetMinY(pf);
+            else if (fabs(CGRectGetMinY(pf) - y0) > 1.5) sameRow = NO;
+        }
+    }
+    if (thin < 2 || thin < n * 0.8 || !sameRow) return NO;
+    if (outF) *outF = f;
+    return YES;
+}
+static UIView *DHGapFindIndicator(UIView *root, UIView *cs, UIView *block, UIView *barRow, CGFloat yMin, CGFloat yMax, CGRect *outF) {
+    NSMutableArray *st = [NSMutableArray arrayWithObject:root];
+    NSInteger guard = 0;
+    while (st.count && guard++ < 4000) {
+        UIView *v = st.lastObject; [st removeLastObject];
+        if (v.hidden || v.alpha < 0.05 || v == block || v == barRow) continue;
+        CGRect f;
+        if (v != root && DHGapLooksLikeIndicator(v, cs, &f) && CGRectGetMidY(f) >= yMin && CGRectGetMidY(f) <= yMax) { if (outF) *outF = f; return v; }
+        for (UIView *c in v.subviews) [st addObject:c];
+    }
+    return nil;
+}
 static void DHTightenPublishBarGapCore(UIView *label) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -19923,6 +20051,8 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     objc_setAssociatedObject(label, &kDHGapRestTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!block || !bar) {
         DHGapSetExtra(prevRight, 0);
+        DHGapSetIndTy(objc_getAssociatedObject(label, &kDHGapIndViewKey), 0);
+        objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（视频 %@，别的视频的条 %ld 个，已不是条 %ld 个，候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", labelVk ?: @"?", (long)dropVideo, (long)dropKind, (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
@@ -19940,6 +20070,38 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     CGFloat gap = barTop - labelBottom;
     CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt
     want = round(want);   // v1.7-9: whole points, no back-and-forth on sub-point jitter
+    // v1.9-10: 图文 — move the page indicator below the bar, or keep the gap
+    UIView *ind = nil;
+    NSString *indNote = nil;
+    if (want > 0 && DHGapIsAlbum(label)) {
+        CGRect indF = CGRectZero;
+        ind = DHGapFindIndicator(root, cs, block, barRow, labelBottom - 30, barTop + 2, &indF);
+        CGRect barF = [bar convertRect:bar.bounds toView:cs];
+        CGFloat floorY = CGRectGetMaxY([root convertRect:root.bounds toView:cs]);
+        if (ind) {
+            CGFloat top = MIN(CGRectGetMaxY(barF) + 6, floorY - indF.size.height - 2);
+            if (top < CGRectGetMaxY(barF) + 1) { ind = nil; indNote = [NSString stringWithFormat:@"找到分页条但条下没地方（条底y%.0f，底y%.0f）→ 不下移文案", CGRectGetMaxY(barF), floorY]; }
+            else {
+                CGFloat ity0 = round(top - CGRectGetMinY(indF));
+                CGRect moved = CGRectOffset(indF, 0, ity0);
+                for (UIView *u = ind.superview; u && u != root.superview; u = u.superview) {
+                    if (!u.clipsToBounds) continue;
+                    CGRect ub = [u convertRect:u.bounds toView:cs];
+                    if (!CGRectContainsRect(CGRectInset(ub, -0.5, -0.5), moved)) { indNote = [NSString stringWithFormat:@"%@ 移下去会被 %@ 裁掉 → 不下移文案", NSStringFromClass([ind class]), NSStringFromClass([u class])]; ind = nil; break; }
+                }
+            }
+            if (ind) {
+                CGFloat ity = round(top - CGRectGetMinY(indF));
+                DHGapSetIndTy(ind, ity);
+                indNote = [NSString stringWithFormat:@"%@ 原y%.0f → 移到相关条下 y%.0f（下移 %.0fpt）", NSStringFromClass([ind class]), CGRectGetMinY(indF), top, ity];
+            }
+        } else if (!indNote) indNote = @"是图文但没认出分页条 → 不下移文案";
+        if (!ind) want = 0;
+    }
+    UIView *prevInd = objc_getAssociatedObject(label, &kDHGapIndViewKey);
+    if (prevInd && prevInd != ind) DHGapSetIndTy(prevInd, 0);
+    objc_setAssociatedObject(label, &kDHGapIndViewKey, ind, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (indNote && DHGapOnScreen(label)) dhGapIndProbe = indNote;
     DHGapSetExtra(block, want);
     DHGapSetExtra(right, want);   // v1.7-9 (item 1): right column follows
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
