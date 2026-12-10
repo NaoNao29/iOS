@@ -457,7 +457,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-0"
+#define DH_PLUGIN_VERSION @"2.0-1"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -665,8 +665,9 @@ static NSString *dhBarGapProbeRelated = nil;   // v1.7-10: last 相关搜索 res
 static NSString *dhBarGapProbeCollection = nil;   // v1.7-10: last 合集 result
 static NSString *dhBarGapProbeHot = nil;   // v1.8-0: last 上升热点 result
 static NSString *dhGapIndProbe = nil;   // v1.9-10: 图文 page indicator
-static NSString *dhGapDataWith = nil, *dhGapDataWithout = nil;   // v2.0-0: video data probe (plan B)
+static NSString *dhGapDataWith = nil, *dhGapDataWithout = nil, *dhGapDataColl = nil, *dhGapDataHot = nil;   // v2.0-0: video data probe (plan B); v2.0-1 per kind
 static NSString *dhGapSettleProbe = nil;   // v2.0-0
+static NSInteger dhGapDataDropped = 0;   // v2.0-1
 static NSString *dhFavDefaultProbe = nil;   // v2.0-0
 static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised
 static NSString *dhShareLiveWMProbe = nil;
@@ -1678,7 +1679,7 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"相关搜索间隙: %@\n", dhBarGapProbe ?: @"（未调整过）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
-    [r appendFormat:@"  停稳复核: %@\n  数据探查·有条: %@\n  数据探查·无条: %@\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）"];
+    [r appendFormat:@"  停稳复核: %@\n  数据探查·相关搜索: %@\n  数据探查·合集: %@\n  数据探查·上升热点: %@\n  数据探查·无条: %@\n  相关搜索按数据排除: %ld 次\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataColl ?: @"（还没遇到）", dhGapDataHot ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）", (long)dhGapDataDropped];
     [r appendFormat:@"上升热点: 开关=%@，识别=%@\n", DHHotBarTransparentEnabled() ? @"开" : @"关", dhBarHotProbe ?: @"（还没遇到）"];
     [r appendFormat:@"作品格子发布时间: %@，见过格子 %ld 次，已显示 %ld 次，最近没显示原因：%@\n收藏页: %@\n收藏页闪烁计数: %@\n收藏加号点击: %@\n默认选中收藏夹: %@\n标签行: %@\n", DHPrefBool(@"DYGlowProfileWorkTime") ? @"开" : @"关", (long)dhWorkTimeSeen, (long)dhWorkTimeApplied, dhWorkTimeWhy ?: @"（无）", dhFavProbe ?: @"（还没打开过收藏页）", DHFavCountText(), dhFavPlusTapProbe ?: @"（还没点过）", dhFavDefaultProbe ?: @"（还没进过收藏页）", dhProfileTagProbe ?: @"（还没遇到）"];
     [r appendFormat:@"\n【跳过插播广告】锚点%@，关键词%@=%@，每段 %@，已跳 %ld 次，最近：%@\n黄标：%@\n", DHAdSkipAnchorEnabled() ? @"开" : @"关", DHAdSkipEnabled() ? @"开" : @"关", DHAdSkipKeywords().count ? [DHAdSkipKeywords() componentsJoinedByString:@" "] : @"（无）", DHAdSkipTimesName(), (long)dhAdSkipCount, dhAdSkipProbe ?: @"（还没跳过）", DHAdYellowProbeText()];
@@ -19979,7 +19980,9 @@ static id DHGapAwemeOf(UIView *v) {
 }
 static BOOL DHGapIsAlbum(UIView *label) {
     id a = DHGapAwemeOf(label);
-    return a && DHStrictAlbumImagesOfAweme(a).count > 0;
+    // v2.0-1 (diag 2026-12-10: 是图文但没认出分页条, albumImages=数组1): a
+    // one-image post has no page indicator, so it shifts like a video
+    return a && DHStrictAlbumImagesOfAweme(a).count >= 2;
 }
 // a row of >= 2 thin segments (subviews or sublayers) at one height
 static BOOL DHGapLooksLikeIndicator(UIView *v, UIView *cs, CGRect *outF) {
@@ -20036,7 +20039,7 @@ static void DHGapResetLabel(UIView *label) {
     objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static void DHGapDataProbe(UIView *label, BOOL hasBar);   // v2.0-0 (plan B)
+static void DHGapDataProbe(UIView *label, NSInteger kind);   // v2.0-0 (plan B); kind 0 = no bar
 static void DHTightenPublishBarGapCore(UIView *label) {
     UIWindow *win = label.window;
     if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
@@ -20069,6 +20072,14 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         if (applied && labelVk && ![applied isEqualToString:labelVk]) DHGapResetLabel(label);
     }
     NSInteger dropVideo = 0, dropKind = 0;
+    // v2.0-1 (plan B, diag 2026-12-10): a video with a 相关搜索 bar carries
+    // aweme.commonSearchAnchor, one without does not. A 相关搜索 bar never
+    // pairs with a video whose data has no anchor (a stale bar).
+    BOOL noSearchAnchor = NO;
+    {
+        id aw = DHGapAwemeOf(label);
+        if (aw && class_getProperty([aw class], "commonSearchAnchor")) noSearchAnchor = DHAdSkipSafeGet(aw, @"commonSearchAnchor") == nil;
+    }
     for (UIView *b in [gDHGapClearedBars allObjects]) {
         if (b.window != win || DHGapChainHidden(b)) continue;
         if (!DHBarHasPill(b)) continue;   // v1.8-1: pill gone (grey or cleared)
@@ -20081,6 +20092,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         }
         NSInteger lk = DHGapLiveKind(b);
         if (lk == DHBarKindNone) { [gDHGapClearedBars removeObject:b]; dropKind++; continue; }
+        if (lk == DHBarKindRelated && noSearchAnchor) { dropVideo++; if (rest) dhGapDataDropped++; continue; }
         if (gapCell && ![b isDescendantOfView:gapCell] && !rest) continue;
         [views addObject:b];
     }
@@ -20154,7 +20166,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         objc_setAssociatedObject(label, &kDHBarGapShiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHBarGapRightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (rest) DHGapDataProbe(label, bar != nil);
+        if (rest && !bar) DHGapDataProbe(label, 0);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（视频 %@，别的视频的条 %ld 个，已不是条 %ld 个，候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", labelVk ?: @"?", (long)dropVideo, (long)dropKind, (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
         return;
     }
@@ -20207,7 +20219,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     objc_setAssociatedObject(label, &kDHBarGapShiftKey, want > 0 ? block : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHBarGapRightKey, want > 0 ? right : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHGapAppliedVkKey, want > 0 ? labelVk : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (rest) DHGapDataProbe(label, YES);
+    if (rest) DHGapDataProbe(label, [objc_getAssociatedObject(barRow, &kDHGapBarKindKey) integerValue]);
     dhBarGapProbe = [NSString stringWithFormat:@"视频 %@ · 原间隙 %.0fpt → 下移 %.0fpt（%@%@；右侧栏%@；条=%@ 顶y%.0f）", labelVk ?: @"?", gap, want, NSStringFromClass([block class]), block.transform.a != 1 ? @"，叠在缩放上" : @"", right ? @"跟随" : @"没找到", DHBarTextOf(bar) ?: NSStringFromClass([bar class]), barTop];
     {
         NSInteger kind = [objc_getAssociatedObject(barRow, &kDHGapBarKindKey) integerValue];
@@ -20361,11 +20373,13 @@ static id DHAdSkipSafeGet(id obj, NSString *key) {
 // has a 相关搜索 / 合集 / 热点 bar. Names only, strong object properties
 // through DHAdSkipSafeGet, plain number / BOOL properties read directly.
 // One line for a video with a bar, one for a video without.
-static void DHGapDataProbe(UIView *label, BOOL hasBar) {
+static void DHGapDataProbe(UIView *label, NSInteger kind) {
     if (!DHGapOnScreen(label)) return;
     NSString *vk = DHGapVideoKey(label) ?: @"?";
-    static NSString *lastWith = nil, *lastWithout = nil;
-    if ([vk isEqualToString:hasBar ? lastWith : lastWithout]) return;
+    static NSString *lastVk[4];
+    NSInteger slot = kind == DHBarKindRelated ? 1 : (kind == DHBarKindCollection ? 2 : (kind == DHBarKindHot ? 3 : 0));
+    if (kind && !slot) return;
+    if ([vk isEqualToString:lastVk[slot]]) return;
     id a = DHGapAwemeOf(label);
     if (!a) return;
     NSArray *words = @[@"related", @"search", @"mix", @"hot", @"anchor", @"spot", @"collection", @"playlet", @"series", @"album"];
@@ -20400,7 +20414,11 @@ static void DHGapDataProbe(UIView *label, BOOL hasBar) {
         if (props) free(props);
     }
     NSString *line = [NSString stringWithFormat:@"视频 %@ · %@", vk, parts.count ? [parts componentsJoinedByString:@" "] : @"（没有相关字段有值）"];
-    if (hasBar) { lastWith = vk; dhGapDataWith = line; } else { lastWithout = vk; dhGapDataWithout = line; }
+    lastVk[slot] = vk;
+    if (slot == 1) dhGapDataWith = line;
+    else if (slot == 2) dhGapDataColl = line;
+    else if (slot == 3) dhGapDataHot = line;
+    else dhGapDataWithout = line;
 }
 // Only the controller covering the screen centre counts, so a preloaded
 // neighbour or a page pushed on top is never used.
