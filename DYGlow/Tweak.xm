@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-2"
+#define DH_PLUGIN_VERSION @"2.0-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -8336,6 +8336,39 @@ static NSArray *DHFeedPanelMergeSaveItems(NSArray *groups, id panel) {
         if (DHValidateAweme(interactorAweme)) aweme = interactorAweme;
     }
     if (!DHValidateAweme(aweme)) return groups;
+    // v2.0-3 (user, 2026-12-11: 保存视频 / 接口保存 twice): the setter and the
+    // getter hook both run this, so a list that already went through it got
+    // our items a second time. Already merged for this video: leave it; for
+    // another video: take the old ones out first.
+    BOOL ours = NO, stale = NO;
+    for (id g in groups) {
+        id items = DHValueForKeySafe(g, @"groupArr");
+        if (![items isKindOfClass:[NSArray class]]) continue;
+        for (id it in (NSArray *)items) {
+            unsigned long long t = [DHValueForKeySafe(it, @"actionType") unsignedLongLongValue];
+            if (t < 7701 || t > 7706) continue;
+            ours = YES;
+            if (DHValueForKeySafe(it, @"awemeModel") != aweme) stale = YES;
+        }
+    }
+    if (ours && !stale) return groups;
+    if (ours) {
+        NSMutableArray *clean = [NSMutableArray array];
+        for (id g in groups) {
+            id items = DHValueForKeySafe(g, @"groupArr");
+            if (![items isKindOfClass:[NSArray class]]) { [clean addObject:g]; continue; }
+            NSMutableArray *kept = [NSMutableArray array];
+            for (id it in (NSArray *)items) {
+                unsigned long long t = [DHValueForKeySafe(it, @"actionType") unsignedLongLongValue];
+                if (t < 7701 || t > 7706) [kept addObject:it];
+            }
+            if (kept.count == [(NSArray *)items count]) { [clean addObject:g]; continue; }
+            if (!kept.count) continue;
+            id ng = DHFeedPanelGroupCopy(g, kept);
+            [clean addObject:ng ?: g];
+        }
+        groups = clean;
+    }
     BOOL album = DHStrictAlbumImagesOfAweme(aweme).count > 0;
     id video = DHValueForKeySafe(aweme, @"video");
     BOOL animated = DHValueForKeySafe(aweme, @"animatedImageVideoInfo") != nil;
