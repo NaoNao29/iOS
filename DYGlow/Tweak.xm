@@ -128,7 +128,6 @@ static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
 static void DHSchedulePublishBarGap(UIView *label);   // v1.68
 static void DHGapRefreshForController(UIViewController *vc);   // v1.7-11
-static void DHGapPreapplyForTimestampElement(id element);
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
@@ -457,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-10"
+#define DH_PLUGIN_VERSION @"2.1-0"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -683,10 +682,6 @@ static CGFloat dhGapEventLastTransformTy = 0;
 static CGFloat dhGapEventLastCaptionBottom = 0;
 static CGFloat dhGapEventLastBarTop = 0;
 static NSString *dhGapEventLastWriteProbe = nil;
-static CGFloat dhGapPreapplyCachedShift[5];
-static NSInteger dhGapPreapplyCount = 0;
-static NSInteger dhGapPreapplyHitCount = 0;
-static NSInteger dhGapPreapplyCorrectedCount = 0;
 static NSString *dhFavDefaultProbe = nil;   // v2.0-0
 static NSString *dhBarHotProbe = nil;   // v1.8-0: how the last 上升热点 bar was recognised
 static NSString *dhShareLiveWMProbe = nil;
@@ -1704,8 +1699,6 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhGapEventUnavailableKeeps, (long)dhGapEventConfirmedClears, (long)dhGapEventComposerRejects,
         dhGapEventLastTransformTy, dhGapEventLastCaptionBottom, dhGapEventLastBarTop,
         dhGapEventLastWriteProbe ?: @"未写入"];
-    [r appendFormat:@"预下移: 预移=%ld 次 命中=%ld 次 被修正=%ld 次\n",
-        (long)dhGapPreapplyCount, (long)dhGapPreapplyHitCount, (long)dhGapPreapplyCorrectedCount];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
     [r appendFormat:@"  停稳复核: %@\n  数据探查·相关搜索: %@\n  数据探查·合集: %@\n  数据探查·上升热点: %@\n  数据探查·无条: %@\n  相关搜索按数据排除: %ld 次\n  合集按数据排除: %ld 次\n  字段内容·相关搜索: %@\n  字段内容·合集: %@\n  字段内容·上升热点: %@\n  字段内容·无条: %@\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataColl ?: @"（还没遇到）", dhGapDataHot ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）", (long)dhGapDataDropped, (long)dhGapMixDropped, dhGapDataInner[1] ?: @"（还没遇到）", dhGapDataInner[2] ?: @"（还没遇到）", dhGapDataInner[3] ?: @"（还没遇到）", dhGapDataInner[0] ?: @"（还没遇到）"];
@@ -18901,14 +18894,10 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
     return %orig;
 }
 - (void)layoutElementView {
-    DHGapPreapplyForTimestampElement(self);
     %orig;
     DHPublishInfoApplyToElement(self);
     UILabel *dhGapLabel = DHValueForKeySafe(self, @"timestampLabel");
-    if ([dhGapLabel isKindOfClass:[UILabel class]]) {
-        DHGapPreapplyForTimestampElement(self);
-        DHSchedulePublishBarGap(dhGapLabel);
-    }
+    if ([dhGapLabel isKindOfClass:[UILabel class]]) DHSchedulePublishBarGap(dhGapLabel);
 }
 // v1.64 (DYYY DYYY.xm AWEPlayInteractionTimestampElement -timestampLabel):
 // apply in the label getter too, so the text is ours before Douyin
@@ -18924,15 +18913,6 @@ dispatch_async(dispatch_get_main_queue(), stripNow);
     }
     return label;
 }
-%end
-
-%group DHGapTimestampWillDisplay
-%hook AWEPlayInteractionTimestampElement
-- (void)viewController_willDisplay {
-    DHGapPreapplyForTimestampElement(self);
-    %orig;
-}
-%end
 %end
 
 // ---------- DYKiller Progress: video duration at the progress bar's right end ----------
@@ -20336,8 +20316,6 @@ static char kDHGapCellStateKey;
 @property (nonatomic) BOOL recomputing;
 @property (nonatomic) BOOL recomputeAgain;
 @property (nonatomic) CGFloat appliedGap;
-@property (nonatomic, copy) NSString *preapplyVideoKey;
-@property (nonatomic) CGFloat preappliedGap;
 @end
 
 @implementation DHGapCellState
@@ -20556,7 +20534,6 @@ static DHGapCellState *DHGapStateForLabel(UIView *label, BOOL create) {
         state.bar = nil;
         state.barKind = DHBarKindNone;
         state.lastGeometrySignature = nil;
-        state.preapplyVideoKey = nil;
     }
     if (videoKey.length) state.videoKey = videoKey;
     if (!state.bar) DHGapAttachKnownBar(state);
@@ -20608,8 +20585,6 @@ static void DHGapClearAppliedState(DHGapCellState *state, BOOL confirmed) {
     state.rightSearchBlock = nil;
     state.indicator = nil;
     state.appliedGap = 0;
-    if (state.preappliedGap > 0) dhGapPreapplyCorrectedCount++;
-    state.preappliedGap = 0;
     state.lastGeometrySignature = nil;
     if (confirmed && oldGap > 0) dhGapEventConfirmedClears++;
 }
@@ -20790,66 +20765,6 @@ static UIView *DHGapMovableBlock(DHGapCellState *state, UIView *bar, BOOL *compo
     return block;
 }
 
-static NSInteger DHGapDataBarKind(id aweme) {
-    if (DHAdSkipSafeGet(aweme, @"mixInfo")) return DHBarKindCollection;
-    id hotModels = DHAdSkipSafeGet(aweme, @"hotSpotListModel");
-    if ([hotModels isKindOfClass:[NSArray class]] && [(NSArray *)hotModels count]) return DHBarKindHot;
-    id anchor = DHAdSkipSafeGet(aweme, @"commonSearchAnchor");
-    id words = DHAdSkipSafeGet(anchor, @"suggestWords");
-    if ([words isKindOfClass:[NSArray class]] && [(NSArray *)words count]) return DHBarKindRelated;
-    return DHBarKindNone;
-}
-
-static CGFloat DHGapProgressSliderTop(DHGapCellState *state, UIView *space);
-
-static void DHGapRememberMeasuredShift(DHGapCellState *state, CGFloat shift) {
-    NSInteger kind = state.barKind;
-    if (kind != DHBarKindRelated && kind != DHBarKindCollection && kind != DHBarKindHot) return;
-    dhGapPreapplyCachedShift[kind] = shift;
-    if (state.preappliedGap <= 0) return;
-    if (fabs(state.preappliedGap - shift) > 0.5) dhGapPreapplyCorrectedCount++;
-    else dhGapPreapplyHitCount++;
-    state.preappliedGap = 0;
-}
-
-static void DHGapPreapplyForTimestampElement(id element) {
-    if (!element || ![NSThread isMainThread]) return;
-    UILabel *label = DHValueForKeySafe(element, @"timestampLabel");
-    if (![label isKindOfClass:[UILabel class]]) return;
-    id aweme = DHGapAwemeOf(label);
-    NSString *videoKey = aweme ? DHAwemeID(aweme) : nil;
-    if (!videoKey.length || [videoKey isEqualToString:@"?"]) return;
-    DHGapCellState *state = DHGapStateForLabel(label, YES);
-    if (!state || ![state.videoKey isEqualToString:videoKey] || state.bar) return;
-    NSInteger kind = DHGapDataBarKind(aweme);
-    if (kind == DHBarKindNone) {
-        if (state.preappliedGap > 0) DHGapClearAppliedState(state, YES);
-        return;
-    }
-    if ([state.preapplyVideoKey isEqualToString:videoKey] || DHGapIsAlbum(label)) return;
-    CGFloat shift = dhGapPreapplyCachedShift[kind];
-    if (shift <= 0) return;
-    UIView *block = DHGapMovableBlock(state, nil, NULL);
-    if (!block || !DHGlobalScaleComposeStack(block)) return;
-    UIView *cell = state.cell;
-    CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:cell]);
-    CGFloat contentBottom = DHBlockContentBottom(block, (UIWindow *)cell, 0);
-    if (contentBottom > -CGFLOAT_MAX / 2) labelBottom = MAX(labelBottom, contentBottom);
-    labelBottom -= [objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue];
-    CGFloat progressTop = DHGapProgressSliderTop(state, cell);
-    if (progressTop != CGFLOAT_MAX) shift = MIN(shift, MAX(0, progressTop - labelBottom - 6));
-    shift = MIN(shift, 90);
-    if (shift <= 0) return;
-    __block BOOL applied = NO;
-    [UIView performWithoutAnimation:^{ applied = DHGapSetExtra(block, shift); }];
-    if (!applied) return;
-    state.block = block;
-    state.appliedGap = shift;
-    state.preapplyVideoKey = videoKey;
-    state.preappliedGap = shift;
-    dhGapPreapplyCount++;
-}
-
 static CGFloat DHGapProgressSliderTop(DHGapCellState *state, UIView *space) {
     UIView *cell = state.cell;
     if (!cell || !dhDurationContainers) return CGFLOAT_MAX;
@@ -20931,13 +20846,6 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     CGFloat barTop = 0;
     CGRect barFrame = CGRectZero;
     if (!bar || !DHGapBarTopForState(state, &barTop, &barFrame)) {
-        if (!bar && state.preappliedGap > 0) {
-            id aweme = DHGapAwemeOf(label);
-            if (aweme && [DHAwemeID(aweme) isEqualToString:state.videoKey]
-                && DHGapDataBarKind(aweme) == DHBarKindNone) {
-                DHGapClearAppliedState(state, YES);
-            }
-        }
         dhGapEventUnavailableKeeps++;
         if (!bar && label.window && DHGapCellAtRest(cell, label.window)) DHGapDataProbe(label, 0);
         if (DHGapOnScreen(label) && !bar) dhBarGapProbe = [NSString stringWithFormat:@"视频 %@ · 条暂不可测，保留已有位移", state.videoKey];
@@ -21072,7 +20980,6 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         state.barKind = DHGapLiveKind(bar) > DHBarKindNone ? DHGapLiveKind(bar) : state.barKind;
         state.appliedGap = want;
         state.lastGeometrySignature = signature;
-        DHGapRememberMeasuredShift(state, want);
         dhGapEventUnchangedSkips++;
         return;
     }
@@ -21101,7 +21008,6 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     state.barKind = DHGapLiveKind(bar) > DHBarKindNone ? DHGapLiveKind(bar) : state.barKind;
     state.appliedGap = want;
     state.lastGeometrySignature = signature;
-    DHGapRememberMeasuredShift(state, want);
     if (DHGapCellAtRest(cell, label.window)) DHGapDataProbe(label, state.barKind);
     CGFloat writtenCaptionBottom = CGRectGetMaxY([label convertRect:label.bounds toView:space]);
     CGFloat writtenContentBottom = DHBlockContentBottom(block, (UIWindow *)space, 0);
@@ -21747,10 +21653,6 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 
 %ctor {
     %init;
-    Class timestampClass = NSClassFromString(@"AWEPlayInteractionTimestampElement");
-    if (timestampClass && class_getInstanceMethod(timestampClass, @selector(viewController_willDisplay))) {
-        %init(DHGapTimestampWillDisplay);
-    }
     // v1.64: plugin pages get Douyin's card colour on every cell (Douyin's
     // global cell appearance made them transparent on the grey page).
     {
