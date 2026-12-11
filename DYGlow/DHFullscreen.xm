@@ -36,6 +36,7 @@
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <math.h>
 
@@ -104,6 +105,13 @@
 @end
 
 @interface AWENormalModeTabBar : UITabBar
+@end
+
+@interface AWECommentInputBackgroundView : UIView
+@end
+
+@interface AWEAwemeDetailBottomBarCoordinator : NSObject
+- (UIView *)bottomBarBackgroundView;
 @end
 
 // v1.42 (item 1): 直播预览四层容器（41.4.0 已核实 ivar：
@@ -195,6 +203,12 @@ static NSUInteger gDHUnderlineHidden = 0;
 static BOOL gDHUnderlineFeedInstalled = NO;
 static BOOL gDHUnderlineStateInstalled = NO;
 static NSString *gDHUnderlineViewClassName = nil;
+static char kDHDetailBarOriginalBGKey;
+static char kDHDetailBarOriginalOpaqueKey;
+static char kDHDetailBarInputRootKey;
+static NSHashTable<UIView *> *gDHDetailBarSeenViews = nil;
+static NSUInteger gDHDetailBarCleared = 0;
+static BOOL gDHDetailBarHookInstalled = NO;
 
 // ---------- 类缓存（dispatch_once；全局 setFrame: 热路径只做一次 nextResponder + 两次 isKindOfClass） ----------
 static Class DHMergeClass(void) {
@@ -533,6 +547,122 @@ static void DHFullscreenTabBarRefresh(void) {
     });
 }
 
+// ---------- ⑤附：详情页评论底栏背景 ----------
+static const CGFloat kDHDetailBarTolerance = 0.5;
+
+static BOOL DHDetailBarColorIsOpaque(UIColor *color) {
+    return color && CGColorGetAlpha(color.CGColor) >= 0.98;
+}
+
+static BOOL DHDetailBarViewFillsSuperview(UIView *view) {
+    UIView *parent = view.superview;
+    if (!parent) return NO;
+    CGRect frame = view.frame;
+    CGRect bounds = parent.bounds;
+    return fabs(CGRectGetMinX(frame) - CGRectGetMinX(bounds)) <= kDHDetailBarTolerance
+        && fabs(CGRectGetMinY(frame) - CGRectGetMinY(bounds)) <= kDHDetailBarTolerance
+        && fabs(CGRectGetWidth(frame) - CGRectGetWidth(bounds)) <= kDHDetailBarTolerance
+        && fabs(CGRectGetHeight(frame) - CGRectGetHeight(bounds)) <= kDHDetailBarTolerance;
+}
+
+static UIView *DHDetailBarFillView(UIView *root, NSUInteger depth) {
+    if (!root) return nil;
+    for (UIView *subview in root.subviews) {
+        if (objc_getAssociatedObject(subview, &kDHDetailBarOriginalBGKey)) return subview;
+        if (!subview.hidden
+            && object_getClass(subview) == [UIView class]
+            && DHDetailBarViewFillsSuperview(subview)
+            && DHDetailBarColorIsOpaque(subview.backgroundColor)) {
+            return subview;
+        }
+        if (depth > 0) {
+            UIView *match = DHDetailBarFillView(subview, depth - 1);
+            if (match) return match;
+        }
+    }
+    return nil;
+}
+
+static void DHDetailBarApplyTarget(UIView *view, BOOL clear) {
+    if (!view) return;
+    id original = objc_getAssociatedObject(view, &kDHDetailBarOriginalBGKey);
+    if (clear) {
+        if (!original) {
+            objc_setAssociatedObject(view, &kDHDetailBarOriginalBGKey,
+                                     view.backgroundColor ?: (id)[NSNull null],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(view, &kDHDetailBarOriginalOpaqueKey,
+                                     @(view.opaque),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        BOOL changed = ![view.backgroundColor isEqual:[UIColor clearColor]] || view.opaque;
+        if (changed) {
+            view.backgroundColor = [UIColor clearColor];
+            view.opaque = NO;
+            gDHDetailBarCleared++;
+        }
+        return;
+    }
+    if (!original) return;
+    BOOL stillCleared = [view.backgroundColor isEqual:[UIColor clearColor]] && !view.opaque;
+    if (!stillCleared) {
+        // The host may have written a fresh native colour while fullscreen
+        // was off. Keep that state as the next fullscreen restore baseline.
+        objc_setAssociatedObject(view, &kDHDetailBarOriginalBGKey,
+                                 view.backgroundColor ?: (id)[NSNull null],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, &kDHDetailBarOriginalOpaqueKey,
+                                 @(view.opaque),
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    view.backgroundColor = original == [NSNull null] ? nil : (UIColor *)original;
+    NSNumber *opaque = objc_getAssociatedObject(view, &kDHDetailBarOriginalOpaqueKey);
+    if (opaque) view.opaque = opaque.boolValue;
+    objc_setAssociatedObject(view, &kDHDetailBarOriginalBGKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, &kDHDetailBarOriginalOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void DHDetailBarApplyInputBackground(UIView *background) {
+    if (!background) return;
+    [gDHDetailBarSeenViews addObject:background];
+    objc_setAssociatedObject(background, &kDHDetailBarInputRootKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *fill = DHDetailBarFillView(background, 1);
+    if (!fill) return;
+    [gDHDetailBarSeenViews addObject:fill];
+    DHDetailBarApplyTarget(fill, DHFullscreenOn());
+}
+
+static UIView *DHDetailBarCoordinatorBackground(id coordinator) {
+    SEL selector = @selector(bottomBarBackgroundView);
+    if (!coordinator || ![coordinator respondsToSelector:selector]) return nil;
+    id value = ((id (*)(id, SEL))objc_msgSend)(coordinator, selector);
+    return [value isKindOfClass:[UIView class]] ? value : nil;
+}
+
+static void DHDetailBarApplyCoordinator(id coordinator) {
+    UIView *background = DHDetailBarCoordinatorBackground(coordinator);
+    if (!background) return;
+    [gDHDetailBarSeenViews addObject:background];
+    DHDetailBarApplyTarget(background, DHFullscreenOn());
+}
+
+static void DHDetailBarRefresh(void) {
+    if (!gDHDetailBarSeenViews) return;
+    BOOL clear = DHFullscreenOn();
+    for (UIView *view in [gDHDetailBarSeenViews allObjects]) {
+        if ([objc_getAssociatedObject(view, &kDHDetailBarInputRootKey) boolValue]) {
+            UIView *fill = DHDetailBarFillView(view, 1);
+            if (fill) {
+                [gDHDetailBarSeenViews addObject:fill];
+                DHDetailBarApplyTarget(fill, clear);
+            }
+        } else {
+            DHDetailBarApplyTarget(view, clear);
+        }
+    }
+}
+
 // v1.29 (item 1): progress underline refresh — defined in the
 // ⑥ section below, called by DHFullscreenApplyToggle.
 static void DHProgressUnderlineRefresh(void);
@@ -546,6 +676,7 @@ void DHFullscreenApplyToggle(void) {
             for (NSUInteger i = 0; i < gDHRestoreCount; i++) gDHRestoreHooks[i]();
         }
         DHFullscreenTabBarRefresh();
+        DHDetailBarRefresh();
         // v1.29 (item 1): toggling fullscreen immediately fades /
         // restores the progress-bar under-view (the black band).
         DHProgressUnderlineRefresh();
@@ -564,6 +695,9 @@ NSString *DHFullscreenStats(void) {
         gDHLiveCardHookInstalled ? @"是" : @"否",
         gDHMergeHooksInstalled ? @"是" : @"否",
         gDHTabBarHookInstalled ? @"是" : @"否"];
+    [out appendFormat:@"详情底栏透明: 已装 %@，已清 %lu 次\n",
+        gDHDetailBarHookInstalled ? @"是" : @"否",
+        (unsigned long)gDHDetailBarCleared];
     [out appendFormat:@"表 setFrame补正=%lu 控制器布局补正=%lu（首页原生布局前 跑=%lu 补正=%lu，布局后 跑=%lu 补正=%lu；详情原生布局前 跑=%lu 补正=%lu，布局后 跑=%lu 补正=%lu）\n",
         (unsigned long)gDHTableSetFrame, (unsigned long)gDHTableLayout,
         (unsigned long)gDHFeedPreRuns, (unsigned long)gDHFeedPreAdjustments,
@@ -784,6 +918,34 @@ NSString *DHFullscreenStats(void) {
 - (void)layoutSubviews {
     %orig;
     DHBackdropApply(self);
+}
+%end
+
+%end
+
+%group DHFSDetailBarInput
+
+%hook AWECommentInputBackgroundView
+- (void)didMoveToWindow {
+    %orig;
+    DHDetailBarApplyInputBackground((UIView *)self);
+}
+
+- (void)layoutSubviews {
+    %orig;
+    DHDetailBarApplyInputBackground((UIView *)self);
+}
+%end
+
+%end
+
+%group DHFSDetailBarCoordinator
+
+%hook AWEAwemeDetailBottomBarCoordinator
+- (void)updateBottomBarBackgroundViewWithBottomBarView:(UIView *)bottomBarView {
+    %orig;
+    (void)bottomBarView;
+    DHDetailBarApplyCoordinator(self);
 }
 %end
 
@@ -1092,6 +1254,27 @@ static void DHVideoFeedTableRestore(void) {
         if (tabBarCls && class_getInstanceMethod(tabBarCls, @selector(layoutSubviews))) {
             %init(DHFSTabBar, AWENormalModeTabBar = tabBarCls);
             gDHTabBarHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+
+    // ⑤附：详情页评论底栏背景。输入背景和协调器各自检查、独立安装。
+    gDHDetailBarSeenViews = [NSHashTable weakObjectsHashTable];
+    @try {
+        Class inputCls = NSClassFromString(@"AWECommentInputBackgroundView");
+        if (inputCls
+            && class_getInstanceMethod(inputCls, @selector(didMoveToWindow))
+            && class_getInstanceMethod(inputCls, @selector(layoutSubviews))) {
+            %init(DHFSDetailBarInput, AWECommentInputBackgroundView = inputCls);
+            gDHDetailBarHookInstalled = YES;
+        }
+    } @catch (NSException *e) {}
+    @try {
+        Class coordinatorCls = NSClassFromString(@"AWEAwemeDetailBottomBarCoordinator");
+        if (coordinatorCls
+            && class_getInstanceMethod(coordinatorCls, @selector(updateBottomBarBackgroundViewWithBottomBarView:))
+            && class_getInstanceMethod(coordinatorCls, @selector(bottomBarBackgroundView))) {
+            %init(DHFSDetailBarCoordinator, AWEAwemeDetailBottomBarCoordinator = coordinatorCls);
+            gDHDetailBarHookInstalled = YES;
         }
     } @catch (NSException *e) {}
 

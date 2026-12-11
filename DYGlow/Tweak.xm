@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-5"
+#define DH_PLUGIN_VERSION @"2.0-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -746,6 +746,8 @@ static NSString *dhPrivacyReadBlockedProbe = nil;
 // v1.18 (item 13): global scale.
 static NSInteger dhGlobalScaleAppliedCount = 0;
 static NSString *dhGlobalScaleProbe = nil;
+static NSInteger dhGlobalScaleGapComposeWrites = 0;
+static NSInteger dhGlobalScaleGapStaleCorrections = 0;
 // v1.33: tab badge probe only — the DUXBadge text read when the
 // message list appears (evidence that local clearing works).
 static NSString *dhBadgeTabProbe = nil;
@@ -1725,7 +1727,9 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhCommentMenuSectionCalls, (long)dhCommentMenuModelCalls,
         (long)dhCommentMenuModelsSeen,
         dhCommentMenuProbe ? [@"\n  " stringByAppendingString:dhCommentMenuProbe] : @""];
-    [r appendFormat:@"全局缩放: %@（已应用 %ld 次）\n探查: %@\n", DHGlobalScaleDisplayText(), (long)dhGlobalScaleAppliedCount, dhGlobalScaleProbe ?: @"（未应用过）"];
+    [r appendFormat:@"全局缩放: %@（已应用 %ld 次）\n探查: %@\n间隙绝对合成: gap非零写入 %ld 次，旧键修正 %ld 次\n",
+        DHGlobalScaleDisplayText(), (long)dhGlobalScaleAppliedCount, dhGlobalScaleProbe ?: @"（未应用过）",
+        (long)dhGlobalScaleGapComposeWrites, (long)dhGlobalScaleGapStaleCorrections];
  [r appendString:@"\n\n"];
 [r appendFormat:@"进度条常显: %@（hook 调用 %ld 次，生效 %ld 次）\n进度条只显示已播: %@（布局 %ld 次，已淡出右侧 %ld 次）\n屏蔽灵动岛: %@（已拦截写入 %ld 次，前台登记 %ld 次，已清空 %ld 次）\n长按复制用户名: %@（已安装 %ld 个，复制 %ld 次）\n长按复制文案: %@（已安装 %ld 个，复制 %ld 次）\n复制评论去用户名: %@（点复制 %ld 次，已去名 %ld 次）\n显示视频时长: %@（已应用 %ld 次）\n显示发布时间: %@ 显示地区: %@（已应用 %ld 次，字号 %.0f pt）\n",
 DHProgressAlwaysVisibleEnabled()? @"开": @"关", (long)dhProgressAlwaysCalls, (long)dhProgressAlwaysEffective,
@@ -18423,47 +18427,64 @@ static BOOL DHStackIsInPlayInteractionVC(UIView *stack) {
     }
     return NO;
 }
-static void DHGlobalScaleApplyStack(UIView *stack) {
-    if (![stack isKindOfClass:[UIStackView class]]) return;
-    if (!DHStackIsInPlayInteractionVC(stack)) return;
+static BOOL DHGlobalScaleBaseTransform(UIView *stack, CGAffineTransform *outTransform,
+                                       BOOL *outRight, CGFloat *outLift) {
+    if (![stack isKindOfClass:[UIStackView class]]) return NO;
+    if (!DHStackIsInPlayInteractionVC(stack)) return NO;
     BOOL isRight = DHStackIsRight(stack);
     BOOL isLeft = !isRight && DHStackIsLeft(stack);
-    if (!isRight && !isLeft) return;
+    if (!isRight && !isLeft) return NO;
     CGFloat scale = DHGlobalScaleValue(isRight);
     CGFloat lift = DHDurationLiftForStack(stack);
+    CGAffineTransform base;
     if (scale == 0 || scale == 1.0) {
-        CGAffineTransform target = lift > 0 ? CGAffineTransformMakeTranslation(0, -lift) : CGAffineTransformIdentity;
-        if (!CGAffineTransformEqualToTransform(stack.transform, target)) {
-            stack.transform = target;
-            dhGlobalScaleAppliedCount++;
-            dhGlobalScaleProbe = [NSString stringWithFormat:@"%@ 恢复默认%@（已应用 %ld 次）", isRight ? @"右侧栏" : @"昵称文案", lift > 0 ? @"·文案上移12pt" : @"", (long)dhGlobalScaleAppliedCount];
-            DHDurationLiftNoteApplied(stack, lift);
-        }
-        return;
-    }
-    CGFloat ty = 0;
-    for (UIView *view in [stack.subviews copy]) {
-        CGFloat h = view.frame.size.height;
-        ty += (h - h * scale) / 2;
-    }
-    CGFloat w = stack.frame.size.width;
-    CGAffineTransform t;
-    if (isRight) {
-        CGFloat tx = (w - w * scale) / 2;
-        t = CGAffineTransformMake(scale, 0, 0, scale, tx, ty);
+        base = lift > 0 ? CGAffineTransformMakeTranslation(0, -lift) : CGAffineTransformIdentity;
     } else {
-        CGFloat tx = (w - w * scale) / 2 - w * (1 - scale);
-        t = CGAffineTransformMakeScale(scale, scale);
-        t = CGAffineTransformTranslate(t, tx / scale, ty / scale);
+        CGFloat ty = 0;
+        for (UIView *view in [stack.subviews copy]) {
+            CGFloat h = view.frame.size.height;
+            ty += (h - h * scale) / 2;
+        }
+        CGFloat w = stack.frame.size.width;
+        if (isRight) {
+            CGFloat tx = (w - w * scale) / 2;
+            base = CGAffineTransformMake(scale, 0, 0, scale, tx, ty);
+        } else {
+            CGFloat tx = (w - w * scale) / 2 - w * (1 - scale);
+            base = CGAffineTransformMakeScale(scale, scale);
+            base = CGAffineTransformTranslate(base, tx / scale, ty / scale);
+        }
+        if (lift > 0) base = CGAffineTransformTranslate(base, 0, -lift / scale);
     }
-    if (lift > 0) t = CGAffineTransformTranslate(t, 0, -lift / scale);
-    t.ty += [objc_getAssociatedObject(stack, &kDHBarGapTyKey) doubleValue];   // v1.7-8
-    if (!CGAffineTransformEqualToTransform(stack.transform, t)) {
-        stack.transform = t;
+    if (outTransform) *outTransform = base;
+    if (outRight) *outRight = isRight;
+    if (outLift) *outLift = lift;
+    return YES;
+}
+static BOOL DHGlobalScaleComposeStack(UIView *stack) {
+    CGAffineTransform base;
+    BOOL isRight = NO;
+    CGFloat lift = 0;
+    if (!DHGlobalScaleBaseTransform(stack, &base, &isRight, &lift)) return NO;
+    CGFloat gap = [objc_getAssociatedObject(stack, &kDHBarGapTyKey) doubleValue];
+    CGAffineTransform target = base;
+    target.ty += gap;   // v2.0-7: gap is composed with scale and duration lift
+    if (!CGAffineTransformEqualToTransform(stack.transform, target)) {
+        stack.transform = target;
         dhGlobalScaleAppliedCount++;
-        dhGlobalScaleProbe = [NSString stringWithFormat:@"%@ ×%@（已应用 %ld 次）", isRight ? @"右侧栏" : @"昵称文案", DHScaleRaw(isRight) ?: @"?", (long)dhGlobalScaleAppliedCount];
-        DHDurationLiftNoteApplied(stack, lift);
+        if (gap != 0) dhGlobalScaleGapComposeWrites++;
+        NSString *scaleText = DHGlobalScaleValue(isRight) == 0 || DHGlobalScaleValue(isRight) == 1.0
+            ? @"恢复默认" : [NSString stringWithFormat:@"×%@", DHScaleRaw(isRight) ?: @"?"];
+        dhGlobalScaleProbe = [NSString stringWithFormat:@"%@ %@%@（已应用 %ld 次）",
+            isRight ? @"右侧栏" : @"昵称文案", scaleText,
+            gap != 0 ? [NSString stringWithFormat:@"·间隙+%.0fpt", gap] : @"",
+            (long)dhGlobalScaleAppliedCount];
     }
+    DHDurationLiftNoteApplied(stack, lift);
+    return YES;
+}
+static void DHGlobalScaleApplyStack(UIView *stack) {
+    DHGlobalScaleComposeStack(stack);
 }
 static void DHGlobalScaleRefreshAll(void) {
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHGlobalScaleRefreshAll(); }); return; }
@@ -20265,11 +20286,17 @@ static UIView *DHGapRightColumn(UIView *root, UIWindow *win, UIView *block) {
 static void DHGapSetExtra(UIView *v, CGFloat want) {
     if (!v) return;
     CGFloat cur = [objc_getAssociatedObject(v, &kDHBarGapTyKey) doubleValue];
-    if (fabs(want - cur) < 1.0) return;
-    CGAffineTransform t = v.transform;
-    t.ty += want - cur;
-    v.transform = t;
+    if (cur != 0) {
+        CGAffineTransform base;
+        if (DHGlobalScaleBaseTransform(v, &base, NULL, NULL)) {
+            base.ty += cur;
+            if (!CGAffineTransformEqualToTransform(v.transform, base)) {
+                dhGlobalScaleGapStaleCorrections++;
+            }
+        }
+    }
     objc_setAssociatedObject(v, &kDHBarGapTyKey, want > 0 ? @(want) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DHGlobalScaleComposeStack(v);
 }
 // v1.7-10: 相关搜索 draws its text without a UILabel (window text scan
 // found 0), so the row's frame top (a transparent band above the text)
@@ -20435,10 +20462,52 @@ static void DHGapResetLabel(UIView *label) {
     objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static CGFloat DHGapClearNoBarShifts(UIView *label, UIView *root, UIView *cs) {
+    if (!label) return 0;
+    CGFloat cleared = 0;
+    UIView *knownBlock = objc_getAssociatedObject(label, &kDHBarGapShiftKey);
+    UIView *knownRight = objc_getAssociatedObject(label, &kDHBarGapRightKey);
+    CGFloat knownBlockTy = [objc_getAssociatedObject(knownBlock, &kDHBarGapTyKey) doubleValue];
+    CGFloat knownRightTy = [objc_getAssociatedObject(knownRight, &kDHBarGapTyKey) doubleValue];
+    if (knownBlockTy > 0) cleared = knownBlockTy;
+    if (knownRightTy > cleared) cleared = knownRightTy;
+    DHGapResetLabel(label);
+
+    UIView *cell = DHGapCellOf(label);
+    CGFloat maxH = (cs ? cs.bounds.size.height : label.window.bounds.size.height) * 0.45;
+    BOOL tall = NO;
+    UIView *candidate = nil;
+    for (UIView *u = label; u && u != cs; u = u.superview) {
+        if ([u isKindOfClass:[UITableViewCell class]]
+            || [u isKindOfClass:[UICollectionViewCell class]]
+            || [u isKindOfClass:[UIScrollView class]]) break;
+        CGFloat ty = [objc_getAssociatedObject(u, &kDHBarGapTyKey) doubleValue];
+        if (ty > 0) {
+            if (cleared <= 0) cleared = ty;
+            DHGapSetExtra(u, 0);
+        }
+        if (u.bounds.size.height > maxH) tall = YES;
+        if (!tall) candidate = u;
+    }
+    UIView *scanRoot = root ?: cell ?: label.superview;
+    UIView *scanSpace = cs ?: label.window;
+    UIView *right = candidate && scanRoot && scanSpace
+        ? DHGapRightColumn(scanRoot, scanSpace, candidate) : nil;
+    CGFloat rightTy = [objc_getAssociatedObject(right, &kDHBarGapTyKey) doubleValue];
+    if (rightTy > 0) {
+        if (cleared <= 0) cleared = rightTy;
+        DHGapSetExtra(right, 0);
+    }
+    return cleared;
+}
 static void DHGapDataProbe(UIView *label, NSInteger kind);   // v2.0-0 (plan B); kind 0 = no bar
 static void DHTightenPublishBarGapCore(UIView *label) {
     UIWindow *win = label.window;
-    if (!win || label.hidden) { dhBarGapProbe = @"发布行不在屏上"; return; }
+    if (!win || label.hidden) {
+        DHGapClearNoBarShifts(label, nil, nil);
+        dhBarGapProbe = @"发布行不在屏上";
+        return;
+    }
     UIView *gapCell = DHGapCellOf(label);
     UIViewController *vc = DHCurrentPlayInteractionVC(label);
     UIView *root = gapCell ?: ([vc isKindOfClass:[UIViewController class]] ? vc.view : nil);
@@ -20448,12 +20517,19 @@ static void DHTightenPublishBarGapCore(UIView *label) {
             if ([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]]) break;
         }
     }
-    if (!root) { dhBarGapProbe = @"找不到播放页"; return; }
+    if (!root) {
+        DHGapClearNoBarShifts(label, nil, win);
+        dhBarGapProbe = @"找不到播放页";
+        return;
+    }
     // v1.7-14: everything is measured in the video's own cell, so a
     // prefetched / mid-swipe video measures the same as a resting one and
     // its shift is in place before it shows (no visible move afterwards)
     UIWindow *cs = gapCell ? (UIWindow *)gapCell : win;
-    if (!gapCell && !DHGapOnScreen(label)) return;
+    if (!gapCell && !DHGapOnScreen(label)) {
+        DHGapClearNoBarShifts(label, root, win);
+        return;
+    }
     if (DHGapOnScreen(label)) DHGapCurrentLabel(label, YES);
     // v1.7-17: candidates are only the bars whose grey background was
     // cleared (the transparent 相关搜索 / 合集 bar itself); no geometry
@@ -20546,14 +20622,15 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     UIView *right = block ? DHGapRightColumn(gapCell ?: root, cs, block) : nil;
     UIView *prevRight = objc_getAssociatedObject(label, &kDHBarGapRightKey);
     if (prevRight && prevRight != right) DHGapSetExtra(prevRight, 0);
-    // v2.0-4: keep a shift while moving only when it was put on for this
-    // same video; any other shift goes at once (no stale shift)
-    NSString *appliedVk = objc_getAssociatedObject(label, &kDHGapAppliedVkKey);
-    BOOL sameApplied = appliedVk && labelVk && [appliedVk isEqualToString:labelVk];
-    if (!bar && !sameApplied && objc_getAssociatedObject(label, &kDHBarGapShiftKey)) DHGapResetLabel(label);
+    CGFloat clearedStaleTy = 0;
+    if (!bar) {
+        // v2.0-7: no valid bar means an absolute zero gap, even while the
+        // cell is moving. A later resting pass can apply a newly arrived bar.
+        clearedStaleTy = DHGapClearNoBarShifts(label, gapCell ?: root, cs);
+    }
     if (!bar && gapCell && !rest && DHGapOnScreen(label)) {
-        // v1.7-16: current video still moving; keep what it has and look
-        // again once it rests (the bar may be outside its cell)
+        // v1.7-16: current video is still moving; look again once it rests
+        // because the bar may be outside its cell.
         NSInteger n = [objc_getAssociatedObject(label, &kDHGapRestTriesKey) integerValue];
         if (n < 30) {
             objc_setAssociatedObject(label, &kDHGapRestTriesKey, @(n + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -20566,26 +20643,9 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         }
     }
     objc_setAssociatedObject(label, &kDHGapRestTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    CGFloat clearedStaleTy = 0;
     if (!block || !bar) {
         if (!bar) {
-            // v2.0-5 (diag 2026-12-11): the shift is stored on the block, the
-            // reset records on the label; a reused cell with a new label kept
-            // the last video's ty on the block. With no bar, clear any of our
-            // ty left on the label's ancestors (up to the cell) and the right column.
-            UIView *candidate = nil;
-            BOOL tall = NO;
-            CGFloat maxH = cs.bounds.size.height * 0.45;
-            for (UIView *u = label; u && u != cs; u = u.superview) {
-                if ([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]] || [u isKindOfClass:[UIScrollView class]]) break;
-                CGFloat ty = [objc_getAssociatedObject(u, &kDHBarGapTyKey) doubleValue];
-                if (ty > 0) { if (clearedStaleTy <= 0) clearedStaleTy = ty; DHGapSetExtra(u, 0); }
-                if (u.bounds.size.height > maxH) tall = YES;
-                if (!tall) candidate = u;
-            }
-            UIView *candidateRight = candidate ? DHGapRightColumn(gapCell ?: root, cs, candidate) : nil;
-            CGFloat staleRightTy = candidateRight ? [objc_getAssociatedObject(candidateRight, &kDHBarGapTyKey) doubleValue] : 0;
-            if (staleRightTy > 0) { DHGapSetExtra(candidateRight, 0); if (clearedStaleTy <= 0) clearedStaleTy = staleRightTy; }
+            if (rest) DHGapDataProbe(label, 0);
         }
         DHGapSetExtra(prevRight, 0);
         DHGapSetIndTy(objc_getAssociatedObject(label, &kDHGapIndViewKey), 0);
@@ -20598,18 +20658,22 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         if (clearedStaleTy > 0) dhBarGapProbe = [dhBarGapProbe stringByAppendingFormat:@"；块残留下移 %.0fpt → 已清", clearedStaleTy];
         return;
     }
-    // v1.7-8: the block can already carry a transform (our own ×0.95
-    // global scale on AWEElementStackView); our shift rides on top of it
-    // and the scale code keeps it (kDHBarGapTyKey).
+    // v2.0-7: compose the current base before reading geometry, so a stale
+    // transform can never be mistaken for the caption's unshifted position.
+    DHGlobalScaleComposeStack(block);
     CGFloat shift = [objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue];
-    CGFloat labelBottomRaw = CGRectGetMaxY([label convertRect:label.bounds toView:cs]);
-    CGFloat blockBottom = DHBlockContentBottom(block, cs, 0);
-    // only lines that sit above the bar count (the bar itself is never in the block)
-    if (blockBottom > labelBottomRaw && blockBottom <= labelBottomRaw + 50 && blockBottom < barTop + shift + 2) labelBottomRaw = blockBottom;
-    CGFloat labelBottom = labelBottomRaw - shift;
-    CGFloat gap = barTop - labelBottom;
-    CGFloat want = (gap > 8 && gap < 160) ? MIN(gap - 6, 90) : 0;   // v1.7-4: text-to-text gap 6pt
-    want = round(want);   // v1.7-9: whole points, no back-and-forth on sub-point jitter
+    CGFloat labelBottomWithGap = CGRectGetMaxY([label convertRect:label.bounds toView:cs]);
+    CGFloat blockBottomWithGap = DHBlockContentBottom(block, cs, 0);
+    CGFloat captionBottomWithGap = labelBottomWithGap;
+    if (blockBottomWithGap > -CGFLOAT_MAX / 2) {
+        captionBottomWithGap = MAX(captionBottomWithGap, blockBottomWithGap);
+    }
+    CGFloat captionBottom = captionBottomWithGap - shift;
+    CGFloat gap = barTop - captionBottom;
+    CGFloat maxShift = MAX(0, barTop - captionBottom - 6);
+    CGFloat want = (gap > 8 && gap < 160)
+        ? MIN(MIN(gap - 6, 90), maxShift) : 0;   // v2.0-7: real block bottom, 6pt target, bar-top clamp
+    want = MIN(round(want), floor(maxShift));   // v1.7-9: whole points, no back-and-forth on sub-point jitter
     // v1.9-10: 图文 — move the page indicator below the bar, or keep the gap
     UIView *ind = nil;
     NSString *indNote = nil;
@@ -20675,8 +20739,12 @@ static BOOL DHGapChainHidden(UIView *v) {
     return NO;
 }
 static void DHTightenPublishBarGap(UIView *label) {
-    if (!label.window) return;
+    if (!label.window) {
+        DHGapClearNoBarShifts(label, nil, nil);
+        return;
+    }
     if (DHGapChainHidden(label)) {
+        DHGapClearNoBarShifts(label, nil, label.window);
         NSInteger n = [objc_getAssociatedObject(label, &kDHGapHiddenTriesKey) integerValue];
         if (n >= 30) return;
         objc_setAssociatedObject(label, &kDHGapHiddenTriesKey, @(n + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -20703,7 +20771,14 @@ static void DHGapMeasureSoon(UIView *label) {
     UIViewController *vc = cell ? nil : DHCurrentPlayInteractionVC(label);
     if (cell) objc_setAssociatedObject(cell, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     else if (vc) objc_setAssociatedObject(vc, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!label.window || (!cell && !DHGapOnScreen(label))) return;   // v1.7-14: cells measure offscreen too
+    if (!label.window) {
+        DHGapClearNoBarShifts(label, nil, nil);
+        return;
+    }
+    if (!cell && !DHGapOnScreen(label)) {
+        DHGapClearNoBarShifts(label, nil, label.window);
+        return;
+    }   // v1.7-14: cells measure offscreen too
     if ([pending containsObject:label]) return;
     [pending addObject:label];
     __weak UIView *wl = label;
