@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-8"
+#define DH_PLUGIN_VERSION @"2.0-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -6894,8 +6894,10 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
 @property (nonatomic, copy) void (^panelOnSelect)(NSInteger index);
 @property (nonatomic, strong) UIView *panelCard;
 @property (nonatomic) BOOL panelThemed;   // v1.8-10: follows the two-finger panel style
+@property (nonatomic) BOOL panelUsesLiquidRows;
 @property (nonatomic, strong) UIView *panelTriangle;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *panelRows;
+@property (nonatomic, strong) NSMutableArray<UIView *> *panelRowBackgrounds;
 @end
 @implementation DHGlassOptionPanelViewController
 + (void)showFrom:(UIViewController *)vc title:(NSString *)title options:(NSArray<NSString *> *)options current:(NSInteger)current onSelect:(void (^)(NSInteger))onSelect {
@@ -6920,6 +6922,7 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     panel.panelCurrent = -1;
     panel.panelOnSelect = onSelect;
     panel.panelThemed = YES;
+    panel.panelUsesLiquidRows = YES;
     panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
     panel.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [vc presentViewController:panel animated:YES completion:nil];
@@ -6960,23 +6963,35 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     if (self.panelThemed) titleLabel.textColor = [UIColor whiteColor];
     [host addSubview:titleLabel];
     NSMutableArray *rows = [NSMutableArray array];
+    NSMutableArray *rowBackgrounds = [NSMutableArray array];
+    BOOL liquidRows = self.panelThemed && self.panelUsesLiquidRows && DHPanelStyle() == 1;
     for (NSInteger i = 0; i < (NSInteger)self.panelOptions.count; i++) {
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
         row.tag = 2000 + i;
         NSString *label = self.panelOptions[i];
         if (i == self.panelCurrent) label = [@"✓ " stringByAppendingString:label];
         [row setTitle:label forState:UIControlStateNormal];
-        row.titleLabel.font = [UIFont systemFontOfSize:15 weight:(i == self.panelCurrent ? UIFontWeightSemibold : UIFontWeightRegular)];
+        row.titleLabel.font = [UIFont systemFontOfSize:15 weight:(liquidRows || i == self.panelCurrent ? UIFontWeightSemibold : UIFontWeightRegular)];
         [row setTitleColor:self.panelThemed ? [UIColor whiteColor] : [UIColor labelColor] forState:UIControlStateNormal];
-        row.backgroundColor = self.panelThemed ? DHPanelCellColor() : [UIColor systemGray5Color];
+        row.backgroundColor = liquidRows ? [UIColor clearColor]
+            : (self.panelThemed ? DHPanelCellColor() : [UIColor systemGray5Color]);
         row.layer.cornerRadius = 13;
         if (self.panelThemed) row.titleLabel.adjustsFontSizeToFitWidth = YES;
         row.clipsToBounds = YES;
         [row addTarget:self action:@selector(dhPanelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        if (liquidRows) {
+            UIView *background = DHPanelCardBackgroundViewR(14);
+            background.userInteractionEnabled = NO;
+            background.translatesAutoresizingMaskIntoConstraints = YES;
+            background.frame = row.frame;
+            [host addSubview:background];
+            [rowBackgrounds addObject:background];
+        }
         [host addSubview:row];
         [rows addObject:row];
     }
     self.panelRows = rows;
+    self.panelRowBackgrounds = rowBackgrounds;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -7001,8 +7016,10 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     UILabel *titleLabel = (UILabel *)[DHCardHost(self.panelCard) viewWithTag:1001];
     titleLabel.frame = CGRectMake(16, 18, cardW - 32, 22);
     CGFloat y = 18 + 22 + 14;
-    for (UIButton *row in self.panelRows) {
+    for (NSUInteger i = 0; i < self.panelRows.count; i++) {
+        UIButton *row = self.panelRows[i];
         row.frame = CGRectMake(16, y, cardW - 32, 46);
+        if (i < self.panelRowBackgrounds.count) self.panelRowBackgrounds[i].frame = row.frame;
         [row viewWithTag:4346].frame = row.bounds;
         y += 46 + 8;
     }
