@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.0-4"
+#define DH_PLUGIN_VERSION @"2.0-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -20566,7 +20566,27 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         }
     }
     objc_setAssociatedObject(label, &kDHGapRestTriesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat clearedStaleTy = 0;
     if (!block || !bar) {
+        if (!bar) {
+            // v2.0-5 (diag 2026-12-11): the shift is stored on the block, the
+            // reset records on the label; a reused cell with a new label kept
+            // the last video's ty on the block. With no bar, clear any of our
+            // ty left on the label's ancestors (up to the cell) and the right column.
+            UIView *candidate = nil;
+            BOOL tall = NO;
+            CGFloat maxH = cs.bounds.size.height * 0.45;
+            for (UIView *u = label; u && u != cs; u = u.superview) {
+                if ([u isKindOfClass:[UITableViewCell class]] || [u isKindOfClass:[UICollectionViewCell class]] || [u isKindOfClass:[UIScrollView class]]) break;
+                CGFloat ty = [objc_getAssociatedObject(u, &kDHBarGapTyKey) doubleValue];
+                if (ty > 0) { if (clearedStaleTy <= 0) clearedStaleTy = ty; DHGapSetExtra(u, 0); }
+                if (u.bounds.size.height > maxH) tall = YES;
+                if (!tall) candidate = u;
+            }
+            UIView *candidateRight = candidate ? DHGapRightColumn(gapCell ?: root, cs, candidate) : nil;
+            CGFloat staleRightTy = candidateRight ? [objc_getAssociatedObject(candidateRight, &kDHBarGapTyKey) doubleValue] : 0;
+            if (staleRightTy > 0) { DHGapSetExtra(candidateRight, 0); if (clearedStaleTy <= 0) clearedStaleTy = staleRightTy; }
+        }
         DHGapSetExtra(prevRight, 0);
         DHGapSetIndTy(objc_getAssociatedObject(label, &kDHGapIndViewKey), 0);
         objc_setAssociatedObject(label, &kDHGapIndViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -20575,6 +20595,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         objc_setAssociatedObject(label, &kDHGapAppliedVkKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (rest && !bar) DHGapDataProbe(label, 0);
         dhBarGapProbe = [NSString stringWithFormat:@"没对上底部条（视频 %@，别的视频的条 %ld 个，已不是条 %ld 个，候选 %lu 个，%@）发布行 %@ y%.0f-%.0f；%@", labelVk ?: @"?", (long)dropVideo, (long)dropKind, (unsigned long)views.count, bar ? @"无可移动的块" : @"都不在发布行下方", NSStringFromClass([label class]), CGRectGetMinY(labelF), labelBottom0, [why componentsJoinedByString:@"；"]];
+        if (clearedStaleTy > 0) dhBarGapProbe = [dhBarGapProbe stringByAppendingFormat:@"；块残留下移 %.0fpt → 已清", clearedStaleTy];
         return;
     }
     // v1.7-8: the block can already carry a transform (our own ×0.95
