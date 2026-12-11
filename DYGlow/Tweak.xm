@@ -20790,7 +20790,7 @@ static BOOL DHGapBarTopForState(DHGapCellState *state, CGFloat *outTop, CGRect *
     UIView *visibleBar = DHBarTextView(bar, 0) ?: bar;
     CGRect frame = [visibleBar convertRect:visibleBar.bounds toView:cell];
     if (visibleBar == bar) {
-        CGFloat contentTop = DHBarContentTop(bar, cell, 0);
+        CGFloat contentTop = DHBarContentTop(bar, (UIWindow *)cell, 0);
         if (contentTop != CGFLOAT_MAX && contentTop > CGRectGetMinY(frame)
             && contentTop < CGRectGetMaxY(frame)) {
             frame.size.height = CGRectGetMaxY(frame) - contentTop;
@@ -20849,7 +20849,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     }
 
     CGFloat labelBottom = CGRectGetMaxY([label convertRect:label.bounds toView:space]);
-    CGFloat contentBottom = DHBlockContentBottom(block, space, 0);
+    CGFloat contentBottom = DHBlockContentBottom(block, (UIWindow *)space, 0);
     if (contentBottom > -CGFLOAT_MAX / 2) labelBottom = MAX(labelBottom, contentBottom);
     if (!DHTransformsNear(beforeBaseCompose, block.transform, 0.01)) {
         if ([objc_getAssociatedObject(block, &kDHBarGapTyKey) doubleValue] == 0) dhGapEventWrites++;
@@ -20990,7 +20990,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     state.lastGeometrySignature = signature;
     if (DHGapCellAtRest(cell, label.window)) DHGapDataProbe(label, state.barKind);
     CGFloat writtenCaptionBottom = CGRectGetMaxY([label convertRect:label.bounds toView:space]);
-    CGFloat writtenContentBottom = DHBlockContentBottom(block, space, 0);
+    CGFloat writtenContentBottom = DHBlockContentBottom(block, (UIWindow *)space, 0);
     if (writtenContentBottom > -CGFLOAT_MAX / 2) writtenCaptionBottom = MAX(writtenCaptionBottom, writtenContentBottom);
     dhGapEventLastTransformTy = block.transform.ty;
     dhGapEventLastCaptionBottom = writtenCaptionBottom;
