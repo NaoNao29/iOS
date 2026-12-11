@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-0"
+#define DH_PLUGIN_VERSION @"2.1-1"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -674,6 +674,9 @@ static NSInteger dhGapBarLayoutEvents = 0;
 static NSInteger dhGapBarStateEvents = 0;
 static NSInteger dhGapEventMergedRecomputes = 0;
 static NSInteger dhGapEventWrites = 0;
+static NSInteger dhGapInstantSync = 0, dhGapInstantPrefetch = 0, dhGapInstantOnScreenLate = 0, dhGapInstantLater = 0, dhGapInstantNoBarClears = 0;   // v2.1-1
+static double dhGapInstantBarToWriteMs = -1, dhGapInstantShowToWriteMs = -1;   // v2.1-1 (CACurrentMediaTime)
+static NSString *dhGapBarFirstProbe = nil;   // v2.1-1
 static NSInteger dhGapEventUnchangedSkips = 0;
 static NSInteger dhGapEventUnavailableKeeps = 0;
 static NSInteger dhGapEventConfirmedClears = 0;
@@ -1699,6 +1702,11 @@ static NSString *DHDiagnosisReport(void) {
         (long)dhGapEventUnavailableKeeps, (long)dhGapEventConfirmedClears, (long)dhGapEventComposerRejects,
         dhGapEventLastTransformTy, dhGapEventLastCaptionBottom, dhGapEventLastBarTop,
         dhGapEventLastWriteProbe ?: @"未写入"];
+    [r appendFormat:@"  即时到位: 栏首现同步写入=%ld 预加载cell写入=%ld 屏内后才写入=%ld 后续修正=%ld 无栏清零=%ld 最近首现→写入=%@ 最近cell显示→写入=%@\n",
+        (long)dhGapInstantSync, (long)dhGapInstantPrefetch, (long)dhGapInstantOnScreenLate, (long)dhGapInstantLater, (long)dhGapInstantNoBarClears,
+        dhGapInstantBarToWriteMs >= 0 ? [NSString stringWithFormat:@"%.0fms", dhGapInstantBarToWriteMs] : @"—",
+        dhGapInstantShowToWriteMs >= 0 ? [NSString stringWithFormat:@"%.0fms", dhGapInstantShowToWriteMs] : @"—"];
+    [r appendFormat:@"  栏元素探查: %@\n", dhGapBarFirstProbe ?: @"（还没遇到）"];
     [r appendFormat:@"  相关搜索最近: %@\n  合集最近: %@\n  上升热点最近: %@\n", dhBarGapProbeRelated ?: @"（未对上过）", dhBarGapProbeCollection ?: @"（未对上过）", dhBarGapProbeHot ?: @"（未对上过）"];
     [r appendFormat:@"  图文分页条: %@\n", dhGapIndProbe ?: @"（还没遇到图文）"];
     [r appendFormat:@"  停稳复核: %@\n  数据探查·相关搜索: %@\n  数据探查·合集: %@\n  数据探查·上升热点: %@\n  数据探查·无条: %@\n  相关搜索按数据排除: %ld 次\n  合集按数据排除: %ld 次\n  字段内容·相关搜索: %@\n  字段内容·合集: %@\n  字段内容·上升热点: %@\n  字段内容·无条: %@\n", dhGapSettleProbe ?: @"（还没跑过）", dhGapDataWith ?: @"（还没遇到）", dhGapDataColl ?: @"（还没遇到）", dhGapDataHot ?: @"（还没遇到）", dhGapDataWithout ?: @"（还没遇到）", (long)dhGapDataDropped, (long)dhGapMixDropped, dhGapDataInner[1] ?: @"（还没遇到）", dhGapDataInner[2] ?: @"（还没遇到）", dhGapDataInner[3] ?: @"（还没遇到）", dhGapDataInner[0] ?: @"（还没遇到）"];
@@ -20316,6 +20324,11 @@ static char kDHGapCellStateKey;
 @property (nonatomic) BOOL recomputing;
 @property (nonatomic) BOOL recomputeAgain;
 @property (nonatomic) CGFloat appliedGap;
+@property (nonatomic, copy) NSString *writtenKey;   // v2.1-1: video the shift was first written for
+@property (nonatomic, copy) NSString *shownKey;     // v2.1-1: video whose publish line first laid out
+@property (nonatomic) CFTimeInterval shownAt;
+@property (nonatomic) CFTimeInterval barSeenAt;
+@property (nonatomic) BOOL syncWriting;
 @end
 
 @implementation DHGapCellState
@@ -20440,9 +20453,11 @@ static BOOL DHGapBarReallyVisible(UIView *v, UIView *cell, UIWindow *win) {
     for (UIView *u = v; u && u != cell && u != win; u = u.superview) {
         if (u.hidden || u.alpha < 0.05 || u.layer.opacity < 0.05) return NO;
     }
-    CGRect f = [v convertRect:v.bounds toView:win];
+    // v2.1-1: a prefetched cell lies outside the window bounds; test in the cell's own space
+    UIView *space = cell ?: (UIView *)win;
+    CGRect f = [v convertRect:v.bounds toView:space];
     if (f.size.width < 20 || f.size.height < 8) return NO;
-    if (!CGRectIntersectsRect(f, win.bounds)) return NO;
+    if (!CGRectIntersectsRect(f, space.bounds)) return NO;
     if ([v isKindOfClass:[UILabel class]]) { NSString *t = ((UILabel *)v).text ?: ((UILabel *)v).attributedText.string; return t.length > 0; }
     return v.subviews.count == 0 || DHBarContentTop(v, win, 0) != CGFLOAT_MAX;
 }
@@ -20521,6 +20536,8 @@ static BOOL DHGapIsAlbum(UIView *label) {
 static void DHGapScheduleState(DHGapCellState *state);
 static void DHGapClearAppliedState(DHGapCellState *state, BOOL confirmed);
 static void DHGapAttachKnownBar(DHGapCellState *state);
+static void DHGapWriteNow(DHGapCellState *state, NSString *how);   // v2.1-1
+static NSString *gDHGapHow = nil;   // v2.1-1: which bar event is running (diag)
 
 static DHGapCellState *DHGapStateForLabel(UIView *label, BOOL create) {
     UIView *cell = DHGapCellOf(label);
@@ -20529,14 +20546,24 @@ static DHGapCellState *DHGapStateForLabel(UIView *label, BOOL create) {
     state.label = label;
     objc_setAssociatedObject(cell, &kDHPublishLabelKey, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSString *videoKey = DHGapVideoKey(label);
+    BOOL switched = NO;
+    CGFloat oldGap = 0;
     if (videoKey.length && state.videoKey.length && ![state.videoKey isEqualToString:videoKey]) {
+        // v2.1-1: reused cell / new video: the old shift goes at once
+        oldGap = state.appliedGap;
         DHGapClearAppliedState(state, YES);
         state.bar = nil;
         state.barKind = DHBarKindNone;
         state.lastGeometrySignature = nil;
+        state.writtenKey = nil;
+        state.barSeenAt = 0;
+        switched = YES;
     }
     if (videoKey.length) state.videoKey = videoKey;
-    if (!state.bar) DHGapAttachKnownBar(state);
+    BOOL hadBar = state.bar != nil;
+    if (!hadBar) DHGapAttachKnownBar(state);
+    if (switched && oldGap > 0 && !state.bar) dhGapInstantNoBarClears++;
+    if (!hadBar && state.bar) DHGapWriteNow(state, @"复用cell已知栏");
     return state;
 }
 
@@ -20571,6 +20598,7 @@ static void DHGapRegisterBarForPairing(UIView *bar, NSInteger kind) {
     }
     state.bar = bar;
     state.barKind = kind;
+    DHGapWriteNow(state, gDHGapHow ?: @"栏清理登记");
     DHGapScheduleState(state);
 }
 
@@ -20586,6 +20614,7 @@ static void DHGapClearAppliedState(DHGapCellState *state, BOOL confirmed) {
     state.indicator = nil;
     state.appliedGap = 0;
     state.lastGeometrySignature = nil;
+    state.writtenKey = nil;
     if (confirmed && oldGap > 0) dhGapEventConfirmedClears++;
 }
 
@@ -20624,6 +20653,7 @@ static DHGapCellState *DHGapStateMatchingBarView(UIView *view) {
 
 static void DHGapBarLayoutEvent(UIView *view) {
     if (!view) return;
+    gDHGapHow = @"layoutSubviews";
     NSInteger kind = DHGapLiveKind(view);
     DHGapCellState *state = DHGapStateMatchingBarView(view);
     if (!state && kind <= DHBarKindNone) return;
@@ -20648,11 +20678,13 @@ static void DHGapBarLayoutEvent(UIView *view) {
         DHGapRegisterBarForPairing(state.bar ?: view, kind);
         return;
     }
+    DHGapWriteNow(state, @"layoutSubviews");
     DHGapScheduleState(state);
 }
 
 static void DHGapBarStateEvent(UIView *view, BOOL visible) {
     if (!view) return;
+    gDHGapHow = visible ? @"显示(setHidden/setAlpha/didMoveToWindow)" : nil;
     DHGapCellState *state = DHGapStateMatchingBarView(view);
     NSInteger kind = state ? state.barKind : DHGapLiveKind(view);
     if (!state && !DHGapIsClearedBar(view) && kind <= DHBarKindNone) return;
@@ -20665,6 +20697,7 @@ static void DHGapBarStateEvent(UIView *view, BOOL visible) {
     if (!visible) {
         DHGapClearBarPair(state);
     } else {
+        DHGapWriteNow(state, gDHGapHow);
         DHGapScheduleState(state);
     }
 }
@@ -20835,6 +20868,18 @@ static NSString *DHGapGeometrySignature(UIView *block, UIView *bar, CGFloat capt
         block, bar, captionBottom, barTop, want, base.a, base.b, base.c, base.d, base.tx, base.ty];
 }
 
+// v2.1-1: timing of the first write per video (diag)
+static void DHGapNoteWrite(DHGapCellState *state, UIView *label) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (state.writtenKey.length && [state.writtenKey isEqualToString:state.videoKey]) { dhGapInstantLater++; return; }
+    state.writtenKey = state.videoKey;
+    BOOL onScreen = DHGapOnScreen(label);
+    if (state.syncWriting) dhGapInstantSync++;
+    if (!onScreen) dhGapInstantPrefetch++;
+    else if (!state.syncWriting) dhGapInstantOnScreenLate++;
+    if (state.barSeenAt > 0) dhGapInstantBarToWriteMs = (now - state.barSeenAt) * 1000.0;
+    if (state.shownAt > 0 && [state.shownKey isEqualToString:state.videoKey]) dhGapInstantShowToWriteMs = (now - state.shownAt) * 1000.0;
+}
 static void DHTightenPublishBarGapCore(UIView *label) {
     DHGapCellState *state = DHGapStateForLabel(label, YES);
     if (!state || !state.videoKey.length || !state.cell) {
@@ -20846,6 +20891,12 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     CGFloat barTop = 0;
     CGRect barFrame = CGRectZero;
     if (!bar || !DHGapBarTopForState(state, &barTop, &barFrame)) {
+        // v2.1-1: keep a shift only while this video still has its confirmed bar
+        if (!state.bar && state.appliedGap > 0) {
+            DHGapClearAppliedState(state, YES);
+            dhGapInstantNoBarClears++;
+            return;
+        }
         dhGapEventUnavailableKeeps++;
         if (!bar && label.window && DHGapCellAtRest(cell, label.window)) DHGapDataProbe(label, 0);
         if (DHGapOnScreen(label) && !bar) dhBarGapProbe = [NSString stringWithFormat:@"视频 %@ · 条暂不可测，保留已有位移", state.videoKey];
@@ -20999,6 +21050,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
         }
     }
     if (want <= 0 && !DHTransformsNear(beforeBlock, block.transform, 0.01)) dhGapEventWrites++;
+    if (want > 0) DHGapNoteWrite(state, label);
 
     state.block = block;
     state.bar = bar;
@@ -21077,6 +21129,33 @@ static void DHGapScheduleState(DHGapCellState *state) {
     });
 }
 
+// v2.1-1: the bar's first appearance (or first usable layout / unhide) writes
+// the shift in the same pass, also on a prefetched cell; geometry is
+// cell-local. The merged async pass still follows as the correction.
+static void DHGapWriteNow(DHGapCellState *state, NSString *how) {
+    if (!state) return;
+    if (![NSThread isMainThread]) { DHGapScheduleState(state); return; }
+    UIView *label = state.label;
+    UIView *bar = state.bar;
+    if (!label || !state.cell || !bar || !label.window) return;
+    if (state.barSeenAt <= 0) {
+        state.barSeenAt = CACurrentMediaTime();
+        dhGapBarFirstProbe = [NSString stringWithFormat:@"类名=%@ 首现方法=%@ 首现时cell在屏内=%@",
+            NSStringFromClass([bar class]), how ?: @"?", DHGapOnScreen(state.cell) ? @"是" : @"否"];
+    }
+    if (state.writtenKey.length && [state.writtenKey isEqualToString:state.videoKey]) return;
+    if (state.recomputing) { state.recomputeAgain = YES; return; }
+    state.recomputing = YES;
+    state.syncWriting = YES;
+    @try { DHTightenPublishBarGap(label); } @catch (NSException *e) { }
+    state.syncWriting = NO;
+    state.recomputing = NO;
+    if (state.recomputeAgain) {
+        state.recomputeAgain = NO;
+        DHGapScheduleState(state);
+    }
+}
+
 static void DHGapMeasureSoon(UIView *label) {
     if (!label) return;
     DHGapCellState *state = DHGapStateForLabel(label, YES);
@@ -21085,6 +21164,12 @@ static void DHGapMeasureSoon(UIView *label) {
     DHGapScheduleState(state);
 }
 static void DHSchedulePublishBarGap(UIView *label) {
+    // v2.1-1: first layout of the publish line per video = "cell shown" (diag)
+    DHGapCellState *shown = label ? DHGapStateForLabel(label, YES) : nil;
+    if (shown.videoKey.length && ![shown.shownKey isEqualToString:shown.videoKey]) {
+        shown.shownKey = shown.videoKey;
+        shown.shownAt = CACurrentMediaTime();
+    }
     DHGapMeasureSoon(label);
     // the bar can arrive a moment later; check again then.
     // v1.7-11 (perf): one delayed re-check per label at a time, not one
