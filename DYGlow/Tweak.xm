@@ -456,7 +456,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-1"
+#define DH_PLUGIN_VERSION @"2.1-2"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -10290,14 +10290,14 @@ static void DHDismissSortPanel(void) {
     DHSortButtonOpenState(NO);
     [mask removeFromSuperview];
     if (!panel) return;
-    // v1.69: the closing panel takes no touches, and the glass is faded via
-    // its effect (alpha on a glass effect view stalls rendering).
+    // v2.1-2: the panel is a plain container holding the glass card, so it
+    // shrinks back into the button with transform + alpha; the glass effect
+    // itself is never animated.
     panel.userInteractionEnabled = NO;
     CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
-    UIVisualEffectView *ev = [panel isKindOfClass:[UIVisualEffectView class]] ? (UIVisualEffectView *)panel : nil;
     [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionAllowUserInteraction animations:^{
         panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.2, 0.2);
-        if (ev) { ev.effect = nil; ev.contentView.alpha = 0; } else panel.alpha = 0;
+        panel.alpha = 0;
     } completion:^(__unused BOOL f) { [panel removeFromSuperview]; }];
 }
 
@@ -10320,26 +10320,33 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     CGFloat H = pad * 2 + rowH * modes.count;
     CGFloat x = MIN(MAX(CGRectGetMidX(bf) - W / 2, 10), CGRectGetWidth(win.bounds) - W - 10);
     CGFloat y = CGRectGetMaxY(bf) + 12;
-    UIVisualEffect *eff = DHLiquidGlassEffect() ?: [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-    UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:eff];
-    panel.frame = CGRectMake(x, y, W, H);
-    panel.layer.cornerRadius = 24;
-    if (@available(iOS 13.0, *)) panel.layer.cornerCurve = kCACornerCurveContinuous;
-    panel.clipsToBounds = YES;
-    panel.layer.borderWidth = 0.6;
-    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.25].CGColor;
+    // v2.1-2: same card as the option panel (DHPanelCardBackgroundViewR, fixed
+    // 22pt corners via cornerConfiguration, Dark; 毛玻璃 style uses
+    // DHGlassBackgroundView like the other panels). It sits in a plain
+    // container that carries the open/close transform + alpha.
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(x, y, W, H)];
+    panel.backgroundColor = [UIColor clearColor];
     if (@available(iOS 13.0, *)) panel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    UIView *tint = [[UIView alloc] initWithFrame:panel.bounds];
-    tint.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
-    tint.userInteractionEnabled = NO;
-    [panel.contentView addSubview:tint];
+    UIView *card = DHPanelStyle() == 1 ? DHPanelCardBackgroundViewR(22) : DHGlassBackgroundView();
+    card.userInteractionEnabled = YES;
+    if (DHPanelStyle() != 1) {
+        card.layer.borderWidth = 0.5;
+        card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        card.layer.cornerRadius = 22;
+        if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.clipsToBounds = YES;
+    }
+    card.frame = panel.bounds;
+    card.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [panel addSubview:card];
+    UIView *host = DHCardHost(card);
     UIColor *accent = DHIconTintColor();
     for (NSInteger i = 0; i < (NSInteger)modes.count; i++) {
         BOOL on = [modes[i] isEqualToString:current];
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
         row.tag = i;
         row.frame = CGRectMake(pad, pad + rowH * i, W - pad * 2, rowH);
-        row.layer.cornerRadius = 16;
+        row.layer.cornerRadius = 14;
         if (@available(iOS 13.0, *)) row.layer.cornerCurve = kCACornerCurveContinuous;
         row.backgroundColor = on ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor clearColor];
         row.tintColor = on ? accent : [UIColor whiteColor];
@@ -10361,24 +10368,22 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
             row.titleEdgeInsets = UIEdgeInsetsMake(0, 7, 0, -7);
         }
         [row addTarget:[DHSortMenuTarget shared] action:@selector(dhPick:) forControlEvents:UIControlEventTouchUpInside];
-        [panel.contentView addSubview:row];
+        [host addSubview:row];
     }
     [win addSubview:panel];
     dhSortPanelView = panel;
 
     CGFloat dx = dhSortPanelOrigin.x - panel.center.x, dy = dhSortPanelOrigin.y - panel.center.y;
     panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, dy), 0.2, 0.2);
-    panel.effect = nil;
-    panel.contentView.alpha = 0;
+    panel.alpha = 0;
     DHSortButtonOpenState(YES);
     [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction animations:^{
         panel.transform = CGAffineTransformIdentity;
-        panel.effect = eff;
-        panel.contentView.alpha = 1;
+        panel.alpha = 1;
     } completion:nil];
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v1.68 液态玻璃弹层（按钮下方居中）当前档=%@", DHSortModeDisplayName(current)];
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v2.1-2 液态玻璃弹层（与选项面板同构：DHPanelCardBackgroundViewR(22) 固定圆角+Dark，容器 transform+alpha 动画）面板样式=%@ 当前档=%@", DHPanelStyleName(DHPanelStyle()), DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
