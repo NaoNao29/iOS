@@ -20492,7 +20492,7 @@ static CGFloat DHGapClearNoBarShifts(UIView *label, UIView *root, UIView *cs) {
     UIView *scanRoot = root ?: cell ?: label.superview;
     UIView *scanSpace = cs ?: label.window;
     UIView *right = candidate && scanRoot && scanSpace
-        ? DHGapRightColumn(scanRoot, scanSpace, candidate) : nil;
+        ? DHGapRightColumn(scanRoot, (UIWindow *)scanSpace, candidate) : nil;
     CGFloat rightTy = [objc_getAssociatedObject(right, &kDHBarGapTyKey) doubleValue];
     if (rightTy > 0) {
         if (cleared <= 0) cleared = rightTy;
@@ -20679,7 +20679,7 @@ static void DHTightenPublishBarGapCore(UIView *label) {
     NSString *indNote = nil;
     if (want > 0 && DHGapIsAlbum(label)) {
         CGRect indF = CGRectZero;
-        ind = DHGapFindIndicator(root, cs, block, barRow, labelBottom - 30, barTop + 2, &indF);
+        ind = DHGapFindIndicator(root, cs, block, barRow, captionBottom - 30, barTop + 2, &indF);
         CGRect barF = [bar convertRect:bar.bounds toView:cs];
         CGFloat floorY = CGRectGetMaxY([root convertRect:root.bounds toView:cs]);
         if (ind) {
