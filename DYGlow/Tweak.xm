@@ -458,7 +458,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-5"
+#define DH_PLUGIN_VERSION @"2.1-6"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -12148,6 +12148,7 @@ static BOOL DHShareProbeClassIsSubclassOf(Class cls, Class base) {
 }
 
 static BOOL DHShareProbeIsRelatedClassName(NSString *name) {
+    if ([name hasPrefix:@"_TtG"] || [name containsString:@"ArrayStorage"]) return NO;
     NSString *lower = [name lowercaseString];
     return [lower containsString:@"share"] || [lower containsString:@"contact"] || [lower containsString:@"user"]
         || [lower containsString:@"target"] || [lower containsString:@"conversation"] || [lower containsString:@"session"];
@@ -12230,6 +12231,42 @@ static void DHShareProbeAppendIdentifierFields(NSMutableString *out, id obj, NSS
     else [out appendFormat:@"%@ %@ ids=未发现候选字段\n", label, DHShareProbeClassName(obj)];
 }
 
+// Metadata only for unknown layouts; never decode Swift value storage.
+static void DHShareProbeAppendModelSchema(NSMutableString *out, id obj) {
+    if (!obj) return;
+    NSString *marker = [NSString stringWithFormat:@"schema %@:", DHShareProbeClassName(obj)];
+    if ([out rangeOfString:marker].location != NSNotFound) return;
+    [out appendFormat:@"%@\n", marker];
+    NSUInteger emitted = 0;
+    for (Class c = object_getClass(obj); c && c != [NSObject class] && emitted < 24; c = class_getSuperclass(c)) {
+        unsigned int count = 0;
+        Ivar *ivs = class_copyIvarList(c, &count);
+        for (unsigned int i = 0; i < count && emitted < 24; i++, emitted++) {
+            [out appendFormat:@" %s[%@]", ivar_getName(ivs[i]) ?: "?", DHShareProbeIvarEncoding(ivs[i])];
+        }
+        free(ivs);
+        objc_property_t *ps = class_copyPropertyList(c, &count);
+        for (unsigned int i = 0; i < count && emitted < 32; i++, emitted++) {
+            [out appendFormat:@" p:%s[%s]", property_getName(ps[i]) ?: "?", property_getAttributes(ps[i]) ?: ""];
+        }
+        free(ps);
+    }
+    [out appendString:@"\n"];
+    // Getter signatures reveal safe ObjC access paths without invoking them.
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(object_getClass(obj), &count);
+    NSUInteger getters = 0;
+    for (unsigned int i = 0; i < count && getters < 16; i++) {
+        NSString *name = NSStringFromSelector(method_getName(methods[i]));
+        if (method_getNumberOfArguments(methods[i]) != 2) continue;
+        if (!DHShareProbeIsIdentifierField(name.UTF8String) && !DHShareProbeIsRelatedClassName(name)) continue;
+        [out appendFormat:@" getter:%@[%s]", name, method_getTypeEncoding(methods[i]) ?: ""];
+        getters++;
+    }
+    free(methods);
+    [out appendString:@"\n"];
+}
+
 static void DHShareProbeAppendModelSample(NSMutableString *out, id obj, NSString *label) {
     if (!obj) return;
     DHShareProbeAppendIdentifierFields(out, obj, label);
@@ -12241,6 +12278,17 @@ static void DHShareProbeAppendModelSample(NSMutableString *out, id obj, NSString
         id nested = DHShareProbeReadObjectIvar(obj, link.UTF8String, nil, nil, allowUntyped, YES, &encoding, &className);
         if (nested) {
             DHShareProbeAppendIdentifierFields(out, nested, [label stringByAppendingFormat:@".%@", link]);
+            DHShareProbeAppendModelSchema(out, nested);
+            // Only explicitly object-encoded association fields; no empty encodings here.
+            for (NSString *key in @[@"user", @"userModel", @"contact", @"contactModel", @"conversation", @"conversationModel"]) {
+                NSString *enc = nil;
+                NSString *cn = nil;
+                id related = DHShareProbeReadObjectIvar(nested, key.UTF8String, [NSObject class], nil, NO, NO, &enc, &cn);
+                if (related) {
+                    DHShareProbeAppendIdentifierFields(out, related, [link stringByAppendingFormat:@".%@", key]);
+                    DHShareProbeAppendModelSchema(out, related);
+                }
+            }
             break;
         } else if (encoding && ![encoding isEqualToString:@"<no ivar>"]) {
             [out appendFormat:@"%@.%@ link enc=%@ class=%@ skipped\n", label, link, encoding, className ?: @"<not read>"];
@@ -12324,7 +12372,13 @@ static void DHShareProbeAppendArrayCoverage(NSMutableString *out, NSArray *items
 static void DHShareProbeAppendDataField(NSMutableString *out, id controller, const char *field) {
     NSString *name = [NSString stringWithUTF8String:field ?: "?"];
     BOOL isArrayField = [name isEqualToString:@"transpondShareModelList"] || [name isEqualToString:@"selectedShareModels"];
-    BOOL knownModelReference = [name isEqualToString:@"recentShareModel"] || [name isEqualToString:@"shareModel"];
+    // v2.1-5 confirmed shareModel is Swift Array storage, not a class reference.
+    if ([name isEqualToString:@"shareModel"]) {
+        Ivar iv = class_getInstanceVariable(object_getClass(controller), field);
+        [out appendFormat:@"shareModel enc=%@ SwiftArray<CellModel>: layout unread; displayed count from cv\n", DHShareProbeIvarEncoding(iv)];
+        return;
+    }
+    BOOL knownModelReference = [name isEqualToString:@"recentShareModel"];
     NSString *encoding = nil;
     NSString *className = nil;
     id value = DHShareProbeReadObjectIvar(controller, field, isArrayField ? [NSArray class] : nil, nil,
