@@ -12616,7 +12616,6 @@ static NSArray<NSNumber *> *DHAvatarOrderedSourceIndexes(UICollectionView *cv) {
     NSInteger contactCount = MAX(itemCount - 1, 0); // the native trailing “更多” item never participates
     NSMutableArray<NSNumber *> *indexes = [NSMutableArray arrayWithCapacity:(NSUInteger)contactCount];
     for (NSInteger i = 0; i < contactCount; i++) {
-        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])];
         [indexes addObject:@(i)];
     }
     if (!DHAvatarOrderEnabled() || !DHAvatarOrderStoredIDs().count || !dhAvatarCurrentPathKeys.count
