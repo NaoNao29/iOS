@@ -13,10 +13,11 @@
 - 隐藏“建群并发送”识别/应用、诊断与半屏数据源过滤：`DHApplyShareButtonsFrom`、`DHDiagnosisReport`、`setBottomButtons:` → `Tweak.xm:11382`、`1664`、`17969`
 - 评论长按分享页按钮预隐藏 hook、动态识别、全组隐藏/扩宽、周期重扫与诊断：`DHShareAddTextButtonClass`、`DHShareAddTextInstallPreHideHooks`、`DHShareAddTextButtonsByLabel`、`DHFixShareButtons`、`DHShareAddTextFixInCommentPanelController`、`DHShareAddTextCommentPanelScanTick`、`DHShareAddTextStartCommentPanelScan` → `Tweak.xm:11637`、`11685`、`11716`、`11845`、`11982`、`12032`、`12047`；输入区/选区 Hook → `12059`、`12090`；生命周期提前应用/周期复扫 → `18919`、`18920`、`18963`、`19021`、`19045`、`19046`；诊断 → `1734`
 - 区域手势与头像栏拖动区域隔离：`DHAvatarTouchIsInShareList`、`DHHandleGestureAtPoint` → `Tweak.xm:12187`、`14685`
-- 双指设置面板单次边缘返回保护：`DHGlassNavController`、`DHGlassBackPopLocked`、`gestureRecognizerShouldBegin:`、`dhEdgePan:` → `Tweak.xm:17333`、`17331`、`17417`、`17481`
-- 头像排序设置入口图标、操作方式、分套编辑/恢复与点击路由：分享设置行 → `Tweak.xm:15212`；设置页 → `15711`；设置/编辑控制器 → `23591`、`23539`；操作方式/编辑行 → `23620`、`23631`；分类「区域手势」→ `15875`
+- 区域手势动作列表、旧动作配置回退与液态玻璃选择面板：`DHGestureAction`、`DHAllActions`、`DHGestureActionPickerViewController` → `Tweak.xm:1477`、`1496`、`15002`；清除按钮常显 → `Tweak.xm:16183`
+- 双指设置面板右滑返回单次保护（每个 pan 仅能结束自身启动的 pop，覆盖滚动列表）：`DHGlassBackPopLocked`、`dhConfigureBackPanScrollViews`、`gestureRecognizerShouldBegin:`、`navigationController:didShowViewController:animated:`、`dhEdgePan:` → `Tweak.xm:17343`、`17399`、`17456`、`17482`、`17520`
+- 已移除主页分页强制刷新实验项，启动时清理旧偏好键；收藏分页过滤仍保留：`DHDefaults`、`DHProfileTabsHideRefresh` → `Tweak.xm:1010`、`19845`
+- 头像排序设置入口图标、操作方式、分套编辑/恢复与点击路由：分享设置行 → `Tweak.xm:15221`；设置页 → `15716`；设置/编辑控制器 → `23618`、`23566`；操作方式/编辑行 → `23637`、`23658`；分类「区域手势」→ `15879`
 - 插播广告设置行（关键词/锚点、关键词内容、每段次数）：`tableView:cellForRowAtIndexPath:` → `Tweak.xm:15278`、`15281`、`15284`、`15287`；编辑弹窗 → `15548`、`15566`
-- 分享页、广告页与搜索结果：`DHSettingsPage` → 分享 case 3 `Tweak.xm:15827`、广告 page 13 `15852`；`DHSettingsMainLayout` → `15873`；`DHSettingsSearchIndex`、`dhSearchChanged:` → `15913`、`16372`
+- 分享页、广告页与搜索结果：`DHSettingsPage` → 分享 case 3 `Tweak.xm:15832`、广告 page 13 `15856`；`DHSettingsMainLayout` → `15877`；`DHSettingsSearchIndex`、`dhSearchChanged:` → `15917`、`16377`
 - 配置删除/备份/恢复：`DHAboutViewController`、二次确认删除、plist 导出、文件选择与校验恢复 → `Tweak.xm:16566`、`16623`、`16654`、`16674`、`16698`、`16721`
-- 个人主页分页强制刷新（保留，支持当前可见分页即时更新）：设置行 `Tweak.xm:15316`；诊断 `1905`；`DHProfileTabsForceRefreshEnabled`、`DHProfileTabsRefresh` → `19817`、`19820`
-- 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:475`；control 包版本 → `control:3`
+- 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:474`；control 包版本 → `control:3`

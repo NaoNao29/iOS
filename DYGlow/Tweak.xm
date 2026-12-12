@@ -98,8 +98,7 @@ static void DHDownloadAndShareCommentAudio(NSString *audioContent, NSString *use
 static void DHProfileTopBarRefresh(void);
 static void DHProfileHeaderRefresh(void);
 static void DHProfileNameAreaRefresh(void);
-static void DHProfileTabsRefresh(void);
-static BOOL DHProfileTabsForceRefreshEnabled(void);
+static void DHProfileTabsHideRefresh(void);
 static NSString *DHProfileCleanStatusReport(void);
 // v1.33: forward declaration (defined after the viewDidAppear
 // fallback hook that calls it; diagnostic read only).
@@ -472,7 +471,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.2-3"
+#define DH_PLUGIN_VERSION @"2.2-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1010,7 +1009,12 @@ static void DHMigrateFromOldName(NSUserDefaults *d) {
 }
 static NSUserDefaults *DHDefaults(void) {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ @try { DHMigrateFromOldName([NSUserDefaults standardUserDefaults]); } @catch (NSException *e) { } });
+    dispatch_once(&once, ^{
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        @try { DHMigrateFromOldName(defaults); } @catch (NSException *e) { }
+        [defaults removeObjectForKey:@"DYGlowProfileTabsForceRefresh"];
+        [defaults synchronize];
+    });
     return [NSUserDefaults standardUserDefaults];
 }
 
@@ -1471,8 +1475,17 @@ static NSString *DHGestureKey(NSInteger zone, BOOL isLongPress) {
 }
 
 static NSString *DHGestureAction(NSInteger zone, BOOL isLongPress) {
-    NSString *a = [DHDefaults() stringForKey:DHGestureKey(zone, isLongPress)];
-    return a.length ? a : @"default";
+    NSUserDefaults *defaults = DHDefaults();
+    NSString *key = DHGestureKey(zone, isLongPress);
+    NSString *a = [defaults stringForKey:key];
+    if (!a.length) return @"default";
+    if (![DHAllActions() containsObject:a]) {
+        [defaults removeObjectForKey:key];
+        [defaults synchronize];
+        DHPrefCacheReset();
+        return @"default";
+    }
+    return a;
 }
 
 static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *action) {
@@ -1482,11 +1495,10 @@ static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *actio
 
 static NSArray<NSString *> *DHAllActions(void) {
     return @[@"default", @"comment", @"share", @"favorite", @"like", @"follow",
-             @"next", @"prev", @"speed", @"mute", @"copylink", @"author", @"download", @"saveimage",
+             @"copylink", @"download", @"saveimage",
              // v1.16 (item 6): every new v1.16 feature is gesture-triggerable.
              @"apisave",   // v1.7-20
-             @"duration", @"publishinfo", @"sortcycle",
-             @"sorttoggle", @"expandtoggle", @"topchannel", @"bottombar"];
+             @"sortcycle"];
 }
 
 static NSString *DHActionDisplayName(NSString *action) {
@@ -1902,7 +1914,6 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
     } else {
         [r appendString:@"最近运行的刷新: （未运行过）\n"];
     }
-    [r appendFormat:@"主页分页强制刷新: %@（默认关）\n", DHProfileTabsForceRefreshEnabled() ? @"开" : @"关"];
     [r appendString:@"\n【区域手势（当前配置）】\n"];
     for (NSInteger zone = 1; zone <= 4; zone++) {
         [r appendFormat:@"%ld区 双击: %@ / 长按: %@\n", (long)zone,
@@ -6830,8 +6841,6 @@ static void DHApplyCurrentSort(void) {
         // v1.19 (item 5): diagnosis floating button switch.
         case 275: key = @"DYGlowShowDiagButton"; break;
         // v1.20 (crash fix): table-stretch kill-switch.
-        // v1.21: profile-tab forced refresh kill-switch, default OFF.
-        case 277: key = @"DYGlowProfileTabsForceRefresh"; break;
         case 278: key = @"DYGlowFullscreenEnabled"; break;
         // v1.52: related-search/collection bar background transparency.
         case 279: key = @"DYGlowRelatedBarTransparent"; break;
@@ -6874,7 +6883,6 @@ static void DHApplyCurrentSort(void) {
         DHApplyCurrentSort();
     } else if (sender.tag == 241 && sender.isOn) DHApplyCurrentSort();
     else if (sender.tag == 275) DHDiagButtonRefresh();
-    else if (sender.tag == 277) DHProfileCleanRefreshAll();
     else if (sender.tag == 278) DHFullscreenApplyToggle();
     else if (sender.tag == 279 || sender.tag == 280 || sender.tag == 286) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
     else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
@@ -7537,7 +7545,7 @@ static void DHProfileCleanRefreshAll(void) {
     DHProfileTopBarRefresh();
     DHProfileHeaderRefresh();
     DHProfileNameAreaRefresh();
-    DHProfileTabsRefresh();
+    DHProfileTabsHideRefresh();
     UIWindow *win = DHKeyWindow();
     if (win) [win setNeedsLayout];
 
@@ -15016,9 +15024,7 @@ static void DHArmShareTick(NSString *trigger) {
     [dim addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:dim];
 
-    // v1.9: screen-CENTERED liquid-glass dialog (not a bottom sheet,
-    // not an actionSheet): side margins, 24pt corners, systemMaterial
-    // blur, max 70% of screen height, rows scroll inside.
+    // Centered action picker follows the same glass style as the settings panel.
     CGSize screen = [UIScreen mainScreen].bounds.size;
     NSArray *actions = DHAllActions();
     CGFloat rowH = 48;
@@ -15032,15 +15038,18 @@ static void DHArmShareTick(NSString *trigger) {
     UIView *sheet = [[UIView alloc] initWithFrame:CGRectMake(sheetX, sheetY, sheetW, sheetH)];
     sheet.backgroundColor = [UIColor clearColor];
     sheet.layer.cornerRadius = 24;
-    sheet.layer.borderWidth = 0.5;
-    sheet.layer.borderColor = [UIColor separatorColor].CGColor;
+    if (@available(iOS 13.0, *)) sheet.layer.cornerCurve = kCACornerCurveContinuous;
+    BOOL liquid = DHPanelStyle() == 1;
+    sheet.layer.borderWidth = liquid ? 0.8 : 0.5;
+    sheet.layer.borderColor = [UIColor colorWithWhite:1 alpha:liquid ? 0.32 : 0.12].CGColor;
     sheet.clipsToBounds = YES;
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:DHEffectForWindowMode()];
-    blur.frame = sheet.bounds;
-    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    blur.layer.cornerRadius = 24;
-    blur.clipsToBounds = YES;
-    [sheet addSubview:blur];
+    UIView *sheetBG = DHPanelBackgroundView();
+    sheetBG.frame = sheet.bounds;
+    sheetBG.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    sheetBG.userInteractionEnabled = NO;
+    sheetBG.layer.cornerRadius = 24;
+    sheetBG.clipsToBounds = YES;
+    [sheet addSubview:sheetBG];
     [self.view addSubview:sheet];
     self.sheetView = sheet;
 
@@ -15311,10 +15320,6 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsNavCell(tableView, @"长按倍速边缘宽度", DHSpeedEdgeWidthDisplayText(), @"slider.horizontal.3");
         }
         // v1.20 (crash fix): table-stretch kill-switch, default OFF.
-        // v1.21: profile-tab forced refresh kill-switch, default OFF.
-        if (indexPath.row == 5) {
-            return DHSettingsSwitchCell(tableView, @"主页分页强制刷新（实验）", @"默认关闭；分页移除下次打开主页时生效。打开后改分页设置会立即刷新主页", @"arrow.triangle.2.circlepath", DHProfileTabsForceRefreshEnabled(), 277);
-        }
         // v1.28 (item 8): 视频全屏总开关，默认关（之前全屏是闪退嫌疑项，先让用户手动开）。
         if (indexPath.row == 7) {
             return DHSettingsSwitchCell(tableView, @"双指长按呼出设置", @"在首页两根手指同时长按，弹出本设置面板", @"hand.raised", DHTwoFingerSettingsEnabled(), 281);
@@ -15837,7 +15842,6 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"消息页 · 列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
             @{@"t": @"个人主页 · 自己的主页", @"f": @"只对自己的个人主页生效；改动后返回主页即生效。", @"i": [DHRowRange(4, 18) arrayByAddingObject:@[@4, @20]]},
             @{@"t": @"个人主页 · 收藏", @"f": @"隐藏只是看不见、点原位置照样有效；移除连位置一起去掉，后面的分类往前补。", @"i": DHRows(4, @[@19, @21, @22, @23, @24, @25])},
-            @{@"t": @"个人主页 · 实验", @"f": @"", @"i": @[@[@10, @5]]},
         ];
         case 8: return @[
             @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
@@ -16176,6 +16180,7 @@ static BOOL gDHPanelSearchEditing = NO;
     search.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
     search.clipsToBounds = YES;
     search.returnKeyType = UIReturnKeySearch;
+    search.clearButtonMode = UITextFieldViewModeAlways;
     search.leftView.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
     search.delegate = self;
     // v2.0-6 (user, 2026-12-11): results follow the typing, in the panel
@@ -17331,13 +17336,25 @@ static void DHUpgradeCheckView(UIView *view) {
 
 static __weak UINavigationController *dhGlassBackPopOwner = nil;
 static NSTimeInterval dhGlassBackPopStart = 0;
+static BOOL dhGlassBackPopInFlight = NO;
+static BOOL dhGlassBackPopGestureEnded = YES;
+static BOOL dhGlassBackPopDidShow = YES;
+static char kDHGlassScrollBackPanRequirementKey;
 static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
+    if (!dhGlassBackPopInFlight) return NO;
     UINavigationController *owner = dhGlassBackPopOwner;
-    if (owner && now - dhGlassBackPopStart >= 1.2 && !owner.transitionCoordinator) {
+    BOOL transitionActive = owner.transitionCoordinator != nil;
+    BOOL completed = dhGlassBackPopGestureEnded && dhGlassBackPopDidShow && !transitionActive;
+    BOOL timedOut = dhGlassBackPopStart > 0 && now - dhGlassBackPopStart >= 2.0 && !transitionActive;
+    if (completed || timedOut) {
         dhGlassBackPopOwner = nil;
-        owner = nil;
+        dhGlassBackPopStart = 0;
+        dhGlassBackPopInFlight = NO;
+        dhGlassBackPopGestureEnded = YES;
+        dhGlassBackPopDidShow = YES;
+        return NO;
     }
-    return owner != nil || (dhGlassBackPopStart > 0 && now - dhGlassBackPopStart < 0.6);
+    return YES;
 }
 @interface DHGlassNavController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView *dhTopFade;
@@ -17346,6 +17363,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 @property (nonatomic, strong) UIView *dhBackground;
 @property (nonatomic, strong) UIPercentDrivenInteractiveTransition *dhInteraction;
 @property (nonatomic, assign) NSTimeInterval dhLastBackPopStart;
+@property (nonatomic, assign) BOOL dhBackPanOwnsPop;
 @property (nonatomic, strong) id dhThemeToken;
 @end
 @implementation DHGlassNavController
@@ -17366,6 +17384,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     edge.maximumNumberOfTouches = 1;
     [self.view addGestureRecognizer:edge];
     self.dhBackPan = edge;
+    [self dhConfigureBackPanScrollViews];
     __weak DHGlassNavController *ws = self;
     self.dhThemeToken = [[NSNotificationCenter defaultCenter] addObserverForName:kDHSettingsThemeNote object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
         [ws dhRestyle];
@@ -17375,6 +17394,23 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     [super viewDidAppear:animated];
     // Keep UIKit's native pop recognizer disabled after nested transitions.
     self.interactivePopGestureRecognizer.enabled = NO;
+    [self dhConfigureBackPanScrollViews];
+}
+- (void)dhConfigureBackPanScrollViews {
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *scroll = (UIScrollView *)view;
+            if (scroll.panGestureRecognizer != self.dhBackPan
+                && ![objc_getAssociatedObject(scroll, &kDHGlassScrollBackPanRequirementKey) boolValue]) {
+                [scroll.panGestureRecognizer requireGestureRecognizerToFail:self.dhBackPan];
+                objc_setAssociatedObject(scroll, &kDHGlassScrollBackPanRequirementKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+        for (UIView *subview in view.subviews) [stack addObject:subview];
+    }
 }
 - (void)dealloc {
     if (self.dhThemeToken) [[NSNotificationCenter defaultCenter] removeObserver:self.dhThemeToken];
@@ -17427,15 +17463,10 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     return v.x > 0 && fabs(v.x) > fabs(v.y);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
-    // the page's own vertical scroll waits for a horizontal back swipe to fail
-    // (v1.7-5: see shouldReceiveTouch below for switches / sliders)
-    return g == self.dhBackPan && [other.view isKindOfClass:[UIScrollView class]];
+    return NO;
 }
-// v1.7-5: grouped rows (cells with switches) kept the swipe. Run beside
-// any non-scroll recogniser; a touch that starts on a switch or slider
-// stays theirs.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return g == self.dhBackPan && ![other.view isKindOfClass:[UIScrollView class]];
+    return NO;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
     if (g != self.dhBackPan) return YES;
@@ -17450,7 +17481,12 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (void)navigationController:(UINavigationController *)nc didShowViewController:(UIViewController *)vc animated:(BOOL)animated {
     self.dhInteraction = nil;
-    if (dhGlassBackPopOwner == nc) dhGlassBackPopOwner = nil;
+    if (dhGlassBackPopOwner == nc) {
+        dhGlassBackPopDidShow = YES;
+        DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
+    }
+    self.interactivePopGestureRecognizer.enabled = NO;
+    [self dhConfigureBackPanScrollViews];
     [self dhLayoutTopFade];
 }
 - (void)dhLayoutTopFade {
@@ -17482,27 +17518,41 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     }
 }
 - (void)dhEdgePan:(UIPanGestureRecognizer *)g {
+    if (g != self.dhBackPan) return;
     CGFloat w = MAX(CGRectGetWidth(self.view.bounds), 1);
     CGFloat t = [g translationInView:self.view].x;
     CGFloat progress = MIN(MAX(t / w, 0), 1);
     switch (g.state) {
         case UIGestureRecognizerStateBegan: {
             NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            self.dhBackPanOwnsPop = NO;
             if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || DHGlassBackPopLocked(now)) return;
             self.dhLastBackPopStart = now;
             dhGlassBackPopStart = self.dhLastBackPopStart;
             dhGlassBackPopOwner = self;
+            dhGlassBackPopInFlight = YES;
+            dhGlassBackPopGestureEnded = NO;
+            dhGlassBackPopDidShow = NO;
+            self.dhBackPanOwnsPop = YES;
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
             if (![self popViewControllerAnimated:YES]) {
                 self.dhInteraction = nil;
-                dhGlassBackPopOwner = nil;
+                self.dhBackPanOwnsPop = NO;
+                if (dhGlassBackPopOwner == self) {
+                    dhGlassBackPopOwner = nil;
+                    dhGlassBackPopStart = 0;
+                    dhGlassBackPopInFlight = NO;
+                    dhGlassBackPopGestureEnded = YES;
+                    dhGlassBackPopDidShow = YES;
+                }
             }
             break;
         }
         case UIGestureRecognizerStateChanged:
-            [self.dhInteraction updateInteractiveTransition:progress];
+            if (self.dhBackPanOwnsPop) [self.dhInteraction updateInteractiveTransition:progress];
             break;
         case UIGestureRecognizerStateEnded: {
+            if (!self.dhBackPanOwnsPop) break;
             CGFloat v = [g velocityInView:self.view].x;
             if (progress > 0.3 || v > 500) {
                 [self.dhInteraction finishInteractiveTransition];
@@ -17511,11 +17561,18 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
             }
             else [self.dhInteraction cancelInteractiveTransition];
             self.dhInteraction = nil;
+            self.dhBackPanOwnsPop = NO;
+            dhGlassBackPopGestureEnded = YES;
+            DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
             break;
         }
         default:
+            if (!self.dhBackPanOwnsPop) break;
             [self.dhInteraction cancelInteractiveTransition];
             self.dhInteraction = nil;
+            self.dhBackPanOwnsPop = NO;
+            dhGlassBackPopGestureEnded = YES;
+            DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
             break;
     }
 }
@@ -19810,39 +19867,6 @@ static void DHProfileTabsHideRefresh(void) {
         }
     }
     } @catch (NSException *e) { return; }
-}
-// v1.21: forced refresh kill-switch (default OFF). Forcing
-// updateUser: + p_updateTabView on a profile component while its
-// page is off-screen (e.g. right after a settings change) is the
-// most uncertain refresh in v1.19 — the tabArray getter filter
-// already enforces removal on next profile open, so the forced
-// refresh is unnecessary by default.
-static BOOL DHProfileTabsForceRefreshEnabled(void) {
-    return DHPrefBool(@"DYGlowProfileTabsForceRefresh");
-}
-static void DHProfileTabsRefresh(void) {
-
-    if (DHProfileTabsForceRefreshEnabled()) {
-        for (id component in [DHProfileTabComponents() allObjects]) {
-            @try {
-            id helper = DHValueForKeySafe(component, @"tabHelper");
-            if (!DHProfileTabHelperMine(helper)) continue;
-            if (![helper respondsToSelector:@selector(user)] || ![helper respondsToSelector:@selector(updateUser:shouldRefreshTab:)]) continue;
-            if (![component respondsToSelector:@selector(p_updateTabView)]) continue;
-            // Only refresh a component whose view is actually on
-            // screen — never force a backgrounded profile page.
-            if ([component isKindOfClass:[UIViewController class]]) {
-                UIView *v = [(UIViewController *)component viewIfLoaded];
-                if (!v || !v.window) continue;
-            }
-            id user = DHValueForKeySafe(helper, @"user");
-            if (!user) continue;
-            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, @selector(updateUser:shouldRefreshTab:), user, YES);
-            ((void (*)(id, SEL))objc_msgSend)(component, @selector(p_updateTabView));
-            } @catch (NSException *e) { continue; }
-        }
-    }
-    DHProfileTabsHideRefresh();
 }
 // 主页精简组 — %hook AWEUserProfileTabHelper
 %group DHG22
