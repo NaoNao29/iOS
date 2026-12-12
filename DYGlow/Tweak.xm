@@ -458,7 +458,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-3"
+#define DH_PLUGIN_VERSION @"2.1-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -612,6 +612,10 @@ static NSString *dhShareTickDisarmReason = nil;
 static NSString *dhShareTickArmedBy = nil;
 static NSString *dhShareApplyProbe = nil;
 static NSString *dhShareOpenProbe = nil;
+// v2.1-4: share open source (gesture zone) + avatar-bar order probe.
+static NSInteger dhShareOpenZone = 0;
+static NSTimeInterval dhShareOpenZoneTime = 0;
+static NSString *dhShareAvatarOrderProbe = nil;
 // v1.6: gestures (last-10 event ring, dedupe, panel close time).
 static NSMutableArray<NSString *> *dhGestureEvents = nil;
 static NSInteger dhGestureLongDedupedCount = 0;
@@ -1644,6 +1648,7 @@ static NSString *DHDiagnosisReport(void) {
         dhShareTickDisarmReason ?: @"（未停用）",
         dhShareApplyProbe ?: @"（未应用过）",
         dhShareOpenProbe ?: @"（未用手势打开过分享）"];
+    [r appendFormat:@"头像栏排序探查:\n%@\n", dhShareAvatarOrderProbe ?: @"（分享面板未出现过）"];
     [r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏 %ld 次 / 扩宽 %ld 次\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
         dhShareAddTextInstallProbe ?: @"（未记录）",
         dhShareAddTextOverlayClassName ?: @"未找到",
@@ -12122,6 +12127,143 @@ static void DHCollectViewsWithNameSubstring(UIView *root, NSString *sub, NSMutab
     for (UIView *v in root.subviews) DHCollectViewsWithNameSubstring(v, sub, out);
 }
 
+// v2.1-4: read-only probe of the share-panel contact avatar bar, for
+// the upcoming custom avatar order. No KVC; ivars via runtime only.
+static BOOL dhShareAvatarProbePending = NO;
+
+static NSString *DHProbeObjDesc(id obj) {
+    if (!obj) return @"nil";
+    NSString *cn = NSStringFromClass(object_getClass(obj));
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSArray *a = (NSArray *)obj;
+        id first = a.firstObject;
+        return [NSString stringWithFormat:@"%@ count=%lu 首=%@", cn, (unsigned long)a.count, first ? NSStringFromClass(object_getClass(first)) : @"-"];
+    }
+    return cn ?: @"?";
+}
+
+static void DHProbeAppendIvars(NSMutableString *out, id obj, NSString *label, NSMutableArray *firstElems) {
+    if (!obj) { [out appendFormat:@"%@: nil\n", label]; return; }
+    [out appendFormat:@"%@ <%@> ivars:\n", label, NSStringFromClass(object_getClass(obj))];
+    Class c = object_getClass(obj);
+    while (c && c != [NSObject class] && out.length < 4000) {
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        for (unsigned int i = 0; i < n && out.length < 4000; i++) {
+            const char *nm = ivar_getName(ivs[i]);
+            const char *ty = ivar_getTypeEncoding(ivs[i]);
+            NSMutableString *line = [NSMutableString stringWithFormat:@" %s %s", nm ?: "?", ty ?: "?"];
+            if (ty && ty[0] == '@') {
+                id v = object_getIvar(obj, ivs[i]);
+                [line appendFormat:@" = %@", DHProbeObjDesc(v)];
+                if (firstElems && [v isKindOfClass:[NSArray class]] && [(NSArray *)v count] > 0) [firstElems addObject:[(NSArray *)v firstObject]];
+            }
+            [out appendFormat:@"%@\n", line];
+        }
+        if (ivs) free(ivs);
+        c = class_getSuperclass(c);
+    }
+}
+
+static NSString *DHProbePropertyNames(Class cls) {
+    NSMutableArray *names = [NSMutableArray array];
+    Class c = cls;
+    while (c && c != [NSObject class] && names.count < 150) {
+        unsigned int n = 0;
+        objc_property_t *ps = class_copyPropertyList(c, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *pn = property_getName(ps[i]);
+            if (pn) [names addObject:[NSString stringWithUTF8String:pn]];
+        }
+        if (ps) free(ps);
+        c = class_getSuperclass(c);
+    }
+    return names.count ? [names componentsJoinedByString:@","] : @"无";
+}
+
+static NSString *DHProbeGestureNames(UIView *v) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (UIGestureRecognizer *g in v.gestureRecognizers) [a addObject:NSStringFromClass(object_getClass(g))];
+    return a.count ? [a componentsJoinedByString:@","] : @"无";
+}
+
+static void DHProbeCollectLabels(UIView *v, NSMutableArray *out) {
+    if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length) [out addObject:((UILabel *)v).text];
+    for (UIView *s in v.subviews) DHProbeCollectLabels(s, out);
+}
+
+static UICollectionView *DHProbeFindCollectionView(UIView *v) {
+    if (!v) return nil;
+    if ([v isKindOfClass:[UICollectionView class]]) return (UICollectionView *)v;
+    for (UIView *s in v.subviews) {
+        UICollectionView *f = DHProbeFindCollectionView(s);
+        if (f) return f;
+    }
+    return nil;
+}
+
+static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
+    if (dhShareAvatarProbePending) return;
+    dhShareAvatarProbePending = YES;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSInteger source = (dhShareOpenZoneTime > 0 && now - dhShareOpenZoneTime <= 1.5) ? dhShareOpenZone : 0;
+    NSString *trig = [trigger copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dhShareAvatarProbePending = NO;
+        NSMutableString *p = [NSMutableString string];
+        [p appendFormat:@"来源=%@ 触发=%@ 时间=%@\n", source > 0 ? [NSString stringWithFormat:@"手势%ld区", (long)source] : @"原生（0）", trig ?: @"?", [NSDate date]];
+        @try {
+            UIWindow *win = DHKeyWindow();
+            NSMutableArray *lists = [NSMutableArray array];
+            if (win) DHCollectViewsWithNameSubstring(win, @"ShareContactListView", lists);
+            UIView *listView = nil;
+            for (UIView *v in lists) { if (!v.hidden && v.window) { listView = v; break; } }
+            if (!listView) listView = lists.firstObject;
+            [p appendFormat:@"ShareContactListView=%lu个 选用=%@\n", (unsigned long)lists.count, listView ? NSStringFromClass(object_getClass(listView)) : @"无"];
+            UICollectionView *cv = DHProbeFindCollectionView(listView);
+            if (!cv) {
+                [p appendString:@"未找到 UICollectionView\n"];
+            } else {
+                NSInteger secs = [cv numberOfSections];
+                NSMutableArray *cnts = [NSMutableArray array];
+                for (NSInteger sct = 0; sct < secs && sct < 10; sct++) [cnts addObject:@([cv numberOfItemsInSection:sct])];
+                id ds = cv.dataSource;
+                id dg = cv.delegate;
+                [p appendFormat:@"cv=%@ frame=%@ sections=%ld items=%@\nds=%@ delegate=%@\n", NSStringFromClass(object_getClass(cv)), NSStringFromCGRect(cv.frame), (long)secs, [cnts componentsJoinedByString:@","], ds ? NSStringFromClass(object_getClass(ds)) : @"nil", dg ? NSStringFromClass(object_getClass(dg)) : @"nil"];
+                [p appendFormat:@"cv.beginInteractiveMovement=%@ ds.moveItem=%@ ds.canMoveItem=%@\n",
+                    [cv respondsToSelector:@selector(beginInteractiveMovementForItemAtIndexPath:)] ? @"是" : @"否",
+                    [ds respondsToSelector:@selector(collectionView:moveItemAtIndexPath:toIndexPath:)] ? @"是" : @"否",
+                    [ds respondsToSelector:@selector(collectionView:canMoveItemAtIndexPath:)] ? @"是" : @"否"];
+                [p appendFormat:@"cv手势=%@\n", DHProbeGestureNames(cv)];
+                NSArray *vis = [cv.indexPathsForVisibleItems sortedArrayUsingSelector:@selector(compare:)];
+                for (NSUInteger i = 0; i < vis.count && i < 3; i++) {
+                    NSIndexPath *ip = vis[i];
+                    UICollectionViewCell *cell = [cv cellForItemAtIndexPath:ip];
+                    NSMutableArray *labels = [NSMutableArray array];
+                    if (cell) DHProbeCollectLabels(cell, labels);
+                    [p appendFormat:@"cell%ld-%ld %@ 文字=%@ 手势=%@\n", (long)ip.section, (long)ip.item, cell ? NSStringFromClass(object_getClass(cell)) : @"nil", [labels componentsJoinedByString:@"|"], cell ? DHProbeGestureNames(cell) : @"-"];
+                }
+                NSMutableArray *firsts = [NSMutableArray array];
+                NSMutableString *iv = [NSMutableString string];
+                DHProbeAppendIvars(iv, ds, @"dataSource", firsts);
+                DHProbeAppendIvars(iv, listView, @"ShareContactListView", firsts);
+                UIResponder *resp = listView.nextResponder;
+                while (resp && ![resp isKindOfClass:[UIViewController class]]) resp = resp.nextResponder;
+                DHProbeAppendIvars(iv, resp, @"nextResponderVC", firsts);
+                id model = nil;
+                for (id e in firsts) { if (![e isKindOfClass:[NSString class]] && ![e isKindOfClass:[NSNumber class]]) { model = e; break; } }
+                if (model) [p appendFormat:@"首元素类=%@ 属性=%@\n", NSStringFromClass(object_getClass(model)), DHProbePropertyNames(object_getClass(model))];
+                else [p appendString:@"首元素：未在 ivar 数组中找到\n"];
+                [p appendString:iv];
+            }
+        } @catch (NSException *e) {
+            [p appendFormat:@"异常 %@: %@\n", e.name, e.reason];
+        }
+        if (p.length > 4000) dhShareAvatarOrderProbe = [p substringToIndex:[p rangeOfComposedCharacterSequenceAtIndex:4000].location];
+        else dhShareAvatarOrderProbe = [p copy];
+    });
+}
+
 // v1.8: simulate tapping the share button below the favorite button.
 // The share element lives in the current interaction VC's right
 // column (class name contains "Share"); a real tap on it invokes
@@ -13250,6 +13392,11 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
             dhCommentOpenProbe = [NSString stringWithFormat:@"打开评论 被拦：%@%@（%ld区）", reason, detail, (long)zone];
         }
         return NO;
+    }
+    // v2.1-4: remember which zone opened share (probe only).
+    if ([action isEqualToString:@"share"]) {
+        dhShareOpenZone = zone;
+        dhShareOpenZoneTime = [[NSDate date] timeIntervalSince1970];
     }
     if (isLongPress) {
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -16310,6 +16457,7 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
     %orig;
     dhShareContactAppearCount++;
     DHApplyShareButtonsFrom(self, @"联系人VC出现");
+    DHRecordShareAvatarOrderProbe(@"联系人VC出现");
     DHArmShareTick(@"联系人VC出现");
 }
 - (void)setBottomButtons:(NSArray *)arg1 {
@@ -16680,6 +16828,7 @@ static void DHShareLiveArmInstall(UIViewController *panel) {
     @try { DHShareLiveArmInstall((UIViewController *)self); } @catch (NSException *e) {}
     dhSharePanelAppearCount++;
     DHApplyShareButtonsFrom(self, @"面板出现");
+    DHRecordShareAvatarOrderProbe(@"面板出现");
     DHArmShareTick(@"面板出现");
     dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass(object_getClass(self)), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
