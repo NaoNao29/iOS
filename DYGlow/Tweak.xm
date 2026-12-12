@@ -664,7 +664,6 @@ static NSString *dhAvatarDragOrderKey = nil;
 static NSIndexPath *dhAvatarDragStartPath = nil;
 static NSTimer *dhAvatarDragAutoScrollTimer = nil;
 static CGPoint dhAvatarDragPoint = CGPointZero;
-static BOOL dhAvatarLayoutInstallFailed = NO;
 // v1.6: gestures (last-10 event ring, dedupe, panel close time).
 static NSMutableArray<NSString *> *dhGestureEvents = nil;
 static NSInteger dhGestureLongDedupedCount = 0;
