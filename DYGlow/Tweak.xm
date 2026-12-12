@@ -16672,7 +16672,10 @@ static BOOL gDHPanelSearchEditing = NO;
 	[self presentViewController:activity animated:YES completion:nil];
 }
 - (void)chooseConfigBackup {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.apple.property-list"] inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
 	picker.delegate = self;
 	picker.allowsMultipleSelection = NO;
 	[self presentViewController:picker animated:YES completion:nil];
