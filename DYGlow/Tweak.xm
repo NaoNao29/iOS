@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #import <string.h>
 #import <stdlib.h>
+#import <stdint.h>
 #import <objc/message.h>
 #import <UIKit/UIGestureRecognizerSubclass.h>
 
@@ -63,6 +64,16 @@ static BOOL DHSaveCommentStickerEnabled(void);
 static BOOL DHSaveChatStickerEnabled(void);
 static void DHFindViewsOfClass(UIView *root, Class cls, NSMutableArray *out);
 static NSString *DHDiagnosisReport(void);
+static id DHProbeCurrentUser(void);
+static BOOL DHAvatarOrderEnabled(void);
+static NSInteger DHAvatarOrderMode(void);
+static NSString *DHAvatarOrderStatusText(void);
+static void DHAvatarInvalidateLayout(void);
+static void DHAvatarConfigureDragGesture(UICollectionView *cv);
+static BOOL DHAvatarInstallLayout(UICollectionView *cv);
+static NSString *DHAvatarPathKey(NSIndexPath *indexPath);
+@interface DHAvatarOrderSettingsViewController : UITableViewController
+@end
 static void DHInstallDiagButton(void);
 static void DHShowDiagnosis(void);
 // v1.62: related-search / collection bar transparency (defined near
@@ -458,7 +469,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-8"
+#define DH_PLUGIN_VERSION @"2.1-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -489,6 +500,9 @@ static NSInteger dhSortApplyCount = 0;
 static NSInteger dhSortWriteCount = 0;
 static NSInteger dhShareCandidatesFound = -1;
 static BOOL dhSharePairFound = NO;
+static NSInteger dhSharePairFoundCount = 0;
+static NSInteger dhSharePairNotFoundCount = 0;
+static NSInteger dhSharePairLayoutPendingCount = 0;
 static NSInteger dhSettingsSectionCount = -1;
 static NSInteger dhSettingsSection0Rows = -1;
 static NSString *dhSettingsSection0FirstTitle = nil;
@@ -622,8 +636,35 @@ static NSMutableDictionary *dhShareAvatarProbeCells = nil;
 static NSInteger dhShareAvatarProbeDataSourceCalls = 0;
 static NSInteger dhShareAvatarProbeCVItems = 0;
 static NSString *dhShareAvatarProbeCellFields = nil;
-static BOOL dhShareAvatarDataSourceHookInstalled = NO;
 static NSString *dhShareAvatarDataSourceHookStatus = @"not initialized";
+static BOOL dhShareAvatarLayoutSupported = NO;
+static NSInteger dhShareAvatarLayoutReorderPasses = 0;
+static NSInteger dhShareAvatarSelectionCallbacks = 0;
+static NSInteger dhShareAvatarSelectionPathMatches = 0;
+static NSInteger dhShareAvatarDeselectionCallbacks = 0;
+static NSInteger dhShareAvatarDeselectionPathMatches = 0;
+static NSInteger dhShareAvatarRecentComboCount = 0;
+static NSInteger dhShareAvatarMoreCount = 0;
+static NSInteger dhShareAvatarUnclassifiedCount = 0;
+static BOOL dhShareAvatarLayoutInstallFailed = NO;
+static BOOL dhShareAvatarSelectionHookInstalled = NO;
+static BOOL dhShareAvatarDeselectionHookInstalled = NO;
+static NSString *dhAvatarOrderAccountTokenCache = nil;
+static BOOL dhAvatarOrderAccountTokenResolved = NO;
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *dhAvatarPendingNamesByScope = nil;
+static BOOL dhAvatarNameFlushScheduled = NO;
+static NSMutableDictionary<NSString *, NSString *> *dhAvatarCurrentPathKeys = nil;
+static NSMutableDictionary<NSString *, NSString *> *dhAvatarCurrentPathTitles = nil;
+static NSString *dhAvatarCurrentPathScopeToken = nil;
+static NSArray<NSString *> *dhAvatarObservedNativeIDs = nil;
+static __weak UICollectionView *dhAvatarActiveCollectionView = nil;
+static __weak UIView *dhAvatarDragSnapshot = nil;
+static __weak UICollectionViewCell *dhAvatarDragCell = nil;
+static NSString *dhAvatarDragOrderKey = nil;
+static NSIndexPath *dhAvatarDragStartPath = nil;
+static NSTimer *dhAvatarDragAutoScrollTimer = nil;
+static CGPoint dhAvatarDragPoint = CGPointZero;
+static BOOL dhAvatarLayoutInstallFailed = NO;
 // v1.6: gestures (last-10 event ring, dedupe, panel close time).
 static NSMutableArray<NSString *> *dhGestureEvents = nil;
 static NSInteger dhGestureLongDedupedCount = 0;
@@ -1628,10 +1669,13 @@ static NSString *DHDiagnosisReport(void) {
         DHCommentExpandEnabled() ? @"开" : @"关",
         (long)dhExpandedCommentIDs.count, (long)dhManualCollapsedCommentIDs.count];
     [r appendString:@"\n【分享】\n"];
-    [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n找到目标对: %@\n找到的按钮数: %ld\n隐藏/扩宽应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n联系人VC出现: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n手势打开分享: %@\n",
+    [r appendFormat:@"开关（隐藏建群）: %@\n扫描尝试: %ld 次\n最近一次找到目标对: %@（累计找到 %ld / 未找到 %ld / 等布局 %ld）\n最近找到的按钮数: %ld\n隐藏/扩宽成功应用次数: %ld\n最近触发: %@\n工厂建出VC: %@\n工厂调用: %ld 次\nsetBottomButtons: %ld 次\ntransferToShareList: %ld 次\np_openSharePanel: %ld 次\n半屏容器init: %ld 次\n容器内容VC: %@\n父链: %@\n联系人VC布局: %ld 次\n联系人VC出现: %ld 次\n容器出现: %ld 次\n容器布局: %ld 次\n面板出现: %ld 次\n面板布局: %ld 次\n外层布局: %ld 次\nkeyWindow tick: 已跑 %ld 次 / 连续miss %ld 次 / 已武装: %@ / 武装来源: %@ / 停用原因: %@\n应用前后对照: %@\n手势打开分享: %@\n",
         DHShareHideEnabled() ? @"开" : @"关",
         (long)dhShareScanAttempts,
         dhSharePairFound ? @"是" : @"否",
+        (long)dhSharePairFoundCount,
+        (long)dhSharePairNotFoundCount,
+        (long)dhSharePairLayoutPendingCount,
         (long)dhShareCandidatesFound,
         (long)dhShareApplyCount,
         dhShareLastTrigger ?: @"（无）",
@@ -11300,6 +11344,7 @@ if (!vc) return;
 // (DHShareMenuSettingsViewController etc. carry "Share" in the
 // name and hold UISwitches, not share buttons).
 if ([NSStringFromClass([vc class]) hasPrefix:@"DH"]) return;
+dhSharePairFound = NO; // latest scan state; totals below are monotonic counters
 // v1.6: the panel is AWESharePanelViewController (outer DUXSheet
 // panel) or AWEIMShareContactListViewController (half-screen);
 // either way the buttons live in the VIEW TREE, not in VC ivars.
@@ -11321,11 +11366,10 @@ if ([vcView isKindOfClass:[UIView class]]) DHCollectButtonViews(vcView, candidat
 if (candidates.count == 0) {
 dhShareCandidatesFound = 0;
 DHRecordShareProbeFull(vc, vcView, buttons, sendButton, @"扫描（无候选）");
-return;
+} else {
+    dhShareCandidatesFound = (NSInteger)candidates.count;
+    DHRecordShareProbeFull(vc, vcView, buttons, sendButton, @"扫描");
 }
-dhShareCandidatesFound = (NSInteger)candidates.count;
-dhSharePairFound = NO;
-DHRecordShareProbeFull(vc, vcView, buttons, sendButton, @"扫描");
 // Identify by title first; identity (vc.sendButton / the other
 // bottomButtons element) second. No position fallback.
 UIView *createGroupBtn = nil;
@@ -11386,11 +11430,13 @@ b.hidden = NO;
 return;
 }
 if (!createGroupBtn ||!sendBtn) {
+dhSharePairNotFoundCount++;
 dhShareApplyProbe = [NSString stringWithFormat:@"触发=%@ VC=%@ 未识别到按钮对：候选=%ld个 分别发送标签=%ld个 建群标签=%ld个", trigger ?: @"?", NSStringFromClass([vc class]), (long)candidates.count, (long)DHShareLabelCount(vcView, @"分别发送"), (long)DHShareLabelCount(vcView, @"建群")];
 
 return;
 }
 dhSharePairFound = YES;
+dhSharePairFoundCount++;
 dhSeenShareVC = [NSStringFromClass([vc class]) copy];
 // Apply-time census: pair frames + avatar bar, before the change.
 NSInteger contactBefore = 0, collectionBefore = 0;
@@ -11432,6 +11478,7 @@ sendBtn.frame = f;
 // full width here — on the outer panel the parent may be the whole
 // contentView. Record and wait for the next layout/tick.
 if (targetWidth <= 0) {
+dhSharePairLayoutPendingCount++;
 dhShareApplyProbe = [NSString stringWithFormat:@"应用 %@：目标宽<=0（布局未完成），等下次布局/tick。应用前 send=(%.0f,%.0f,%.0f,%.0f) group=(%.0f,%.0f,%.0f,%.0f) 头像栏 contact=%ld collection=%ld",
 trigger?: @"?", sendBefore.origin.x, sendBefore.origin.y, sendBefore.size.width, sendBefore.size.height,
 groupBefore.origin.x, groupBefore.origin.y, groupBefore.size.width, groupBefore.size.height,
@@ -12139,6 +12186,162 @@ static void DHCollectViewsWithNameSubstring(UIView *root, NSString *sub, NSMutab
 // the upcoming custom avatar order. No KVC; ivars via runtime only.
 static BOOL dhShareAvatarProbePending = NO;
 
+static NSString *DHAvatarOrderAccountID(void) {
+    id user = DHProbeCurrentUser();
+    for (NSString *key in @[@"sec_uid", @"secUid", @"uid", @"userID", @"userId", @"uniqueID", @"unique_id", @"id"]) {
+        id value = DHValueForKeySafe(user, key);
+        NSString *text = [value isKindOfClass:[NSString class]] ? value : ([value isKindOfClass:[NSNumber class]] ? [value stringValue] : nil);
+        if (text.length) return text;
+    }
+    return nil;
+}
+
+static NSString *DHAvatarOrderAccountToken(void) {
+    if (dhAvatarOrderAccountTokenResolved) return dhAvatarOrderAccountTokenCache ?: @"global";
+    dhAvatarOrderAccountTokenResolved = YES;
+    NSString *accountID = DHAvatarOrderAccountID();
+    if (!accountID.length) { dhAvatarOrderAccountTokenCache = @"global"; return dhAvatarOrderAccountTokenCache; }
+    NSData *data = [accountID dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *bytes = data.bytes;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (NSUInteger i = 0; i < data.length; i++) { hash ^= bytes[i]; hash *= UINT64_C(1099511628211); }
+    dhAvatarOrderAccountTokenCache = [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
+    return dhAvatarOrderAccountTokenCache;
+}
+
+static void DHAvatarOrderResetAccountTokenCache(void) {
+    dhAvatarOrderAccountTokenResolved = NO;
+    dhAvatarOrderAccountTokenCache = nil;
+}
+
+static NSString *DHAvatarOrderPreferenceKey(NSString *suffix) {
+    return [NSString stringWithFormat:@"DYGlowAvatarOrder.%@.%@", DHAvatarOrderAccountToken(), suffix ?: @"value"];
+}
+
+static BOOL DHAvatarOrderEnabled(void) {
+    return DHPrefBool(@"DYGlowAvatarOrderEnabled");
+}
+
+static void DHAvatarOrderSetEnabled(BOOL enabled) {
+    [DHDefaults() setBool:enabled forKey:@"DYGlowAvatarOrderEnabled"];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
+    if (enabled) DHAvatarInstallLayout(dhAvatarActiveCollectionView);
+    DHAvatarConfigureDragGesture(dhAvatarActiveCollectionView);
+    DHAvatarInvalidateLayout();
+}
+
+static NSInteger DHAvatarOrderMode(void) {
+    NSInteger mode = [DHDefaults() integerForKey:@"DYGlowAvatarOrderMode"];
+    return MAX(0, MIN(mode, 2)); // 0 settings editor, 1 avatar drag, 2 both
+}
+
+static void DHAvatarOrderSetMode(NSInteger mode) {
+    [DHDefaults() setInteger:MAX(0, MIN(mode, 2)) forKey:@"DYGlowAvatarOrderMode"];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
+    DHAvatarConfigureDragGesture(dhAvatarActiveCollectionView);
+    if (dhAvatarActiveCollectionView && DHAvatarOrderEnabled()) DHAvatarInvalidateLayout();
+}
+
+static NSArray<NSString *> *DHAvatarOrderStoredIDs(void) {
+    id value = [DHDefaults() objectForKey:DHAvatarOrderPreferenceKey(@"ids")];
+    if (![value isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *ids = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id item in value) if ([item isKindOfClass:[NSString class]] && [item length] && ![seen containsObject:item]) {
+        [seen addObject:item]; [ids addObject:item];
+    }
+    return ids;
+}
+
+static NSDictionary<NSString *, NSString *> *DHAvatarOrderStoredNames(void) {
+    id value = [DHDefaults() objectForKey:DHAvatarOrderPreferenceKey(@"names")];
+    NSMutableDictionary *names = [value isKindOfClass:[NSDictionary class]] ? [value mutableCopy] : [NSMutableDictionary dictionary];
+    NSDictionary *pending = dhAvatarPendingNamesByScope[DHAvatarOrderAccountToken()];
+    if (pending) [names addEntriesFromDictionary:pending];
+    return names;
+}
+
+static void DHAvatarOrderSaveIDs(NSArray<NSString *> *ids) {
+    NSMutableArray *valid = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id item in ids) if ([item isKindOfClass:[NSString class]] && [item length] && ![seen containsObject:item]) {
+        [seen addObject:item]; [valid addObject:item];
+    }
+    [DHDefaults() setObject:valid forKey:DHAvatarOrderPreferenceKey(@"ids")];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
+}
+
+static void DHAvatarOrderSaveName(NSString *name, NSString *orderKey) {
+    if (!name.length || !orderKey.length) return;
+    NSString *scope = DHAvatarOrderAccountToken();
+    if (!dhAvatarPendingNamesByScope) dhAvatarPendingNamesByScope = [NSMutableDictionary dictionary];
+    NSMutableDictionary *pending = dhAvatarPendingNamesByScope[scope];
+    if (!pending) { pending = [NSMutableDictionary dictionary]; dhAvatarPendingNamesByScope[scope] = pending; }
+    pending[orderKey] = name;
+    if (dhAvatarNameFlushScheduled) return;
+    dhAvatarNameFlushScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (NSString *token in dhAvatarPendingNamesByScope.allKeys) {
+            NSString *prefKey = [NSString stringWithFormat:@"DYGlowAvatarOrder.%@.names", token];
+            id old = [DHDefaults() objectForKey:prefKey];
+            NSMutableDictionary *merged = [old isKindOfClass:[NSDictionary class]] ? [old mutableCopy] : [NSMutableDictionary dictionary];
+            [merged addEntriesFromDictionary:dhAvatarPendingNamesByScope[token]];
+            [DHDefaults() setObject:merged forKey:prefKey];
+        }
+        [DHDefaults() synchronize]; DHPrefCacheReset();
+        [dhAvatarPendingNamesByScope removeAllObjects];
+        dhAvatarNameFlushScheduled = NO;
+    });
+}
+
+static NSArray<NSString *> *DHAvatarOrderNativeIDs(void) {
+    id value = [DHDefaults() objectForKey:DHAvatarOrderPreferenceKey(@"nativeIDs")];
+    return [value isKindOfClass:[NSArray class]] ? value : @[];
+}
+
+static void DHAvatarOrderSaveNativeIDs(NSArray<NSString *> *ids) {
+    if (!ids.count) return;
+    NSArray *old = DHAvatarOrderNativeIDs();
+    if ([old isEqualToArray:ids]) return;
+    [DHDefaults() setObject:ids forKey:DHAvatarOrderPreferenceKey(@"nativeIDs")];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
+}
+
+static NSArray<NSString *> *DHAvatarOrderCurrentNativeKeys(void) {
+    if (![dhAvatarCurrentPathScopeToken isEqualToString:DHAvatarOrderAccountToken()]) return @[];
+    UICollectionView *cv = dhAvatarActiveCollectionView;
+    NSInteger total = cv && cv.numberOfSections ? [cv numberOfItemsInSection:0] : 0;
+    NSInteger contacts = MAX(total - 1, 0);
+    if (!contacts && dhAvatarObservedNativeIDs.count) return dhAvatarObservedNativeIDs;
+    NSMutableArray *keys = [NSMutableArray array];
+    for (NSInteger i = 0; i < contacts; i++) {
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])];
+        if (key.length && ![keys containsObject:key]) [keys addObject:key];
+    }
+    return keys;
+}
+
+static NSArray<NSString *> *DHAvatarOrderEditorIDs(void) {
+    NSMutableArray *out = [DHAvatarOrderStoredIDs() mutableCopy];
+    for (NSString *key in DHAvatarOrderCurrentNativeKeys()) if (![out containsObject:key]) [out addObject:key];
+    return out;
+}
+
+static NSString *DHAvatarOrderModeName(void) {
+    switch (DHAvatarOrderMode()) {
+        case 1: return @"头像栏长按拖动";
+        case 2: return @"两种方式都启用";
+        default: return @"设置页编辑列表";
+    }
+}
+
+static NSString *DHAvatarOrderStatusText(void) {
+    NSString *scope = [DHAvatarOrderAccountToken() isEqualToString:@"global"] ? @"账号标识不可用·全局保存" : @"按账号保存";
+    NSArray *ids = DHAvatarOrderStoredIDs();
+    return [NSString stringWithFormat:@"%@ · %@ · %@ · 已排 %lu 项", DHAvatarOrderEnabled() ? @"已启用" : @"已关闭",
+        DHAvatarOrderModeName(), scope, (unsigned long)ids.count];
+}
+
 static NSString *DHShareProbeClassName(id obj) {
     return obj ? (NSStringFromClass(object_getClass(obj)) ?: @"?") : @"nil";
 }
@@ -12240,7 +12443,7 @@ static void DHShareProbeAppendIdentifierFields(NSMutableString *out, id obj, NSS
 }
 
 static NSArray<NSString *> *DHShareProbeStableIDGetters(void) {
-    return @[@"toSessionID", @"toUserID", @"secUserID"];
+    return @[@"toSessionID"];
 }
 
 static id DHShareProbeExtractModel(id object, Class modelClass, NSString **sourceOut) {
@@ -12306,17 +12509,314 @@ static id DHShareProbeCallStableIDGetter(id model, Class modelClass, NSString *g
     return value;
 }
 
+static NSString *DHAvatarPathKey(NSIndexPath *indexPath) {
+    return indexPath ? [NSString stringWithFormat:@"%ld:%ld", (long)indexPath.section, (long)indexPath.item] : @"";
+}
+
+static NSString *DHAvatarSessionOrderKey(NSString *sessionID) {
+    return sessionID.length ? [@"session:" stringByAppendingString:sessionID] : nil;
+}
+
+static NSString *DHAvatarRecentCombinationOrderKey(void) {
+    return @"special:recent-share-combination";
+}
+
+static void DHAvatarSeedPathKeysFromCache(UICollectionView *cv) {
+    NSArray *native = DHAvatarOrderNativeIDs();
+    NSInteger count = cv.numberOfSections ? [cv numberOfItemsInSection:0] : 0;
+    NSInteger contacts = MAX(count - 1, 0);
+    if ((NSInteger)native.count != contacts) return;
+    for (NSInteger i = 0; i < contacts; i++) {
+        id key = native[(NSUInteger)i];
+        if ([key isKindOfClass:[NSString class]] && [key length]) dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])] = key;
+    }
+}
+
+static void DHAvatarSaveNativeMapIfComplete(UICollectionView *cv) {
+    NSInteger count = cv.numberOfSections ? [cv numberOfItemsInSection:0] : 0;
+    NSInteger contacts = MAX(count - 1, 0);
+    if (contacts <= 0) return;
+    NSMutableArray *native = [NSMutableArray arrayWithCapacity:(NSUInteger)contacts];
+    for (NSInteger i = 0; i < contacts; i++) {
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])];
+        if (!key.length) return;
+        [native addObject:key];
+    }
+    dhAvatarObservedNativeIDs = [native copy];
+    if (DHAvatarOrderEnabled()) DHAvatarOrderSaveNativeIDs(native);
+}
+
+static NSString *DHAvatarCellText(UIView *root, NSString *needle) {
+    if (![root isKindOfClass:[UIView class]]) return nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *text = ((UILabel *)v).text;
+            if (text.length && (!needle.length || [text containsString:needle])) return text;
+        }
+        for (UIView *sub in v.subviews) [stack addObject:sub];
+    }
+    return nil;
+}
+
+static NSArray<NSNumber *> *DHAvatarOrderedSourceIndexes(UICollectionView *cv) {
+    NSInteger itemCount = cv.numberOfSections > 0 ? [cv numberOfItemsInSection:0] : 0;
+    NSInteger contactCount = MAX(itemCount - 1, 0); // the native trailing “更多” item never participates
+    NSMutableArray<NSNumber *> *indexes = [NSMutableArray arrayWithCapacity:(NSUInteger)contactCount];
+    for (NSInteger i = 0; i < contactCount; i++) {
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])];
+        if (!key.length) return indexes; // wait until the complete contact-to-index map is observed
+        [indexes addObject:@(i)];
+    }
+    if (!DHAvatarOrderEnabled() || !DHAvatarOrderStoredIDs().count || !dhAvatarCurrentPathKeys.count
+        || ![dhAvatarCurrentPathScopeToken isEqualToString:DHAvatarOrderAccountToken()]) return indexes;
+    NSArray<NSString *> *saved = DHAvatarOrderStoredIDs();
+    NSMutableDictionary<NSString *, NSNumber *> *ranks = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < saved.count; i++) if (!ranks[saved[i]]) ranks[saved[i]] = @(i);
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (NSNumber *index in indexes) {
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:index.integerValue inSection:0])];
+        if (key.length) counts[key] = @([counts[key] unsignedIntegerValue] + 1);
+    }
+    [indexes sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        NSString *ka = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:a.integerValue inSection:0])];
+        NSString *kb = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:b.integerValue inSection:0])];
+        NSNumber *ra = [counts[ka] unsignedIntegerValue] == 1 ? ranks[ka] : nil;
+        NSNumber *rb = [counts[kb] unsignedIntegerValue] == 1 ? ranks[kb] : nil;
+        if (ra && rb) {
+            NSComparisonResult result = [ra compare:rb];
+            return result == NSOrderedSame ? [a compare:b] : result;
+        }
+        if (ra) return NSOrderedAscending;
+        if (rb) return NSOrderedDescending;
+        return [a compare:b]; // unranked/new contacts retain native relative order at the end
+    }];
+    return indexes;
+}
+
+@interface DHAvatarOrderFlowLayout : UICollectionViewFlowLayout
+@end
+
+@implementation DHAvatarOrderFlowLayout
+- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
+    NSArray *base = [super layoutAttributesForElementsInRect:rect];
+    UICollectionView *cv = self.collectionView;
+    if (!DHAvatarOrderEnabled() || cv.numberOfSections != 1 || [cv numberOfItemsInSection:0] <= 1) return base;
+    NSArray<NSNumber *> *order = DHAvatarOrderedSourceIndexes(cv);
+    if (!order.count) return base;
+    NSMutableDictionary<NSNumber *, NSNumber *> *slots = [NSMutableDictionary dictionary];
+    for (NSUInteger slot = 0; slot < order.count; slot++) slots[order[slot]] = @(slot);
+    NSMutableArray *out = [NSMutableArray array];
+    for (UICollectionViewLayoutAttributes *attr in base) {
+        if (attr.representedElementCategory != UICollectionElementCategoryCell) { [out addObject:attr]; continue; }
+    }
+    NSInteger total = [cv numberOfItemsInSection:0];
+    for (NSInteger item = 0; item < total; item++) {
+        NSIndexPath *sourcePath = [NSIndexPath indexPathForItem:item inSection:0];
+        UICollectionViewLayoutAttributes *source = [super layoutAttributesForItemAtIndexPath:sourcePath];
+        if (!source) continue;
+        NSInteger slotItem = item;
+        NSNumber *slot = item < total - 1 ? slots[@(item)] : nil;
+        if (slot) slotItem = slot.integerValue;
+        UICollectionViewLayoutAttributes *slotAttr = slotItem == item ? source : [super layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:slotItem inSection:0]];
+        if (!slotAttr) continue;
+        UICollectionViewLayoutAttributes *copy = [source copy];
+        copy.frame = slotAttr.frame;
+        if (CGRectIntersectsRect(copy.frame, rect)) [out addObject:copy];
+    }
+    return out;
+}
+
+- (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
+    UICollectionViewLayoutAttributes *source = [super layoutAttributesForItemAtIndexPath:indexPath];
+    UICollectionView *cv = self.collectionView;
+    if (!source || !DHAvatarOrderEnabled() || indexPath.section != 0 || cv.numberOfSections != 1) return source;
+    NSInteger total = [cv numberOfItemsInSection:0];
+    if (indexPath.item >= total - 1) return source;
+    NSArray<NSNumber *> *order = DHAvatarOrderedSourceIndexes(cv);
+    NSUInteger slot = [order indexOfObject:@(indexPath.item)];
+    if (slot == NSNotFound || slot == (NSUInteger)indexPath.item) return source;
+    UICollectionViewLayoutAttributes *slotAttr = [super layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:(NSInteger)slot inSection:0]];
+    if (!slotAttr) return source;
+    UICollectionViewLayoutAttributes *copy = [source copy];
+    copy.frame = slotAttr.frame;
+    return copy;
+}
+@end
+
+static BOOL DHAvatarInstallLayout(UICollectionView *cv) {
+    if (!cv) return NO;
+    if (cv.numberOfSections != 1) { dhShareAvatarLayoutSupported = NO; dhShareAvatarLayoutInstallFailed = YES; return NO; }
+    if ([cv.collectionViewLayout isKindOfClass:[DHAvatarOrderFlowLayout class]]) { dhShareAvatarLayoutSupported = YES; dhShareAvatarLayoutInstallFailed = NO; return YES; }
+    UICollectionViewLayout *old = cv.collectionViewLayout;
+    if (object_getClass(old) != [UICollectionViewFlowLayout class]) {
+        dhShareAvatarLayoutSupported = NO;
+        dhShareAvatarLayoutInstallFailed = YES;
+        return NO;
+    }
+    UICollectionViewFlowLayout *source = (UICollectionViewFlowLayout *)old;
+    DHAvatarOrderFlowLayout *layout = [[DHAvatarOrderFlowLayout alloc] init];
+    layout.scrollDirection = source.scrollDirection;
+    layout.delegate = source.delegate;
+    layout.itemSize = source.itemSize;
+    layout.estimatedItemSize = source.estimatedItemSize;
+    layout.minimumLineSpacing = source.minimumLineSpacing;
+    layout.minimumInteritemSpacing = source.minimumInteritemSpacing;
+    layout.sectionInset = source.sectionInset;
+    layout.headerReferenceSize = source.headerReferenceSize;
+    layout.footerReferenceSize = source.footerReferenceSize;
+    layout.sectionHeadersPinToVisibleBounds = source.sectionHeadersPinToVisibleBounds;
+    layout.sectionFootersPinToVisibleBounds = source.sectionFootersPinToVisibleBounds;
+    cv.collectionViewLayout = layout;
+    dhShareAvatarLayoutSupported = YES;
+    dhShareAvatarLayoutInstallFailed = NO;
+    return YES;
+}
+
+static void DHAvatarInvalidateLayout(void) {
+    UICollectionView *cv = dhAvatarActiveCollectionView;
+    if (!cv) return;
+    [cv.collectionViewLayout invalidateLayout];
+    dhShareAvatarLayoutReorderPasses++;
+}
+
+static char kDHAvatarDragGestureKey;
+@interface DHAvatarOrderDragHandler : NSObject <UIGestureRecognizerDelegate>
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture;
+- (void)autoScrollTick:(NSTimer *)timer;
+@end
+@implementation DHAvatarOrderDragHandler
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return NO;
+}
+- (void)finishDragInCollectionView:(UICollectionView *)cv destination:(NSIndexPath *)destination {
+    NSString *fromKey = dhAvatarDragOrderKey;
+    NSString *toKey = destination ? dhAvatarCurrentPathKeys[DHAvatarPathKey(destination)] : nil;
+    [dhAvatarDragAutoScrollTimer invalidate]; dhAvatarDragAutoScrollTimer = nil;
+    dhAvatarDragCell.hidden = NO;
+    [dhAvatarDragSnapshot removeFromSuperview];
+    dhAvatarDragCell = nil; dhAvatarDragSnapshot = nil; dhAvatarDragOrderKey = nil; dhAvatarDragStartPath = nil;
+    if (!fromKey.length || !toKey.length || [fromKey isEqualToString:toKey]) return;
+    NSMutableArray *ids = [DHAvatarOrderStoredIDs() mutableCopy];
+    if (!ids.count) {
+        for (NSNumber *sourceIndex in DHAvatarOrderedSourceIndexes(cv)) {
+            NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:sourceIndex.integerValue inSection:0])];
+            if (key.length && ![ids containsObject:key]) [ids addObject:key];
+        }
+    }
+    if (![ids containsObject:fromKey]) [ids addObject:fromKey];
+    if (![ids containsObject:toKey]) [ids addObject:toKey];
+    NSUInteger from = [ids indexOfObject:fromKey];
+    NSUInteger to = [ids indexOfObject:toKey];
+    if (from == NSNotFound || to == NSNotFound) return;
+    [ids removeObjectAtIndex:from];
+    NSUInteger targetAfterRemoval = [ids indexOfObject:toKey];
+    if (targetAfterRemoval == NSNotFound) return;
+    NSUInteger insertion = targetAfterRemoval;
+    CGPoint point = dhAvatarDragPoint;
+    UICollectionViewCell *target = [cv cellForItemAtIndexPath:destination];
+    if (target && point.x > CGRectGetMidX(target.frame)) insertion = MIN(insertion + 1, ids.count);
+    [ids insertObject:fromKey atIndex:insertion];
+    DHAvatarOrderSaveIDs(ids);
+    DHAvatarInvalidateLayout();
+}
+- (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
+    UICollectionView *cv = (UICollectionView *)gesture.view;
+    if (![cv isKindOfClass:[UICollectionView class]]) return;
+    CGPoint point = [gesture locationInView:cv];
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        dhAvatarDragPoint = point;
+        NSIndexPath *path = [cv indexPathForItemAtPoint:point];
+        if (!path || path.section != 0 || path.item >= [cv numberOfItemsInSection:0] - 1) { gesture.enabled = NO; gesture.enabled = YES; return; }
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey(path)];
+        UICollectionViewCell *cell = [cv cellForItemAtIndexPath:path];
+        if (!key.length || !cell) { gesture.enabled = NO; gesture.enabled = YES; return; }
+        UIView *snapshot = [cell snapshotViewAfterScreenUpdates:YES];
+        if (!snapshot) return;
+        dhAvatarActiveCollectionView = cv;
+        dhAvatarDragCell = cell;
+        dhAvatarDragCell.hidden = YES;
+        dhAvatarDragSnapshot = snapshot;
+        dhAvatarDragSnapshot.frame = [cell convertRect:cell.bounds toView:cv];
+        [cv addSubview:dhAvatarDragSnapshot];
+        dhAvatarDragOrderKey = key;
+        dhAvatarDragStartPath = path;
+    } else if (gesture.state == UIGestureRecognizerStateChanged) {
+        dhAvatarDragPoint = point;
+        dhAvatarDragSnapshot.center = point;
+        CGFloat edge = 28.0;
+        if (point.x < edge || point.x > cv.bounds.size.width - edge) {
+            if (!dhAvatarDragAutoScrollTimer) dhAvatarDragAutoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 target:self selector:@selector(autoScrollTick:) userInfo:nil repeats:YES];
+        } else {
+            [dhAvatarDragAutoScrollTimer invalidate]; dhAvatarDragAutoScrollTimer = nil;
+        }
+    } else if (gesture.state == UIGestureRecognizerStateEnded) {
+        dhAvatarDragPoint = point;
+        NSIndexPath *destination = [cv indexPathForItemAtPoint:point];
+        if (destination.item >= [cv numberOfItemsInSection:0] - 1) destination = nil;
+        [self finishDragInCollectionView:cv destination:destination];
+    } else if (gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed) {
+        [self finishDragInCollectionView:cv destination:nil];
+    }
+}
+- (void)autoScrollTick:(NSTimer *)timer {
+    UICollectionView *cv = dhAvatarActiveCollectionView;
+    if (!cv || !dhAvatarDragSnapshot) { [timer invalidate]; dhAvatarDragAutoScrollTimer = nil; return; }
+    CGFloat x = dhAvatarDragPoint.x;
+    CGFloat dx = x < 28.0 ? -18.0 : (x > cv.bounds.size.width - 28.0 ? 18.0 : 0);
+    if (!dx) return;
+    CGFloat maxX = MAX(0, cv.contentSize.width - cv.bounds.size.width);
+    CGPoint offset = cv.contentOffset;
+    offset.x = MIN(maxX, MAX(0, offset.x + dx));
+    cv.contentOffset = offset;
+}
+@end
+
+static DHAvatarOrderDragHandler *DHAvatarDragHandler(void) {
+    static DHAvatarOrderDragHandler *handler;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ handler = [[DHAvatarOrderDragHandler alloc] init]; });
+    return handler;
+}
+
+static void DHAvatarConfigureDragGesture(UICollectionView *cv) {
+    if (!cv) return;
+    BOOL enabled = DHAvatarOrderEnabled() && dhShareAvatarLayoutSupported && (DHAvatarOrderMode() == 1 || DHAvatarOrderMode() == 2);
+    UILongPressGestureRecognizer *existing = objc_getAssociatedObject(cv, &kDHAvatarDragGestureKey);
+    if (!enabled) { if (existing) [cv removeGestureRecognizer:existing]; objc_setAssociatedObject(cv, &kDHAvatarDragGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
+    if (existing) return;
+    UILongPressGestureRecognizer *gesture = [[UILongPressGestureRecognizer alloc] initWithTarget:DHAvatarDragHandler() action:@selector(handleLongPress:)];
+    gesture.minimumPressDuration = 0.45;
+    gesture.allowableMovement = 18;
+    gesture.cancelsTouchesInView = YES;
+    gesture.delegate = DHAvatarDragHandler();
+    [cv addGestureRecognizer:gesture];
+    objc_setAssociatedObject(cv, &kDHAvatarDragGestureKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static BOOL DHShareProbePrepareDataSource(id dataSource, UICollectionView *cv) {
     Class viewClass = objc_getClass("_TtC14AWEIMShareImpl20ShareContactListView");
     if (!dataSource || !viewClass || !DHShareProbeClassIsSubclassOf(object_getClass(dataSource), viewClass) || !cv || cv.dataSource != dataSource
         || ![cv isKindOfClass:[UICollectionView class]]) return NO;
-    if (dhShareAvatarProbeDataSource != dataSource || !dhShareAvatarProbeCells) {
+    NSString *scopeToken = DHAvatarOrderAccountToken();
+    if (dhShareAvatarProbeDataSource != dataSource || !dhShareAvatarProbeCells || ![dhAvatarCurrentPathScopeToken isEqualToString:scopeToken]) {
         dhShareAvatarProbeDataSource = dataSource;
         dhShareAvatarProbeCells = [NSMutableDictionary dictionary];
+        dhAvatarCurrentPathKeys = [NSMutableDictionary dictionary];
+        dhAvatarCurrentPathTitles = [NSMutableDictionary dictionary];
+        dhAvatarCurrentPathScopeToken = scopeToken;
+        DHAvatarSeedPathKeysFromCache(cv);
         dhShareAvatarProbeDataSourceCalls = 0;
         dhShareAvatarProbeCellFields = nil;
+        dhShareAvatarRecentComboCount = 0;
+        dhShareAvatarMoreCount = 0;
+        dhShareAvatarUnclassifiedCount = 0;
         dhShareAvatarOrderProbeBase = nil;
     }
+    dhAvatarActiveCollectionView = cv;
+    dhShareAvatarProbeCVItems = cv.numberOfSections ? [cv numberOfItemsInSection:0] : 0;
     return YES;
 }
 
@@ -12329,24 +12829,28 @@ static void DHShareProbeAppendDataSourceStats(NSMutableString *out, id dataSourc
     NSMutableDictionary *modelClasses = [NSMutableDictionary dictionary];
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     NSMutableDictionary *present = [NSMutableDictionary dictionary];
+    NSMutableDictionary *eligible = [NSMutableDictionary dictionary];
     NSMutableDictionary *badTypes = [NSMutableDictionary dictionary];
     NSMutableDictionary *errors = [NSMutableDictionary dictionary];
     NSMutableDictionary *signatures = [NSMutableDictionary dictionary];
     for (NSString *getter in DHShareProbeStableIDGetters()) values[getter] = [NSMutableSet set];
     NSUInteger modelCount = 0;
     for (NSDictionary *entry in dhShareAvatarProbeCells.allValues) {
-        if (![entry[@"shareModelClass"] isKindOfClass:[NSString class]] || [entry[@"shareModelClass"] isEqualToString:@"nil"]) continue;
+        if (![entry[@"orderKey"] isKindOfClass:[NSString class]] || ![entry[@"orderKey"] length]) continue;
         modelCount++;
         NSString *source = entry[@"source"] ?: @"?";
         sources[source] = @([sources[source] unsignedIntegerValue] + 1);
-        NSString *modelClassName = entry[@"shareModelClass"];
+        NSString *modelClassName = entry[@"special"] ? @"RecentShareCombination" : (entry[@"shareModelClass"] ?: @"unknown");
         modelClasses[modelClassName] = @([modelClasses[modelClassName] unsignedIntegerValue] + 1);
         NSDictionary *ids = entry[@"ids"];
         NSDictionary *meta = entry[@"meta"];
         for (NSString *getter in DHShareProbeStableIDGetters()) {
             id value = ids[getter];
             NSDictionary *m = meta[getter];
-            if ([m[@"confirmed"] boolValue] && !signatures[getter]) signatures[getter] = m[@"signature"] ?: @"?";
+            if ([m[@"confirmed"] boolValue]) {
+                eligible[getter] = @([eligible[getter] unsignedIntegerValue] + 1);
+                if (!signatures[getter]) signatures[getter] = m[@"signature"] ?: @"?";
+            }
             if (value && value != [NSNull null]) {
                 present[getter] = @([present[getter] unsignedIntegerValue] + 1);
                 [values[getter] addObject:value];
@@ -12367,10 +12871,21 @@ static void DHShareProbeAppendDataSourceStats(NSMutableString *out, id dataSourc
         dhShareAvatarDataSourceHookStatus ?: @"unknown", (long)dhShareAvatarProbeDataSourceCalls,
         (unsigned long)dhShareAvatarProbeCells.count, (long)MAX(cvItems, 0), (unsigned long)modelCount,
         [classSummary componentsJoinedByString:@","], [sourceSummary componentsJoinedByString:@","]];
+    NSString *layoutStatus = !DHAvatarOrderEnabled() ? @"off" : (dhShareAvatarLayoutSupported ? @"flow-remap" : (dhShareAvatarLayoutInstallFailed ? @"unsupported" : @"pending"));
+    [out appendFormat:@"customOrder=%@ mode=%ld scope=%@ layout=%@ passes=%ld recentShareCombo=%ld more=%ld unclassified=%ld selectionIdentity=%@\n",
+        DHAvatarOrderEnabled() ? @"on" : @"off", (long)DHAvatarOrderMode(), [DHAvatarOrderAccountToken() isEqualToString:@"global"] ? @"global-fallback" : @"account",
+        layoutStatus, (long)dhShareAvatarLayoutReorderPasses, (long)dhShareAvatarRecentComboCount, (long)dhShareAvatarMoreCount,
+        (long)dhShareAvatarUnclassifiedCount,
+        [NSString stringWithFormat:@"select=%ld/%ld deselect=%ld/%ld", (long)dhShareAvatarSelectionPathMatches,
+            (long)dhShareAvatarSelectionCallbacks, (long)dhShareAvatarDeselectionPathMatches, (long)dhShareAvatarDeselectionCallbacks]];
+    if (!dhShareAvatarSelectionHookInstalled || !dhShareAvatarDeselectionHookInstalled) {
+        [out appendFormat:@"selectionHooks select=%@ deselect=%@\n", dhShareAvatarSelectionHookInstalled ? @"installed" : @"missing",
+            dhShareAvatarDeselectionHookInstalled ? @"installed" : @"missing"];
+    }
     if (dhShareAvatarProbeCellFields.length) [out appendFormat:@"%@\n", dhShareAvatarProbeCellFields];
     for (NSString *getter in DHShareProbeStableIDGetters()) {
         [out appendFormat:@"%@ sig=%@ nonempty=%lu/%lu unique=%lu badType=%lu errors=%lu\n", getter,
-            signatures[getter] ?: @"missing", (unsigned long)[present[getter] unsignedIntegerValue], (unsigned long)modelCount,
+            signatures[getter] ?: @"missing", (unsigned long)[present[getter] unsignedIntegerValue], (unsigned long)[eligible[getter] unsignedIntegerValue],
             (unsigned long)[values[getter] count], (unsigned long)[badTypes[getter] unsignedIntegerValue],
             (unsigned long)[errors[getter] unsignedIntegerValue]];
     }
@@ -12389,32 +12904,96 @@ static void DHShareProbeRecordDataSourceCell(id dataSource, UICollectionView *cv
     if (!DHShareProbePrepareDataSource(dataSource, cv) || !indexPath) return;
     if (fromDataSourceHook) dhShareAvatarProbeDataSourceCalls++;
     Class targetCellClass = objc_getClass("_TtC14AWEIMShareImpl26ShareContactListTargetCell");
-    if (!cell || !targetCellClass || !DHShareProbeClassIsSubclassOf(object_getClass(cell), targetCellClass)) return;
+    if (!cell) return;
+    NSString *path = DHAvatarPathKey(indexPath);
+    NSInteger totalItems = indexPath.section == 0 ? [cv numberOfItemsInSection:0] : 0;
+    if (indexPath.section == 0 && indexPath.item == totalItems - 1) {
+        if (![dhShareAvatarProbeCells[path][@"special"] isEqual:@"more"]) dhShareAvatarMoreCount++;
+        dhShareAvatarProbeCells[path] = @{@"cellClass": DHShareProbeClassName(cell), @"special": @"more"};
+        DHShareProbeRefreshAvatarProbeText();
+        return;
+    }
+    NSString *recentText = DHAvatarCellText(cell, @"最近分享");
+    BOOL recentCombination = recentText.length > 0;
+    BOOL targetCell = targetCellClass && DHShareProbeClassIsSubclassOf(object_getClass(cell), targetCellClass);
+    if (!targetCell && !recentCombination) {
+        if (![dhShareAvatarProbeCells[path][@"unclassified"] boolValue]) dhShareAvatarUnclassifiedCount++;
+        dhShareAvatarProbeCells[path] = @{@"cellClass": DHShareProbeClassName(cell), @"special": @"unclassified", @"unclassified": @YES};
+        DHShareProbeRefreshAvatarProbeText();
+        return;
+    }
     Class cellModelClass = objc_getClass("_TtC14AWEIMShareImpl31ShareContactListTargetCellModel");
     Class modelClass = objc_getClass("AWEIMShareModel");
     NSString *encoding = nil;
     NSString *observedClass = nil;
-    id cellModel = DHShareProbeReadObjectIvar(cell, "model", cellModelClass, nil, YES, YES, &encoding, &observedClass);
+    id cellModel = targetCell ? DHShareProbeReadObjectIvar(cell, "model", cellModelClass, nil, YES, YES, &encoding, &observedClass) : nil;
     NSString *source = nil;
-    id shareModel = DHShareProbeExtractModel(cellModel, modelClass, &source);
-    NSString *path = [NSString stringWithFormat:@"%ld:%ld", (long)indexPath.section, (long)indexPath.item];
+    id shareModel = targetCell ? DHShareProbeExtractModel(cellModel, modelClass, &source) : nil;
+    NSString *title = recentCombination ? recentText : DHAvatarCellText(cell, nil);
+    NSString *orderKey = recentCombination ? DHAvatarRecentCombinationOrderKey() : nil;
     NSMutableDictionary *ids = [NSMutableDictionary dictionary];
     NSMutableDictionary *meta = [NSMutableDictionary dictionary];
     for (NSString *getter in DHShareProbeStableIDGetters()) {
         NSString *signature = nil;
         BOOL confirmed = NO, badType = NO, threw = NO;
-        id value = shareModel ? DHShareProbeCallStableIDGetter(shareModel, modelClass, getter, &signature, &confirmed, &badType, &threw) : nil;
+        id value = !recentCombination && shareModel ? DHShareProbeCallStableIDGetter(shareModel, modelClass, getter, &signature, &confirmed, &badType, &threw) : nil;
         ids[getter] = value ?: [NSNull null];
         meta[getter] = @{@"signature": signature ?: @"missing", @"confirmed": @(confirmed), @"badType": @(badType), @"threw": @(threw)};
+        if (!recentCombination && [getter isEqualToString:@"toSessionID"] && [value isKindOfClass:[NSString class]] && [(NSString *)value length]) orderKey = DHAvatarSessionOrderKey(value);
     }
-    dhShareAvatarProbeCells[path] = @{@"cellClass": DHShareProbeClassName(cell), @"cellModelClass": DHShareProbeClassName(cellModel),
-        @"shareModelClass": DHShareProbeClassName(shareModel), @"source": source ?: @"unresolved", @"ids": ids, @"meta": meta};
+    if (targetCell && !recentCombination && !orderKey && ![dhShareAvatarProbeCells[path][@"unclassified"] boolValue]) dhShareAvatarUnclassifiedCount++;
+    if (orderKey) {
+        NSString *priorKey = dhAvatarCurrentPathKeys[path];
+        NSDictionary *oldEntry = dhShareAvatarProbeCells[path];
+        if (recentCombination && ![oldEntry[@"special"] boolValue]) dhShareAvatarRecentComboCount++;
+        dhAvatarCurrentPathKeys[path] = orderKey;
+        if (title.length) dhAvatarCurrentPathTitles[path] = title;
+        if (DHAvatarOrderEnabled() && title.length && !recentCombination
+            && ![[DHAvatarOrderStoredNames() objectForKey:orderKey] isEqualToString:title]) DHAvatarOrderSaveName(title, orderKey);
+        if (DHAvatarOrderEnabled() && ![priorKey isEqualToString:orderKey]) dispatch_async(dispatch_get_main_queue(), ^{ DHAvatarInvalidateLayout(); });
+        if (DHAvatarOrderEnabled()) DHAvatarSaveNativeMapIfComplete(cv);
+    }
+    NSMutableDictionary *entry = [@{@"cellClass": DHShareProbeClassName(cell), @"cellModelClass": DHShareProbeClassName(cellModel),
+        @"shareModelClass": DHShareProbeClassName(shareModel), @"source": source ?: (recentCombination ? @"recentCombination" : @"unresolved"),
+        @"ids": ids, @"meta": meta, @"special": @(recentCombination), @"unclassified": @(!orderKey && !recentCombination)} mutableCopy];
+    if (orderKey) entry[@"orderKey"] = orderKey;
+    if (title.length) entry[@"title"] = title;
+    dhShareAvatarProbeCells[path] = entry;
     if (cellModel && !dhShareAvatarProbeCellFields.length) {
         NSMutableString *fields = [NSMutableString string];
         DHShareProbeAppendIdentifierFields(fields, cellModel, @"cellModel");
         dhShareAvatarProbeCellFields = [fields copy];
     }
     DHShareProbeRefreshAvatarProbeText();
+}
+
+static NSString *DHAvatarOrderKeyForCell(UICollectionViewCell *cell) {
+    NSString *recentText = DHAvatarCellText(cell, @"最近分享");
+    if (recentText.length) return DHAvatarRecentCombinationOrderKey();
+    Class targetCellClass = objc_getClass("_TtC14AWEIMShareImpl26ShareContactListTargetCell");
+    Class cellModelClass = objc_getClass("_TtC14AWEIMShareImpl31ShareContactListTargetCellModel");
+    Class modelClass = objc_getClass("AWEIMShareModel");
+    if (!cell || !targetCellClass || !DHShareProbeClassIsSubclassOf(object_getClass(cell), targetCellClass)) return nil;
+    NSString *encoding = nil, *observed = nil, *source = nil, *signature = nil;
+    BOOL confirmed = NO, badType = NO, threw = NO;
+    id cellModel = DHShareProbeReadObjectIvar(cell, "model", cellModelClass, nil, YES, YES, &encoding, &observed);
+    id model = DHShareProbeExtractModel(cellModel, modelClass, &source);
+    id value = model ? DHShareProbeCallStableIDGetter(model, modelClass, @"toSessionID", &signature, &confirmed, &badType, &threw) : nil;
+    return confirmed && [value isKindOfClass:[NSString class]] && [value length] ? DHAvatarSessionOrderKey(value) : nil;
+}
+
+static void DHAvatarRecordSelection(UICollectionView *cv, NSIndexPath *indexPath, BOOL selected) {
+    if (!DHAvatarOrderEnabled() || !cv || cv != dhAvatarActiveCollectionView || !indexPath || indexPath.section != 0) return;
+    NSInteger total = [cv numberOfItemsInSection:0];
+    if (indexPath.item >= total - 1) return; // trailing “更多” remains outside the order
+    if (selected) dhShareAvatarSelectionCallbacks++;
+    else dhShareAvatarDeselectionCallbacks++;
+    NSString *expected = dhAvatarCurrentPathKeys[DHAvatarPathKey(indexPath)];
+    NSString *actual = DHAvatarOrderKeyForCell([cv cellForItemAtIndexPath:indexPath]);
+    if (expected.length && [expected isEqualToString:actual]) {
+        if (selected) dhShareAvatarSelectionPathMatches++;
+        else dhShareAvatarDeselectionPathMatches++;
+    }
 }
 
 static UICollectionView *DHProbeFindCollectionView(UIView *v) {
@@ -12427,8 +13006,8 @@ static UICollectionView *DHProbeFindCollectionView(UIView *v) {
     return nil;
 }
 
-// v2.1-8 observes the avatar collection's own data-source cell production;
-// controller-owned Swift arrays are intentionally left untouched.
+// v2.1-9 keeps contact models and index paths paired while only remapping
+// their layout attributes; controller-owned Swift arrays remain untouched.
 %group DHShareAvatarDataSourceProbe
 %hook DHShareAvatarDataSource
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -12439,7 +13018,26 @@ static UICollectionView *DHProbeFindCollectionView(UIView *v) {
 %end
 %end
 
+%group DHShareAvatarSelectionProbe
+%hook BSTCollectionViewDelegateProxy
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    DHAvatarRecordSelection(collectionView, indexPath, YES);
+    %orig(collectionView, indexPath);
+}
+%end
+%end
+
+%group DHShareAvatarDeselectionProbe
+%hook BSTCollectionViewDelegateProxy
+- (void)collectionView:(UICollectionView *)collectionView didDeselectItemAtIndexPath:(NSIndexPath *)indexPath {
+    DHAvatarRecordSelection(collectionView, indexPath, NO);
+    %orig(collectionView, indexPath);
+}
+%end
+%end
+
 static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
+    DHAvatarOrderResetAccountTokenCache();
     if (dhShareAvatarProbePending) return;
     dhShareAvatarProbePending = YES;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -12484,8 +13082,19 @@ static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
                     // Start this report from this panel instance; visible cells below are sampled again.
                     dhShareAvatarProbeDataSource = ds;
                     dhShareAvatarProbeCells = [NSMutableDictionary dictionary];
+                    dhAvatarCurrentPathKeys = [NSMutableDictionary dictionary];
+                    dhAvatarCurrentPathTitles = [NSMutableDictionary dictionary];
+                    dhAvatarCurrentPathScopeToken = DHAvatarOrderAccountToken();
+                    DHAvatarSeedPathKeysFromCache(cv);
                     dhShareAvatarProbeDataSourceCalls = 0;
                     dhShareAvatarProbeCellFields = nil;
+                    dhShareAvatarRecentComboCount = 0;
+                    dhShareAvatarMoreCount = 0;
+                    dhShareAvatarUnclassifiedCount = 0;
+                    dhShareAvatarSelectionCallbacks = 0;
+                    dhShareAvatarSelectionPathMatches = 0;
+                    dhShareAvatarDeselectionCallbacks = 0;
+                    dhShareAvatarDeselectionPathMatches = 0;
                     dhShareAvatarOrderProbeBase = nil;
                 }
                 dhShareAvatarProbeCVItems = cvItems;
@@ -12509,6 +13118,8 @@ static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
             [p appendFormat:@"异常 %@: %@\n", e.name, e.reason];
         }
         dhShareAvatarOrderProbeBase = [p copy];
+        if (DHAvatarOrderEnabled()) DHAvatarInstallLayout(dhAvatarActiveCollectionView);
+        DHAvatarConfigureDragGesture(dhAvatarActiveCollectionView);
         DHShareProbeRefreshAvatarProbeText();
     });
 }
@@ -14126,8 +14737,10 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             [sw addTarget:DHSortHelperShared() action:@selector(shareSwitchChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else {
+        } else if (indexPath.row == 1) {
             return DHSettingsNavCell(tableView, @"分享面板功能行精简", @"逐项开关", @"square.and.arrow.up");
+        } else {
+            return DHSettingsNavCell(tableView, @"自定义头像排序", DHAvatarOrderStatusText(), @"person.2.arrow.left.arrow.right");
         }
     } else if (indexPath.section == 3) {
         // v1.15: DYKiller message list-top slimming.
@@ -14625,6 +15238,9 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     } else if (indexPath.section == 2 && indexPath.row == 1) {
         DHShareMenuSettingsViewController *sub = [[DHShareMenuSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         [self.navigationController pushViewController:sub animated:YES];
+    } else if (indexPath.section == 2 && indexPath.row == 2) {
+        DHAvatarOrderSettingsViewController *sub = [[DHAvatarOrderSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:sub animated:YES];
     } else if (indexPath.section == 3) {
         NSArray *keys = @[@"DYGlowMessageDailyMode", @"DYGlowMessageFriendAvatarMode", @"DYGlowMessageInteractionMode"];
         NSArray *titles = @[@"限时日常", @"好友大头像", @"互动消息"];
@@ -14740,7 +15356,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；分享面板功能行在子页里逐项开关。", @"i": DHRowRange(2, 2)},
+            @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
         ];
@@ -22173,6 +22789,145 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 }
 %end
 
+@interface DHAvatarOrderEditorViewController : UITableViewController
+@property (nonatomic, strong) NSMutableArray<NSString *> *orderIDs;
+@end
+
+@implementation DHAvatarOrderEditorViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"编辑头像顺序";
+    DHSettingsThemeAttach(self);
+    self.navigationItem.rightBarButtonItem = self.orderIDs.count
+        ? [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemEdit target:self action:@selector(toggleEditing)]
+        : nil;
+    if (!self.orderIDs) self.orderIDs = [DHAvatarOrderEditorIDs() mutableCopy];
+    [self.tableView reloadData];
+}
+- (void)toggleEditing { [self.tableView setEditing:!self.tableView.editing animated:YES]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return MAX((NSInteger)self.orderIDs.count, 1); }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"只保存会话标识和本机显示名称。新联系人会排在已排序联系人之后；“更多”固定在最后。多人“最近分享”组合项使用固定排序项，可与联系人一起移动。";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *identifier = @"DHAvatarOrderEditorCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
+    if (!self.orderIDs.count) {
+        cell.textLabel.text = @"先打开分享面板加载联系人";
+        cell.detailTextLabel.text = @"横向滚动头像栏以读取完整列表";
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+    NSString *key = self.orderIDs[(NSUInteger)indexPath.row];
+    NSString *name = DHAvatarOrderStoredNames()[key];
+    if (!name.length) {
+        NSString *path = [[dhAvatarCurrentPathKeys allKeysForObject:key] firstObject];
+        if (path.length) name = dhAvatarCurrentPathTitles[path];
+    }
+    BOOL isCombination = [key isEqualToString:DHAvatarRecentCombinationOrderKey()];
+    cell.textLabel.text = name.length ? name : (isCombination ? @"最近分享（多人组合）" : @"联系人（名称未加载）");
+    cell.detailTextLabel.text = isCombination ? @"组合快捷项 · 可排序" : @"按会话标识保存 · 标识不显示";
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    return cell;
+}
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath { return self.orderIDs.count > 1; }
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath toIndexPath:(NSIndexPath *)destinationIndexPath {
+    if (sourceIndexPath.row >= (NSInteger)self.orderIDs.count || destinationIndexPath.row >= (NSInteger)self.orderIDs.count) return;
+    NSString *key = self.orderIDs[(NSUInteger)sourceIndexPath.row];
+    [self.orderIDs removeObjectAtIndex:(NSUInteger)sourceIndexPath.row];
+    [self.orderIDs insertObject:key atIndex:(NSUInteger)destinationIndexPath.row];
+    DHAvatarOrderSaveIDs(self.orderIDs);
+    DHAvatarInvalidateLayout();
+}
+@end
+
+@implementation DHAvatarOrderSettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"自定义头像排序";
+    DHSettingsThemeAttach(self);
+    DHAvatarOrderResetAccountTokenCache();
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? @"排序" : @"顺序";
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"默认关闭。排序只调整头像位置，集合项仍保留原 index path，点选与发送继续走抖音原生联系人模型。";
+    return @"未排过的新联系人追加在已排联系人之后，并保持原生相对顺序；“更多”固定末尾。";
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        cell.textLabel.text = @"启用自定义头像排序";
+        cell.detailTextLabel.text = @"按账号保存；账号标识不可用时使用全局顺序";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.on = DHAvatarOrderEnabled();
+        [toggle addTarget:self action:@selector(avatarOrderSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (indexPath.section == 0) return DHSettingsNavCell(tableView, @"操作方式", DHAvatarOrderModeName(), @"hand.draw");
+    if (indexPath.row == 0) {
+        UITableViewCell *edit = DHSettingsNavCell(tableView, @"编辑列表顺序", [NSString stringWithFormat:@"%lu 项", (unsigned long)DHAvatarOrderEditorIDs().count], @"line.3.horizontal");
+        if (DHAvatarOrderMode() == 1) {
+            edit.detailTextLabel.text = @"当前操作方式为头像栏拖动";
+            edit.accessoryType = UITableViewCellAccessoryNone;
+            edit.selectionStyle = UITableViewCellSelectionStyleNone;
+            edit.userInteractionEnabled = NO;
+        }
+        return edit;
+    }
+    return DHSettingsNavCell(tableView, @"恢复默认顺序", @"清除自定义顺序", @"arrow.uturn.backward");
+}
+- (void)avatarOrderSwitchChanged:(UISwitch *)sender {
+    DHAvatarOrderSetEnabled(sender.isOn);
+    [self.tableView reloadData];
+}
+- (void)showModePicker {
+    UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"排序操作方式" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *titles = @[@"设置页编辑列表", @"头像栏长按拖动", @"两种方式都启用"];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        NSInteger mode = (NSInteger)i;
+        NSString *title = mode == DHAvatarOrderMode() ? [@"✓ " stringByAppendingString:titles[i]] : titles[i];
+        [picker addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            DHAvatarOrderSetMode(mode);
+            [self.tableView reloadData];
+        }]];
+    }
+    [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    picker.popoverPresentationController.sourceView = self.tableView;
+    picker.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:0]];
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)confirmResetOrder {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"恢复默认顺序" message:@"清除本账号保存的自定义顺序吗？" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"恢复" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        DHAvatarOrderSaveIDs(@[]);
+        DHAvatarInvalidateLayout();
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row == 1) [self showModePicker];
+    else if (indexPath.section == 1 && indexPath.row == 0) {
+        if (DHAvatarOrderMode() == 1) { DHShowToast(@"当前操作方式仅启用头像栏拖动"); return; }
+        DHAvatarOrderEditorViewController *editor = [[DHAvatarOrderEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        editor.orderIDs = [DHAvatarOrderEditorIDs() mutableCopy];
+        [self.navigationController pushViewController:editor animated:YES];
+    } else if (indexPath.section == 1 && indexPath.row == 1) [self confirmResetOrder];
+}
+@end
+
 %ctor {
     %init;
     // v1.64: plugin pages get Douyin's card colour on every cell (Douyin's
@@ -22181,7 +22936,8 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
         NSArray *dhPageClasses = @[[DHSettingsViewController class], [DHSettingsMainViewController class], [DHAboutViewController class],
             [DHMediaSaveSettingsViewController class], [DHShareMenuSettingsViewController class], [DHCommentSettingsViewController class],
             [DHChannelSettingsViewController class], [DHWorkMenuSettingsViewController class], [DHCommentMenuSettingsViewController class],
-            [DHGestureActionPickerViewController class], [DHDiagnosisViewController class]];
+            [DHGestureActionPickerViewController class], [DHDiagnosisViewController class], [DHAvatarOrderSettingsViewController class],
+            [DHAvatarOrderEditorViewController class]];
         for (Class c in dhPageClasses) {
             [[UITableViewCell appearanceWhenContainedInInstancesOfClasses:@[c]] setBackgroundColor:DHSettingsCardColor()];
             // v1.65: glass-sheet restyle hooks (only added where the page
@@ -22281,13 +23037,36 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
             if (indexPathType) free(indexPathType);
             if (signatureOK) {
                 %init(DHShareAvatarDataSourceProbe, DHShareAvatarDataSource = avatarDataSourceClass);
-                dhShareAvatarDataSourceHookInstalled = YES;
                 dhShareAvatarDataSourceHookStatus = @"installed";
             } else {
                 dhShareAvatarDataSourceHookStatus = @"signature mismatch";
             }
         }
     } @catch (NSException *e) { dhShareAvatarDataSourceHookStatus = @"install exception"; }
+    @try {
+        Class proxyClass = objc_getClass("BSTCollectionViewDelegateProxy");
+        SEL selectSelector = @selector(collectionView:didSelectItemAtIndexPath:);
+        Method selectMethod = proxyClass ? class_getInstanceMethod(proxyClass, selectSelector) : NULL;
+        char *retType = selectMethod ? method_copyReturnType(selectMethod) : NULL;
+        BOOL signatureOK = selectMethod && method_getNumberOfArguments(selectMethod) == 4 && retType && retType[0] == 'v';
+        if (retType) free(retType);
+        if (signatureOK) {
+            %init(DHShareAvatarSelectionProbe);
+            dhShareAvatarSelectionHookInstalled = YES;
+        }
+    } @catch (NSException *e) { dhShareAvatarSelectionHookInstalled = NO; }
+    @try {
+        Class proxyClass = objc_getClass("BSTCollectionViewDelegateProxy");
+        SEL deselectSelector = @selector(collectionView:didDeselectItemAtIndexPath:);
+        Method deselectMethod = proxyClass ? class_getInstanceMethod(proxyClass, deselectSelector) : NULL;
+        char *retType = deselectMethod ? method_copyReturnType(deselectMethod) : NULL;
+        BOOL signatureOK = deselectMethod && method_getNumberOfArguments(deselectMethod) == 4 && retType && retType[0] == 'v';
+        if (retType) free(retType);
+        if (signatureOK) {
+            %init(DHShareAvatarDeselectionProbe);
+            dhShareAvatarDeselectionHookInstalled = YES;
+        }
+    } @catch (NSException *e) { dhShareAvatarDeselectionHookInstalled = NO; }
     // NOTE: Logos forbids a second %init of the same group (compile
     // error "re-%init"), so there is no late re-%init here. Classes
     // whose framework loads after the tweak are covered instead by
