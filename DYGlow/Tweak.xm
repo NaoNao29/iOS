@@ -472,7 +472,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.2-2"
+#define DH_PLUGIN_VERSION @"2.2-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -590,6 +590,9 @@ static NSString *dhShareAddTextInstallProbe = nil;
 static NSInteger dhShareAddTextWindowCount = 0;
 static NSInteger dhShareAddTextSuperviewCount = 0;
 static NSInteger dhShareAddTextRetryCount = 0;
+static NSInteger dhShareAddTextPreHideInstallCount = 0;
+static NSInteger dhShareAddTextPreHideTitleCount = 0;
+static NSInteger dhShareAddTextPreHideSuppressedCount = 0;
 static NSString *dhShareAddTextSearchProbe = nil;
 static NSInteger dhCommentPanelFallbackScanCount = 0;
 static NSInteger dhCommentPanelFallbackRepeatScanCount = 0;
@@ -681,6 +684,10 @@ static __weak UIView *dhAvatarDragSnapshot = nil;
 static __weak UICollectionViewCell *dhAvatarDragCell = nil;
 static NSString *dhAvatarDragOrderKey = nil;
 static NSIndexPath *dhAvatarDragStartPath = nil;
+static NSIndexPath *dhAvatarDragIgnoreSelectionPath = nil;
+static NSTimeInterval dhAvatarDragIgnoreSelectionUntil = 0;
+static BOOL dhAvatarDragIgnoreSelectionWasSelected = NO;
+static NSInteger dhAvatarDragSuppressedSelectionCount = 0;
 static NSTimer *dhAvatarDragAutoScrollTimer = nil;
 static CGPoint dhAvatarDragPoint = CGPointZero;
 static NSMutableArray<NSString *> *dhAvatarDragTransientOrderKeys = nil;
@@ -1721,16 +1728,18 @@ static NSString *DHDiagnosisReport(void) {
         dhShareApplyProbe ?: @"（未应用过）",
         dhShareOpenProbe ?: @"（未用手势打开过分享）"];
     [r appendFormat:@"头像栏排序探查:\n%@\n", dhShareAvatarOrderProbe ?: @"（分享面板未出现过）"];
+	[r appendFormat:@"头像拖动拦截选择回调: %ld 次\n", (long)dhAvatarDragSuppressedSelectionCount];
     [r appendFormat:@"评论长按面板头像排序（归第二套）: 调用%ld / collection命中%ld / 数据源命中%ld / layout安装成功%ld / 保存顺序项%ld 最近=%@\n",
         (long)[dhCommentAvatarOrderStats[@"calls"] integerValue],
         (long)[dhCommentAvatarOrderStats[@"collection"] integerValue],
         (long)[dhCommentAvatarOrderStats[@"dataSource"] integerValue],
         (long)[dhCommentAvatarOrderStats[@"applied"] integerValue], (long)[dhCommentAvatarOrderStats[@"orderCount"] integerValue],
         dhCommentAvatarOrderStats[@"last"] ?: @"未触发"];
-    [r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏应用 %ld 次 / 扩宽 %ld 次 / 恢复 %ld 次\n最近扫描配对=%ld 对、识别建群组=%ld、隐藏=%ld 组、最后可见建群=%ld 组\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
+	[r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n预隐藏hook安装%ld / 标题触发%ld / setHidden拦截%ld\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏应用 %ld 次 / 扩宽 %ld 次 / 恢复 %ld 次\n最近扫描配对=%ld 对、识别建群组=%ld、隐藏=%ld 组、最后可见建群=%ld 组\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
         dhShareAddTextInstallProbe ?: @"（未记录）",
         dhShareAddTextOverlayClassName ?: @"未找到",
         dhShareAddTextButtonClassName ?: @"未找到",
+		(long)dhShareAddTextPreHideInstallCount, (long)dhShareAddTextPreHideTitleCount, (long)dhShareAddTextPreHideSuppressedCount,
         (long)dhShareAddTextLayoutCount, (long)dhShareAddTextWindowCount, (long)dhShareAddTextSuperviewCount, (long)dhShareAddTextFoundCount,
         (long)dhShareAddTextHideCount, (long)dhShareAddTextWidenCount, (long)dhShareAddTextRestoreCount,
         (long)dhShareAddTextLastScanPairCount, (long)dhShareAddTextLastScanGroupCount,
@@ -11590,6 +11599,7 @@ static char kDHShareAddTextFrameKey;
 static char kDHShareAddTextCommentOverlayKey;
 static char kDHShareAddTextResolvedPairKey;
 static char kDHShareAddTextPluginHiddenKey;
+static char kDHShareAddTextPreHiddenKey;
 
 static Class DHShareAddTextOverlayClass(void) {
     static Class cls;
@@ -11623,13 +11633,80 @@ static Class DHShareFindSendButtonClass(void) {
     return found;
 }
 
+static void DHShareAddTextInstallPreHideHooks(Class cls);
 static Class DHShareAddTextButtonClass(void) {
     static Class cls = Nil;
     if (!cls) {
         cls = DHShareFindSendButtonClass();
-        if (cls) dhShareAddTextButtonClassName = [NSStringFromClass(cls) copy];
+		if (cls) {
+			dhShareAddTextButtonClassName = [NSStringFromClass(cls) copy];
+			DHShareAddTextInstallPreHideHooks(cls);
+		}
     }
     return cls;
+}
+
+static void (*dhShareAddTextOriginalSetHidden)(id, SEL, BOOL) = NULL;
+static void (*dhShareAddTextOriginalSetTitle)(id, SEL, NSString *, UIControlState) = NULL;
+static Class dhShareAddTextPreHideHookClass = Nil;
+
+static BOOL DHShareAddTextObjectIsGroupButton(id object) {
+	if (![object isKindOfClass:[UIButton class]]) return NO;
+	UIButton *button = (UIButton *)object;
+	NSString *title = [button titleForState:UIControlStateNormal] ?: button.accessibilityLabel ?: button.accessibilityValue;
+	return title.length && [DHNormalizedTitle(title) containsString:@"建群"];
+}
+
+static void DHShareAddTextPreHideSetHidden(id self, SEL selector, BOOL hidden) {
+	BOOL isGroup = DHShareAddTextObjectIsGroupButton(self) || [objc_getAssociatedObject(self, &kDHShareAddTextPreHiddenKey) boolValue];
+	if (!hidden && DHShareHideEnabled() && isGroup) {
+		objc_setAssociatedObject(self, &kDHShareAddTextPreHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		dhShareAddTextPreHideSuppressedCount++;
+		hidden = YES;
+	}
+	if (dhShareAddTextOriginalSetHidden) dhShareAddTextOriginalSetHidden(self, selector, hidden);
+}
+
+static void DHShareAddTextPreHideSetTitle(id self, SEL selector, NSString *title, UIControlState state) {
+	if (dhShareAddTextOriginalSetTitle) dhShareAddTextOriginalSetTitle(self, selector, title, state);
+	BOOL managed = [objc_getAssociatedObject(self, &kDHShareAddTextPreHiddenKey) boolValue];
+	BOOL isGroup = title.length && [DHNormalizedTitle(title) containsString:@"建群"];
+	if (isGroup) {
+		if (!DHShareHideEnabled()) return;
+		objc_setAssociatedObject(self, &kDHShareAddTextPreHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		dhShareAddTextPreHideTitleCount++;
+		if (dhShareAddTextOriginalSetHidden) dhShareAddTextOriginalSetHidden(self, @selector(setHidden:), YES);
+	} else if (managed && title.length) {
+		objc_setAssociatedObject(self, &kDHShareAddTextPreHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		if (dhShareAddTextOriginalSetHidden) dhShareAddTextOriginalSetHidden(self, @selector(setHidden:), NO);
+	}
+}
+
+static void DHShareAddTextInstallPreHideHooks(Class cls) {
+	if (!cls || dhShareAddTextPreHideHookClass == cls || ![cls isSubclassOfClass:[UIButton class]]) return;
+	SEL hiddenSelector = @selector(setHidden:);
+	Method hiddenMethod = class_getInstanceMethod(cls, hiddenSelector);
+	if (!hiddenMethod) return;
+	class_addMethod(cls, hiddenSelector, method_getImplementation(hiddenMethod), method_getTypeEncoding(hiddenMethod));
+	Method ownHidden = class_getInstanceMethod(cls, hiddenSelector);
+	IMP currentHidden = method_getImplementation(ownHidden);
+	if (currentHidden != (IMP)DHShareAddTextPreHideSetHidden) {
+		dhShareAddTextOriginalSetHidden = (void (*)(id, SEL, BOOL))currentHidden;
+		method_setImplementation(ownHidden, (IMP)DHShareAddTextPreHideSetHidden);
+	}
+	SEL titleSelector = @selector(setTitle:forState:);
+	Method titleMethod = class_getInstanceMethod(cls, titleSelector);
+	if (titleMethod) {
+		class_addMethod(cls, titleSelector, method_getImplementation(titleMethod), method_getTypeEncoding(titleMethod));
+		Method ownTitle = class_getInstanceMethod(cls, titleSelector);
+		IMP currentTitle = method_getImplementation(ownTitle);
+		if (currentTitle != (IMP)DHShareAddTextPreHideSetTitle) {
+			dhShareAddTextOriginalSetTitle = (void (*)(id, SEL, NSString *, UIControlState))currentTitle;
+			method_setImplementation(ownTitle, (IMP)DHShareAddTextPreHideSetTitle);
+		}
+	}
+	dhShareAddTextPreHideHookClass = cls;
+	dhShareAddTextPreHideInstallCount++;
 }
 
 static void DHShareAddTextAppendUnique(NSMutableArray<UIView *> *items, UIView *view) {
@@ -11643,7 +11720,7 @@ static void DHShareAddTextButtonsByLabel(UIView *root, NSString *needle, NSMutab
     for (UILabel *label in labels) {
         if (![label.text containsString:needle]) continue;
         for (UIView *view = label; view && view != root; view = view.superview) {
-            BOOL managedHiddenButton = view.hidden && objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil;
+			BOOL managedHiddenButton = view.hidden && (objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil || [objc_getAssociatedObject(view, &kDHShareAddTextPreHiddenKey) boolValue]);
             if (view.hidden && !managedHiddenButton) break;
             NSString *name = NSStringFromClass(object_getClass(view));
             if ([view isKindOfClass:[UIControl class]] || [name containsString:@"ShareAdditionTextButton"]) {
@@ -11655,7 +11732,7 @@ static void DHShareAddTextButtonsByLabel(UIView *root, NSString *needle, NSMutab
     NSMutableArray *controls = [NSMutableArray array];
     DHFindViewsOfClass(root, [UIControl class], controls);
     for (UIView *control in controls) {
-        BOOL managedHiddenButton = control.hidden && objc_getAssociatedObject(control, &kDHShareAddTextFrameKey) != nil;
+		BOOL managedHiddenButton = control.hidden && (objc_getAssociatedObject(control, &kDHShareAddTextFrameKey) != nil || [objc_getAssociatedObject(control, &kDHShareAddTextPreHiddenKey) boolValue]);
         if (control.hidden && !managedHiddenButton) continue;
         NSString *text = DHButtonTitle(control) ?: control.accessibilityLabel ?: control.accessibilityValue;
         if ([text containsString:needle]) DHShareAddTextAppendUnique(out, control);
@@ -11667,7 +11744,7 @@ static void DHShareAddTextButtonsByLabel(UIView *root, NSString *needle, NSMutab
 // revisited because the host may rebuild or reveal sibling button groups.
 static void DHShareAddTextCollectButtons(UIView *view, NSMutableArray<UIView *> *out, NSUInteger depth) {
     if (!view || depth > 10) return;
-    BOOL managedHiddenButton = view.hidden && objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil;
+	BOOL managedHiddenButton = view.hidden && (objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil || [objc_getAssociatedObject(view, &kDHShareAddTextPreHiddenKey) boolValue]);
     if (view.hidden && !managedHiddenButton) return;
     Class btnCls = DHShareAddTextButtonClass();
     if (btnCls) {
@@ -11848,6 +11925,7 @@ static void DHFixShareButtons(UIView *overlay) {
             if (groupFrame) groupButton.frame = groupFrame.CGRectValue;
             groupButton.hidden = NO;
             objc_setAssociatedObject(groupButton, &kDHShareAddTextPluginHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			objc_setAssociatedObject(groupButton, &kDHShareAddTextPreHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (changed) restoredNow++;
         }
         for (UIView *sendButton in sendButtons) {
@@ -13022,10 +13100,15 @@ static char kDHAvatarDragGestureKey;
     if (changed) DHAvatarOrderSaveIDsForSet(ids, dhAvatarOrderActiveSet);
     UIView *snapshot = dhAvatarDragSnapshot;
     UICollectionViewCell *dragCell = dhAvatarDragCell;
+	dhAvatarDragIgnoreSelectionPath = [startPath copy];
+	dhAvatarDragIgnoreSelectionUntil = [[NSDate date] timeIntervalSince1970] + 0.35;
     dhAvatarDragTransientOrderKeys = nil;
     dhAvatarDragInitialOrderKeys = nil;
     dhAvatarDragCell = nil; dhAvatarDragSnapshot = nil; dhAvatarDragOrderKey = nil; dhAvatarDragStartPath = nil;
     DHAvatarInvalidateLayout();
+	// Commit the saved order before reading the landing attributes. Reading
+	// before layoutIfNeeded returns the transient frame and causes a release snap.
+	[cv layoutIfNeeded];
     UICollectionViewLayoutAttributes *settled = startPath ? [cv.collectionViewLayout layoutAttributesForItemAtIndexPath:startPath] : nil;
     CGRect endFrame = settled ? settled.frame : snapshot.frame;
     [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseOut animations:^{
@@ -13051,6 +13134,8 @@ static char kDHAvatarDragGestureKey;
         if (!snapshot) return;
         dhAvatarActiveCollectionView = cv;
         dhAvatarDragCell = cell;
+		dhAvatarDragIgnoreSelectionPath = [path copy];
+		dhAvatarDragIgnoreSelectionWasSelected = [cv.indexPathsForSelectedItems containsObject:path];
         dhAvatarDragCell.hidden = YES;
         dhAvatarDragSnapshot = snapshot;
         dhAvatarDragSnapshot.frame = [cell convertRect:cell.bounds toView:cv];
@@ -13129,7 +13214,7 @@ static void DHAvatarConfigureDragGesture(UICollectionView *cv) {
     UILongPressGestureRecognizer *gesture = [[UILongPressGestureRecognizer alloc] initWithTarget:DHAvatarDragHandler() action:@selector(handleLongPress:)];
     gesture.minimumPressDuration = 0.45;
     gesture.allowableMovement = 18;
-    gesture.cancelsTouchesInView = NO;
+	gesture.cancelsTouchesInView = YES;
     gesture.delaysTouchesBegan = NO;
     gesture.delaysTouchesEnded = NO;
     gesture.delegate = DHAvatarDragHandler();
@@ -13338,6 +13423,13 @@ static void DHAvatarRecordSelection(UICollectionView *cv, NSIndexPath *indexPath
     }
 }
 
+static BOOL DHAvatarShouldSuppressDragSelection(UICollectionView *cv, NSIndexPath *indexPath) {
+	if (!cv || !indexPath || cv != dhAvatarActiveCollectionView) return NO;
+	BOOL dragging = dhAvatarDragSnapshot != nil;
+	BOOL justReleased = [[NSDate date] timeIntervalSince1970] < dhAvatarDragIgnoreSelectionUntil;
+	return dragging || justReleased;
+}
+
 static UICollectionView *DHProbeFindCollectionView(UIView *v) {
     if (!v) return nil;
     if ([v isKindOfClass:[UICollectionView class]]) return (UICollectionView *)v;
@@ -13386,6 +13478,13 @@ static void DHAvatarRecordLaidOutCell(UICollectionViewCell *cell) {
 %group DHShareAvatarSelectionProbe
 %hook BSTCollectionViewDelegateProxy
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+	if (DHAvatarShouldSuppressDragSelection(collectionView, indexPath)) {
+		dhAvatarDragSuppressedSelectionCount++;
+		BOOL wasSelected = dhAvatarDragIgnoreSelectionWasSelected && [dhAvatarDragIgnoreSelectionPath isEqual:indexPath];
+		if (!wasSelected && [collectionView.indexPathsForSelectedItems containsObject:indexPath])
+			[collectionView deselectItemAtIndexPath:indexPath animated:NO];
+		return;
+	}
     DHAvatarRecordSelection(collectionView, indexPath, YES);
     %orig(collectionView, indexPath);
 }
@@ -13395,6 +13494,7 @@ static void DHAvatarRecordLaidOutCell(UICollectionViewCell *cell) {
 %group DHShareAvatarDeselectionProbe
 %hook BSTCollectionViewDelegateProxy
 - (void)collectionView:(UICollectionView *)collectionView didDeselectItemAtIndexPath:(NSIndexPath *)indexPath {
+	if (DHAvatarShouldSuppressDragSelection(collectionView, indexPath)) { dhAvatarDragSuppressedSelectionCount++; return; }
     DHAvatarRecordSelection(collectionView, indexPath, NO);
     %orig(collectionView, indexPath);
 }
@@ -15035,7 +15135,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
 @end
 @interface DHMediaSaveSettingsViewController : UITableViewController
 @end
-@interface DHAboutViewController : UITableViewController
+@interface DHAboutViewController : UITableViewController <UIDocumentPickerDelegate>
 @end
 
 @implementation DHSettingsViewController
@@ -16474,23 +16574,159 @@ static BOOL gDHPanelSearchEditing = NO;
     DHSettingsThemeAttach(self);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 5; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"在首页双指长按也能打开设置；诊断报告在设置页“诊断”里。";
+	return @"配置备份会导出 DYGlow 偏好设置 plist，可保存到“文件”；恢复只写入 DYGlow 配置。删除配置只清除 DYGlow 偏好设置，不影响抖音自身数据。诊断报告在设置页“诊断”里。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DHAboutCell"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DHAboutCell"];
     }
-    if (indexPath.row == 0) { cell.textLabel.text = @"插件版本"; cell.detailTextLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION]; }
-    else {
+	cell.accessoryType = UITableViewCellAccessoryNone;
+	cell.detailTextLabel.numberOfLines = 2;
+	cell.textLabel.textColor = UIColor.labelColor;
+	cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+	if (indexPath.row == 0) {
+		cell.textLabel.text = @"删除配置";
+		cell.detailTextLabel.text = @"清除全部 DYGlow 偏好设置，操作前二次确认";
+		cell.textLabel.textColor = [UIColor systemRedColor];
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+	} else if (indexPath.row == 1) {
+		cell.textLabel.text = @"备份配置";
+		cell.detailTextLabel.text = @"导出全部 DYGlow 偏好设置为 plist 文件";
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+	} else if (indexPath.row == 2) {
+		cell.textLabel.text = @"恢复配置";
+		cell.detailTextLabel.text = @"从之前导出的 DYGlow plist 读取并恢复";
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+	} else if (indexPath.row == 3) {
+		cell.textLabel.text = @"插件版本";
+		cell.detailTextLabel.text = [@"v" stringByAppendingString:DH_PLUGIN_VERSION];
+		cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	} else {
         NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
         cell.textLabel.text = @"抖音版本";
         cell.detailTextLabel.text = dv.length ? dv : @"41.4.0";
+		cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
     return cell;
+}
+- (void)showConfigResult:(NSString *)message title:(NSString *)title {
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+	[self presentViewController:alert animated:YES completion:nil];
+}
+- (void)confirmDeleteConfig {
+	UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除 DYGlow 配置？" message:@"将清除全部 DYGlow 偏好设置，包括开关、排序和自定义文本。不会删除抖音帐号数据或其它 App 数据，且无法撤销。" preferredStyle:UIAlertControllerStyleAlert];
+	[alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[alert addAction:[UIAlertAction actionWithTitle:@"删除配置" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+		NSUserDefaults *defaults = DHDefaults();
+		NSMutableDictionary *removedValues = [NSMutableDictionary dictionary];
+		NSInteger removed = 0;
+		for (id key in defaults.dictionaryRepresentation.allKeys) {
+			if (![key isKindOfClass:[NSString class]] || ![(NSString *)key hasPrefix:@"DYGlow"]) continue;
+			removedValues[key] = [defaults objectForKey:key];
+			[defaults removeObjectForKey:key];
+			removed++;
+		}
+		BOOL saved = [defaults synchronize];
+		if (!saved) for (NSString *key in removedValues) [defaults setObject:removedValues[key] forKey:key];
+		if (!saved) [defaults synchronize];
+		DHPrefCacheReset();
+		[self showConfigResult:saved ? [NSString stringWithFormat:@"已清除 %ld 项 DYGlow 配置。", (long)removed] : @"系统未确认删除，已尝试还原原配置。请检查后重试。" title:saved ? @"配置已删除" : @"删除未确认"];
+	}]];
+	[self presentViewController:alert animated:YES completion:nil];
+}
+- (NSDictionary *)configBackupPayload {
+	NSMutableDictionary *preferences = [NSMutableDictionary dictionary];
+	for (id key in DHDefaults().dictionaryRepresentation) {
+		if (![key isKindOfClass:[NSString class]] || ![(NSString *)key hasPrefix:@"DYGlow"]) continue;
+		id value = [DHDefaults() objectForKey:key];
+		if (value) preferences[key] = value;
+	}
+	return @{@"format": @"DYGlow.ConfigBackup", @"schema": @1,
+		@"pluginVersion": DH_PLUGIN_VERSION, @"createdAt": [NSDate date], @"preferences": preferences};
+}
+- (void)exportConfigBackup {
+	NSError *error = nil;
+	NSData *data = [NSPropertyListSerialization dataWithPropertyList:[self configBackupPayload] format:NSPropertyListXMLFormat_v1_0 options:0 error:&error];
+	if (!data) { [self showConfigResult:error.localizedDescription ?: @"无法生成配置备份文件。" title:@"备份失败"]; return; }
+	NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+	formatter.dateFormat = @"yyyyMMdd-HHmmss";
+	NSString *name = [NSString stringWithFormat:@"DYGlow-Config-%@.plist", [formatter stringFromDate:[NSDate date]]];
+	NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+	if (![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
+		[self showConfigResult:error.localizedDescription ?: @"无法写入临时备份文件。" title:@"备份失败"];
+		return;
+	}
+	UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+	activity.completionWithItemsHandler = ^(__unused UIActivityType type, __unused BOOL completed, __unused NSArray *items, __unused NSError *activityError) {
+		[[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+	};
+	UIPopoverPresentationController *popover = activity.popoverPresentationController;
+	if (popover) { popover.sourceView = self.view; popover.sourceRect = self.view.bounds; popover.permittedArrowDirections = 0; }
+	[self presentViewController:activity animated:YES completion:nil];
+}
+- (void)chooseConfigBackup {
+	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.apple.property-list"] inMode:UIDocumentPickerModeImport];
+	picker.delegate = self;
+	picker.allowsMultipleSelection = NO;
+	[self presentViewController:picker animated:YES completion:nil];
+}
+- (void)applyConfigPreferences:(NSDictionary *)preferences {
+	NSUserDefaults *defaults = DHDefaults();
+	NSMutableDictionary *oldPreferences = [NSMutableDictionary dictionary];
+	for (id key in defaults.dictionaryRepresentation) if ([key isKindOfClass:[NSString class]] && [(NSString *)key hasPrefix:@"DYGlow"]) oldPreferences[key] = [defaults objectForKey:key];
+	@try {
+		for (NSString *key in oldPreferences) [defaults removeObjectForKey:key];
+		for (NSString *key in preferences) [defaults setObject:preferences[key] forKey:key];
+		if (![defaults synchronize]) @throw [NSException exceptionWithName:@"DYGlowConfigWrite" reason:@"系统未确认偏好设置写入完成" userInfo:nil];
+		DHPrefCacheReset();
+		[self showConfigResult:[NSString stringWithFormat:@"已恢复 %lu 项配置。部分界面设置可能需要重新打开页面或重启抖音。", (unsigned long)preferences.count] title:@"恢复完成"];
+	} @catch (NSException *exception) {
+		for (id key in defaults.dictionaryRepresentation.allKeys) if ([key isKindOfClass:[NSString class]] && [(NSString *)key hasPrefix:@"DYGlow"]) [defaults removeObjectForKey:key];
+		for (NSString *key in oldPreferences) [defaults setObject:oldPreferences[key] forKey:key];
+		[defaults synchronize];
+		DHPrefCacheReset();
+		[self showConfigResult:exception.reason ?: @"恢复失败，已尝试还原原有配置。" title:@"恢复失败"];
+	}
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+	NSURL *url = urls.firstObject;
+	if (!url) { [self showConfigResult:@"没有选取备份文件。" title:@"恢复失败"]; return; }
+	BOOL accessing = [url startAccessingSecurityScopedResource];
+	NSError *error = nil;
+	NSData *data = [NSData dataWithContentsOfURL:url options:0 error:&error];
+	if (accessing) [url stopAccessingSecurityScopedResource];
+	if (!data) { [self showConfigResult:error.localizedDescription ?: @"无法读取所选文件。" title:@"恢复失败"]; return; }
+	id payload = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:&error];
+	NSDictionary *root = [payload isKindOfClass:[NSDictionary class]] ? payload : nil;
+	NSDictionary *preferences = [root[@"preferences"] isKindOfClass:[NSDictionary class]] ? root[@"preferences"] : nil;
+	if (![root[@"format"] isEqual:@"DYGlow.ConfigBackup"] || ![root[@"schema"] isEqual:@1] || !preferences) {
+		[self showConfigResult:error.localizedDescription ?: @"文件格式不正确或不是 DYGlow 配置备份。" title:@"恢复失败"];
+		return;
+	}
+	for (id key in preferences) {
+		if (![key isKindOfClass:[NSString class]] || ![(NSString *)key hasPrefix:@"DYGlow"]) {
+			[self showConfigResult:@"备份包含非 DYGlow 配置项，为避免改动其它数据已取消恢复。" title:@"恢复失败"];
+			return;
+		}
+	}
+	UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"替换 DYGlow 配置？" message:[NSString stringWithFormat:@"将用备份中的 %lu 项设置替换当前全部 DYGlow 配置。", (unsigned long)preferences.count] preferredStyle:UIAlertControllerStyleAlert];
+	[confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+	[confirm addAction:[UIAlertAction actionWithTitle:@"恢复配置" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) { [self applyConfigPreferences:preferences]; }]];
+	[self presentViewController:confirm animated:YES completion:nil];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller { (void)controller; }
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.row == 0) [self confirmDeleteConfig];
+	else if (indexPath.row == 1) [self exportConfigBackup];
+	else if (indexPath.row == 2) [self chooseConfigBackup];
 }
 @end
 
@@ -18619,15 +18855,18 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
 // dispatches by runtime class name. It records the last 30 real pages
 // and runs the throttled share scan on layout. No footer is installed.
 static char kDHCommentAvatarOrderLastPrepareKey;
+static char kDHCommentAvatarOrderLastCollectionKey;
 static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
     if (!controller || !controller.isViewLoaded) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSNumber *lastPrepare = objc_getAssociatedObject(controller, &kDHCommentAvatarOrderLastPrepareKey);
-    if (lastPrepare && now - lastPrepare.doubleValue < 0.25) return;
-    objc_setAssociatedObject(controller, &kDHCommentAvatarOrderLastPrepareKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	UICollectionView *lastCollection = objc_getAssociatedObject(controller, &kDHCommentAvatarOrderLastCollectionKey);
+	dhAvatarOrderActiveSet = 2; // Comment long-press share is outside the four-zone source.
+	if (lastPrepare && now - lastPrepare.doubleValue < 0.12 && lastCollection
+		&& [lastCollection isDescendantOfView:controller.view]
+		&& [lastCollection.collectionViewLayout isKindOfClass:[DHAvatarOrderFlowLayout class]]) return;
     if (!dhCommentAvatarOrderStats) dhCommentAvatarOrderStats = [NSMutableDictionary dictionary];
     dhCommentAvatarOrderStats[@"calls"] = @([dhCommentAvatarOrderStats[@"calls"] integerValue] + 1);
-    dhAvatarOrderActiveSet = 2; // Comment long-press share is outside the four-zone source.
 
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:controller.view];
     UICollectionView *target = nil;
@@ -18651,6 +18890,7 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
         return;
     }
     dhCommentAvatarOrderStats[@"dataSource"] = @([dhCommentAvatarOrderStats[@"dataSource"] integerValue] + 1);
+	dhAvatarActiveCollectionView = target;
     dhCommentAvatarOrderStats[@"orderCount"] = @(DHAvatarOrderStoredIDsForSet(2).count);
     NSArray<NSIndexPath *> *visible = [target.indexPathsForVisibleItems sortedArrayUsingSelector:@selector(compare:)];
     for (NSIndexPath *path in visible) {
@@ -18659,6 +18899,8 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
     BOOL applied = DHAvatarOrderEnabled() && DHAvatarInstallLayout(target);
     DHAvatarConfigureDragGesture(target);
     if (applied) {
+		objc_setAssociatedObject(controller, &kDHCommentAvatarOrderLastPrepareKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		objc_setAssociatedObject(controller, &kDHCommentAvatarOrderLastCollectionKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         DHAvatarInvalidateLayout();
         [target layoutIfNeeded];
         dhCommentAvatarOrderStats[@"applied"] = @([dhCommentAvatarOrderStats[@"applied"] integerValue] + 1);
@@ -18669,6 +18911,15 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
 }
 
 %hook UIViewController
+- (void)viewWillAppear:(BOOL)animated {
+	NSString *willAppearClass = NSStringFromClass([self class]);
+	if ([willAppearClass containsString:@"CommentLongPressPanel"]) DHAvatarPrepareCommentPanel((UIViewController *)self);
+	%orig;
+	if ([willAppearClass containsString:@"CommentLongPressPanel"]) {
+		DHAvatarPrepareCommentPanel((UIViewController *)self);
+		DHShareAddTextFixInCommentPanelController((UIViewController *)self);
+	}
+}
 - (void)presentViewController:(UIViewController *)vc animated:(BOOL)animated completion:(void (^)(void))completion {
     UIViewController *dhRootOfVC = [vc isKindOfClass:[UINavigationController class]] ? ((UINavigationController *)vc).viewControllers.firstObject : vc;
     if (DHBlockUpgradeAlertEnabled() && vc && ![vc isKindOfClass:[UIAlertController class]] && ![NSStringFromClass([dhRootOfVC class]) hasPrefix:@"DH"]) {
@@ -18795,6 +19046,11 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
         DHShareAddTextStartCommentPanelScan((UIViewController *)self);
     }
     DHScanShareThrottled(self);
+}
+- (void)viewWillLayoutSubviews {
+	NSString *layoutClassName = NSStringFromClass([self class]);
+	if ([layoutClassName containsString:@"CommentLongPressPanel"]) DHAvatarPrepareCommentPanel((UIViewController *)self);
+	%orig;
 }
 %end
 
@@ -23488,10 +23744,13 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     @try {
         Class addTextCls = NSClassFromString(@"AWEIMShareImpl.ShareAdditionTextView");
         BOOL addTextInstalled = NO;
+		BOOL buttonPreHideInstalled = NO;
         if (addTextCls) {
             dhShareAddTextOverlayClassName = [NSStringFromClass(addTextCls) copy];
             %init(DHShareAddText, DHShareAdditionTextView = addTextCls);
             addTextInstalled = YES;
+			DHShareAddTextButtonClass();
+			buttonPreHideInstalled = (dhShareAddTextPreHideHookClass != Nil);
         }
         Class sectionCls = NSClassFromString(@"AWEIMShareImpl.ShareCommentHorizontalSectionController");
         BOOL sectionInstalled = NO;
@@ -23501,7 +23760,7 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
             %init(DHShareSection, DHShareCommentSection = sectionCls);
             sectionInstalled = YES;
         }
-        dhShareAddTextInstallProbe = [NSString stringWithFormat:@"输入区hook=%@ 选区hook=%@", addTextInstalled ? @"已安装" : @"类未找到", sectionInstalled ? @"已安装" : @"类/方法未找到"];
+		dhShareAddTextInstallProbe = [NSString stringWithFormat:@"输入区hook=%@ 选区hook=%@ 建群按钮预隐藏hook=%@", addTextInstalled ? @"已安装" : @"类未找到", sectionInstalled ? @"已安装" : @"类/方法未找到", buttonPreHideInstalled ? @"已安装" : @"按钮类待运行时解析"];
     } @catch (NSException *e) { }
     // v1.30 (item a): capture the live comment element by hooking
     // its lifecycle (viewController_willDisplay /
