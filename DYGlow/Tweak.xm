@@ -472,7 +472,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.2-1"
+#define DH_PLUGIN_VERSION @"2.2-2"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -564,7 +564,12 @@ static NSInteger dhShareTickMisses = 0;
 static NSInteger dhShareAddTextLayoutCount = 0;
 static NSInteger dhShareAddTextFoundCount = 0;
 static NSInteger dhShareAddTextHideCount = 0;
+static NSInteger dhShareAddTextRestoreCount = 0;
 static NSInteger dhShareAddTextWidenCount = 0;
+static NSInteger dhShareAddTextLastScanPairCount = 0;
+static NSInteger dhShareAddTextLastScanGroupCount = 0;
+static NSInteger dhShareAddTextLastScanHiddenCount = 0;
+static NSInteger dhShareAddTextLastVisibleGroupCount = 0;
 static NSInteger dhShareAddTextSectionCount = 0;
 static NSInteger dhShareAddTextSectionOverlayCount = 0;
 static NSInteger dhShareAddTextVideoSkippedCount = 0;
@@ -587,6 +592,7 @@ static NSInteger dhShareAddTextSuperviewCount = 0;
 static NSInteger dhShareAddTextRetryCount = 0;
 static NSString *dhShareAddTextSearchProbe = nil;
 static NSInteger dhCommentPanelFallbackScanCount = 0;
+static NSInteger dhCommentPanelFallbackRepeatScanCount = 0;
 static NSInteger dhCommentPanelFallbackPairCount = 0;
 static NSInteger dhCommentPanelFallbackAppliedCount = 0;
 static NSInteger dhCommentPanelFallbackOverlayCount = 0;
@@ -1721,20 +1727,22 @@ static NSString *DHDiagnosisReport(void) {
         (long)[dhCommentAvatarOrderStats[@"dataSource"] integerValue],
         (long)[dhCommentAvatarOrderStats[@"applied"] integerValue], (long)[dhCommentAvatarOrderStats[@"orderCount"] integerValue],
         dhCommentAvatarOrderStats[@"last"] ?: @"未触发"];
-    [r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏 %ld 次 / 扩宽 %ld 次\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
+    [r appendFormat:@"评论分享输入区: 安装=%@ 输入区类=%@ 按钮类=%@\n布局触发 %ld 次 / 入窗 %ld 次 / 入父视图 %ld 次 / 找到按钮对 %ld 次 / 隐藏应用 %ld 次 / 扩宽 %ld 次 / 恢复 %ld 次\n最近扫描配对=%ld 对、识别建群组=%ld、隐藏=%ld 组、最后可见建群=%ld 组\n选人回调 %ld 次（其中找到输入区 %ld 次，延迟重试 %ld 次）/ 视频面板跳过 %ld 次\n搜索: %@\n最近宿主: %@\n最近一次按钮对: %@\n武装/停用记录: %@\n",
         dhShareAddTextInstallProbe ?: @"（未记录）",
         dhShareAddTextOverlayClassName ?: @"未找到",
         dhShareAddTextButtonClassName ?: @"未找到",
         (long)dhShareAddTextLayoutCount, (long)dhShareAddTextWindowCount, (long)dhShareAddTextSuperviewCount, (long)dhShareAddTextFoundCount,
-        (long)dhShareAddTextHideCount, (long)dhShareAddTextWidenCount,
+        (long)dhShareAddTextHideCount, (long)dhShareAddTextWidenCount, (long)dhShareAddTextRestoreCount,
+        (long)dhShareAddTextLastScanPairCount, (long)dhShareAddTextLastScanGroupCount,
+        (long)dhShareAddTextLastScanHiddenCount, (long)dhShareAddTextLastVisibleGroupCount,
         (long)dhShareAddTextSectionCount, (long)dhShareAddTextSectionOverlayCount, (long)dhShareAddTextRetryCount,
         (long)dhShareAddTextVideoSkippedCount,
         dhShareAddTextSearchProbe ?: @"（未搜索过）",
         dhShareAddTextLastHost ?: @"（未见过）",
         dhShareAddTextLastPair ?: @"（未找到过按钮对）",
         dhShareArmEvents.count ? [dhShareArmEvents componentsJoinedByString:@"；"] : @"（无）"];
-    [r appendFormat:@"评论面板根树兜底: 扫描%ld 输入区候选/可见%ld/%ld 配对%ld 应用%ld 最近=%@\n",
-        (long)dhCommentPanelFallbackScanCount, (long)dhCommentPanelFallbackOverlayCount,
+    [r appendFormat:@"评论面板根树兜底: 扫描%ld（周期重扫%ld）输入区候选/可见%ld/%ld 配对%ld 应用%ld 最近=%@\n",
+        (long)dhCommentPanelFallbackScanCount, (long)dhCommentPanelFallbackRepeatScanCount, (long)dhCommentPanelFallbackOverlayCount,
         (long)dhCommentPanelFallbackVisibleOverlayCount, (long)dhCommentPanelFallbackPairCount,
         (long)dhCommentPanelFallbackAppliedCount, dhCommentPanelFallbackProbe ?: @"（未扫描）"];
     [r appendString:@"\n【下载 / 保存】\n"];
@@ -1886,7 +1894,7 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         [r appendString:@"最近运行的刷新: （未运行过）\n"];
     }
     [r appendFormat:@"主页分页强制刷新: %@（默认关）\n", DHProfileTabsForceRefreshEnabled() ? @"开" : @"关"];
-    [r appendString:@"\n【四区手势（当前配置）】\n"];
+    [r appendString:@"\n【区域手势（当前配置）】\n"];
     for (NSInteger zone = 1; zone <= 4; zone++) {
         [r appendFormat:@"%ld区 双击: %@ / 长按: %@\n", (long)zone,
             DHActionDisplayName(DHGestureAction(zone, NO)),
@@ -11581,6 +11589,7 @@ weakGroup.hidden ? @"是" : @"否", s.frame.origin.x, s.frame.origin.y, s.frame.
 static char kDHShareAddTextFrameKey;
 static char kDHShareAddTextCommentOverlayKey;
 static char kDHShareAddTextResolvedPairKey;
+static char kDHShareAddTextPluginHiddenKey;
 
 static Class DHShareAddTextOverlayClass(void) {
     static Class cls;
@@ -11623,41 +11632,84 @@ static Class DHShareAddTextButtonClass(void) {
     return cls;
 }
 
-static UIView *DHShareAddTextButtonByLabel(UIView *root, NSString *needle) {
-    if (!root || !needle.length) return nil;
+static void DHShareAddTextAppendUnique(NSMutableArray<UIView *> *items, UIView *view) {
+    if (view && ![items containsObject:view]) [items addObject:view];
+}
+
+static void DHShareAddTextButtonsByLabel(UIView *root, NSString *needle, NSMutableArray<UIView *> *out) {
+    if (!root || !needle.length) return;
     NSMutableArray *labels = [NSMutableArray array];
     DHFindViewsOfClass(root, [UILabel class], labels);
     for (UILabel *label in labels) {
         if (![label.text containsString:needle]) continue;
-        for (UIView *v = label; v && v != root; v = v.superview) {
-            if (v.hidden) break;
-            NSString *name = NSStringFromClass(object_getClass(v));
-            if ([v isKindOfClass:[UIControl class]] || [name containsString:@"ShareAdditionTextButton"]) return v;
+        for (UIView *view = label; view && view != root; view = view.superview) {
+            BOOL managedHiddenButton = view.hidden && objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil;
+            if (view.hidden && !managedHiddenButton) break;
+            NSString *name = NSStringFromClass(object_getClass(view));
+            if ([view isKindOfClass:[UIControl class]] || [name containsString:@"ShareAdditionTextButton"]) {
+                DHShareAddTextAppendUnique(out, view);
+                break;
+            }
         }
     }
     NSMutableArray *controls = [NSMutableArray array];
     DHFindViewsOfClass(root, [UIControl class], controls);
     for (UIView *control in controls) {
-        if (control.hidden) continue;
+        BOOL managedHiddenButton = control.hidden && objc_getAssociatedObject(control, &kDHShareAddTextFrameKey) != nil;
+        if (control.hidden && !managedHiddenButton) continue;
         NSString *text = DHButtonTitle(control) ?: control.accessibilityLabel ?: control.accessibilityValue;
-        if ([text containsString:needle]) return control;
+        if ([text containsString:needle]) DHShareAddTextAppendUnique(out, control);
     }
-    return nil;
 }
 
-// Collect the send buttons under the overlay. When the button
-// class was resolved, only views of that class qualify (precise);
-// otherwise fall back to any UIButton whose title matches.
+// Collect every matching button, including buttons hidden by an earlier
+// pass. The latter are retained by the saved-frame association and must be
+// revisited because the host may rebuild or reveal sibling button groups.
 static void DHShareAddTextCollectButtons(UIView *view, NSMutableArray<UIView *> *out, NSUInteger depth) {
-    if (!view || view.hidden || depth > 8) return;
+    if (!view || depth > 10) return;
+    BOOL managedHiddenButton = view.hidden && objc_getAssociatedObject(view, &kDHShareAddTextFrameKey) != nil;
+    if (view.hidden && !managedHiddenButton) return;
     Class btnCls = DHShareAddTextButtonClass();
     if (btnCls) {
-        if ([view isKindOfClass:btnCls]) { [out addObject:view]; return; }
+        if ([view isKindOfClass:btnCls]) { DHShareAddTextAppendUnique(out, view); return; }
     } else if ([view isKindOfClass:[UIButton class]]) {
         NSString *nt = DHNormalizedTitle(DHButtonTitle(view) ?: view.accessibilityLabel ?: view.accessibilityValue);
-        if ([nt containsString:@"分别发送"] || [nt containsString:@"建群"]) { [out addObject:view]; return; }
+        if ([nt containsString:@"分别发送"] || [nt containsString:@"建群"]) { DHShareAddTextAppendUnique(out, view); return; }
     }
     for (UIView *sub in view.subviews) DHShareAddTextCollectButtons(sub, out, depth + 1);
+}
+
+static NSString *DHShareAddTextButtonTitle(UIView *button) {
+    NSString *title = DHButtonTitle(button) ?: button.accessibilityLabel ?: button.accessibilityValue;
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(button, [UILabel class], labels);
+    if ([title containsString:@"分别发送"] || [title containsString:@"建群"]) return title;
+    for (UILabel *label in labels) {
+        if ([label.text containsString:@"分别发送"] || [label.text containsString:@"建群"]) return label.text;
+    }
+    return title;
+}
+
+static BOOL DHShareAddTextIsEffectivelyVisible(UIView *view, UIView *root) {
+    for (UIView *current = view; current; current = current.superview) {
+        if (current.hidden || current.alpha <= 0.01) return NO;
+        if (current == root) return YES;
+    }
+    return NO;
+}
+
+static BOOL DHShareAddTextHasVisibleTitle(UIView *root, NSString *needle) {
+    if (!root || !needle.length) return NO;
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UILabel class], labels);
+    for (UILabel *label in labels) if ([label.text containsString:needle] && DHShareAddTextIsEffectivelyVisible(label, root)) return YES;
+    NSMutableArray *controls = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UIControl class], controls);
+    for (UIView *control in controls) {
+        NSString *title = DHShareAddTextButtonTitle(control);
+        if ([title containsString:needle] && DHShareAddTextIsEffectivelyVisible(control, root)) return YES;
+    }
+    return NO;
 }
 
 // Find the overlay (direct subview of the list VC's view) from a
@@ -11733,70 +11785,120 @@ static void DHFixShareButtons(UIView *overlay) {
     }
     NSMutableArray<UIView *> *candidates = [NSMutableArray array];
     DHShareAddTextCollectButtons(overlay, candidates, 0);
-    UIView *sendBtn = nil;
-    UIView *createGroupBtn = nil;
-    for (UIView *b in candidates) {
-        NSString *nt = DHNormalizedTitle(DHButtonTitle(b) ?: b.accessibilityLabel ?: b.accessibilityValue);
-        if (!sendBtn && [nt containsString:@"分别发送"]) sendBtn = b;
-        else if (!createGroupBtn && [nt containsString:@"建群"]) createGroupBtn = b;
+    DHShareAddTextButtonsByLabel(overlay, @"分别发送", candidates);
+    DHShareAddTextButtonsByLabel(overlay, @"建群", candidates);
+    NSMutableArray<UIView *> *sendButtons = [NSMutableArray array];
+    NSMutableArray<UIView *> *groupButtons = [NSMutableArray array];
+    for (UIView *button in candidates) {
+        NSString *title = DHNormalizedTitle(DHShareAddTextButtonTitle(button));
+        if ([title containsString:@"分别发送"]) DHShareAddTextAppendUnique(sendButtons, button);
+        if ([title containsString:@"建群"]) DHShareAddTextAppendUnique(groupButtons, button);
     }
-    if (!sendBtn) sendBtn = DHShareAddTextButtonByLabel(overlay, @"分别发送");
-    if (!createGroupBtn) createGroupBtn = DHShareAddTextButtonByLabel(overlay, @"建群");
-    if (!sendBtn || !createGroupBtn) {
-        NSArray *resolvedPair = objc_getAssociatedObject(overlay, &kDHShareAddTextResolvedPairKey);
-        if (resolvedPair.count == 2 && [resolvedPair[0] isKindOfClass:[UIView class]] && [resolvedPair[1] isKindOfClass:[UIView class]]) {
-            UIView *knownSend = resolvedPair[0];
-            UIView *knownGroup = resolvedPair[1];
-            if ([knownSend isDescendantOfView:overlay] && [knownGroup isDescendantOfView:overlay]) {
-                sendBtn = knownSend;
-                createGroupBtn = knownGroup;
-            }
+    NSMutableArray<NSArray<UIView *> *> *pairs = [NSMutableArray array];
+    for (UIView *groupButton in groupButtons) {
+        UIView *bestSend = nil;
+        CGFloat bestDistance = CGFLOAT_MAX;
+        for (UIView *sendButton in sendButtons) {
+            if (!sendButton.superview || !groupButton.superview) continue;
+            CGRect groupRect = [groupButton.superview convertRect:groupButton.frame toView:overlay];
+            CGRect sendRect = [sendButton.superview convertRect:sendButton.frame toView:overlay];
+            CGFloat distance = fabs(CGRectGetMidY(groupRect) - CGRectGetMidY(sendRect));
+            if (distance < bestDistance) { bestDistance = distance; bestSend = sendButton; }
         }
+        if (bestSend) [pairs addObject:@[bestSend, groupButton]];
     }
-    if (!sendBtn || !createGroupBtn) {
-        dhShareAddTextLastPair = [NSString stringWithFormat:@"未找到按钮对（候选%ld 发送标签%ld 建群标签%ld 按钮类%@ 宿主%@）",
-            (long)candidates.count, (long)DHShareLabelCount(overlay, @"分别发送"), (long)DHShareLabelCount(overlay, @"建群"),
-            dhShareAddTextButtonClassName ?: @"未找到", host ?: @"?"];
+    NSArray *knownPairs = objc_getAssociatedObject(overlay, &kDHShareAddTextResolvedPairKey);
+    for (id item in knownPairs) {
+        NSArray *pair = [item isKindOfClass:[NSArray class]] ? item : nil;
+        // Accept the previous one-pair association format during this process lifetime.
+        if (knownPairs.count == 2 && [knownPairs[0] isKindOfClass:[UIView class]]) pair = knownPairs;
+        if (pair.count != 2 || ![pair[0] isKindOfClass:[UIView class]] || ![pair[1] isKindOfClass:[UIView class]]) continue;
+        UIView *sendButton = pair[0], *groupButton = pair[1];
+        if (![sendButton isDescendantOfView:overlay] || ![groupButton isDescendantOfView:overlay]) continue;
+        DHShareAddTextAppendUnique(sendButtons, sendButton);
+        DHShareAddTextAppendUnique(groupButtons, groupButton);
+        BOOL exists = NO;
+        for (NSArray *saved in pairs) if (saved[0] == sendButton && saved[1] == groupButton) { exists = YES; break; }
+        if (!exists) [pairs addObject:@[sendButton, groupButton]];
+    }
+    objc_setAssociatedObject(overlay, &kDHShareAddTextResolvedPairKey, pairs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dhShareAddTextLastScanPairCount = (NSInteger)pairs.count;
+    dhShareAddTextLastScanGroupCount = (NSInteger)groupButtons.count;
+    dhShareAddTextLastScanHiddenCount = 0;
+    dhShareAddTextFoundCount += (NSInteger)pairs.count;
+    for (UIView *groupButton in groupButtons) {
+        if (!objc_getAssociatedObject(groupButton, &kDHShareAddTextFrameKey)) objc_setAssociatedObject(groupButton, &kDHShareAddTextFrameKey, [NSValue valueWithCGRect:groupButton.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    for (UIView *sendButton in sendButtons) {
+        if (!objc_getAssociatedObject(sendButton, &kDHShareAddTextFrameKey)) objc_setAssociatedObject(sendButton, &kDHShareAddTextFrameKey, [NSValue valueWithCGRect:sendButton.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!pairs.count && !groupButtons.count) {
+        dhShareAddTextLastVisibleGroupCount = DHShareAddTextHasVisibleTitle(overlay, @"建群") ? 1 : 0;
+        NSInteger groupLabelCount = DHShareLabelCount(overlay, @"建群");
+        dhShareAddTextLastPair = [NSString stringWithFormat:@"未找到按钮组（候选%ld 发送%ld 建群按钮%ld 建群标签%ld 按钮类%@ 宿主%@）",
+            (long)candidates.count, (long)sendButtons.count, (long)groupButtons.count,
+            (long)groupLabelCount, dhShareAddTextButtonClassName ?: @"未找到", host ?: @"?"];
         return;
     }
-    dhShareAddTextFoundCount++;
-    objc_setAssociatedObject(overlay, &kDHShareAddTextResolvedPairKey, @[sendBtn, createGroupBtn], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!objc_getAssociatedObject(createGroupBtn, &kDHShareAddTextFrameKey)) {
-        objc_setAssociatedObject(createGroupBtn, &kDHShareAddTextFrameKey, [NSValue valueWithCGRect:createGroupBtn.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (!objc_getAssociatedObject(sendBtn, &kDHShareAddTextFrameKey)) {
-        objc_setAssociatedObject(sendBtn, &kDHShareAddTextFrameKey, [NSValue valueWithCGRect:sendBtn.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    NSInteger restoredNow = 0;
     if (!DHShareHideEnabled()) {
-        NSValue *gf = objc_getAssociatedObject(createGroupBtn, &kDHShareAddTextFrameKey);
-        NSValue *sf = objc_getAssociatedObject(sendBtn, &kDHShareAddTextFrameKey);
-        if (gf) createGroupBtn.frame = [gf CGRectValue];
-        if (sf) sendBtn.frame = [sf CGRectValue];
-        createGroupBtn.hidden = NO;
-        dhShareAddTextLastPair = @"开关已关：已恢复按钮原框";
+        for (UIView *groupButton in groupButtons) {
+            NSValue *groupFrame = objc_getAssociatedObject(groupButton, &kDHShareAddTextFrameKey);
+            BOOL changed = [objc_getAssociatedObject(groupButton, &kDHShareAddTextPluginHiddenKey) boolValue] && groupButton.hidden;
+            if (groupFrame) groupButton.frame = groupFrame.CGRectValue;
+            groupButton.hidden = NO;
+            objc_setAssociatedObject(groupButton, &kDHShareAddTextPluginHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (changed) restoredNow++;
+        }
+        for (UIView *sendButton in sendButtons) {
+            NSValue *sendFrame = objc_getAssociatedObject(sendButton, &kDHShareAddTextFrameKey);
+            if (sendFrame) sendButton.frame = sendFrame.CGRectValue;
+        }
+        dhShareAddTextRestoreCount += restoredNow;
+        dhShareAddTextLastScanHiddenCount = 0;
+        dhShareAddTextLastVisibleGroupCount = 0;
+        for (UIView *groupButton in groupButtons) if (DHShareAddTextIsEffectivelyVisible(groupButton, overlay)) dhShareAddTextLastVisibleGroupCount++;
+        dhShareAddTextLastPair = [NSString stringWithFormat:@"开关已关：恢复%ld组，可见建群%ld组", (long)restoredNow, (long)dhShareAddTextLastVisibleGroupCount];
         return;
     }
-    if (!createGroupBtn.superview || !sendBtn.superview) {
-        dhShareAddTextLastPair = @"按钮对已找到，但无 superview，等下次布局";
-        return;
+
+    NSMutableArray<UIView *> *uniqueSends = [NSMutableArray array];
+    NSInteger restoredByHostNow = 0;
+    for (UIView *groupButton in groupButtons) {
+        BOOL pluginHadHidden = [objc_getAssociatedObject(groupButton, &kDHShareAddTextPluginHiddenKey) boolValue];
+        if (pluginHadHidden && !groupButton.hidden) { dhShareAddTextRestoreCount++; restoredByHostNow++; }
+        groupButton.hidden = YES;
+        objc_setAssociatedObject(groupButton, &kDHShareAddTextPluginHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dhShareAddTextLastScanHiddenCount++;
+        dhShareAddTextHideCount++;
     }
-    UIView *base = DHCommonSuperview(createGroupBtn, sendBtn) ?: overlay;
-    CGRect cg = [createGroupBtn.superview convertRect:createGroupBtn.frame toView:base];
-    CGRect sg = [sendBtn.superview convertRect:sendBtn.frame toView:base];
-    CGFloat left = MIN(CGRectGetMinX(cg), CGRectGetMinX(sg));
-    CGFloat right = MAX(CGRectGetMaxX(cg), CGRectGetMaxX(sg));
-    CGFloat targetWidth = right - left;
-    if (targetWidth <= 0) {
-        dhShareAddTextLastPair = @"按钮对已找到，但目标宽<=0（布局未完成），等下次布局";
-        return;
+    for (NSArray<UIView *> *pair in pairs) DHShareAddTextAppendUnique(uniqueSends, pair[0]);
+    for (UIView *sendButton in uniqueSends) {
+        NSMutableArray<UIView *> *pairedGroups = [NSMutableArray array];
+        for (NSArray<UIView *> *pair in pairs) if (pair[0] == sendButton) DHShareAddTextAppendUnique(pairedGroups, pair[1]);
+        if (!sendButton.superview || !pairedGroups.count) continue;
+        UIView *base = sendButton;
+        for (UIView *groupButton in pairedGroups) base = DHCommonSuperview(base, groupButton) ?: overlay;
+        NSValue *sendFrame = objc_getAssociatedObject(sendButton, &kDHShareAddTextFrameKey);
+        CGRect sendRect = [sendButton.superview convertRect:(sendFrame ? sendFrame.CGRectValue : sendButton.frame) toView:base];
+        CGFloat left = CGRectGetMinX(sendRect), right = CGRectGetMaxX(sendRect);
+        for (UIView *groupButton in pairedGroups) {
+            NSValue *groupFrame = objc_getAssociatedObject(groupButton, &kDHShareAddTextFrameKey);
+            CGRect groupRect = [groupButton.superview convertRect:(groupFrame ? groupFrame.CGRectValue : groupButton.frame) toView:base];
+            left = MIN(left, CGRectGetMinX(groupRect));
+            right = MAX(right, CGRectGetMaxX(groupRect));
+        }
+        CGFloat targetWidth = right - left;
+        if (targetWidth <= 0) continue;
+        CGRect target = CGRectMake(left, CGRectGetMinY(sendRect), targetWidth, CGRectGetHeight(sendRect));
+        sendButton.frame = [base convertRect:target toView:sendButton.superview];
+        dhShareAddTextWidenCount++;
     }
-    createGroupBtn.hidden = YES;
-    CGRect targetInBase = CGRectMake(left, CGRectGetMinY(sg), targetWidth, CGRectGetHeight(sg));
-    sendBtn.frame = [base convertRect:targetInBase toView:sendBtn.superview];
-    dhShareAddTextHideCount++;
-    dhShareAddTextWidenCount++;
-    dhShareAddTextLastPair = [NSString stringWithFormat:@"已隐藏建群=%@ 分别发送宽=%.0f/%.0f 按钮父类=%@",
-        createGroupBtn.hidden ? @"是" : @"否", sendBtn.frame.size.width, targetWidth, NSStringFromClass(object_getClass(base)) ?: @"?"];
+    dhShareAddTextLastVisibleGroupCount = 0;
+    for (UIView *groupButton in groupButtons) if (DHShareAddTextIsEffectivelyVisible(groupButton, overlay)) dhShareAddTextLastVisibleGroupCount++;
+    dhShareAddTextLastPair = [NSString stringWithFormat:@"扫描配对%ld组 隐藏%ld组 恢复%ld组 最后可见建群%ld组 扩宽发送%lu组",
+        (long)pairs.count, (long)dhShareAddTextLastScanHiddenCount, (long)restoredByHostNow,
+        (long)dhShareAddTextLastVisibleGroupCount, (unsigned long)uniqueSends.count];
 }
 
 static void DHShareAddTextFixInCommentPanelController(UIViewController *vc) {
@@ -11836,6 +11938,38 @@ static void DHShareAddTextFixInCommentPanelController(UIViewController *vc) {
     dhCommentPanelFallbackProbe = [NSString stringWithFormat:@"面板=%@ 输入区候选/可见=%ld/%ld 按钮类=%@ overlay={%@} 根树={%@} 配对增量=%ld 应用增量=%ld",
         NSStringFromClass(object_getClass(vc)), (long)overlays.count, (long)visibleOverlays.count, dhShareAddTextButtonClassName ?: @"未找到",
         overlayStage, rootStage, (long)(dhShareAddTextFoundCount - foundBefore), (long)(dhShareAddTextHideCount - appliedBefore)];
+}
+
+static char kDHCommentPanelRepeatScanActiveKey;
+static BOOL DHShareAddTextCommentPanelVisible(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded || !vc.view.window || vc.view.hidden || vc.view.alpha <= 0.01
+        || vc.isBeingDismissed || vc.navigationController.isBeingDismissed) return NO;
+    Class overlayClass = DHShareAddTextOverlayClass();
+    NSMutableArray *overlays = [NSMutableArray array];
+    if (overlayClass) DHFindViewsOfClass(vc.view, overlayClass, overlays);
+    for (UIView *overlay in overlays) if (!overlay.hidden && overlay.alpha > 0.01 && overlay.window) return YES;
+    return DHShareAddTextHasVisibleTitle(vc.view, @"分别发送") || DHShareAddTextHasVisibleTitle(vc.view, @"建群");
+}
+
+static void DHShareAddTextCommentPanelScanTick(UIViewController *vc) {
+    __weak UIViewController *weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *panel = weakVC;
+        if (!panel || ![objc_getAssociatedObject(panel, &kDHCommentPanelRepeatScanActiveKey) boolValue]
+            || !DHShareAddTextCommentPanelVisible(panel)) {
+            if (panel) objc_setAssociatedObject(panel, &kDHCommentPanelRepeatScanActiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        dhCommentPanelFallbackRepeatScanCount++;
+        DHShareAddTextFixInCommentPanelController(panel);
+        DHShareAddTextCommentPanelScanTick(panel);
+    });
+}
+
+static void DHShareAddTextStartCommentPanelScan(UIViewController *vc) {
+    if (!DHShareAddTextCommentPanelVisible(vc) || [objc_getAssociatedObject(vc, &kDHCommentPanelRepeatScanActiveKey) boolValue]) return;
+    objc_setAssociatedObject(vc, &kDHCommentPanelRepeatScanActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DHShareAddTextCommentPanelScanTick(vc);
 }
 
 // Dynamic bindings (DYKiller DKShareSelectionHooks.xm pattern):
@@ -12971,19 +13105,37 @@ static DHAvatarOrderDragHandler *DHAvatarDragHandler(void) {
     return handler;
 }
 
+static void DHAvatarPrioritizeDragGesture(UICollectionView *cv, UILongPressGestureRecognizer *drag) {
+    if (!cv || !drag) return;
+    [cv.panGestureRecognizer requireGestureRecognizerToFail:drag];
+    for (UIView *ancestor = cv.superview; ancestor; ancestor = ancestor.superview) {
+        for (UIGestureRecognizer *recognizer in ancestor.gestureRecognizers) {
+            if (recognizer != drag && [recognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+                // A containing share-sheet pan must wait until the avatar
+                // drag recognizer fails, so dragging a contact cannot move
+                // the entire panel with it.
+                [recognizer requireGestureRecognizerToFail:drag];
+            }
+        }
+    }
+}
+
 static void DHAvatarConfigureDragGesture(UICollectionView *cv) {
     if (!cv) return;
     BOOL enabled = DHAvatarOrderEnabled() && dhShareAvatarLayoutSupported && (DHAvatarOrderMode() == 1 || DHAvatarOrderMode() == 2);
     UILongPressGestureRecognizer *existing = objc_getAssociatedObject(cv, &kDHAvatarDragGestureKey);
     if (!enabled) { if (existing) [cv removeGestureRecognizer:existing]; objc_setAssociatedObject(cv, &kDHAvatarDragGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
-    if (existing) return;
+    if (existing) { DHAvatarPrioritizeDragGesture(cv, existing); return; }
     UILongPressGestureRecognizer *gesture = [[UILongPressGestureRecognizer alloc] initWithTarget:DHAvatarDragHandler() action:@selector(handleLongPress:)];
     gesture.minimumPressDuration = 0.45;
     gesture.allowableMovement = 18;
-    gesture.cancelsTouchesInView = YES;
+    gesture.cancelsTouchesInView = NO;
+    gesture.delaysTouchesBegan = NO;
+    gesture.delaysTouchesEnded = NO;
     gesture.delegate = DHAvatarDragHandler();
     [cv addGestureRecognizer:gesture];
     objc_setAssociatedObject(cv, &kDHAvatarDragGestureKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DHAvatarPrioritizeDragGesture(cv, gesture);
 }
 
 static BOOL DHShareProbePrepareDataSource(id dataSource, UICollectionView *cv) {
@@ -15332,7 +15484,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
 - (void)dhPickSpeedEdgeWidth {
     // v1.19 (item 8): long-press speed edge-strip width, each side.
     // Default 40pt; 0 disables edge speed entirely.
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"长按倍速边缘宽度" message:@"左右各多宽的窄条里长按才触发倍速（默认 40pt）；填 0 关闭边缘倍速。中间长按走长按菜单/四区手势。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"长按倍速边缘宽度" message:@"左右各多宽的窄条里长按才触发倍速（默认 40pt）；填 0 关闭边缘倍速。中间长按走长按菜单/区域手势。" preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"不填写默认 40pt";
         tf.keyboardType = UIKeyboardTypeDecimalPad;
@@ -15556,7 +15708,7 @@ static NSArray *DHRowRange(NSInteger section, NSInteger count) {
 }
 
 // Pages, by id. Engine sections: 2 分享, 3 消息, 4 主页, 5 底栏, 6 外观,
-// 7 视频增强, 9 四区手势, 10 工具, 11 界面精简, 12 隐私.
+// 7 视频增强, 9 区域手势, 10 工具, 11 界面精简, 12 隐私.
 static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
     switch (page) {
         case 0: return @[
@@ -15595,7 +15747,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"外观", @"f": @"主题颜色统一图标、开关和卡片；双指面板可选毛玻璃或液态玻璃。", @"i": DHRows(6, @[@0, @1, @3])},
             @{@"t": @"缩放与大小", @"f": @"不填为默认大小，播放页立即生效。", @"i": DHRows(6, @[@2, @4])},
             @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@5, @6, @7, @8, @9, @10, @11])},
-            @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和四区手势照常。", @"i": @[@[@10, @7]]},
+            @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和区域手势照常。", @"i": @[@[@10, @7]]},
         ];
         case 13: return @[   // v1.9-9
             @{@"t": @"特殊卡片", @"f": @"只对首页推荐生效，从之后新载入的视频开始，已经刷到的不会消失。", @"i": DHRowRange(13, 8)},
@@ -15620,7 +15772,7 @@ static NSString *DHGestureConfiguredText(void) {
 // (page id >= 0 a list page, -1 comment settings, -2 media save, -3 about).
 static NSArray<NSDictionary *> *DHSettingsMainLayout(void) {
     return @[
-        @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"四区手势", @"hand.tap", @2]]},
+        @{@"t": @"播放", @"r": @[@[@"播放与视频", @"play.rectangle", @0], @[@"区域手势", @"hand.tap", @2]]},
         @{@"t": @"互动", @"r": @[@[@"互动与菜单", @"bubble.left.and.bubble.right", @3], @[@"媒体保存", @"arrow.down.circle", @-2]]},
         @{@"t": @"界面精简", @"r": @[@[@"页面精简", @"rectangle.3.offgrid", @4]]},
         @{@"t": @"其他", @"r": @[@[@"隐私与弹窗", @"eye.slash", @8], @[@"广告", @"megaphone", @13], @[@"外观与呼出", @"paintpalette", @9], @[@"诊断", @"stethoscope", @10], @[@"关于插件", @"info.circle", @-3]]},
@@ -16938,6 +17090,16 @@ static void DHUpgradeCheckView(UIView *view) {
 }
 @end
 
+static __weak UINavigationController *dhGlassBackPopOwner = nil;
+static NSTimeInterval dhGlassBackPopStart = 0;
+static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
+    UINavigationController *owner = dhGlassBackPopOwner;
+    if (owner && now - dhGlassBackPopStart >= 1.2 && !owner.transitionCoordinator) {
+        dhGlassBackPopOwner = nil;
+        owner = nil;
+    }
+    return owner != nil || (dhGlassBackPopStart > 0 && now - dhGlassBackPopStart < 0.6);
+}
 @interface DHGlassNavController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView *dhTopFade;
 @property (nonatomic, strong) CAGradientLayer *dhTopFadeMask;
@@ -17019,7 +17181,7 @@ static void DHUpgradeCheckView(UIView *view) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g != self.dhBackPan) return YES;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || (now - self.dhLastBackPopStart < 0.6)) return NO;
+    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || DHGlassBackPopLocked(now) || (now - self.dhLastBackPopStart < 0.6)) return NO;
     UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)g;
     // v1.7-4: a right swipe anywhere on the page goes back
     CGPoint v = [p velocityInView:self.view];
@@ -17049,6 +17211,7 @@ static void DHUpgradeCheckView(UIView *view) {
 }
 - (void)navigationController:(UINavigationController *)nc didShowViewController:(UIViewController *)vc animated:(BOOL)animated {
     self.dhInteraction = nil;
+    if (dhGlassBackPopOwner == nc) dhGlassBackPopOwner = nil;
     [self dhLayoutTopFade];
 }
 - (void)dhLayoutTopFade {
@@ -17084,12 +17247,19 @@ static void DHUpgradeCheckView(UIView *view) {
     CGFloat t = [g translationInView:self.view].x;
     CGFloat progress = MIN(MAX(t / w, 0), 1);
     switch (g.state) {
-        case UIGestureRecognizerStateBegan:
-            if (self.viewControllers.count < 2 || self.dhInteraction) return;
-            self.dhLastBackPopStart = [[NSDate date] timeIntervalSince1970];
+        case UIGestureRecognizerStateBegan: {
+            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || DHGlassBackPopLocked(now)) return;
+            self.dhLastBackPopStart = now;
+            dhGlassBackPopStart = self.dhLastBackPopStart;
+            dhGlassBackPopOwner = self;
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
-            [self popViewControllerAnimated:YES];
+            if (![self popViewControllerAnimated:YES]) {
+                self.dhInteraction = nil;
+                dhGlassBackPopOwner = nil;
+            }
             break;
+        }
         case UIGestureRecognizerStateChanged:
             [self.dhInteraction updateInteractiveTransition:progress];
             break;
@@ -18373,7 +18543,7 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
                     if (zr && DHHandleGestureAtPoint(zr, zp, YES, self)) {
                         dhDSpeedBlockedCount++;
                         dhDSpeedBlockedGesture = g;
-                        dhDSpeedProbe = [dhDSpeedProbe stringByAppendingString:@" → 四区手势"];
+                        dhDSpeedProbe = [dhDSpeedProbe stringByAppendingString:@" → 区域手势"];
                         return;
                     }
                     dhDSpeedProbe = [dhDSpeedProbe stringByAppendingString:@" → 四区默认·原生倍速"];
@@ -18538,7 +18708,11 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
     if (!dhDiagButton || !dhDiagButton.superview || dhDiagButton.window != DHKeyWindow()) DHInstallDiagButton();
     NSString *clsName = NSStringFromClass([self class]);
     DHRecordRecentPage(clsName);
-    if ([clsName containsString:@"CommentLongPressPanel"]) DHAvatarPrepareCommentPanel((UIViewController *)self);
+    if ([clsName containsString:@"CommentLongPressPanel"]) {
+        DHAvatarPrepareCommentPanel((UIViewController *)self);
+        DHShareAddTextStartCommentPanelScan((UIViewController *)self);
+        DHShareAddTextFixInCommentPanelController((UIViewController *)self);
+    }
     // v1.62: feed appearances run the bar backup sweep (2s throttle)
     // and start its 2s tick timer; leaving the feed stops it.
     if ([clsName isEqualToString:@"AWEFeedTableViewController"] ||
@@ -18606,12 +18780,19 @@ static void DHAvatarPrepareCommentPanel(UIViewController *controller) {
     dhPageHookLastMs = (CFAbsoluteTimeGetCurrent() - hookStart) * 1000.0;
     if (dhPageHookLastMs > dhPageHookMaxMs) dhPageHookMaxMs = dhPageHookLastMs;
 }
+- (void)viewDidDisappear:(BOOL)arg1 {
+    %orig;
+    if ([NSStringFromClass([self class]) containsString:@"CommentLongPressPanel"]) {
+        objc_setAssociatedObject(self, &kDHCommentPanelRepeatScanActiveKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
 - (void)viewDidLayoutSubviews {
     %orig;
     NSString *layoutClassName = NSStringFromClass([self class]);
     if ([layoutClassName containsString:@"CommentLongPressPanel"]) {
         DHAvatarPrepareCommentPanel((UIViewController *)self);
         DHShareAddTextFixInCommentPanelController((UIViewController *)self);
+        DHShareAddTextStartCommentPanelScan((UIViewController *)self);
     }
     DHScanShareThrottled(self);
 }
@@ -23179,7 +23360,16 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
-    if (indexPath.section == 0) return DHSettingsNavCell(tableView, @"操作方式", DHAvatarOrderModeName(), @"hand.draw");
+    if (indexPath.section == 0) {
+        UITableViewCell *mode = DHSettingsNavCell(tableView, @"操作方式", DHAvatarOrderModeName(), @"hand.draw");
+        // This shared reusable cell may previously have been used for a
+        // disabled editor row. Always restore navigation-row interaction.
+        mode.userInteractionEnabled = YES;
+        mode.selectionStyle = UITableViewCellSelectionStyleDefault;
+        mode.accessoryView = nil;
+        mode.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return mode;
+    }
     if (indexPath.row < 2) {
         NSInteger orderSet = indexPath.row + 1;
         UITableViewCell *edit = DHSettingsNavCell(tableView, [NSString stringWithFormat:@"编辑 %@ 顺序", DHAvatarOrderSetName(orderSet)], [NSString stringWithFormat:@"%lu 项", (unsigned long)DHAvatarOrderEditorIDsForSet(orderSet).count], @"line.3.horizontal");
