@@ -12202,7 +12202,7 @@ static NSString *DHAvatarOrderAccountToken(void) {
     NSString *accountID = DHAvatarOrderAccountID();
     if (!accountID.length) { dhAvatarOrderAccountTokenCache = @"global"; return dhAvatarOrderAccountTokenCache; }
     NSData *data = [accountID dataUsingEncoding:NSUTF8StringEncoding];
-    const uint8_t *bytes = data.bytes;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
     uint64_t hash = UINT64_C(1469598103934665603);
     for (NSUInteger i = 0; i < data.length; i++) { hash ^= bytes[i]; hash *= UINT64_C(1099511628211); }
     dhAvatarOrderAccountTokenCache = [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
@@ -12659,7 +12659,6 @@ static BOOL DHAvatarInstallLayout(UICollectionView *cv) {
     UICollectionViewFlowLayout *source = (UICollectionViewFlowLayout *)old;
     DHAvatarOrderFlowLayout *layout = [[DHAvatarOrderFlowLayout alloc] init];
     layout.scrollDirection = source.scrollDirection;
-    layout.delegate = source.delegate;
     layout.itemSize = source.itemSize;
     layout.estimatedItemSize = source.estimatedItemSize;
     layout.minimumLineSpacing = source.minimumLineSpacing;
