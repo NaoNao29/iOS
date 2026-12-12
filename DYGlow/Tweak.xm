@@ -458,7 +458,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-6"
+#define DH_PLUGIN_VERSION @"2.1-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -12231,173 +12231,222 @@ static void DHShareProbeAppendIdentifierFields(NSMutableString *out, id obj, NSS
     else [out appendFormat:@"%@ %@ ids=未发现候选字段\n", label, DHShareProbeClassName(obj)];
 }
 
-// Metadata only for unknown layouts; never decode Swift value storage.
-static void DHShareProbeAppendModelSchema(NSMutableString *out, id obj) {
-    if (!obj) return;
-    NSString *marker = [NSString stringWithFormat:@"schema %@:", DHShareProbeClassName(obj)];
-    if ([out rangeOfString:marker].location != NSNotFound) return;
-    [out appendFormat:@"%@\n", marker];
-    NSUInteger emitted = 0;
-    for (Class c = object_getClass(obj); c && c != [NSObject class] && emitted < 24; c = class_getSuperclass(c)) {
-        unsigned int count = 0;
-        Ivar *ivs = class_copyIvarList(c, &count);
-        for (unsigned int i = 0; i < count && emitted < 24; i++, emitted++) {
-            [out appendFormat:@" %s[%@]", ivar_getName(ivs[i]) ?: "?", DHShareProbeIvarEncoding(ivs[i])];
-        }
-        free(ivs);
-        objc_property_t *ps = class_copyPropertyList(c, &count);
-        for (unsigned int i = 0; i < count && emitted < 32; i++, emitted++) {
-            [out appendFormat:@" p:%s[%s]", property_getName(ps[i]) ?: "?", property_getAttributes(ps[i]) ?: ""];
-        }
-        free(ps);
-    }
-    [out appendString:@"\n"];
-    // Getter signatures reveal safe ObjC access paths without invoking them.
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(object_getClass(obj), &count);
-    NSUInteger getters = 0;
-    for (unsigned int i = 0; i < count && getters < 16; i++) {
-        NSString *name = NSStringFromSelector(method_getName(methods[i]));
-        if (method_getNumberOfArguments(methods[i]) != 2) continue;
-        if (!DHShareProbeIsIdentifierField(name.UTF8String) && !DHShareProbeIsRelatedClassName(name)) continue;
-        [out appendFormat:@" getter:%@[%s]", name, method_getTypeEncoding(methods[i]) ?: ""];
-        getters++;
-    }
-    free(methods);
-    [out appendString:@"\n"];
+static NSArray<NSString *> *DHShareProbeStableIDGetters(void) {
+    return @[@"toSessionID", @"toUserID", @"secUserID"];
 }
 
-static void DHShareProbeAppendModelSample(NSMutableString *out, id obj, NSString *label) {
-    if (!obj) return;
-    DHShareProbeAppendIdentifierFields(out, obj, label);
-    NSArray<NSString *> *links = @[@"shareModel", @"contactModel", @"userModel", @"targetModel", @"contact", @"user", @"target", @"model"];
-    for (NSString *link in links) {
-        BOOL allowUntyped = [link hasSuffix:@"Model"] && DHShareProbeIsRelatedClassName(DHShareProbeClassName(obj));
+static id DHShareProbeExtractModel(id object, Class modelClass, NSString **sourceOut) {
+    if (sourceOut) *sourceOut = @"unresolved";
+    if (!object || !modelClass) return nil;
+    Class actual = object_getClass(object);
+    if (actual && DHShareProbeClassIsSubclassOf(actual, modelClass)) {
+        if (sourceOut) *sourceOut = @"self";
+        return object;
+    }
+    for (NSString *key in @[@"shareModel", @"model", @"contactModel", @"userModel"]) {
         NSString *encoding = nil;
         NSString *className = nil;
-        id nested = DHShareProbeReadObjectIvar(obj, link.UTF8String, nil, nil, allowUntyped, YES, &encoding, &className);
-        if (nested) {
-            DHShareProbeAppendIdentifierFields(out, nested, [label stringByAppendingFormat:@".%@", link]);
-            DHShareProbeAppendModelSchema(out, nested);
-            // Only explicitly object-encoded association fields; no empty encodings here.
-            for (NSString *key in @[@"user", @"userModel", @"contact", @"contactModel", @"conversation", @"conversationModel"]) {
-                NSString *enc = nil;
-                NSString *cn = nil;
-                id related = DHShareProbeReadObjectIvar(nested, key.UTF8String, [NSObject class], nil, NO, NO, &enc, &cn);
-                if (related) {
-                    DHShareProbeAppendIdentifierFields(out, related, [link stringByAppendingFormat:@".%@", key]);
-                    DHShareProbeAppendModelSchema(out, related);
-                }
-            }
-            break;
-        } else if (encoding && ![encoding isEqualToString:@"<no ivar>"]) {
-            [out appendFormat:@"%@.%@ link enc=%@ class=%@ skipped\n", label, link, encoding, className ?: @"<not read>"];
+        id model = DHShareProbeReadObjectIvar(object, key.UTF8String, modelClass, nil, YES, NO, &encoding, &className);
+        if (model) {
+            if (sourceOut) *sourceOut = key;
+            return model;
         }
     }
+    return nil;
 }
 
-static void DHShareProbeCollectIdentifierStats(NSMutableDictionary *stats, NSMutableDictionary *classCounts, id obj, NSString *path) {
-    if (!obj) return;
-    NSString *className = DHShareProbeClassName(obj);
-    classCounts[className] = @([classCounts[className] unsignedIntegerValue] + 1);
-    Class c = object_getClass(obj);
-    for (NSUInteger depth = 0; c && c != [NSObject class] && depth < 4; depth++, c = class_getSuperclass(c)) {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(c, &count);
-        for (unsigned int i = 0; i < count; i++) {
-            const char *name = ivar_getName(ivars[i]);
-            if (!DHShareProbeIsIdentifierField(name)) continue;
-            const char *type = ivar_getTypeEncoding(ivars[i]);
-            NSString *key = [NSString stringWithFormat:@"%@.%@%s", className, path ?: @"", name ?: "?"];
-            NSMutableDictionary *entry = stats[key];
-            if (!entry) { entry = [NSMutableDictionary dictionary]; stats[key] = entry; }
-            entry[@"class"] = className;
-            entry[@"name"] = [NSString stringWithFormat:@"%@%s", path ?: @"", name ?: "?"];
-            entry[@"encoding"] = DHShareProbeIvarEncoding(ivars[i]);
-            entry[@"seen"] = @([entry[@"seen"] unsignedIntegerValue] + 1);
-            if (type && type[0] == '@') {
-                NSString *encoding = nil;
-                NSString *valueClass = nil;
-                id value = DHShareProbeReadObjectIvar(obj, name, [NSObject class], nil, NO, NO, &encoding, &valueClass);
-                Class cls = value ? object_getClass(value) : Nil;
-                BOOL nonempty = value && (!DHShareProbeClassIsSubclassOf(cls, [NSString class]) || [(NSString *)value length] > 0);
-                if (nonempty) {
-                    entry[@"set"] = @([entry[@"set"] unsignedIntegerValue] + 1);
-                    if (!entry[@"type"]) entry[@"type"] = NSStringFromClass(cls) ?: @"?";
-                }
-            }
-        }
-        if (ivars) free(ivars);
+static id DHShareProbeCallStableIDGetter(id model, Class modelClass, NSString *getter,
+                                         NSString **signatureOut, BOOL *confirmedOut, BOOL *badTypeOut, BOOL *threwOut) {
+    if (signatureOut) *signatureOut = @"<unavailable>";
+    if (confirmedOut) *confirmedOut = NO;
+    if (badTypeOut) *badTypeOut = NO;
+    if (threwOut) *threwOut = NO;
+    if (!model || !modelClass) return nil;
+    Class actual = object_getClass(model);
+    if (!actual || !DHShareProbeClassIsSubclassOf(actual, modelClass)) return nil;
+    SEL selector = NSSelectorFromString(getter);
+    Method method = class_getInstanceMethod(actual, selector);
+    if (!method) return nil;
+    if (signatureOut) *signatureOut = [NSString stringWithUTF8String:method_getTypeEncoding(method) ?: ""] ?: @"?";
+    char *ret = method_copyReturnType(method);
+    char *selfType = method_copyArgumentType(method, 0);
+    char *selectorType = method_copyArgumentType(method, 1);
+    BOOL confirmed = method_getNumberOfArguments(method) == 2 && ret && ret[0] == '@'
+        && selfType && selfType[0] == '@' && selectorType && selectorType[0] == ':';
+    if (ret) free(ret);
+    if (selfType) free(selfType);
+    if (selectorType) free(selectorType);
+    if (!confirmed) return nil;
+    if (confirmedOut) *confirmedOut = YES;
+    id value = nil;
+    @try {
+        id (*sendGetter)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+        value = sendGetter(model, selector);
+    } @catch (NSException *e) {
+        if (threwOut) *threwOut = YES;
+        return nil;
     }
-}
-
-static void DHShareProbeCollectModelStats(NSMutableDictionary *stats, NSMutableDictionary *classCounts, id obj) {
-    if (!obj) return;
-    DHShareProbeCollectIdentifierStats(stats, classCounts, obj, @"");
-    NSArray<NSString *> *links = @[@"shareModel", @"contactModel", @"userModel", @"targetModel", @"contact", @"user", @"target", @"model"];
-    for (NSString *link in links) {
-        BOOL allowUntyped = [link hasSuffix:@"Model"] && DHShareProbeIsRelatedClassName(DHShareProbeClassName(obj));
-        NSString *encoding = nil;
-        NSString *className = nil;
-        id nested = DHShareProbeReadObjectIvar(obj, link.UTF8String, nil, nil, allowUntyped, YES, &encoding, &className);
-        if (nested) {
-            DHShareProbeCollectIdentifierStats(stats, classCounts, nested, [link stringByAppendingString:@"."]);
-            break;
-        }
+    if (!value) return nil;
+    Class valueClass = object_getClass(value);
+    BOOL isString = valueClass && DHShareProbeClassIsSubclassOf(valueClass, [NSString class]);
+    BOOL isNumber = valueClass && DHShareProbeClassIsSubclassOf(valueClass, [NSNumber class]);
+    if (!isString && !isNumber) {
+        if (badTypeOut) *badTypeOut = YES;
+        return nil;
     }
+    if (isString && [(NSString *)value length] == 0) return nil;
+    return value;
 }
 
-static void DHShareProbeAppendArrayCoverage(NSMutableString *out, NSArray *items, NSString *label) {
-    if (!items.count) return;
-    NSMutableDictionary *stats = [NSMutableDictionary dictionary];
+static NSDictionary *DHShareProbeAnalyzeModelArray(NSArray *items, Class modelClass, NSString *label, NSInteger cvItems, NSMutableString *out) {
+    NSUInteger scanLimit = MIN(items.count, (NSUInteger)128);
     NSMutableDictionary *classCounts = [NSMutableDictionary dictionary];
-    NSUInteger limit = MIN(items.count, (NSUInteger)512);
-    for (NSUInteger i = 0; i < limit; i++) DHShareProbeCollectModelStats(stats, classCounts, items[i]);
-    [out appendFormat:@"%@ idCoverage scanned=%lu/%lu", label, (unsigned long)limit, (unsigned long)items.count];
-    NSUInteger emitted = 0;
-    for (NSString *key in [[stats allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
-        if (emitted++ >= 12) { [out appendString:@" …"]; break; }
-        NSDictionary *entry = stats[key];
-        NSString *encoding = entry[@"encoding"] ?: @"<null>";
-        if ([encoding hasPrefix:@"@"]) {
-            [out appendFormat:@" %@=%@/%lu(%@;enc=%@)", entry[@"name"] ?: key, entry[@"set"] ?: @0,
-                (unsigned long)[classCounts[entry[@"class"]] unsignedIntegerValue], entry[@"type"] ?: @"?", encoding];
-        } else {
-            [out appendFormat:@" %@[enc=%@]", entry[@"name"] ?: key, encoding];
+    NSMutableDictionary *idValues = [NSMutableDictionary dictionary];
+    NSMutableDictionary *orderedValues = [NSMutableDictionary dictionary];
+    NSMutableDictionary *nonEmpty = [NSMutableDictionary dictionary];
+    NSMutableDictionary *badTypes = [NSMutableDictionary dictionary];
+    NSMutableDictionary *getterErrors = [NSMutableDictionary dictionary];
+    NSMutableDictionary *signatures = [NSMutableDictionary dictionary];
+    NSMutableDictionary *modelSources = [NSMutableDictionary dictionary];
+    for (NSString *getter in DHShareProbeStableIDGetters()) {
+        idValues[getter] = [NSMutableSet set];
+        orderedValues[getter] = [NSMutableArray array];
+    }
+    NSUInteger modelCount = 0;
+    for (NSUInteger i = 0; i < scanLimit; i++) {
+        id item = items[i];
+        NSString *className = DHShareProbeClassName(item);
+        classCounts[className] = @([classCounts[className] unsignedIntegerValue] + 1);
+        NSString *source = nil;
+        id model = DHShareProbeExtractModel(item, modelClass, &source);
+        if (!model) {
+            for (NSString *getter in DHShareProbeStableIDGetters()) [orderedValues[getter] addObject:[NSNull null]];
+            continue;
+        }
+        modelCount++;
+        modelSources[source ?: @"?"] = @([modelSources[source ?: @"?"] unsignedIntegerValue] + 1);
+        for (NSString *getter in DHShareProbeStableIDGetters()) {
+            NSMutableSet *values = idValues[getter];
+            if (!values) { values = [NSMutableSet set]; idValues[getter] = values; }
+            NSString *signature = nil;
+            BOOL confirmed = NO;
+            BOOL badType = NO;
+            BOOL threw = NO;
+            id value = DHShareProbeCallStableIDGetter(model, modelClass, getter, &signature, &confirmed, &badType, &threw);
+            if (signature && !signatures[getter]) signatures[getter] = confirmed ? signature : [signature stringByAppendingString:@"/unconfirmed"];
+            [orderedValues[getter] addObject:value ?: [NSNull null]];
+            if (confirmed) {
+                if (value) {
+                    nonEmpty[getter] = @([nonEmpty[getter] unsignedIntegerValue] + 1);
+                    [values addObject:value]; // values are only held transiently for counts/matching; never logged
+                }
+                if (badType) badTypes[getter] = @([badTypes[getter] unsignedIntegerValue] + 1);
+                if (threw) getterErrors[getter] = @([getterErrors[getter] unsignedIntegerValue] + 1);
+            }
         }
     }
-    [out appendString:@"\n"];
+    NSMutableArray *classSummary = [NSMutableArray array];
+    for (NSString *key in [[classCounts allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        if (classSummary.count >= 4) break;
+        [classSummary addObject:[NSString stringWithFormat:@"%@:%@", key, classCounts[key]]];
+    }
+    NSMutableArray *sourceSummary = [NSMutableArray array];
+    for (NSString *key in [[modelSources allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        [sourceSummary addObject:[NSString stringWithFormat:@"%@:%@", key, modelSources[key]]];
+    }
+    [out appendFormat:@"%@ class=%@ count=%lu scan=%lu/%lu models=%lu cvItems=%ld countMatch=%@ classes={%@} source={%@}\n",
+        label, DHShareProbeClassName(items), (unsigned long)items.count, (unsigned long)scanLimit, (unsigned long)items.count,
+        (unsigned long)modelCount, (long)cvItems, items.count == (NSUInteger)MAX(cvItems, 0) ? @"yes" : @"no",
+        [classSummary componentsJoinedByString:@","], [sourceSummary componentsJoinedByString:@","]];
+    NSMutableDictionary *resultValues = [NSMutableDictionary dictionary];
+    for (NSString *getter in DHShareProbeStableIDGetters()) {
+        NSSet *values = idValues[getter];
+        resultValues[getter] = values;
+        [out appendFormat:@"%@ sig=%@ nonempty=%lu/%lu unique=%lu badType=%lu errors=%lu\n",
+            getter, signatures[getter] ?: @"missing", (unsigned long)[nonEmpty[getter] unsignedIntegerValue],
+            (unsigned long)modelCount, (unsigned long)values.count, (unsigned long)[badTypes[getter] unsignedIntegerValue],
+            (unsigned long)[getterErrors[getter] unsignedIntegerValue]];
+    }
+    return @{@"count": @(items.count), @"scanned": @(scanLimit), @"models": @(modelCount), @"values": resultValues, @"ordered": orderedValues};
 }
 
-static void DHShareProbeAppendDataField(NSMutableString *out, id controller, const char *field) {
+static NSDictionary *DHShareProbeAppendDataField(NSMutableString *out, id controller, const char *field,
+                                                  Class modelClass, NSInteger cvItems) {
     NSString *name = [NSString stringWithUTF8String:field ?: "?"];
-    BOOL isArrayField = [name isEqualToString:@"transpondShareModelList"] || [name isEqualToString:@"selectedShareModels"];
-    // v2.1-5 confirmed shareModel is Swift Array storage, not a class reference.
-    if ([name isEqualToString:@"shareModel"]) {
+    if ([name isEqualToString:@"shareModel"] || [name isEqualToString:@"transpondShareModelList"] || [name isEqualToString:@"selectedShareModels"]) {
         Ivar iv = class_getInstanceVariable(object_getClass(controller), field);
-        [out appendFormat:@"shareModel enc=%@ SwiftArray<CellModel>: layout unread; displayed count from cv\n", DHShareProbeIvarEncoding(iv)];
-        return;
+        [out appendFormat:@"%@ enc=%@ SwiftArray layout unread\n", name, DHShareProbeIvarEncoding(iv)];
+        return nil;
     }
-    BOOL knownModelReference = [name isEqualToString:@"recentShareModel"];
     NSString *encoding = nil;
     NSString *className = nil;
-    id value = DHShareProbeReadObjectIvar(controller, field, isArrayField ? [NSArray class] : nil, nil,
-        knownModelReference, !isArrayField, &encoding, &className);
+    // v2.1-6 observed recentShareModel as __NSArrayI. Read only after
+    // NSArray class validation; Swift Array fields above are never dereferenced.
+    id value = DHShareProbeReadObjectIvar(controller, field, [NSArray class], nil, YES, NO, &encoding, &className);
     if (!value) {
-        NSString *reason = isArrayField && [encoding isEqualToString:@"<empty>"] ? @" (inline value left unread)" : @"";
-        [out appendFormat:@"%@ enc=%@ class=%@ value=skipped%@\n", name, encoding ?: @"<null>", className ?: @"<not read>", reason];
-        return;
+        [out appendFormat:@"%@ enc=%@ class=%@ value=skipped\n", name, encoding ?: @"<null>", className ?: @"<not read>"];
+        return nil;
     }
-    if (isArrayField) {
-        NSArray *items = (NSArray *)value;
-        id first = items.firstObject;
-        [out appendFormat:@"%@=%@(count=%lu first=%@) ", name, className ?: DHShareProbeClassName(value), (unsigned long)items.count, DHShareProbeClassName(first)];
-        if (items.count) DHShareProbeAppendModelSample(out, items[0], [NSString stringWithFormat:@"%@[%lu]", name, (unsigned long)0]);
-        DHShareProbeAppendArrayCoverage(out, items, name);
-    } else {
-        [out appendFormat:@"%@=%@ ", name, className ?: DHShareProbeClassName(value)];
-        DHShareProbeAppendModelSample(out, value, name);
+    if (![className isEqualToString:@"__NSArrayI"]) {
+        [out appendFormat:@"%@ enc=%@ class=%@ value=skipped (array class not confirmed)\n", name, encoding ?: @"<null>", className ?: @"?"];
+        return nil;
     }
+    return DHShareProbeAnalyzeModelArray((NSArray *)value, modelClass, name, cvItems, out);
+}
+
+static void DHShareProbeAppendVisibleIDMatches(NSMutableString *out, UICollectionView *cv, NSArray *visible,
+                                                Class targetCellClass, Class cellModelClass, Class modelClass,
+                                                NSDictionary *listStats) {
+    NSUInteger limit = MIN(visible.count, (NSUInteger)32);
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
+    NSMutableDictionary *matched = [NSMutableDictionary dictionary];
+    NSMutableDictionary *sameIndex = [NSMutableDictionary dictionary];
+    NSMutableDictionary *modelSources = [NSMutableDictionary dictionary];
+    NSUInteger modelCount = 0;
+    BOOL loggedCellFields = NO;
+    NSDictionary *listValues = listStats[@"values"];
+    for (NSUInteger i = 0; i < limit; i++) {
+        NSIndexPath *ip = visible[i];
+        UICollectionViewCell *cell = [cv cellForItemAtIndexPath:ip];
+        if (!cell || !targetCellClass || object_getClass(cell) != targetCellClass) continue;
+        NSString *encoding = nil;
+        NSString *className = nil;
+        id cellModel = DHShareProbeReadObjectIvar(cell, "model", cellModelClass, nil, YES, YES, &encoding, &className);
+        NSString *source = nil;
+        id shareModel = DHShareProbeExtractModel(cellModel, modelClass, &source);
+        if (!shareModel) continue;
+        modelCount++;
+        modelSources[source ?: @"?"] = @([modelSources[source ?: @"?"] unsignedIntegerValue] + 1);
+        if (!loggedCellFields) {
+            DHShareProbeAppendIdentifierFields(out, cellModel, @"cellModel");
+            loggedCellFields = YES;
+        }
+        for (NSString *getter in DHShareProbeStableIDGetters()) {
+            BOOL confirmed = NO;
+            BOOL badType = NO;
+            BOOL threw = NO;
+            NSString *signature = nil;
+            id value = DHShareProbeCallStableIDGetter(shareModel, modelClass, getter, &signature, &confirmed, &badType, &threw);
+            if (!confirmed || !value) continue;
+            found[getter] = @([found[getter] unsignedIntegerValue] + 1);
+            if ([listValues[getter] containsObject:value]) matched[getter] = @([matched[getter] unsignedIntegerValue] + 1);
+            NSArray *ordered = listStats[@"ordered"][getter];
+            if (ip.section == 0 && (NSUInteger)ip.item < ordered.count && ordered[(NSUInteger)ip.item] != [NSNull null]
+                && [ordered[(NSUInteger)ip.item] isEqual:value]) sameIndex[getter] = @([sameIndex[getter] unsignedIntegerValue] + 1);
+        }
+    }
+    NSMutableArray *sourceSummary = [NSMutableArray array];
+    for (NSString *key in [[modelSources allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        [sourceSummary addObject:[NSString stringWithFormat:@"%@:%@", key, modelSources[key]]];
+    }
+    [out appendFormat:@"visible targetModels=%lu/%lu source={%@}", (unsigned long)modelCount, (unsigned long)limit,
+        [sourceSummary componentsJoinedByString:@","]];
+    for (NSString *getter in DHShareProbeStableIDGetters()) {
+        [out appendFormat:@" %@ listed=%lu/%lu sameIndex=%lu/%lu", getter, (unsigned long)[matched[getter] unsignedIntegerValue],
+            (unsigned long)[found[getter] unsignedIntegerValue], (unsigned long)[sameIndex[getter] unsignedIntegerValue],
+            (unsigned long)[found[getter] unsignedIntegerValue]];
+    }
+    [out appendString:@"\n"];
 }
 
 static UICollectionView *DHProbeFindCollectionView(UIView *v) {
@@ -12435,6 +12484,8 @@ static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
                 NSInteger secs = [cv numberOfSections];
                 NSMutableArray *cnts = [NSMutableArray array];
                 for (NSInteger sct = 0; sct < secs && sct < 10; sct++) [cnts addObject:@([cv numberOfItemsInSection:sct])];
+                NSInteger cvItems = 0;
+                for (NSNumber *count in cnts) cvItems += count.integerValue;
                 id ds = cv.dataSource;
                 id dg = cv.delegate;
                 [p appendFormat:@"cv=%@ sections=%ld items=%@ ds=%@ delegate=%@\n", DHShareProbeClassName(cv), (long)secs, [cnts componentsJoinedByString:@","], DHShareProbeClassName(ds), DHShareProbeClassName(dg)];
@@ -12446,6 +12497,9 @@ static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
                 Class viewModelClass = objc_getClass("_TtC14AWEIMShareImpl25ShareContactListViewModel");
                 Class oldController = objc_getClass("_TtC14AWEIMShareImpl30ShareContactListDataController");
                 Class newController = objc_getClass("_TtC14AWEIMShareImpl33ShareContactListNewDataController");
+                Class shareModelClass = objc_getClass("AWEIMShareModel");
+                Class targetCellClass = objc_getClass("_TtC14AWEIMShareImpl26ShareContactListTargetCell");
+                Class cellModelClass = objc_getClass("_TtC14AWEIMShareImpl31ShareContactListTargetCellModel");
                 NSString *viewModelEncoding = nil;
                 NSString *viewModelObserved = nil;
                 id viewModel = viewClass && object_getClass(listView) == viewClass
@@ -12457,33 +12511,21 @@ static void DHRecordShareAvatarOrderProbe(NSString *trigger) {
                 [p appendFormat:@"dataChain viewModel[%@]=%@ controller[%@]=%@\n",
                     viewModelEncoding ?: @"<not read>", viewModel ? DHShareProbeClassName(viewModel) : (viewModelObserved ?: @"nil"),
                     controllerEncoding ?: @"<not read>", controller ? DHShareProbeClassName(controller) : (controllerObserved ?: @"nil")];
+                NSDictionary *recentStats = nil;
                 if (controller && (object_getClass(controller) == oldController || object_getClass(controller) == newController)) {
-                    [p appendString:@"controller fields: "];
-                    DHShareProbeAppendDataField(p, controller, "recentShareModel");
-                    DHShareProbeAppendDataField(p, controller, "transpondShareModelList");
-                    DHShareProbeAppendDataField(p, controller, "shareModel");
-                    DHShareProbeAppendDataField(p, controller, "selectedShareModels");
-                    [p appendString:@"\n"];
+                    [p appendFormat:@"modelClass=%@\n", shareModelClass ? NSStringFromClass(shareModelClass) : @"missing"];
+                    recentStats = DHShareProbeAppendDataField(p, controller, "recentShareModel", shareModelClass, cvItems);
+                    DHShareProbeAppendDataField(p, controller, "transpondShareModelList", shareModelClass, cvItems);
+                    DHShareProbeAppendDataField(p, controller, "shareModel", shareModelClass, cvItems);
+                    DHShareProbeAppendDataField(p, controller, "selectedShareModels", shareModelClass, cvItems);
                 }
                 NSArray *vis = [cv.indexPathsForVisibleItems sortedArrayUsingSelector:@selector(compare:)];
-                for (NSUInteger i = 0; i < vis.count && i < 3; i++) {
-                    NSIndexPath *ip = vis[i];
-                    UICollectionViewCell *cell = [cv cellForItemAtIndexPath:ip];
-                    Class targetCellClass = objc_getClass("_TtC14AWEIMShareImpl26ShareContactListTargetCell");
-                    Class cellModelClass = objc_getClass("_TtC14AWEIMShareImpl31ShareContactListTargetCellModel");
-                    NSString *cellModelEncoding = nil;
-                    NSString *cellModelObserved = nil;
-                    id cellModel = targetCellClass && cell && object_getClass(cell) == targetCellClass
-                        ? DHShareProbeReadObjectIvar(cell, "model", cellModelClass, nil, YES, YES, &cellModelEncoding, &cellModelObserved) : nil;
-                    [p appendFormat:@"cell%ld-%ld %@ model[%@]=%@\n", (long)ip.section, (long)ip.item, DHShareProbeClassName(cell),
-                        cellModelEncoding ?: @"<not read>", cellModel ? DHShareProbeClassName(cellModel) : (cellModelObserved ?: @"nil")];
-                    if (cellModel) DHShareProbeAppendModelSample(p, cellModel, @"cellModel");
-                }
+                DHShareProbeAppendVisibleIDMatches(p, cv, vis, targetCellClass, cellModelClass, shareModelClass, recentStats);
             }
         } @catch (NSException *e) {
             [p appendFormat:@"异常 %@: %@\n", e.name, e.reason];
         }
-        if (p.length > 2400) dhShareAvatarOrderProbe = [p substringToIndex:[p rangeOfComposedCharacterSequenceAtIndex:2400].location];
+        if (p.length > 1800) dhShareAvatarOrderProbe = [p substringToIndex:[p rangeOfComposedCharacterSequenceAtIndex:1800].location];
         else dhShareAvatarOrderProbe = [p copy];
     });
 }
