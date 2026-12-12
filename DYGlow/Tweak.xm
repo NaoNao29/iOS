@@ -134,6 +134,8 @@ static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons
 // v1.9 forward declarations.
 static void DHInstallStickerSaveBubbleButton(void);
 static void DHDismissSortPanel(void);
+static BOOL DHViewSitsOnDark(UIView *v);   // v2.1-3
+static CGFloat DHColorLuma(UIColor *c);   // v2.1-3
 static NSString *DHDownloadResolveProbe(id aweme, NSString *source);
 static BOOL DHValidateAweme(id aweme);
 // v1.8 forward declarations.
@@ -456,7 +458,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-2"
+#define DH_PLUGIN_VERSION @"2.1-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -10301,6 +10303,27 @@ static void DHDismissSortPanel(void) {
     } completion:^(__unused BOOL f) { [panel removeFromSuperview]; }];
 }
 
+// v2.1-3: light-theme pass for the sort popover only. Swaps a dark blur
+// material (the 毛玻璃 card or the pre-iOS 26 fallback inside the liquid
+// card) for ThinMaterialLight and drops the black overlay tint; the
+// UIGlassEffect itself is left as is. DHPanelCardBackgroundViewR and
+// DHGlassBackgroundView keep their default behaviour.
+static void DHSortPanelLightenCard(UIView *card) {
+    if (!card) return;
+    NSMutableArray *views = [NSMutableArray arrayWithObject:card];
+    [views addObjectsFromArray:card.subviews];
+    for (UIView *v in views) {
+        if (![v isKindOfClass:[UIVisualEffectView class]]) continue;
+        UIVisualEffectView *ev = (UIVisualEffectView *)v;
+        if (![ev.effect isKindOfClass:[UIBlurEffect class]]) continue;
+        ev.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialLight];
+        for (UIView *o in ev.contentView.subviews) {
+            UIColor *c = o.backgroundColor;
+            if (c && CGColorGetAlpha(c.CGColor) > 0.02 && DHColorLuma(c) < 0.5) o.backgroundColor = [UIColor clearColor];
+        }
+    }
+}
+
 static void DHShowSortPanelFromButton(UIButton *sender) {
     if (!sender || !sender.window) return;
     if (dhSortPanelView) { DHDismissSortPanel(); return; }   // second tap closes
@@ -10326,12 +10349,22 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     // container that carries the open/close transform + alpha.
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(x, y, W, H)];
     panel.backgroundColor = [UIColor clearColor];
-    if (@available(iOS 13.0, *)) panel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    // v2.1-3: Douyin's theme is read from the opaque colour behind the sort
+    // button (not the UIKit trait). Dark keeps the v2.1-2 look untouched.
+    BOOL light = !DHViewSitsOnDark(dhSortButtonContainer ?: sender);
+    if (@available(iOS 13.0, *)) panel.overrideUserInterfaceStyle = light ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
+    if (light) {
+        panel.layer.shadowColor = [UIColor blackColor].CGColor;
+        panel.layer.shadowOpacity = 0.12;
+        panel.layer.shadowRadius = 16;
+        panel.layer.shadowOffset = CGSizeMake(0, 6);
+    }
     UIView *card = DHPanelStyle() == 1 ? DHPanelCardBackgroundViewR(22) : DHGlassBackgroundView();
     card.userInteractionEnabled = YES;
+    if (light) DHSortPanelLightenCard(card);
     if (DHPanelStyle() != 1) {
         card.layer.borderWidth = 0.5;
-        card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+        card.layer.borderColor = light ? [UIColor colorWithWhite:0 alpha:0.08].CGColor : [UIColor colorWithWhite:1 alpha:0.18].CGColor;
         card.layer.cornerRadius = 22;
         if (@available(iOS 13.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
         card.clipsToBounds = YES;
@@ -10341,6 +10374,8 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     [panel addSubview:card];
     UIView *host = DHCardHost(card);
     UIColor *accent = DHIconTintColor();
+    UIColor *plain = light ? [UIColor colorWithWhite:0.1 alpha:1] : [UIColor whiteColor];
+    UIColor *selBg = light ? [UIColor colorWithWhite:0 alpha:0.06] : [UIColor colorWithWhite:1 alpha:0.14];
     for (NSInteger i = 0; i < (NSInteger)modes.count; i++) {
         BOOL on = [modes[i] isEqualToString:current];
         UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -10348,19 +10383,19 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
         row.frame = CGRectMake(pad, pad + rowH * i, W - pad * 2, rowH);
         row.layer.cornerRadius = 14;
         if (@available(iOS 13.0, *)) row.layer.cornerCurve = kCACornerCurveContinuous;
-        row.backgroundColor = on ? [UIColor colorWithWhite:1 alpha:0.14] : [UIColor clearColor];
-        row.tintColor = on ? accent : [UIColor whiteColor];
+        row.backgroundColor = on ? selBg : [UIColor clearColor];
+        row.tintColor = on ? accent : plain;
         UIImage *img = [UIImage systemImageNamed:DHSortModeIcon(modes[i]) withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold]];
         [row setImage:img forState:UIControlStateNormal];
         [row setTitle:DHSortModeDisplayName(modes[i]) forState:UIControlStateNormal];
-        [row setTitleColor:on ? accent : [UIColor whiteColor] forState:UIControlStateNormal];
+        [row setTitleColor:on ? accent : plain forState:UIControlStateNormal];
         row.titleLabel.font = [UIFont systemFontOfSize:15 weight:on ? UIFontWeightBold : UIFontWeightMedium];
         row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
         if (@available(iOS 15.0, *)) {
             UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
             cfg.image = img;
             cfg.imagePadding = 7;
-            cfg.baseForegroundColor = on ? accent : [UIColor whiteColor];
+            cfg.baseForegroundColor = on ? accent : plain;
             NSAttributedString *t = [[NSAttributedString alloc] initWithString:DHSortModeDisplayName(modes[i]) attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:on ? UIFontWeightBold : UIFontWeightMedium]}];
             cfg.attributedTitle = t;
             row.configuration = cfg;
@@ -10383,7 +10418,7 @@ static void DHShowSortPanelFromButton(UIButton *sender) {
     } completion:nil];
     UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [fb impactOccurred];
-    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v2.1-2 液态玻璃弹层（与选项面板同构：DHPanelCardBackgroundViewR(22) 固定圆角+Dark，容器 transform+alpha 动画）面板样式=%@ 当前档=%@", DHPanelStyleName(DHPanelStyle()), DHSortModeDisplayName(current)];
+    dhSortPanelProbe = [NSString stringWithFormat:@"面板 v2.1-3 液态玻璃弹层（DHPanelCardBackgroundViewR(22) 固定圆角，容器 transform+alpha 动画）背景=%@ 外观=%@ 面板样式=%@ 当前档=%@", light ? @"浅" : @"深", light ? @"Light+阴影" : @"Dark", DHPanelStyleName(DHPanelStyle()), DHSortModeDisplayName(current)];
 }
 
 // v1.6: the sort button is a frosted rounded container sized to the
