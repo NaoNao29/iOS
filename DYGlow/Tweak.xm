@@ -72,6 +72,9 @@ static void DHAvatarInvalidateLayout(void);
 static void DHAvatarConfigureDragGesture(UICollectionView *cv);
 static BOOL DHAvatarInstallLayout(UICollectionView *cv);
 static NSString *DHAvatarPathKey(NSIndexPath *indexPath);
+static UICollectionView *DHAvatarPrepareVisibleCollectionView(UIView *root);
+static BOOL DHShareProbePrepareDataSource(id dataSource, UICollectionView *cv);
+static void DHShareProbeRecordDataSourceCell(id dataSource, UICollectionView *cv, NSIndexPath *indexPath, UICollectionViewCell *cell, BOOL fromDataSourceHook);
 @interface DHAvatarOrderSettingsViewController : UITableViewController
 @end
 static void DHInstallDiagButton(void);
@@ -469,7 +472,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.1-9"
+#define DH_PLUGIN_VERSION @"2.1-10"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -11554,11 +11557,11 @@ weakGroup.hidden ? @"是" : @"否", s.frame.origin.x, s.frame.origin.y, s.frame.
 // responder chain reaches AWESharePanelViewController, so the two
 // paths can never fight over the same buttons.
 static char kDHShareAddTextFrameKey;
+static char kDHShareAddTextCommentOverlayKey;
 
 static Class DHShareAddTextOverlayClass(void) {
     static Class cls;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cls = NSClassFromString(@"AWEIMShareImpl.ShareAdditionTextView"); });
+    if (!cls) cls = NSClassFromString(@"AWEIMShareImpl.ShareAdditionTextView");
     return cls;
 }
 
@@ -11590,12 +11593,25 @@ static Class DHShareFindSendButtonClass(void) {
 
 static Class DHShareAddTextButtonClass(void) {
     static Class cls = Nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    if (!cls) {
         cls = DHShareFindSendButtonClass();
         if (cls) dhShareAddTextButtonClassName = [NSStringFromClass(cls) copy];
-    });
+    }
     return cls;
+}
+
+static UIView *DHShareAddTextButtonByLabel(UIView *root, NSString *needle) {
+    if (!root || !needle.length) return nil;
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UILabel class], labels);
+    for (UILabel *label in labels) {
+        if (![label.text containsString:needle]) continue;
+        for (UIView *v = label; v && v != root; v = v.superview) {
+            NSString *name = NSStringFromClass(object_getClass(v));
+            if ([v isKindOfClass:[UIControl class]] || [name containsString:@"ShareAdditionTextButton"]) return v;
+        }
+    }
+    return nil;
 }
 
 // Collect the send buttons under the overlay. When the button
@@ -11669,13 +11685,16 @@ static UIView *DHShareAddTextOverlayForSection(id section) {
 static void DHFixShareButtons(UIView *overlay) {
     if (!overlay || !NSThread.isMainThread) return;
     BOOL isVideoPanel = NO;
+    BOOL isCommentPanel = [objc_getAssociatedObject(overlay, &kDHShareAddTextCommentOverlayKey) boolValue];
     NSString *host = nil;
     for (UIResponder *r = overlay.nextResponder; r; r = r.nextResponder) {
         if (![r isKindOfClass:[UIViewController class]]) continue;
         NSString *cn = NSStringFromClass([r class]);
         host = cn;
-        if ([cn isEqualToString:@"AWESharePanelViewController"]) { isVideoPanel = YES; break; }
+        if ([cn containsString:@"CommentLongPressPanel"] || [cn containsString:@"CommentShare"]) isCommentPanel = YES;
+        if ([cn isEqualToString:@"AWESharePanelViewController"]) isVideoPanel = YES;
     }
+    if (isCommentPanel) isVideoPanel = NO;
     if (host) dhShareAddTextLastHost = [host copy];
     if (isVideoPanel) {
         dhShareAddTextVideoSkippedCount++;
@@ -11690,6 +11709,8 @@ static void DHFixShareButtons(UIView *overlay) {
         if (!sendBtn && [nt containsString:@"分别发送"]) sendBtn = b;
         else if (!createGroupBtn && [nt containsString:@"建群"]) createGroupBtn = b;
     }
+    if (!sendBtn) sendBtn = DHShareAddTextButtonByLabel(overlay, @"分别发送");
+    if (!createGroupBtn) createGroupBtn = DHShareAddTextButtonByLabel(overlay, @"建群");
     if (!sendBtn || !createGroupBtn) {
         dhShareAddTextLastPair = [NSString stringWithFormat:@"未找到按钮对（候选 %ld 个，宿主 %@）", (long)candidates.count, host ?: @"?"];
         return;
@@ -11730,6 +11751,15 @@ static void DHFixShareButtons(UIView *overlay) {
     dhShareAddTextHideCount++;
     dhShareAddTextWidenCount++;
     dhShareAddTextLastPair = [NSString stringWithFormat:@"已隐藏建群，分别发送宽=%.0f（目标 %.0f）", sendBtn.frame.size.width, targetWidth];
+}
+
+static void DHShareAddTextFixInCommentPanelController(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded) return;
+    Class overlayCls = DHShareAddTextOverlayClass();
+    UIView *overlay = overlayCls ? DHShareAddTextOverlayDeepSearch(vc.view, overlayCls, 0, 8, NULL) : nil;
+    if (!overlay) return;
+    objc_setAssociatedObject(overlay, &kDHShareAddTextCommentOverlayKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DHFixShareButtons(overlay);
 }
 
 // Dynamic bindings (DYKiller DKShareSelectionHooks.xm pattern):
@@ -11785,6 +11815,7 @@ static void DHFixShareButtons(UIView *overlay) {
     // hierarchy. Deep-search when the return is empty.
     if (!overlay) overlay = DHShareAddTextOverlayForSection(self);
     if (overlay) {
+        objc_setAssociatedObject(overlay, &kDHShareAddTextCommentOverlayKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhShareAddTextSectionOverlayCount++;
         DHFixShareButtons(overlay);
     }
@@ -11795,6 +11826,7 @@ static void DHFixShareButtons(UIView *overlay) {
     dhShareAddTextSectionCount++;
     UIView *overlay = DHShareAddTextOverlayForSection(self);
     if (overlay) {
+        objc_setAssociatedObject(overlay, &kDHShareAddTextCommentOverlayKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dhShareAddTextSectionOverlayCount++;
         DHFixShareButtons(overlay);
     } else {
@@ -11806,6 +11838,7 @@ static void DHFixShareButtons(UIView *overlay) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *retryOverlay = DHShareAddTextOverlayForSection(sectionSelf);
             if (retryOverlay) {
+                objc_setAssociatedObject(retryOverlay, &kDHShareAddTextCommentOverlayKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 dhShareAddTextSectionOverlayCount++;
                 DHFixShareButtons(retryOverlay);
             }
@@ -11859,6 +11892,24 @@ static BOOL DHPointHitsControl(UIView *view, CGPoint point) {
             break;
         }
         v = v.superview;
+    }
+    return NO;
+}
+
+static BOOL DHAvatarTouchIsInShareList(UIView *rootView, CGPoint point) {
+    if (!rootView || !DHAvatarOrderEnabled()) return NO;
+    UIView *hit = [rootView hitTest:point withEvent:nil];
+    BOOL inShareList = NO;
+    for (UIView *v = hit; v; v = v.superview) {
+        NSString *name = NSStringFromClass(object_getClass(v));
+        if ([name containsString:@"ShareContactListView"]) inShareList = YES;
+        if (v == dhAvatarActiveCollectionView && !v.hidden && v.alpha > 0.01) return YES;
+        if (inShareList && [v isKindOfClass:[UICollectionView class]]) return YES;
+    }
+    UICollectionView *cv = dhAvatarActiveCollectionView;
+    if (cv && cv.window == rootView.window && !cv.hidden && cv.alpha > 0.01) {
+        CGPoint p = [cv convertPoint:point fromView:rootView];
+        if ([cv pointInside:p withEvent:nil]) return YES;
     }
     return NO;
 }
@@ -12566,7 +12617,6 @@ static NSArray<NSNumber *> *DHAvatarOrderedSourceIndexes(UICollectionView *cv) {
     NSMutableArray<NSNumber *> *indexes = [NSMutableArray arrayWithCapacity:(NSUInteger)contactCount];
     for (NSInteger i = 0; i < contactCount; i++) {
         NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:i inSection:0])];
-        if (!key.length) return indexes; // wait until the complete contact-to-index map is observed
         [indexes addObject:@(i)];
     }
     if (!DHAvatarOrderEnabled() || !DHAvatarOrderStoredIDs().count || !dhAvatarCurrentPathKeys.count
@@ -12582,8 +12632,8 @@ static NSArray<NSNumber *> *DHAvatarOrderedSourceIndexes(UICollectionView *cv) {
     [indexes sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
         NSString *ka = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:a.integerValue inSection:0])];
         NSString *kb = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:b.integerValue inSection:0])];
-        NSNumber *ra = [counts[ka] unsignedIntegerValue] == 1 ? ranks[ka] : nil;
-        NSNumber *rb = [counts[kb] unsignedIntegerValue] == 1 ? ranks[kb] : nil;
+        NSNumber *ra = ka.length && [counts[ka] unsignedIntegerValue] == 1 ? ranks[ka] : nil;
+        NSNumber *rb = kb.length && [counts[kb] unsignedIntegerValue] == 1 ? ranks[kb] : nil;
         if (ra && rb) {
             NSComparisonResult result = [ra compare:rb];
             return result == NSOrderedSame ? [a compare:b] : result;
@@ -12656,6 +12706,8 @@ static BOOL DHAvatarInstallLayout(UICollectionView *cv) {
         return NO;
     }
     UICollectionViewFlowLayout *source = (UICollectionViewFlowLayout *)old;
+    CGPoint oldContentOffset = cv.contentOffset;
+    UIEdgeInsets oldContentInset = cv.contentInset;
     DHAvatarOrderFlowLayout *layout = [[DHAvatarOrderFlowLayout alloc] init];
     layout.scrollDirection = source.scrollDirection;
     layout.itemSize = source.itemSize;
@@ -12667,7 +12719,11 @@ static BOOL DHAvatarInstallLayout(UICollectionView *cv) {
     layout.footerReferenceSize = source.footerReferenceSize;
     layout.sectionHeadersPinToVisibleBounds = source.sectionHeadersPinToVisibleBounds;
     layout.sectionFootersPinToVisibleBounds = source.sectionFootersPinToVisibleBounds;
+    if (@available(iOS 11.0, *)) layout.sectionInsetReference = source.sectionInsetReference;
     cv.collectionViewLayout = layout;
+    cv.contentInset = oldContentInset;
+    [cv layoutIfNeeded];
+    cv.contentOffset = oldContentOffset;
     dhShareAvatarLayoutSupported = YES;
     dhShareAvatarLayoutInstallFailed = NO;
     return YES;
@@ -12697,13 +12753,15 @@ static char kDHAvatarDragGestureKey;
     [dhAvatarDragSnapshot removeFromSuperview];
     dhAvatarDragCell = nil; dhAvatarDragSnapshot = nil; dhAvatarDragOrderKey = nil; dhAvatarDragStartPath = nil;
     if (!fromKey.length || !toKey.length || [fromKey isEqualToString:toKey]) return;
-    NSMutableArray *ids = [DHAvatarOrderStoredIDs() mutableCopy];
-    if (!ids.count) {
-        for (NSNumber *sourceIndex in DHAvatarOrderedSourceIndexes(cv)) {
-            NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:sourceIndex.integerValue inSection:0])];
-            if (key.length && ![ids containsObject:key]) [ids addObject:key];
-        }
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSNumber *sourceIndex in DHAvatarOrderedSourceIndexes(cv)) {
+        NSString *key = dhAvatarCurrentPathKeys[DHAvatarPathKey([NSIndexPath indexPathForItem:sourceIndex.integerValue inSection:0])];
+        if (key.length && ![ids containsObject:key]) [ids addObject:key];
     }
+    // Keep saved contacts that are currently offscreen or temporarily
+    // unresolved. Visible contacts still determine the moved pair, while
+    // unresolved entries remain after the current native sequence.
+    for (NSString *key in DHAvatarOrderStoredIDs()) if (![ids containsObject:key]) [ids addObject:key];
     if (![ids containsObject:fromKey]) [ids addObject:fromKey];
     if (![ids containsObject:toKey]) [ids addObject:toKey];
     NSUInteger from = [ids indexOfObject:fromKey];
@@ -13002,6 +13060,29 @@ static UICollectionView *DHProbeFindCollectionView(UIView *v) {
         if (f) return f;
     }
     return nil;
+}
+
+static UICollectionView *DHAvatarPrepareVisibleCollectionView(UIView *root) {
+    UICollectionView *cv = DHProbeFindCollectionView(root);
+    if (!cv || !DHShareProbePrepareDataSource(cv.dataSource, cv)) return nil;
+    NSArray<NSIndexPath *> *visible = [cv.indexPathsForVisibleItems sortedArrayUsingSelector:@selector(compare:)];
+    for (NSIndexPath *path in visible) {
+        DHShareProbeRecordDataSourceCell(cv.dataSource, cv, path, [cv cellForItemAtIndexPath:path], NO);
+    }
+    if (DHAvatarOrderEnabled()) DHAvatarInstallLayout(cv);
+    DHAvatarConfigureDragGesture(cv);
+    return cv;
+}
+
+static void DHAvatarRecordLaidOutCell(UICollectionViewCell *cell) {
+    if (!DHAvatarOrderEnabled()) return;
+    UIView *view = cell.superview;
+    while (view && ![view isKindOfClass:[UICollectionView class]]) view = view.superview;
+    UICollectionView *cv = [view isKindOfClass:[UICollectionView class]] ? (UICollectionView *)view : nil;
+    if (!cv || !DHShareProbePrepareDataSource(cv.dataSource, cv)) return;
+    NSIndexPath *path = [cv indexPathForCell:cell];
+    if (path) DHShareProbeRecordDataSourceCell(cv.dataSource, cv, path, cell, NO);
+    if (DHAvatarOrderEnabled()) DHAvatarConfigureDragGesture(cv);
 }
 
 // v2.1-9 keeps contact models and index paths paired while only remapping
@@ -14225,7 +14306,10 @@ static BOOL DHHandleGestureAtPoint(UIView *rootView, CGPoint point, BOOL isLongP
     NSString *action = DHGestureAction(zone, isLongPress);
     NSString *reason = nil;
     NSString *detail = @"";
-    if (DHPanelShowing()) {
+    if (isLongPress && DHAvatarTouchIsInShareList(rootView, point)) {
+        DHRecordGestureEvent(@"头像栏拖动区域：跳过四区长按");
+        return YES;
+    } else if (DHPanelShowing()) {
         reason = @"面板 showing";
         detail = [NSString stringWithFormat:@"（来源=%@）", dhPanelShowingSource ?: @"?"];
     } else if (point.y > size.height - 24) {
@@ -16725,6 +16809,7 @@ static void DHUpgradeCheckView(UIView *view) {
 @property (nonatomic, strong) UIPanGestureRecognizer *dhBackPan;
 @property (nonatomic, strong) UIView *dhBackground;
 @property (nonatomic, strong) UIPercentDrivenInteractiveTransition *dhInteraction;
+@property (nonatomic, assign) NSTimeInterval dhLastBackPopStart;
 @property (nonatomic, strong) id dhThemeToken;
 @end
 @implementation DHGlassNavController
@@ -16749,6 +16834,11 @@ static void DHUpgradeCheckView(UIView *view) {
     self.dhThemeToken = [[NSNotificationCenter defaultCenter] addObserverForName:kDHSettingsThemeNote object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *n) {
         [ws dhRestyle];
     }];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // Keep UIKit's native pop recognizer disabled after nested transitions.
+    self.interactivePopGestureRecognizer.enabled = NO;
 }
 - (void)dealloc {
     if (self.dhThemeToken) [[NSNotificationCenter defaultCenter] removeObserver:self.dhThemeToken];
@@ -16793,7 +16883,8 @@ static void DHUpgradeCheckView(UIView *view) {
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g != self.dhBackPan) return YES;
-    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator) return NO;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || (now - self.dhLastBackPopStart < 0.6)) return NO;
     UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)g;
     // v1.7-4: a right swipe anywhere on the page goes back
     CGPoint v = [p velocityInView:self.view];
@@ -16859,6 +16950,8 @@ static void DHUpgradeCheckView(UIView *view) {
     CGFloat progress = MIN(MAX(t / w, 0), 1);
     switch (g.state) {
         case UIGestureRecognizerStateBegan:
+            if (self.viewControllers.count < 2 || self.dhInteraction) return;
+            self.dhLastBackPopStart = [[NSDate date] timeIntervalSince1970];
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
             [self popViewControllerAnimated:YES];
             break;
@@ -17313,11 +17406,14 @@ static BOOL DHFilterCommentMenuSections(id vm, NSArray *sections) {
 - (void)viewDidLayoutSubviews {
     %orig;
     dhShareContactLayoutCount++;
+    DHAvatarPrepareVisibleCollectionView(((UIViewController *)self).view);
     DHApplyShareButtonsFrom(self, @"联系人VC布局");
 }
 - (void)viewDidAppear:(BOOL)arg1 {
     %orig;
     dhShareContactAppearCount++;
+    UICollectionView *cv = DHAvatarPrepareVisibleCollectionView(((UIViewController *)self).view);
+    if (DHAvatarOrderEnabled() && cv) DHAvatarInvalidateLayout();
     DHApplyShareButtonsFrom(self, @"联系人VC出现");
     DHRecordShareAvatarOrderProbe(@"联系人VC出现");
     DHArmShareTick(@"联系人VC出现");
@@ -17695,9 +17791,16 @@ static void DHShareLiveArmInstall(UIViewController *panel) {
     dhSharePanelOpenProbe = [NSString stringWithFormat:@"面板 %@ 目录 %lu 项（过滤累计 %ld 项，视图隐藏累计 %ld 行）", NSStringFromClass(object_getClass(self)), (unsigned long)DHShareMenuCatalog().count, (long)dhShareMenuFilteredOut, (long)dhShareMenuViewHidden];
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
 }
+- (void)viewWillAppear:(BOOL)arg1 {
+    %orig;
+    UICollectionView *cv = DHAvatarPrepareVisibleCollectionView(((UIViewController *)self).view);
+    if (DHAvatarOrderEnabled() && cv) DHAvatarInvalidateLayout();
+}
 - (void)viewDidLayoutSubviews {
     %orig;
     dhSharePanelLayoutCount++;
+    UICollectionView *cv = DHAvatarPrepareVisibleCollectionView(((UIViewController *)self).view);
+    if (DHAvatarOrderEnabled() && cv && !dhShareAvatarLayoutSupported) DHAvatarInstallLayout(cv);
     DHApplyShareButtonsFrom(self, @"面板布局");
     DHShareMenuHideRowsInView(((UIViewController *)self).view);
 }
@@ -18284,7 +18387,7 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
         dhOriginalSections = nil;
         dhOriginalVM = nil;
         dhCurrentTabIndex = -1;
-    } else if (([clsName containsString:@"Share"] || [clsName containsString:@"HalfScreen"]) && ![clsName hasPrefix:@"DH"]) {
+    } else if (([clsName containsString:@"Share"] || [clsName containsString:@"HalfScreen"] || [clsName containsString:@"CommentLongPressPanel"]) && ![clsName hasPrefix:@"DH"]) {
         // v1.30 (item b): our own DHShareMenuSettingsViewController
         // contains "Share" — it used to arm the tick and get
         // scanned (14 UISwitches). DH* classes are never share
@@ -18294,10 +18397,12 @@ static __weak UIGestureRecognizer *dhDSpeedBlockedGesture = nil;
         // there. Arm the tick + delayed apply for every Share-class VC.
         id shareSelf = self;
         NSString *hostCls = [clsName copy];
+        if ([clsName containsString:@"CommentLongPressPanel"]) DHShareAddTextFixInCommentPanelController((UIViewController *)self);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             // v1.28 (item 7): 树探查调用已删；1s/2s 重探不再需要——
             // 评论分享面板改由输入区 layout hook + 选人状态 hook 直接改按钮。
             DHApplyShareButtonsFrom(shareSelf, [NSString stringWithFormat:@"出现:%@", hostCls]);
+            if ([hostCls containsString:@"CommentLongPressPanel"]) DHShareAddTextFixInCommentPanelController((UIViewController *)shareSelf);
             DHArmShareTick([NSString stringWithFormat:@"出现:%@", hostCls]);
         });
     }
@@ -20973,6 +21078,7 @@ static void DHProfileTagApply(UICollectionViewCell *cell) {
 %hook UICollectionViewCell
 - (void)layoutSubviews {
     %orig;
+    DHAvatarRecordLaidOutCell((UICollectionViewCell *)self);
     // cheap gate: only profile header cells (by class name, cached per class)
     static NSMutableDictionary<NSString *, NSNumber *> *isHeader = nil;
     if (!isHeader) isHeader = [NSMutableDictionary dictionary];
