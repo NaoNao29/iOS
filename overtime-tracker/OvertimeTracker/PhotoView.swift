@@ -314,7 +314,7 @@ struct PhotoCompositionView: View {
         return result
     }
 
-    private var hasParams: Bool { brandLine != nil || !paramSegments.isEmpty }
+    private var hasParams: Bool { filledFormat() != nil || brandLine != nil || !paramSegments.isEmpty }
 
     private var alignment: HorizontalAlignment {
         switch settings.paramAlignment {
@@ -336,19 +336,61 @@ struct PhotoCompositionView: View {
         (!settings.showBackground && settings.backgroundStyle == 1) ? .black : .white
     }
 
+    /// 自定义格式填数据：{品牌} {机型} {焦距} {光圈} {快门} {ISO} {镜头} {时间} {尺寸} {自定义}
+    private func filledFormat() -> [String]? {
+        let format = settings.customFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !format.isEmpty else { return nil }
+        let customText = settings.customParams.filter { $0.show && !$0.text.isEmpty }
+            .map(\.text).joined(separator: " ")
+        let values: [(String, String)] = [
+            ("{品牌}", exif.brand ?? ""), ("{brand}", exif.brand ?? ""),
+            ("{机型}", exif.model ?? ""), ("{model}", exif.model ?? ""),
+            ("{焦距}", exif.focal ?? ""), ("{focal}", exif.focal ?? ""),
+            ("{光圈}", exif.aperture ?? ""), ("{aperture}", exif.aperture ?? ""),
+            ("{快门}", exif.shutter ?? ""), ("{shutter}", exif.shutter ?? ""),
+            ("{ISO}", exif.iso ?? ""), ("{iso}", exif.iso ?? ""),
+            ("{镜头}", exif.lens ?? ""), ("{lens}", exif.lens ?? ""),
+            ("{时间}", exif.date ?? ""), ("{date}", exif.date ?? ""),
+            ("{尺寸}", exif.size ?? ""), ("{size}", exif.size ?? ""),
+            ("{自定义}", customText), ("{custom}", customText)
+        ]
+        var filled = format
+        for (key, value) in values {
+            filled = filled.replacingOccurrences(of: key, with: value)
+        }
+        let lines = filled.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.split(separator: " ").joined(separator: " ") }
+            .filter { !$0.isEmpty }
+        return lines.isEmpty ? nil : lines
+    }
+
     @ViewBuilder
     private func paramsView() -> some View {
-        VStack(alignment: alignment, spacing: 3 * sf) {
-            if let brand = brandLine {
-                Text(brand)
+        // 两行间距收紧，整块在空隙里居中（由外层 frame 居中）
+        VStack(alignment: alignment, spacing: 0) {
+            if let lines = filledFormat() {
+                Text(lines[0])
                     .font(.system(size: CGFloat(settings.brandFontSize) * sf, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.2)
-            }
-            if let params = paramAttributed {
-                Text(params)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.2)
+                if lines.count > 1 {
+                    Text(lines.dropFirst().joined(separator: " "))
+                        .font(.system(size: CGFloat(settings.paramFontSize) * sf, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.2)
+                }
+            } else {
+                if let brand = brandLine {
+                    Text(brand)
+                        .font(.system(size: CGFloat(settings.brandFontSize) * sf, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.2)
+                }
+                if let params = paramAttributed {
+                    Text(params)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.2)
+                }
             }
         }
         .foregroundColor(paramTextColor)
@@ -467,6 +509,7 @@ struct PhotoDetailView: View {
     @State private var expandedSection: String? = "style"
     @State private var showSavePreset = false
     @State private var presetName = ""
+    @State private var exportFileSize: String? = nil
     @State private var showAddCustom = false
     @State private var customText = ""
 
@@ -644,82 +687,65 @@ struct PhotoDetailView: View {
                         paramChip(item, "拍摄时间", \.showDate, item.exif.date)
                         paramChip(item, "尺寸", \.showSize, item.exif.size)
                     }
+                    // 自定义格式：按格式填数据，留空用上面的开关默认显示
                     HStack {
-                        Text("自定义参数")
+                        Text("自定义格式")
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(.secondary)
                         Spacer()
-                        Button {
-                            customText = ""
-                            showAddCustom = true
-                        } label: {
-                            Label("添加", systemImage: "plus")
-                                .font(.footnote.weight(.semibold))
+                        if !item.settings.customFormat.isEmpty {
+                            Button("清空") {
+                                store.updateSettings(id: item.id) { $0.customFormat = "" }
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.pressSpring)
                         }
-                        .buttonStyle(.pressSpring)
                     }
-                    .padding(.top, 4)
-                    ForEach(item.settings.customParams) { custom in
-                        HStack(spacing: 10) {
-                            Button {
-                                store.updateSettings(id: item.id) { s in
-                                    if let i = s.customParams.firstIndex(where: { $0.id == custom.id }) {
-                                        s.customParams[i].show.toggle()
+                    .padding(.top, 6)
+                    TextEditor(text: Binding(
+                        get: { store.items.first { $0.id == item.id }?.settings.customFormat ?? "" },
+                        set: { newValue in
+                            store.updateSettings(id: item.id) { $0.customFormat = newValue }
+                        }
+                    ))
+                    .font(.subheadline.monospaced())
+                    .frame(height: 64)
+                    .padding(6)
+                    .background(Color.primary.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .scrollContentBackground(.hidden)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(["{品牌}", "{机型}", "{焦距}", "{光圈}", "{快门}",
+                                     "{ISO}", "{镜头}", "{时间}", "{尺寸}"], id: \.self) { token in
+                                Button(token) {
+                                    store.updateSettings(id: item.id) { s in
+                                        if !s.customFormat.isEmpty && !s.customFormat.hasSuffix(" ")
+                                            && !s.customFormat.hasSuffix("\n") {
+                                            s.customFormat += " "
+                                        }
+                                        s.customFormat += token
                                     }
                                 }
-                            } label: {
-                                Image(systemName: custom.show ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(custom.show ? .blue : .secondary)
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .buttonStyle(.pressSpring)
                             }
-                            .buttonStyle(.pressSpring)
-                            Text(custom.text)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer()
-                            Button {
-                                store.updateSettings(id: item.id) { s in
-                                    s.customParams.removeAll { $0.id == custom.id }
-                                }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .foregroundColor(.red)
+                            Button("换行") {
+                                store.updateSettings(id: item.id) { $0.customFormat += "\n" }
                             }
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.blue.opacity(0.15), in: Capsule())
                             .buttonStyle(.pressSpring)
                         }
-                        .frame(height: 30)
                     }
-
-                    // 第二行参数排序（品牌机型固定第一行）
-                    Text("参数排序（第二行）")
-                        .font(.footnote.weight(.semibold))
+                    Text("按格式填数据，如第一行 {品牌} {机型}，换行后 {焦距} {光圈} {快门} {ISO}。留空则按上面开关显示。")
+                        .font(.caption)
                         .foregroundColor(.secondary)
-                        .padding(.top, 6)
-                    ForEach(Array(orderedParamKeys(item).enumerated()), id: \.element) { idx, key in
-                        HStack(spacing: 10) {
-                            Text(paramKeyTitle(item, key))
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer()
-                            Button {
-                                moveParam(item, key: key, delta: -1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .foregroundColor(idx == 0 ? .secondary.opacity(0.4) : .blue)
-                            }
-                            .buttonStyle(.pressSpring)
-                            .disabled(idx == 0)
-                            Button {
-                                moveParam(item, key: key, delta: 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .foregroundColor(idx == orderedParamKeys(item).count - 1
-                                                     ? .secondary.opacity(0.4) : .blue)
-                            }
-                            .buttonStyle(.pressSpring)
-                            .disabled(idx == orderedParamKeys(item).count - 1)
-                        }
-                        .frame(height: 30)
-                    }
                 }
 
                 categorySection("font", "字号", icon: "textformat.size") {
@@ -784,14 +810,48 @@ struct PhotoDetailView: View {
                 }
 
                 categorySection("export", "导出", icon: "square.and.arrow.down") {
-                    segmentedRow("保存画质", options: ["原画", "高", "中", "小"],
-                                 selection: intBinding(item, \.exportQuality))
-                    Text(["原画：原分辨率 PNG，文件最大，画质不降低",
-                          "高：原分辨率 JPEG 95%，文件小很多",
-                          "中：长边 2560，JPEG 80%",
-                          "小：长边 1600，JPEG 70%，适合发消息"][min(max(item.settings.exportQuality, 0), 3)])
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
+                    ForEach(Array(exportQualityOptions(item).enumerated()), id: \.offset) { idx, option in
+                        Button {
+                            store.updateSettings(id: item.id) { $0.exportQuality = idx }
+                            exportFileSize = nil
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: item.settings.exportQuality == idx
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(item.settings.exportQuality == idx ? .blue : .secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(option.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                    Text(option.detail)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Text(option.dimensions)
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(height: 40)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.pressSpring)
+                    }
+                    HStack {
+                        Text("当前画质文件大小")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if let exportFileSize {
+                            Text(exportFileSize)
+                                .font(.footnote.weight(.semibold).monospacedDigit())
+                        } else {
+                            Button("计算") { computeExportFileSize() }
+                                .font(.footnote.weight(.semibold))
+                                .buttonStyle(.pressSpring)
+                        }
+                    }
+                    .frame(height: 30)
                 }
             }
             .padding(14)
@@ -853,41 +913,49 @@ struct PhotoDetailView: View {
         }
     }
 
-    /// 第二行全部参数 key，按当前排序（没排过的按默认顺序补后面）
-    private func orderedParamKeys(_ item: PhotoItem) -> [String] {
-        var keys = ["focal", "aperture", "shutter", "iso", "lens", "date", "size"]
-        keys += item.settings.customParams.map { "custom-\($0.id.uuidString)" }
-        let order = item.settings.paramOrder
-        return keys.sorted { a, b in
-            (order.firstIndex(of: a) ?? Int.max) < (order.firstIndex(of: b) ?? Int.max)
-        }
-    }
-
-    private func paramKeyTitle(_ item: PhotoItem, _ key: String) -> String {
-        switch key {
-        case "focal": return "焦距"
-        case "aperture": return "光圈"
-        case "shutter": return "快门"
-        case "iso": return "ISO"
-        case "lens": return "镜头"
-        case "date": return "拍摄时间"
-        case "size": return "尺寸"
-        default:
-            if let custom = item.settings.customParams.first(
-                where: { "custom-\($0.id.uuidString)" == key }) {
-                return custom.text
+    /// 每档画质对应的导出尺寸（按这张照片原图算）
+    private func exportQualityOptions(_ item: PhotoItem)
+        -> [(name: String, detail: String, dimensions: String)] {
+        var pixelW: CGFloat = 4032
+        var pixelH: CGFloat = 3024
+        if let size = item.exif.size {
+            let parts = size.split(separator: "×").compactMap { Double($0) }
+            if parts.count == 2 {
+                pixelW = CGFloat(parts[0])
+                pixelH = CGFloat(parts[1])
             }
-            return key
         }
+        let canvasW = pixelW / (1 - 64.0 / 390.0)
+        let canvasH = canvasW * pixelH / max(pixelW, 1)
+        func dims(_ maxEdge: CGFloat?) -> String {
+            var w = canvasW, h = canvasH
+            if let maxEdge, max(w, h) > maxEdge {
+                let scale = maxEdge / max(w, h)
+                w *= scale
+                h *= scale
+            }
+            return "\(Int(w.rounded()))×\(Int(h.rounded()))"
+        }
+        return [
+            ("原画", "PNG，画质不降低，文件最大", dims(nil)),
+            ("高", "JPEG 95%，原分辨率", dims(nil)),
+            ("中", "JPEG 80%，长边 2560", dims(2560)),
+            ("小", "JPEG 70%，长边 1600，适合发消息", dims(1600))
+        ]
     }
 
-    private func moveParam(_ item: PhotoItem, key: String, delta: Int) {
-        var keys = orderedParamKeys(item)
-        guard let idx = keys.firstIndex(of: key) else { return }
-        let target = idx + delta
-        guard target >= 0 && target < keys.count else { return }
-        keys.swapAt(idx, target)
-        store.updateSettings(id: item.id) { $0.paramOrder = keys }
+    private func computeExportFileSize() {
+        exportFileSize = "计算中…"
+        Task { @MainActor in
+            if let exported = renderExportData() {
+                let mb = Double(exported.data.count) / 1_048_576
+                exportFileSize = mb >= 1
+                    ? String(format: "%.1f MB", mb)
+                    : "\(max(exported.data.count / 1024, 1)) KB"
+            } else {
+                exportFileSize = "计算失败"
+            }
+        }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>,
