@@ -24,7 +24,7 @@ struct CustomPhotoParam: Codable, Identifiable {
     var id: UUID = UUID()
     var text: String
     var show: Bool = true
-    var fontSize: Double = 13
+    var fontSize: Double = 9.5
 }
 
 struct PhotoSettings: Codable {
