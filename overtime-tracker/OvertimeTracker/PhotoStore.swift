@@ -45,7 +45,9 @@ struct PhotoSettings: Codable {
     var backgroundStyle: Int = 0     // 不要底层时底色：0黑 1白 2灰
     var paramPosition: Int = 0       // 参数位置：0照片下方 1照片上方 2图内底部 3图内顶部
     var paramAlignment: Int = 1      // 参数对齐：0左 1中 2右
-    var fontSizes: [String: Double] = [:] // 每个参数单独字号，key 见 PhotoCompositionView
+    var fontSizes: [String: Double] = [:] // 旧版每参数字号，保留兼容
+    var brandFontSize: Double = 17 // 第一行（品牌+机型）字号
+    var paramFontSize: Double = 13 // 第二行（其他参数）字号
     var customParams: [CustomPhotoParam] = [] // 用户自定义参数
 
     func fontSize(for key: String) -> Double {
@@ -84,6 +86,10 @@ extension PhotoSettings {
         paramPosition = try c.decodeIfPresent(Int.self, forKey: .paramPosition) ?? d.paramPosition
         paramAlignment = try c.decodeIfPresent(Int.self, forKey: .paramAlignment) ?? d.paramAlignment
         fontSizes = try c.decodeIfPresent([String: Double].self, forKey: .fontSizes) ?? d.fontSizes
+        brandFontSize = try c.decodeIfPresent(Double.self, forKey: .brandFontSize)
+            ?? fontSizes["brand"] ?? d.brandFontSize
+        paramFontSize = try c.decodeIfPresent(Double.self, forKey: .paramFontSize)
+            ?? fontSizes["focal"] ?? d.paramFontSize
         customParams = try c.decodeIfPresent([CustomPhotoParam].self, forKey: .customParams) ?? d.customParams
     }
 }
@@ -99,11 +105,19 @@ extension PhotoItem {
     }
 }
 
+struct PhotoPreset: Codable, Identifiable {
+    var id: UUID = UUID()
+    var name: String
+    var settings: PhotoSettings
+}
+
 final class PhotoStore: ObservableObject {
     @Published private(set) var items: [PhotoItem] = []
+    @Published private(set) var presets: [PhotoPreset] = []
 
     private let dir: URL
     private var metaURL: URL { dir.appendingPathComponent("photos.json") }
+    private var presetsURL: URL { dir.appendingPathComponent("presets.json") }
     private let cache = NSCache<NSString, UIImage>()
 
     init() {
@@ -114,10 +128,34 @@ final class PhotoStore: ObservableObject {
     }
 
     private func load() {
+        if let data = try? Data(contentsOf: presetsURL),
+           let decoded = try? JSONDecoder().decode([PhotoPreset].self, from: data) {
+            presets = decoded
+        }
         guard let data = try? Data(contentsOf: metaURL),
               let decoded = try? JSONDecoder().decode([PhotoItem].self, from: data) else { return }
         // 文件丢了的条目不显示
         items = decoded.filter { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.fileName).path) }
+    }
+
+    private func savePresets() {
+        if let data = try? JSONEncoder().encode(presets) {
+            try? data.write(to: presetsURL, options: .atomic)
+        }
+    }
+
+    func addPreset(name: String, settings: PhotoSettings) {
+        presets.append(PhotoPreset(name: name, settings: settings))
+        savePresets()
+    }
+
+    func deletePreset(id: UUID) {
+        presets.removeAll { $0.id == id }
+        savePresets()
+    }
+
+    func applyPreset(_ preset: PhotoPreset, to itemID: UUID) {
+        updateSettings(id: itemID) { $0 = preset.settings }
     }
 
     private func save() {
