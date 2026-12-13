@@ -22,8 +22,9 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: 牛马日记
         CFBundleName: 牛马日记
-        CFBundleShortVersionString: "9.17"
-        CFBundleVersion: "27"
+        CFBundleShortVersionString: "9.18"
+        CFBundleVersion: "28"
+        NSPhotoLibraryAddUsageDescription: 把做好的照片保存到你的相册
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
