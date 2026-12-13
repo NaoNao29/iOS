@@ -245,7 +245,7 @@ struct PhotoView: View {
 
 // MARK: - 合成图（壹印参考样式）：扩大模糊底 + 照片本体 + 阴影 + 两行参数
 //
-// 关键：画布边距是固定比例（左右 32 / 上下合计 76，以 390 宽为基准），
+// 关键：画布边距是固定比例（左右 32 / 上下合计 50，以 390 宽为基准，壹印图比例），
 // 参数开不开、字号多大、位置在哪，都不改变画布尺寸，
 // 所以底层图和本体的比例永远一致，不会被参数显示影响。
 // 第一行品牌+机型，第二行其他参数，强制单行不换行（太长自动缩小）。
@@ -260,7 +260,7 @@ struct PhotoCompositionView: View {
     private var sf: CGFloat { size.width / 390 }
 
     static let sidePad: CGFloat = 32   // 左右边距（390 基准）
-    static let verticalTotal: CGFloat = 76 // 上下边距合计，固定
+    static let verticalTotal: CGFloat = 50 // 上下边距合计，固定
 
     private var brandLine: String? {
         var parts: [String] = []
@@ -337,9 +337,9 @@ struct PhotoCompositionView: View {
     var body: some View {
         let sidePad = Self.sidePad * sf
         // 上下分配随参数位置变，但合计固定，画布比例不变
-        let topArea: CGFloat = settings.paramPosition == 1 ? 58 * sf
-            : settings.paramPosition >= 2 ? 38 * sf : 18 * sf
-        let bottomArea: CGFloat = 76 * sf - topArea
+        let topArea: CGFloat = settings.paramPosition == 1 ? 36 * sf
+            : settings.paramPosition >= 2 ? 25 * sf : 14 * sf
+        let bottomArea: CGFloat = 50 * sf - topArea
         let availW = max(size.width - sidePad * 2, 10)
         let availH = max(size.height - topArea - bottomArea, 10)
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
@@ -439,10 +439,10 @@ struct PhotoDetailView: View {
 
     @State private var showControls = true
     @State private var toast: String? = nil
-    @State private var shareImage: UIImage? = nil
+    @State private var shareURL: URL? = nil
     @State private var showDeleteConfirm = false
     @State private var working = false
-    @State private var expandedSections: Set<String> = ["style"]
+    @State private var expandedSection: String? = "style"
     @State private var showSavePreset = false
     @State private var presetName = ""
     @State private var showAddCustom = false
@@ -512,11 +512,11 @@ struct PhotoDetailView: View {
             }
         }
         .sheet(isPresented: Binding(
-            get: { shareImage != nil },
-            set: { if !$0 { shareImage = nil } }
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } }
         )) {
-            if let shareImage {
-                ActivityShareView(items: [shareImage])
+            if let shareURL {
+                ActivityShareView(items: [shareURL])
             }
         }
         .alert("删除这张照片？", isPresented: $showDeleteConfirm) {
@@ -588,7 +588,8 @@ struct PhotoDetailView: View {
 
     private func controlPanel(_ item: PhotoItem) -> some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
+                categoryGrid
                 categorySection("style", "样式", icon: "paintpalette") {
                     sliderRow("模糊程度", value: doubleBinding(item, \.blur),
                               range: 0...60, text: "\(Int(item.settings.blur.rounded()))")
@@ -727,6 +728,17 @@ struct PhotoDetailView: View {
                     .buttonStyle(.pressSpring)
                     .padding(.top, 2)
                 }
+
+                categorySection("export", "导出", icon: "square.and.arrow.down") {
+                    segmentedRow("保存画质", options: ["原画", "高", "中", "小"],
+                                 selection: intBinding(item, \.exportQuality))
+                    Text(["原画：原分辨率 PNG，文件最大，画质不降低",
+                          "高：原分辨率 JPEG 95%，文件小很多",
+                          "中：长边 2560，JPEG 80%",
+                          "小：长边 1600，JPEG 70%，适合发消息"][min(max(item.settings.exportQuality, 0), 3)])
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(14)
         }
@@ -736,40 +748,54 @@ struct PhotoDetailView: View {
         .onTapGesture {} // 吃掉面板上的点按，别误触发收起面板
     }
 
-    /// 分类按钮：点一下展开，再点一下收起。
+    /// 分类按钮：一行三个液态玻璃按钮，点一下展开，再点一下收起。
+    private var categoryGrid: some View {
+        let categories: [(key: String, title: String, icon: String)] = [
+            ("style", "样式", "paintpalette"),
+            ("params", "显示参数", "textformat"),
+            ("font", "字号", "textformat.size"),
+            ("position", "参数位置", "arrow.up.and.down.and.arrow.left.and.right"),
+            ("preset", "预设", "bookmark"),
+            ("export", "导出", "square.and.arrow.down")
+        ]
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
+                                   GridItem(.flexible(), spacing: 8),
+                                   GridItem(.flexible(), spacing: 8)], spacing: 8) {
+            ForEach(categories, id: \.key) { cat in
+                let active = expandedSection == cat.key
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        expandedSection = active ? nil : cat.key
+                    }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: cat.icon)
+                            .font(.subheadline.weight(.semibold))
+                        Text(cat.title)
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .foregroundColor(active ? .white : .primary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(active ? Color.blue.opacity(0.75) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 16))
+                    .liquidGlass(cornerRadius: 16)
+                    .contentShape(RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.pressSpring)
+            }
+        }
+    }
+
     @ViewBuilder
     private func categorySection<Content: View>(_ key: String, _ title: String,
                                                 icon: String,
                                                 @ViewBuilder content: () -> Content) -> some View {
-        let expanded = expandedSections.contains(key)
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    if expanded { expandedSections.remove(key) }
-                    else { expandedSections.insert(key) }
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: icon)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.blue)
-                        .frame(width: 22)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.secondary)
-                }
-                .frame(height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.pressSpring)
-            if expanded {
+        if expandedSection == key {
+            VStack(alignment: .leading, spacing: 6) {
                 content()
-                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
+            .transition(.opacity.combined(with: .move(edge: .top)))
         }
     }
 
@@ -871,12 +897,42 @@ struct PhotoDetailView: View {
         return renderer.uiImage
     }
 
+    /// 按保存画质选择编码：原画 PNG / 高 JPEG95 / 中长边2560 JPEG80 / 小长边1600 JPEG70。
+    @MainActor
+    private func renderExportData() -> (data: Data, ext: String)? {
+        guard let item, var img = renderExport() else { return nil }
+        switch item.settings.exportQuality {
+        case 1:
+            guard let data = img.jpegData(compressionQuality: 0.95) else { return nil }
+            return (data, "jpg")
+        case 2, 3:
+            let maxEdge: CGFloat = item.settings.exportQuality == 2 ? 2560 : 1600
+            let quality: CGFloat = item.settings.exportQuality == 2 ? 0.8 : 0.7
+            let longEdge = max(img.size.width, img.size.height)
+            if longEdge > maxEdge {
+                let scale = maxEdge / longEdge
+                let newSize = CGSize(width: (img.size.width * scale).rounded(),
+                                     height: (img.size.height * scale).rounded())
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                img = UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
+                    img.draw(in: CGRect(origin: .zero, size: newSize))
+                }
+            }
+            guard let data = img.jpegData(compressionQuality: quality) else { return nil }
+            return (data, "jpg")
+        default:
+            guard let data = img.pngData() else { return nil }
+            return (data, "png")
+        }
+    }
+
     private func saveToAlbum() {
         guard !working else { return }
         working = true
         Task { @MainActor in
             defer { working = false }
-            guard let img = renderExport(), let png = img.pngData() else {
+            guard let exported = renderExportData() else {
                 showToast("生成失败")
                 return
             }
@@ -886,10 +942,9 @@ struct PhotoDetailView: View {
                 return
             }
             do {
-                // 存 PNG 数据，避免系统转 JPEG 再压一遍画质
                 try await PHPhotoLibrary.shared().performChanges {
                     let request = PHAssetCreationRequest.forAsset()
-                    request.addResource(with: .photo, data: png, options: nil)
+                    request.addResource(with: .photo, data: exported.data, options: nil)
                 }
                 showToast("已保存到相册")
             } catch {
@@ -903,8 +958,11 @@ struct PhotoDetailView: View {
         working = true
         Task { @MainActor in
             defer { working = false }
-            if let img = renderExport() {
-                shareImage = img
+            if let exported = renderExportData() {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("牛马日记照片.\(exported.ext)")
+                try? exported.data.write(to: url, options: .atomic)
+                shareURL = url
             } else {
                 showToast("生成失败")
             }
