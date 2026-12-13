@@ -27,6 +27,17 @@ static void DHSetGestureAction(NSInteger zone, BOOL isLongPress, NSString *actio
 static NSString *DHActionDisplayName(NSString *action);
 static NSArray<NSString *> *DHAllActions(void);
 static UIWindow *DHKeyWindow(void);
+static BOOL DHSmoothCursorEnabled(void);
+static CGFloat DHSmoothCursorPollInterval(void);
+static CGFloat DHSmoothCursorDuration(void);
+static CGFloat DHSmoothCursorWidth(void);
+static CGFloat DHSmoothCursorBlinkInterval(void);
+static void DHSmoothCursorRefreshAll(void);
+static void DHSmoothCursorRefreshSettings(void);
+static NSUInteger DHSmoothCursorMountedCount(void);
+static NSString *DHSmoothCursorUnsupportedSummary(void);
+static UITableViewCell *DHSmoothCursorSliderCell(UITableView *tableView, NSInteger row);
+static NSString *DHSmoothCursorSliderTitle(NSInteger tag);
 // v1.9-1: profile work-grid time + own-profile 收藏 page options
 static NSString *dhFavProbe = nil;
 static NSString *dhFavPlusTapProbe = nil;   // v1.9-10
@@ -471,7 +482,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.2-4"
+#define DH_PLUGIN_VERSION @"2.2-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1678,6 +1689,8 @@ static NSString *DHDiagnosisReport(void) {
     NSString *dv = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     [r appendFormat:@"DYGlow 诊断报告\n抖音版本: %@\n插件版本: v%@\n启动时间: %@\n\n", dv ?: @"?", DH_PLUGIN_VERSION,
         dhStartupTime > 0 ? [[NSDate dateWithTimeIntervalSince1970:dhStartupTime] description] : @"?"];
+    [r appendFormat:@"丝滑光标: %@ · 已挂载输入框 %lu · 未支持 UITextInput 光标接口候选 %@\n\n",
+        DHSmoothCursorEnabled() ? @"开" : @"关", (unsigned long)DHSmoothCursorMountedCount(), DHSmoothCursorUnsupportedSummary()];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
         Class cls = objc_getClass([name UTF8String]);
@@ -6760,6 +6773,7 @@ static void DHApplyCurrentSort(void) {
 - (void)sortButtonTapped:(UIButton *)sender;
 - (void)commentSwitchChanged:(UISwitch *)sender;
 - (void)shareSwitchChanged:(UISwitch *)sender;
+- (void)smoothCursorSliderChanged:(UISlider *)sender;
 @end
 
 @implementation DHSortHelper
@@ -6863,11 +6877,13 @@ static void DHApplyCurrentSort(void) {
         case 297: key = @"DYGlowFilterCardInterest"; break;
         case 298: key = @"DYGlowFilterCardMicroApp"; break;
         case 299: key = @"DYGlowFilterAds"; break;
+        case 300: key = @"DYGlowSmoothCursorEnabled"; break;
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
     [DHDefaults() setBool:sender.isOn forKey:key];
     [DHDefaults() synchronize]; DHPrefCacheReset();
+    if (sender.tag == 300) DHSmoothCursorRefreshAll();
     // v1.21: record the last changed setting for crash tracing.
     dhLastChangedSetting = [key copy];
     DHNoteLastAction([NSString stringWithFormat:@"改设置 %@=%@", key, sender.isOn ? @"开" : @"关"]);
@@ -6894,6 +6910,25 @@ static void DHApplyCurrentSort(void) {
             [(UITableView *)t reloadData];
         }
     }
+}
+
+- (void)smoothCursorSliderChanged:(UISlider *)sender {
+    NSString *key = nil;
+    CGFloat minValue = 0, maxValue = 0;
+    switch (sender.tag) {
+        case 301: key = @"DYGlowSmoothCursorPollInterval"; minValue = 0.02; maxValue = 0.2; break;
+        case 302: key = @"DYGlowSmoothCursorDuration"; minValue = 0.05; maxValue = 0.5; break;
+        case 303: key = @"DYGlowSmoothCursorWidth"; minValue = 1.0; maxValue = 4.0; break;
+        case 304: key = @"DYGlowSmoothCursorBlinkInterval"; minValue = 0.3; maxValue = 1.0; break;
+        default: return;
+    }
+    CGFloat value = MIN(MAX(sender.value, minValue), maxValue);
+    [DHDefaults() setFloat:value forKey:key];
+    [DHDefaults() synchronize]; DHPrefCacheReset();
+    UIView *view = sender;
+    while (view && ![view isKindOfClass:[UITableViewCell class]]) view = view.superview;
+    if ([view isKindOfClass:[UITableViewCell class]]) ((UITableViewCell *)view).textLabel.text = DHSmoothCursorSliderTitle(sender.tag);
+    DHSmoothCursorRefreshSettings();
 }
 
 @end
@@ -15031,7 +15066,7 @@ static void DHArmShareTick(NSString *trigger) {
     CGFloat titleH = 52;
     CGFloat cancelH = 52;
     CGFloat contentH = titleH + actions.count * rowH + cancelH;
-    CGFloat sheetW = MIN(screen.width - 48, 380);
+    CGFloat sheetW = MIN(screen.width - 72, 340);
     CGFloat sheetH = MIN(contentH, screen.height * 0.7);
     CGFloat sheetX = (screen.width - sheetW) / 2;
     CGFloat sheetY = (screen.height - sheetH) / 2;
@@ -15039,11 +15074,10 @@ static void DHArmShareTick(NSString *trigger) {
     sheet.backgroundColor = [UIColor clearColor];
     sheet.layer.cornerRadius = 24;
     if (@available(iOS 13.0, *)) sheet.layer.cornerCurve = kCACornerCurveContinuous;
-    BOOL liquid = DHPanelStyle() == 1;
-    sheet.layer.borderWidth = liquid ? 0.8 : 0.5;
-    sheet.layer.borderColor = [UIColor colorWithWhite:1 alpha:liquid ? 0.32 : 0.12].CGColor;
+    sheet.layer.borderWidth = 0.6;
+    sheet.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
     sheet.clipsToBounds = YES;
-    UIView *sheetBG = DHPanelBackgroundView();
+    UIView *sheetBG = DHGlassBackgroundView();
     sheetBG.frame = sheet.bounds;
     sheetBG.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     sheetBG.userInteractionEnabled = NO;
@@ -15057,7 +15091,7 @@ static void DHArmShareTick(NSString *trigger) {
     title.text = [NSString stringWithFormat:@"%ld区 %@", (long)self.zone, self.isLongPress ? @"长按" : @"双击"];
     title.font = [UIFont boldSystemFontOfSize:17];
     title.textAlignment = NSTextAlignmentCenter;
-    title.textColor = [UIColor labelColor];
+    title.textColor = [UIColor whiteColor];
     [sheet addSubview:title];
 
     UITableView *tv = [[UITableView alloc] initWithFrame:CGRectMake(0, titleH, sheetW, sheetH - titleH - cancelH) style:UITableViewStylePlain];
@@ -15065,7 +15099,9 @@ static void DHArmShareTick(NSString *trigger) {
     tv.delegate = self;
     tv.rowHeight = rowH;
     tv.showsVerticalScrollIndicator = YES;
+    tv.indicatorStyle = UIScrollViewIndicatorStyleWhite;
     tv.backgroundColor = [UIColor clearColor];
+    tv.separatorColor = [UIColor colorWithWhite:1 alpha:0.10];
     [sheet addSubview:tv];
     self.tableView = tv;
 
@@ -15073,7 +15109,7 @@ static void DHArmShareTick(NSString *trigger) {
     cancel.frame = CGRectMake(0, sheetH - cancelH, sheetW, cancelH);
     [cancel setTitle:@"取消" forState:UIControlStateNormal];
     cancel.titleLabel.font = [UIFont systemFontOfSize:17];
-    [cancel setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    [cancel setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [cancel addTarget:self action:@selector(dhDismiss) forControlEvents:UIControlEventTouchUpInside];
     [sheet addSubview:cancel];
     UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, sheetH - cancelH, sheetW, 0.5)];
@@ -15112,7 +15148,11 @@ static void DHArmShareTick(NSString *trigger) {
     NSString *action = DHAllActions()[(NSUInteger)indexPath.row];
     cell.textLabel.text = DHActionDisplayName(action);
     cell.textLabel.textAlignment = NSTextAlignmentCenter;
-    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.textColor = [UIColor whiteColor];
+    cell.tintColor = [UIColor whiteColor];
+    UIView *selectedBackground = [[UIView alloc] initWithFrame:cell.bounds];
+    selectedBackground.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    cell.selectedBackgroundView = selectedBackground;
     cell.accessoryType = [action isEqualToString:DHGestureAction(self.zone, self.isLongPress)] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
 }
@@ -15217,8 +15257,12 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (indexPath.row == 1) {
             return DHSettingsNavCell(tableView, @"分享面板功能行精简", @"逐项开关", @"square.and.arrow.up");
-        } else {
+        } else if (indexPath.row == 2) {
             return DHSettingsNavCell(tableView, @"自定义头像排序", DHAvatarOrderStatusText(), @"arrow.left.arrow.right");
+        } else if (indexPath.row == 3) {
+            return DHSettingsSwitchCell(tableView, @"丝滑光标", @"评论、分享、私信、搜索等输入框 · 默认关闭", @"cursorarrow", DHSmoothCursorEnabled(), 300);
+        } else if (indexPath.row >= 4 && indexPath.row <= 7) {
+            return DHSmoothCursorSliderCell(tableView, indexPath.row);
         }
     } else if (indexPath.section == 3) {
         // v1.15: DYKiller message list-top slimming.
@@ -15830,6 +15874,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。", @"i": DHRows(2, @[@3, @4, @5, @6, @7])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -17334,36 +17379,15 @@ static void DHUpgradeCheckView(UIView *view) {
 }
 @end
 
-static __weak UINavigationController *dhGlassBackPopOwner = nil;
-static NSTimeInterval dhGlassBackPopStart = 0;
-static BOOL dhGlassBackPopInFlight = NO;
-static BOOL dhGlassBackPopGestureEnded = YES;
-static BOOL dhGlassBackPopDidShow = YES;
 static char kDHGlassScrollBackPanRequirementKey;
-static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
-    if (!dhGlassBackPopInFlight) return NO;
-    UINavigationController *owner = dhGlassBackPopOwner;
-    BOOL transitionActive = owner.transitionCoordinator != nil;
-    BOOL completed = dhGlassBackPopGestureEnded && dhGlassBackPopDidShow && !transitionActive;
-    BOOL timedOut = dhGlassBackPopStart > 0 && now - dhGlassBackPopStart >= 2.0 && !transitionActive;
-    if (completed || timedOut) {
-        dhGlassBackPopOwner = nil;
-        dhGlassBackPopStart = 0;
-        dhGlassBackPopInFlight = NO;
-        dhGlassBackPopGestureEnded = YES;
-        dhGlassBackPopDidShow = YES;
-        return NO;
-    }
-    return YES;
-}
 @interface DHGlassNavController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView *dhTopFade;
 @property (nonatomic, strong) CAGradientLayer *dhTopFadeMask;
 @property (nonatomic, strong) UIPanGestureRecognizer *dhBackPan;
 @property (nonatomic, strong) UIView *dhBackground;
 @property (nonatomic, strong) UIPercentDrivenInteractiveTransition *dhInteraction;
-@property (nonatomic, assign) NSTimeInterval dhLastBackPopStart;
 @property (nonatomic, assign) BOOL dhBackPanOwnsPop;
+@property (nonatomic, assign) BOOL dhBackPopPending;
 @property (nonatomic, strong) id dhThemeToken;
 @end
 @implementation DHGlassNavController
@@ -17455,8 +17479,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g != self.dhBackPan) return YES;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || DHGlassBackPopLocked(now) || (now - self.dhLastBackPopStart < 0.6)) return NO;
+    if (self.viewControllers.count < 2 || self.dhInteraction || self.dhBackPopPending || self.transitionCoordinator) return NO;
     UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)g;
     // v1.7-4: a right swipe anywhere on the page goes back
     CGPoint v = [p velocityInView:self.view];
@@ -17481,10 +17504,8 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (void)navigationController:(UINavigationController *)nc didShowViewController:(UIViewController *)vc animated:(BOOL)animated {
     self.dhInteraction = nil;
-    if (dhGlassBackPopOwner == nc) {
-        dhGlassBackPopDidShow = YES;
-        DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
-    }
+    self.dhBackPanOwnsPop = NO;
+    self.dhBackPopPending = NO;
     self.interactivePopGestureRecognizer.enabled = NO;
     [self dhConfigureBackPanScrollViews];
     [self dhLayoutTopFade];
@@ -17524,27 +17545,15 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     CGFloat progress = MIN(MAX(t / w, 0), 1);
     switch (g.state) {
         case UIGestureRecognizerStateBegan: {
-            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
             self.dhBackPanOwnsPop = NO;
-            if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator || DHGlassBackPopLocked(now)) return;
-            self.dhLastBackPopStart = now;
-            dhGlassBackPopStart = self.dhLastBackPopStart;
-            dhGlassBackPopOwner = self;
-            dhGlassBackPopInFlight = YES;
-            dhGlassBackPopGestureEnded = NO;
-            dhGlassBackPopDidShow = NO;
+            if (self.viewControllers.count < 2 || self.dhInteraction || self.dhBackPopPending || self.transitionCoordinator) return;
+            self.dhBackPopPending = YES;
             self.dhBackPanOwnsPop = YES;
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
             if (![self popViewControllerAnimated:YES]) {
                 self.dhInteraction = nil;
                 self.dhBackPanOwnsPop = NO;
-                if (dhGlassBackPopOwner == self) {
-                    dhGlassBackPopOwner = nil;
-                    dhGlassBackPopStart = 0;
-                    dhGlassBackPopInFlight = NO;
-                    dhGlassBackPopGestureEnded = YES;
-                    dhGlassBackPopDidShow = YES;
-                }
+                self.dhBackPopPending = NO;
             }
             break;
         }
@@ -17560,19 +17569,13 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
                 [hap impactOccurred];
             }
             else [self.dhInteraction cancelInteractiveTransition];
-            self.dhInteraction = nil;
             self.dhBackPanOwnsPop = NO;
-            dhGlassBackPopGestureEnded = YES;
-            DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
             break;
         }
         default:
             if (!self.dhBackPanOwnsPop) break;
             [self.dhInteraction cancelInteractiveTransition];
-            self.dhInteraction = nil;
             self.dhBackPanOwnsPop = NO;
-            dhGlassBackPopGestureEnded = YES;
-            DHGlassBackPopLocked([[NSDate date] timeIntervalSince1970]);
             break;
     }
 }
@@ -19890,6 +19893,364 @@ static void DHProfileTabsHideRefresh(void) {
 }
 %end
 
+// ---------- SmoothCursor-style input caret ----------
+static char kDHSmoothCursorManagerKey;
+static char kDHSmoothCursorCandidateRecordedKey;
+static NSHashTable<UIView *> *gDHSmoothCursorInputs = nil;
+static NSHashTable<UIView *> *gDHSmoothCursorUnsupportedCandidates = nil;
+
+static BOOL DHSmoothCursorClassLooksTextRelated(NSString *className) {
+    NSString *name = className.lowercaseString;
+    for (NSString *marker in @[@"textview", @"textfield", @"textinput", @"input", @"editor", @"searchbar", @"searchfield", @"searchtext", @"growing"]) {
+        if ([name containsString:marker]) return YES;
+    }
+    return NO;
+}
+static BOOL DHSmoothCursorViewSupportsCaret(UIView *view) {
+    return view && [view conformsToProtocol:@protocol(UITextInput)]
+        && [view respondsToSelector:@selector(selectedTextRange)]
+        && [view respondsToSelector:@selector(caretRectForPosition:)];
+}
+static void DHSmoothCursorRecordUnsupportedCandidate(UIView *view) {
+    if (!view || objc_getAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey)) return;
+    NSString *className = NSStringFromClass(object_getClass(view));
+    BOOL inputLike = view.isFirstResponder || view.canBecomeFirstResponder
+        || [view respondsToSelector:@selector(text)] || [view respondsToSelector:@selector(attributedText)];
+    if (!inputLike || !DHSmoothCursorClassLooksTextRelated(className)) return;
+    if (!gDHSmoothCursorUnsupportedCandidates) gDHSmoothCursorUnsupportedCandidates = [NSHashTable weakObjectsHashTable];
+    objc_setAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [gDHSmoothCursorUnsupportedCandidates addObject:view];
+}
+static NSString *DHSmoothCursorUnsupportedSummary(void) {
+    if (!DHSmoothCursorEnabled()) return @"未扫描（开关关）";
+    NSArray<UIView *> *views = gDHSmoothCursorUnsupportedCandidates.allObjects ?: @[];
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    for (UIView *view in views) [names addObject:NSStringFromClass(object_getClass(view)) ?: @"?"];
+    NSArray<NSString *> *sorted = [[names allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    NSUInteger shownCount = MIN((NSUInteger)4, sorted.count);
+    NSString *classList = shownCount ? [[sorted subarrayWithRange:NSMakeRange(0, shownCount)] componentsJoinedByString:@", "] : @"无";
+    if (sorted.count > shownCount) classList = [classList stringByAppendingFormat:@" 等%lu类", (unsigned long)sorted.count];
+    return [NSString stringWithFormat:@"%lu视图/%lu类: %@", (unsigned long)views.count, (unsigned long)sorted.count, classList];
+}
+
+@interface DHSmoothCursorManager : NSObject
+@property (nonatomic, weak) UIView<UITextInput> *inputView;
+@property (nonatomic, strong) UIView *caretView;
+@property (nonatomic, strong) UIColor *originalTintColor;
+@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL systemCaretHidden;
+@property (nonatomic, assign) BOOL hasLastFrame;
+@property (nonatomic, assign) CGRect lastFrame;
+- (instancetype)initWithInputView:(UIView<UITextInput> *)input;
+- (void)inputBecameFirstResponder;
+- (void)inputResignedFirstResponder;
+- (void)selectionDidChange;
+- (void)settingsDidChange;
+- (void)updateCaretAnimated:(BOOL)animated;
+- (void)stopPolling;
+- (void)startPolling;
+- (void)applyNativeCaretHidden:(BOOL)hidden;
+- (void)hideCustomCaret;
+- (void)stopBlinking;
+- (void)startBlinking;
+- (void)stop;
+@end
+
+static BOOL DHSmoothCursorEnabled(void) {
+    return DHPrefBool(@"DYGlowSmoothCursorEnabled");
+}
+static CGFloat DHSmoothCursorReadFloat(NSString *key, CGFloat fallback, CGFloat minValue, CGFloat maxValue) {
+    id value = DHPrefObject(key);
+    CGFloat result = value ? [value floatValue] : fallback;
+    return MIN(MAX(result, minValue), maxValue);
+}
+static CGFloat DHSmoothCursorPollInterval(void) {
+    return DHSmoothCursorReadFloat(@"DYGlowSmoothCursorPollInterval", 0.05, 0.02, 0.2);
+}
+static CGFloat DHSmoothCursorDuration(void) {
+    return DHSmoothCursorReadFloat(@"DYGlowSmoothCursorDuration", 0.15, 0.05, 0.5);
+}
+static CGFloat DHSmoothCursorWidth(void) {
+    return DHSmoothCursorReadFloat(@"DYGlowSmoothCursorWidth", 2.0, 1.0, 4.0);
+}
+static CGFloat DHSmoothCursorBlinkInterval(void) {
+    return DHSmoothCursorReadFloat(@"DYGlowSmoothCursorBlinkInterval", 0.53, 0.3, 1.0);
+}
+static NSUInteger DHSmoothCursorMountedCount(void) {
+    return gDHSmoothCursorInputs ? gDHSmoothCursorInputs.allObjects.count : 0;
+}
+static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
+    switch (tag) {
+        case 301: return [NSString stringWithFormat:@"光标轮询间隔 · %.2f 秒", DHSmoothCursorPollInterval()];
+        case 302: return [NSString stringWithFormat:@"光标滑动时长 · %.2f 秒", DHSmoothCursorDuration()];
+        case 303: return [NSString stringWithFormat:@"光标宽度 · %.1f pt", DHSmoothCursorWidth()];
+        case 304: return [NSString stringWithFormat:@"光标闪烁间隔 · %.2f 秒", DHSmoothCursorBlinkInterval()];
+        default: return @"光标参数";
+    }
+}
+
+@implementation DHSmoothCursorManager
+- (instancetype)initWithInputView:(UIView<UITextInput> *)input {
+    self = [super init];
+    if (self) {
+        _inputView = input;
+        _originalTintColor = input.tintColor ?: [UIColor systemBlueColor];
+        _caretView = [[UIView alloc] initWithFrame:CGRectZero];
+        _caretView.backgroundColor = _originalTintColor;
+        _caretView.userInteractionEnabled = NO;
+        _caretView.hidden = YES;
+        [input addSubview:_caretView];
+    }
+    return self;
+}
+- (void)applyNativeCaretHidden:(BOOL)hidden {
+    UIView<UITextInput> *input = self.inputView;
+    if (!input) return;
+    UIColor *clear = [UIColor clearColor];
+    UIColor *current = input.tintColor;
+    if (hidden) {
+        if (current && (!self.systemCaretHidden || ![current isEqual:clear])) self.originalTintColor = current;
+        self.systemCaretHidden = YES;
+        self.caretView.backgroundColor = self.originalTintColor ?: [UIColor systemBlueColor];
+        if (![current isEqual:clear]) input.tintColor = clear;
+    } else {
+        if (self.systemCaretHidden) {
+            if (current && ![current isEqual:clear]) self.originalTintColor = current;
+            input.tintColor = self.originalTintColor;
+        }
+        self.systemCaretHidden = NO;
+    }
+}
+- (void)hideCustomCaret {
+    self.caretView.hidden = YES;
+    self.hasLastFrame = NO;
+    [self.caretView.layer removeAnimationForKey:@"dh_smooth_cursor_blink"];
+    self.caretView.alpha = 1.0;
+}
+- (void)stopBlinking {
+    [self.caretView.layer removeAnimationForKey:@"dh_smooth_cursor_blink"];
+    self.caretView.alpha = 1.0;
+}
+- (void)startBlinking {
+    if (self.caretView.hidden || [self.caretView.layer animationForKey:@"dh_smooth_cursor_blink"]) return;
+    CABasicAnimation *blink = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    blink.fromValue = @1.0;
+    blink.toValue = @0.12;
+    blink.duration = DHSmoothCursorBlinkInterval();
+    blink.autoreverses = YES;
+    blink.repeatCount = HUGE_VALF;
+    [self.caretView.layer addAnimation:blink forKey:@"dh_smooth_cursor_blink"];
+}
+- (void)updateCaretAnimated:(BOOL)animated {
+    UIView<UITextInput> *input = self.inputView;
+    if (!DHSmoothCursorEnabled() || !self.active || !input || !input.window || !input.isFirstResponder) {
+        [self applyNativeCaretHidden:NO];
+        [self hideCustomCaret];
+        [self stopPolling];
+        return;
+    }
+    UITextRange *range = nil;
+    CGRect caretRect = CGRectNull;
+    @try {
+        range = input.selectedTextRange;
+        if (range && range.isEmpty && range.start) caretRect = [input caretRectForPosition:range.start];
+    } @catch (NSException *exception) { range = nil; }
+    if (!range || !range.isEmpty || CGRectIsNull(caretRect) || CGRectIsInfinite(caretRect)
+        || !isfinite(caretRect.origin.x) || !isfinite(caretRect.origin.y)
+        || !isfinite(caretRect.size.height) || caretRect.size.height <= 0) {
+        [self applyNativeCaretHidden:NO];
+        [self hideCustomCaret];
+        return;
+    }
+    [self applyNativeCaretHidden:YES];
+    CGFloat width = DHSmoothCursorWidth();
+    self.caretView.layer.cornerRadius = width * 0.5;
+    self.caretView.backgroundColor = self.originalTintColor ?: [UIColor systemBlueColor];
+    CGRect target = CGRectMake(caretRect.origin.x, caretRect.origin.y, width, caretRect.size.height);
+    BOOL changed = !self.hasLastFrame || !CGRectEqualToRect(self.lastFrame, target);
+    self.caretView.hidden = NO;
+    [input bringSubviewToFront:self.caretView];
+    if (changed) {
+        if (animated && self.hasLastFrame) {
+            [UIView animateWithDuration:DHSmoothCursorDuration() delay:0
+                options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                animations:^{ self.caretView.frame = target; } completion:nil];
+        } else {
+            self.caretView.frame = target;
+        }
+        self.lastFrame = target;
+        self.hasLastFrame = YES;
+    }
+    [self startBlinking];
+}
+- (void)pollCaret {
+    if (!self.inputView || !self.inputView.isFirstResponder) {
+        [self inputResignedFirstResponder];
+        return;
+    }
+    [self updateCaretAnimated:YES];
+}
+- (void)stopPolling {
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+}
+- (void)startPolling {
+    [self stopPolling];
+    if (!self.active || !self.inputView.isFirstResponder || !DHSmoothCursorEnabled()) return;
+    __weak typeof(self) weakSelf = self;
+    self.pollTimer = [NSTimer timerWithTimeInterval:DHSmoothCursorPollInterval() repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf pollCaret];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
+}
+- (void)inputBecameFirstResponder {
+    if (!DHSmoothCursorEnabled() || !self.inputView.window || !self.inputView.isFirstResponder) return;
+    if (self.active) { [self updateCaretAnimated:NO]; return; }
+    self.active = YES;
+    [self updateCaretAnimated:NO];
+    [self startPolling];
+}
+- (void)inputResignedFirstResponder {
+    self.active = NO;
+    [self stopPolling];
+    [self applyNativeCaretHidden:NO];
+    [self hideCustomCaret];
+}
+- (void)selectionDidChange {
+    if (self.active && self.inputView.isFirstResponder) [self updateCaretAnimated:YES];
+}
+- (void)settingsDidChange {
+    if (self.active && self.inputView.isFirstResponder) {
+        [self stopBlinking];
+        if (!self.pollTimer.valid || fabs(self.pollTimer.timeInterval - DHSmoothCursorPollInterval()) > 0.001) [self startPolling];
+        [self updateCaretAnimated:NO];
+    }
+}
+- (void)stop {
+    [self inputResignedFirstResponder];
+    [self.caretView removeFromSuperview];
+}
+- (void)dealloc { [self stop]; }
+@end
+
+static void DHSmoothCursorDetachFromView(UIView *view) {
+    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    if (manager) {
+        [manager stop];
+        objc_setAssociatedObject(view, &kDHSmoothCursorManagerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [gDHSmoothCursorInputs removeObject:view];
+    }
+    [gDHSmoothCursorUnsupportedCandidates removeObject:view];
+    objc_setAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void DHSmoothCursorAttachToView(UIView *view) {
+    if (!view || !view.window || !DHSmoothCursorEnabled()) return;
+    if (!DHSmoothCursorViewSupportsCaret(view)) {
+        DHSmoothCursorRecordUnsupportedCandidate(view);
+        return;
+    }
+    [gDHSmoothCursorUnsupportedCandidates removeObject:view];
+    objc_setAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if ([view isKindOfClass:[UITextView class]] && !((UITextView *)view).editable) return;
+    if ([view isKindOfClass:[UITextField class]] && !((UITextField *)view).enabled) return;
+    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    if (!manager) {
+        manager = [[DHSmoothCursorManager alloc] initWithInputView:(UIView<UITextInput> *)view];
+        objc_setAssociatedObject(view, &kDHSmoothCursorManagerKey, manager, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!gDHSmoothCursorInputs) gDHSmoothCursorInputs = [NSHashTable weakObjectsHashTable];
+        [gDHSmoothCursorInputs addObject:view];
+    }
+    if (view.isFirstResponder) [manager inputBecameFirstResponder];
+}
+static void DHSmoothCursorWindowDidChange(UIView *view) {
+    if (view.window) DHSmoothCursorAttachToView(view);
+    else DHSmoothCursorDetachFromView(view);
+}
+static void DHSmoothCursorResponderDidChange(UIView *view, BOOL becameFirstResponder) {
+    if (becameFirstResponder) DHSmoothCursorAttachToView(view);
+    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    if (becameFirstResponder) [manager inputBecameFirstResponder];
+    else [manager inputResignedFirstResponder];
+}
+static void DHSmoothCursorSelectionDidChange(UIView *view) {
+    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    [manager selectionDidChange];
+}
+static void DHSmoothCursorScanViewTree(UIView *root) {
+    if (!root) return;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        DHSmoothCursorAttachToView(view);
+        [stack addObjectsFromArray:[view.subviews copy]];
+    }
+}
+static void DHSmoothCursorTeardownAll(void) {
+    for (UIView *view in gDHSmoothCursorInputs.allObjects) DHSmoothCursorDetachFromView(view);
+    [gDHSmoothCursorInputs removeAllObjects];
+    for (UIView *view in gDHSmoothCursorUnsupportedCandidates.allObjects) {
+        objc_setAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [gDHSmoothCursorUnsupportedCandidates removeAllObjects];
+}
+static void DHSmoothCursorRefreshSettings(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DHSmoothCursorRefreshSettings(); });
+        return;
+    }
+    if (!DHSmoothCursorEnabled()) { DHSmoothCursorTeardownAll(); return; }
+    for (UIView *view in gDHSmoothCursorInputs.allObjects) {
+        DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+        [manager settingsDidChange];
+    }
+}
+static void DHSmoothCursorRefreshAll(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DHSmoothCursorRefreshAll(); });
+        return;
+    }
+    if (!DHSmoothCursorEnabled()) { DHSmoothCursorTeardownAll(); return; }
+    UIWindow *keyWindow = DHKeyWindow();
+    BOOL keyWindowScanned = NO;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        DHSmoothCursorScanViewTree(window);
+        if (window == keyWindow) keyWindowScanned = YES;
+    }
+    if (keyWindow && !keyWindowScanned) DHSmoothCursorScanViewTree(keyWindow);
+    DHSmoothCursorRefreshSettings();
+}
+static UITableViewCell *DHSmoothCursorSliderCell(UITableView *tableView, NSInteger row) {
+    NSInteger tag = row + 297;
+    static NSString *identifier = @"DHSmoothCursorSliderCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+    CGFloat minimum = 0, maximum = 1, value = 0;
+    NSString *symbol = @"timer";
+    switch (tag) {
+        case 301: minimum = 0.02; maximum = 0.2; value = DHSmoothCursorPollInterval(); symbol = @"timer"; break;
+        case 302: minimum = 0.05; maximum = 0.5; value = DHSmoothCursorDuration(); symbol = @"arrow.left.and.right"; break;
+        case 303: minimum = 1.0; maximum = 4.0; value = DHSmoothCursorWidth(); symbol = @"rectangle.portrait"; break;
+        case 304: minimum = 0.3; maximum = 1.0; value = DHSmoothCursorBlinkInterval(); symbol = @"lightbulb"; break;
+        default: return cell;
+    }
+    cell.textLabel.text = DHSmoothCursorSliderTitle(tag);
+    cell.imageView.image = [UIImage systemImageNamed:symbol];
+    cell.imageView.tintColor = DHIconTintColor();
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.backgroundColor = DHSettingsCardColor();
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 122, 30)];
+    slider.minimumValue = minimum;
+    slider.maximumValue = maximum;
+    slider.value = value;
+    slider.tag = tag;
+    slider.accessibilityLabel = cell.textLabel.text;
+    [slider addTarget:DHSortHelperShared() action:@selector(smoothCursorSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = slider;
+    return cell;
+}
+
 // v1.39 (item 1): hide a black cover the moment it enters a window
 // while the comment panel is open — before the next draw, so the
 // open flash never reaches the screen. Gated on the panel flag
@@ -19899,8 +20260,19 @@ static void DHProfileTabsHideRefresh(void) {
 %hook UIView
 - (void)didMoveToWindow {
     %orig;
+    DHSmoothCursorWindowDidChange(self);
     if (object_getClass(self) != [UIView class]) return;
     DHHideIfHUDTopCover(self);
+}
+- (BOOL)becomeFirstResponder {
+    BOOL became = %orig;
+    if (became) DHSmoothCursorResponderDidChange(self, YES);
+    return became;
+}
+- (BOOL)resignFirstResponder {
+    BOOL resigned = %orig;
+    if (resigned) DHSmoothCursorResponderDidChange(self, NO);
+    return resigned;
 }
 // v1.66: the cover gets its frame / colour after it is added.
 - (void)setFrame:(CGRect)frame {
@@ -19929,6 +20301,48 @@ static void DHProfileTabsHideRefresh(void) {
     %orig;
     if (object_getClass(self) != [UIView class]) return;
     DHHideIfHUDTopCover(self);
+}
+%end
+
+%hook UITextView
+- (void)didMoveToWindow {
+    %orig;
+    DHSmoothCursorWindowDidChange(self);
+}
+- (BOOL)becomeFirstResponder {
+    BOOL became = %orig;
+    if (became) DHSmoothCursorResponderDidChange(self, YES);
+    return became;
+}
+- (BOOL)resignFirstResponder {
+    BOOL resigned = %orig;
+    if (resigned) DHSmoothCursorResponderDidChange(self, NO);
+    return resigned;
+}
+- (void)setSelectedTextRange:(UITextRange *)range {
+    %orig;
+    DHSmoothCursorSelectionDidChange(self);
+}
+%end
+
+%hook UITextField
+- (void)didMoveToWindow {
+    %orig;
+    DHSmoothCursorWindowDidChange(self);
+}
+- (BOOL)becomeFirstResponder {
+    BOOL became = %orig;
+    if (became) DHSmoothCursorResponderDidChange(self, YES);
+    return became;
+}
+- (BOOL)resignFirstResponder {
+    BOOL resigned = %orig;
+    if (resigned) DHSmoothCursorResponderDidChange(self, NO);
+    return resigned;
+}
+- (void)setSelectedTextRange:(UITextRange *)range {
+    %orig;
+    DHSmoothCursorSelectionDidChange(self);
 }
 %end
 
