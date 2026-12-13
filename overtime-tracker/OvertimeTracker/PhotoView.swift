@@ -448,7 +448,7 @@ struct SegmentFlow: View {
     let alignment: HorizontalAlignment
 
     var body: some View {
-        FlowLayout(spacing: 8 * sf, alignment: alignment) {
+        ParamFlowLayout(spacing: 8 * sf, alignment: alignment) {
             ForEach(segments) { seg in
                 Text(seg.text)
                     .font(.system(size: CGFloat(seg.fontSize) * sf,
@@ -459,7 +459,7 @@ struct SegmentFlow: View {
     }
 }
 
-struct FlowLayout: Layout {
+struct ParamFlowLayout: Layout {
     var spacing: CGFloat = 8
     var alignment: HorizontalAlignment = .center
 
