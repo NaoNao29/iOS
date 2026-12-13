@@ -53,6 +53,7 @@ struct PhotoSettings: Codable {
     var customFormat: String = "" // 旧版单框格式，保留兼容
     var customFormatLine1: String = "" // 自定义格式第一行，如 "{品牌} {机型}"
     var customFormatLine2: String = "" // 自定义格式第二行，如 "{焦距} {光圈} {快门} {ISO}"
+    var useCustomFormat: Bool = false // 自定义格式开关，关=自动识别参数
     var exportQuality: Int = 0 // 保存画质：0原画PNG 1高JPEG95 2中JPEG80长边2560 3小JPEG70长边1600
 
     func fontSize(for key: String) -> Double {
@@ -101,6 +102,8 @@ extension PhotoSettings {
         customFormat = try c.decodeIfPresent(String.self, forKey: .customFormat) ?? d.customFormat
         customFormatLine1 = try c.decodeIfPresent(String.self, forKey: .customFormatLine1) ?? ""
         customFormatLine2 = try c.decodeIfPresent(String.self, forKey: .customFormatLine2) ?? ""
+        useCustomFormat = try c.decodeIfPresent(Bool.self, forKey: .useCustomFormat)
+            ?? !(customFormatLine1.isEmpty && customFormatLine2.isEmpty && customFormat.isEmpty)
         if customFormatLine1.isEmpty && customFormatLine2.isEmpty && !customFormat.isEmpty {
             let parts = customFormat.split(separator: "\n", maxSplits: 1).map(String.init)
             customFormatLine1 = parts.first ?? ""
