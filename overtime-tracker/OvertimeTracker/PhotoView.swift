@@ -342,6 +342,7 @@ struct PhotoCompositionView: View {
 
     /// 自定义格式填数据：{品牌} {机型} {焦距} {光圈} {快门} {ISO} {镜头} {时间} {尺寸} {自定义}
     private func filledFormat() -> [String]? {
+        guard settings.useCustomFormat else { return nil }
         let format = [settings.customFormatLine1, settings.customFormatLine2]
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -718,6 +719,16 @@ struct PhotoDetailView: View {
                         }
                     }
                     .padding(.top, 6)
+                    Toggle(isOn: Binding(
+                        get: { store.items.first { $0.id == item.id }?.settings.useCustomFormat ?? false },
+                        set: { newValue in
+                            store.updateSettings(id: item.id) { $0.useCustomFormat = newValue }
+                        }
+                    )) {
+                        Text("使用自定义格式")
+                            .font(.subheadline)
+                    }
+                    .frame(height: 36)
                     formatRow(item, title: "第一行", keyPath: \.customFormatLine1,
                               placeholder: "{品牌} {机型}", field: 1)
                     formatRow(item, title: "第二行", keyPath: \.customFormatLine2,
@@ -735,7 +746,7 @@ struct PhotoDetailView: View {
                             }
                         }
                     }
-                    Text("点占位符插入到正在编辑的那一行。两行都留空则按上面开关显示。")
+                    Text("开关关了就按上面自动识别的参数显示；开了才用自定义格式。点占位符插入到正在编辑的那一行。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -858,6 +869,7 @@ struct PhotoDetailView: View {
             .padding(14)
         }
         .frame(maxHeight: 392)
+        .scrollDismissesKeyboard(.interactively)
         .liquidGlass(cornerRadius: 24)
         .contentShape(RoundedRectangle(cornerRadius: 24))
         .onTapGesture {} // 吃掉面板上的点按，别误触发收起面板
