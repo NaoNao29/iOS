@@ -306,7 +306,11 @@ struct PhotoCompositionView: View {
         guard !segs.isEmpty else { return nil }
         var result = AttributedString()
         for (i, seg) in segs.enumerated() {
-            if i > 0 { result += AttributedString(" ") }
+            if i > 0 {
+                var space = AttributedString("  ")
+                space.font = .system(size: CGFloat(seg.fontSize) * sf, weight: .medium)
+                result += space
+            }
             var part = AttributedString(seg.text)
             part.font = .system(size: CGFloat(seg.fontSize) * sf, weight: .medium)
             result += part
@@ -338,7 +342,9 @@ struct PhotoCompositionView: View {
 
     /// 自定义格式填数据：{品牌} {机型} {焦距} {光圈} {快门} {ISO} {镜头} {时间} {尺寸} {自定义}
     private func filledFormat() -> [String]? {
-        let format = settings.customFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let format = [settings.customFormatLine1, settings.customFormatLine2]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !format.isEmpty else { return nil }
         let customText = settings.customParams.filter { $0.show && !$0.text.isEmpty }
             .map(\.text).joined(separator: " ")
@@ -500,6 +506,7 @@ struct PhotoDetailView: View {
     @ObservedObject var store: PhotoStore
     let itemID: UUID
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showControls = true
     @State private var toast: String? = nil
@@ -510,6 +517,7 @@ struct PhotoDetailView: View {
     @State private var showSavePreset = false
     @State private var presetName = ""
     @State private var exportFileSize: String? = nil
+    @FocusState private var formatField: Int?
     @State private var showAddCustom = false
     @State private var customText = ""
 
@@ -520,7 +528,9 @@ struct PhotoDetailView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.black.ignoresSafeArea()
+                // 背景跟随深色/浅色模式
+                (colorScheme == .dark ? Color.black : Color(white: 0.96))
+                    .ignoresSafeArea()
                 VStack(spacing: 10) {
                     topBar
                     if let item, let img = store.image(for: item, maxPixel: 2400) {
@@ -548,7 +558,7 @@ struct PhotoDetailView: View {
                     } else {
                         Spacer()
                         Text("照片不见了")
-                            .foregroundColor(.white)
+                            .foregroundColor(.primary)
                         Spacer()
                     }
                     if showControls, let item {
@@ -639,8 +649,10 @@ struct PhotoDetailView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.subheadline.weight(.semibold))
-                .foregroundColor(.white.opacity(dimmed ? 0.55 : 1))
-                .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
+                .foregroundColor((colorScheme == .dark ? Color.white : Color.black)
+                    .opacity(dimmed ? 0.55 : 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.08),
+                        radius: 3, x: 0, y: 1)
                 .frame(width: 40, height: 40)
                 .liquidGlassCapsule()
         }
@@ -687,72 +699,52 @@ struct PhotoDetailView: View {
                         paramChip(item, "拍摄时间", \.showDate, item.exif.date)
                         paramChip(item, "尺寸", \.showSize, item.exif.size)
                     }
-                    // 自定义格式：按格式填数据，留空用上面的开关默认显示
+                    // 自定义格式：直接两行，按格式填数据，留空用上面的开关默认显示
                     HStack {
                         Text("自定义格式")
                             .font(.footnote.weight(.semibold))
                             .foregroundColor(.secondary)
                         Spacer()
-                        if !item.settings.customFormat.isEmpty {
+                        if !item.settings.customFormatLine1.isEmpty
+                            || !item.settings.customFormatLine2.isEmpty {
                             Button("清空") {
-                                store.updateSettings(id: item.id) { $0.customFormat = "" }
+                                store.updateSettings(id: item.id) {
+                                    $0.customFormatLine1 = ""
+                                    $0.customFormatLine2 = ""
+                                }
                             }
                             .font(.footnote.weight(.semibold))
                             .buttonStyle(.pressSpring)
                         }
                     }
                     .padding(.top, 6)
-                    TextEditor(text: Binding(
-                        get: { store.items.first { $0.id == item.id }?.settings.customFormat ?? "" },
-                        set: { newValue in
-                            store.updateSettings(id: item.id) { $0.customFormat = newValue }
-                        }
-                    ))
-                    .font(.subheadline.monospaced())
-                    .frame(height: 64)
-                    .padding(6)
-                    .background(Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 12))
-                    .scrollContentBackground(.hidden)
+                    formatRow(item, title: "第一行", keyPath: \.customFormatLine1,
+                              placeholder: "{品牌} {机型}", field: 1)
+                    formatRow(item, title: "第二行", keyPath: \.customFormatLine2,
+                              placeholder: "{焦距} {光圈} {快门} {ISO}", field: 2)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(["{品牌}", "{机型}", "{焦距}", "{光圈}", "{快门}",
                                      "{ISO}", "{镜头}", "{时间}", "{尺寸}"], id: \.self) { token in
-                                Button(token) {
-                                    store.updateSettings(id: item.id) { s in
-                                        if !s.customFormat.isEmpty && !s.customFormat.hasSuffix(" ")
-                                            && !s.customFormat.hasSuffix("\n") {
-                                            s.customFormat += " "
-                                        }
-                                        s.customFormat += token
-                                    }
-                                }
-                                .font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                                .buttonStyle(.pressSpring)
+                                Button(token) { insertFormatToken(item, token) }
+                                    .font(.footnote.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                                    .buttonStyle(.pressSpring)
                             }
-                            Button("换行") {
-                                store.updateSettings(id: item.id) { $0.customFormat += "\n" }
-                            }
-                            .font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.blue.opacity(0.15), in: Capsule())
-                            .buttonStyle(.pressSpring)
                         }
                     }
-                    Text("按格式填数据，如第一行 {品牌} {机型}，换行后 {焦距} {光圈} {快门} {ISO}。留空则按上面开关显示。")
+                    Text("点占位符插入到正在编辑的那一行。两行都留空则按上面开关显示。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
                 categorySection("font", "字号", icon: "textformat.size") {
                     sliderRow("品牌机型", value: doubleBinding(item, \.brandFontSize),
-                              range: 8...40, text: "\(Int(item.settings.brandFontSize.rounded()))")
+                              range: 4...40, text: "\(Int(item.settings.brandFontSize.rounded()))")
                     sliderRow("其他参数", value: doubleBinding(item, \.paramFontSize),
-                              range: 8...40, text: "\(Int(item.settings.paramFontSize.rounded()))")
+                              range: 4...40, text: "\(Int(item.settings.paramFontSize.rounded()))")
                 }
 
                 categorySection("position", "参数位置", icon: "arrow.up.and.down.and.arrow.left.and.right") {
@@ -811,31 +803,40 @@ struct PhotoDetailView: View {
 
                 categorySection("export", "导出", icon: "square.and.arrow.down") {
                     ForEach(Array(exportQualityOptions(item).enumerated()), id: \.offset) { idx, option in
-                        Button {
-                            store.updateSettings(id: item.id) { $0.exportQuality = idx }
-                            exportFileSize = nil
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: item.settings.exportQuality == idx
-                                      ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(item.settings.exportQuality == idx ? .blue : .secondary)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(option.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(.primary)
-                                    Text(option.detail)
-                                        .font(.caption)
+                        HStack(spacing: 10) {
+                            Button {
+                                store.updateSettings(id: item.id) { $0.exportQuality = idx }
+                                exportFileSize = nil
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: item.settings.exportQuality == idx
+                                          ? "checkmark.circle.fill" : "circle")
+                                        .foregroundColor(item.settings.exportQuality == idx ? .blue : .secondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(option.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Text(option.detail)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(option.dimensions)
+                                        .font(.footnote.monospacedDigit())
                                         .foregroundColor(.secondary)
                                 }
-                                Spacer()
-                                Text(option.dimensions)
-                                    .font(.footnote.monospacedDigit())
-                                    .foregroundColor(.secondary)
+                                .contentShape(Rectangle())
                             }
-                            .frame(height: 40)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.pressSpring)
+                            Button("导出") { saveToAlbum(quality: idx) }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(Color.blue.opacity(0.85), in: Capsule())
+                                .buttonStyle(.pressSpring)
                         }
-                        .buttonStyle(.pressSpring)
+                        .frame(height: 40)
                     }
                     HStack {
                         Text("当前画质文件大小")
@@ -958,6 +959,39 @@ struct PhotoDetailView: View {
         }
     }
 
+    private func formatRow(_ item: PhotoItem, title: String,
+                           keyPath: WritableKeyPath<PhotoSettings, String>,
+                           placeholder: String, field: Int) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.subheadline)
+                .frame(width: 48, alignment: .leading)
+            TextField(placeholder, text: Binding(
+                get: { store.items.first { $0.id == item.id }?.settings[keyPath: keyPath] ?? "" },
+                set: { newValue in
+                    store.updateSettings(id: item.id) { $0[keyPath: keyPath] = newValue }
+                }
+            ))
+            .font(.subheadline.monospaced())
+            .focused($formatField, equals: field)
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+            .background(Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func insertFormatToken(_ item: PhotoItem, _ token: String) {
+        let keyPath: WritableKeyPath<PhotoSettings, String> =
+            formatField == 2 ? \.customFormatLine2 : \.customFormatLine1
+        store.updateSettings(id: item.id) { s in
+            if !s[keyPath: keyPath].isEmpty && !s[keyPath: keyPath].hasSuffix(" ") {
+                s[keyPath: keyPath] += " "
+            }
+            s[keyPath: keyPath] += token
+        }
+    }
+
     private func sliderRow(_ title: String, value: Binding<Double>,
                            range: ClosedRange<Double>, text: String) -> some View {
         HStack(spacing: 10) {
@@ -1058,15 +1092,16 @@ struct PhotoDetailView: View {
 
     /// 按保存画质选择编码：原画 PNG / 高 JPEG95 / 中长边2560 JPEG80 / 小长边1600 JPEG70。
     @MainActor
-    private func renderExportData() -> (data: Data, ext: String)? {
+    private func renderExportData(quality override: Int? = nil) -> (data: Data, ext: String)? {
         guard let item, var img = renderExport() else { return nil }
-        switch item.settings.exportQuality {
+        switch override ?? item.settings.exportQuality {
         case 1:
             guard let data = img.jpegData(compressionQuality: 0.95) else { return nil }
             return (data, "jpg")
         case 2, 3:
-            let maxEdge: CGFloat = item.settings.exportQuality == 2 ? 2560 : 1600
-            let quality: CGFloat = item.settings.exportQuality == 2 ? 0.8 : 0.7
+            let chosen = override ?? item.settings.exportQuality
+            let maxEdge: CGFloat = chosen == 2 ? 2560 : 1600
+            let quality: CGFloat = chosen == 2 ? 0.8 : 0.7
             let longEdge = max(img.size.width, img.size.height)
             if longEdge > maxEdge {
                 let scale = maxEdge / longEdge
@@ -1086,12 +1121,12 @@ struct PhotoDetailView: View {
         }
     }
 
-    private func saveToAlbum() {
+    private func saveToAlbum(quality: Int? = nil) {
         guard !working else { return }
         working = true
         Task { @MainActor in
             defer { working = false }
-            guard let exported = renderExportData() else {
+            guard let exported = renderExportData(quality: quality) else {
                 showToast("生成失败")
                 return
             }
