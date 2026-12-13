@@ -6,19 +6,19 @@
 - 头像显示顺序、“更多”固定末尾与两套顺序应用：`DHAvatarOrderedSourceIndexes`、`DHAvatarOrderFlowLayout`、`DHAvatarInstallLayout` → `Tweak.xm:12970`、`13004`、`13054`
 - 头像栏拖动触觉、实时换位/落位动画、释放布局同步、选择回调抑制、面板 pan 失败优先级与分套保存：`DHAvatarOrderDragHandler`、`updateTransientOrderInCollectionView:point:`、`finishDragInCollectionView:commit:`、`DHAvatarShouldSuppressDragSelection`、`DHAvatarPrioritizeDragGesture`、`DHAvatarConfigureDragGesture` → `Tweak.xm:13096`、`13106`、`13130`、`13469`、`13236`、`13251`
 - 联系人数据源探查、可见 cell 补录与选择身份计数：`DHShareProbePrepareDataSource`、`DHShareProbeAppendDataSourceStats`、`DHShareProbeRecordDataSourceCell`、`DHAvatarOrderKeyForCell`、`DHAvatarRecordSelection` → `Tweak.xm:13269`、`13293`、`13372`、`13440`、`13455`
-- 头像栏即时准备和布局补录：`DHProbeFindCollectionView`、`DHAvatarPrepareVisibleCollectionView`、`DHAvatarRecordLaidOutCell` → `Tweak.xm:13476`、`13486`、`13498`；全局 cell 调用 → `Tweak.xm:22159`
-- 评论长按分享头像栏排序（固定归第二套），可见前准备和诊断：`DHAvatarPrepareCommentPanel` → `Tweak.xm:18922`；`viewWillAppear`/`viewDidAppear`/`viewWillLayoutSubviews` → `18977`、`19016`、`19113`；诊断计数 → `1757`
-- 选择/取消选择身份探针 Hook 与运行时安装：`DHShareAvatarDataSourceProbe`、`DHShareAvatarSelectionProbe`、`DHShareAvatarDeselectionProbe` → `Tweak.xm:13511`、`13521`、`13537`；`%ctor` 安装 → `24238`、`24253`、`24265`
-- 头像排序来源判定（1/3区与2/4区/原生/评论）和诊断：`DHRecordShareAvatarOrderProbe`、`DHHandleGestureAtPoint` → `Tweak.xm:13547`、`14728`；打开时捕获来源 → 联系人 `18029`、分享面板 `18400`
-- 隐藏“建群并发送”识别/应用、诊断与半屏数据源过滤：`DHApplyShareButtonsFrom`、`DHDiagnosisReport`、`setBottomButtons:` → `Tweak.xm:11425`、`1687`、`18032`
-- 评论长按分享页按钮预隐藏 hook、动态识别、全组隐藏/扩宽、周期重扫与诊断：`DHShareAddTextButtonClass`、`DHShareAddTextInstallPreHideHooks`、`DHShareAddTextButtonsByLabel`、`DHFixShareButtons`、`DHShareAddTextFixInCommentPanelController`、`DHShareAddTextCommentPanelScanTick`、`DHShareAddTextStartCommentPanelScan` → `Tweak.xm:11680`、`11728`、`11759`、`11888`、`12025`、`12075`、`12090`；输入区/选区 hook → `12107`、`12138`；生命周期 → `18976`、`19113`；诊断 → `1764`
-- 区域手势与头像栏拖动区域隔离：`DHAvatarTouchIsInShareList`、`DHHandleGestureAtPoint` → `Tweak.xm:12230`、`14728`
-- 区域手势动作列表、旧动作配置回退与深色玻璃选择面板：`DHGestureAction`、`DHAllActions`、`DHGestureActionPickerViewController`、行渲染 → `Tweak.xm:1488`、`1507`、`15037`、`15143`；搜索清除按钮常显 → `16228`
-- 双指面板右滑返回的单次 pop 与结束后解锁：`DHGlassNavController`、`dhBackPopPending`、`dhConfigureBackPanScrollViews`、`gestureRecognizerShouldBegin:`、`navigationController:didShowViewController:animated:`、`dhEdgePan:` → `Tweak.xm:17383`、`17390`、`17423`、`17480`、`17505`、`17541`
-- 已移除主页分页强制刷新实验项，启动时清理旧偏好键；收藏分页过滤仍保留：`DHDefaults`、`DHProfileTabsHideRefresh` → `Tweak.xm:1021`、`19848`
-- 头像排序设置入口图标、操作方式、分套编辑/恢复与点击路由：分享设置行 → `Tweak.xm:15261`；子页路由 → `15760`；设置/编辑控制器 → `24031`、`23979`；操作方式/编辑行 → `24060`、`24071`；分类「区域手势」→ `15924`
-- 插播广告设置行（关键词/锚点、关键词内容、每段次数）：`tableView:cellForRowAtIndexPath:` → `Tweak.xm:15331`、`15334`、`15337`、`15340`；编辑弹窗 → `15597`、`15615`
-- 分享页、广告页与搜索结果：`DHSettingsPage` → 分享 case 3 `Tweak.xm:15878`、广告 page 13 `15901`；`DHSettingsMainLayout` → `15922`；`DHSettingsSearchIndex`、`dhSearchChanged:` → `15962`、`16422`
-- 丝滑光标通用挂载、协议外输入候选、设置/清理与诊断：`DHSmoothCursorClassLooksTextRelated`、`DHSmoothCursorViewSupportsCaret`、`DHSmoothCursorRecordUnsupportedCandidate`、`DHSmoothCursorUnsupportedSummary`、`DHSmoothCursorManager`、`DHSmoothCursorAttachToView`、刷新/清理、`UIView`/`UITextView`/`UITextField` hook → `Tweak.xm:19902`、`19909`、`19914`、`19924`、`19936`、`20147`、`20198`、`20209`、`20260`、`20307`、`20328`；设置/滑杆 → `15877`、`6915`；诊断 → `1693`
-- 配置删除/备份/恢复：`DHAboutViewController`、二次确认删除、plist 备份、文件选择与校验恢复 → `Tweak.xm:16616`、`16673`、`16694`、`16704`、`16733`、`16751`、`16774`
-- 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:485`；control 包版本 → `control:3`
+- 头像栏即时准备和布局补录：`DHProbeFindCollectionView`、`DHAvatarPrepareVisibleCollectionView`、`DHAvatarRecordLaidOutCell` → `Tweak.xm:13477`、`13487`、`13499`；全局 cell 调用 → `Tweak.xm:22222`
+- 评论长按分享头像栏排序（固定归第二套），可见前准备和诊断：`DHAvatarPrepareCommentPanel` → `Tweak.xm:18933`；`viewWillAppear`/`viewDidAppear`/`viewWillLayoutSubviews` → `18988`、`19027`、`19124`；诊断计数 → `1758`
+- 选择/取消选择身份探针 Hook 与运行时安装：`DHShareAvatarDataSourceProbe`、`DHShareAvatarSelectionProbe`、`DHShareAvatarDeselectionProbe` → `Tweak.xm:13512`、`13522`、`13538`；`%ctor` 安装 → `24303`、`24318`、`24330`
+- 头像排序来源判定（1/3区与2/4区/原生/评论）和诊断：`DHRecordShareAvatarOrderProbe`、`DHHandleGestureAtPoint` → `Tweak.xm:13548`、`14729`；打开时捕获来源 → 联系人 `18040`、分享面板 `18411`
+- 隐藏“建群并发送”识别/应用、诊断与半屏数据源过滤：`DHApplyShareButtonsFrom`、`DHDiagnosisReport`、`setBottomButtons:` → `Tweak.xm:11426`、`1688`、`18043`
+- 评论长按分享页按钮预隐藏 hook、动态识别、全组隐藏/扩宽、周期重扫与诊断：`DHShareAddTextButtonClass`、`DHShareAddTextInstallPreHideHooks`、`DHShareAddTextButtonsByLabel`、`DHFixShareButtons`、`DHShareAddTextFixInCommentPanelController`、`DHShareAddTextCommentPanelScanTick`、`DHShareAddTextStartCommentPanelScan` → `Tweak.xm:11681`、`11729`、`11760`、`11889`、`12026`、`12076`、`12091`；输入区/选区 hook → `12108`、`12139`；生命周期 → `18988`、`19124`；诊断 → `1764`
+- 区域手势与头像栏拖动区域隔离：`DHAvatarTouchIsInShareList`、`DHHandleGestureAtPoint` → `Tweak.xm:12231`、`14729`
+- 区域手势动作列表、旧动作配置回退与同双指面板样式的透明玻璃选择面板：`DHGestureAction`、`DHAllActions`、`DHGestureActionPickerViewController`、行渲染 → `Tweak.xm:1489`、`1508`、`15038`、`15147`；搜索清除按钮常显 → `16232`
+- 双指面板右滑返回单次 pop、滚动手势动态仲裁、触觉反馈与 pop/转场超时自恢复：`DHGlassNavController`、`dhBackPopPending`、`dhBackHaptic`、`dhConfigureBackPanScrollViews`、`dhConfigureBackPanForScrollView:`、`dhRecoverBackPopStateIfStale`、`dhScheduleBackPopRecovery:delay:`、`dhBackTransitionActive`、`dhScheduleBackTransitionRecovery:generation:`、`willShowViewController:`、`gestureRecognizerShouldBegin:`、`shouldReceiveTouch:`、`navigationController:didShowViewController:animated:`、`dhEdgePan:` → `Tweak.xm:17387`、`17395`、`17401`、`17504`、`17515`、`17479`、`17493`、`17450`、`17466`、`17543`、`17563`、`17578`、`17589`、`17626`
+- 已移除主页分页强制刷新实验项，启动时清理旧偏好键；收藏分页过滤仍保留：`DHDefaults`、`DHProfileTabsHideRefresh` → `Tweak.xm:1022`、`19859`
+- 头像排序设置入口图标、操作方式、分套编辑/恢复与点击路由：分享设置行 → `Tweak.xm:15265`；子页路由 → `15764`；设置/编辑控制器 → `24094`、`24042`；操作方式/编辑行 → `24123`、`24134`；分类「区域手势」→ `15930`
+- 插播广告设置行（关键词/锚点、关键词内容、每段次数）：`tableView:cellForRowAtIndexPath:` → `Tweak.xm:15335`、`15338`、`15341`、`15344`；编辑弹窗 → `15600`、`15618`
+- 分享页、广告页与搜索结果：`DHSettingsPage` → 分享 case 3 `Tweak.xm:15880`、广告 page 13 `15903`；`DHSettingsMainLayout` → `15926`；`DHSettingsSearchIndex`、`dhSearchChanged:` → `15966`、`16426`
+- 丝滑光标单一第一响应者挂载、防止系统/自绘双光标、tint 恢复与诊断：`DHSmoothCursorClassLooksTextRelated`、`DHSmoothCursorViewSupportsCaret`、`DHSmoothCursorColorIsClear`、`DHSmoothCursorRecordUnsupportedCandidate`、`DHSmoothCursorUnsupportedSummary`、`DHSmoothCursorMountedSummary`、`DHSmoothCursorManager`、`DHSmoothCursorAttachToView`、`DHSmoothCursorTintDidChange`、刷新/清理、`UIView`/`UITextView`/`UITextField` hook → `Tweak.xm:19913`、`19920`、`19925`、`19931`、`19941`、`19952`、`20029`、`20201`、`20186`、`20256`、`20267`、`20318`、`20369`、`20390`；设置/滑杆 → `15880`、`6916`；诊断 → `1693`
+- 配置删除/备份/恢复：`DHAboutViewController`、二次确认删除、plist 备份、文件选择与校验恢复 → `Tweak.xm:16620`、`16677`、`16698`、`16708`、`16737`、`16755`、`16778`
+- 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:486`；control 包版本 → `control:3`
