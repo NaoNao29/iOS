@@ -301,6 +301,16 @@ struct ContentView: View {
                     Label("备忘", systemImage: "note.text")
                 }
                 .tag(2)
+
+                // 第四页：照片（扩大模糊底 + 本体阴影 + 参数）
+                ZStack {
+                    backgroundLayers
+                    PhotoView()
+                }
+                .tabItem {
+                    Label("照片", systemImage: "photo.on.rectangle")
+                }
+                .tag(3)
             }
             .background(Color.clear)
             .sensoryFeedback(.success, trigger: savedTrigger)
