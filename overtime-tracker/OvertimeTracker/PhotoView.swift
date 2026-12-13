@@ -278,7 +278,7 @@ struct PhotoCompositionView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    /// 第二行片段：普通参数统一字号，自定义参数用它自己的字号
+    /// 第二行片段：其他参数一组统一字号，自定义参数也归这一组
     private var paramSegments: [(key: String, text: String, fontSize: Double)] {
         var entries: [(key: String, text: String, fontSize: Double)] = []
         func add(_ key: String, _ show: Bool, _ value: String?) {
@@ -292,7 +292,7 @@ struct PhotoCompositionView: View {
         add("date", settings.showDate, exif.date)
         add("size", settings.showSize, exif.size)
         for custom in settings.customParams where custom.show && !custom.text.isEmpty {
-            entries.append(("custom-\(custom.id.uuidString)", custom.text, custom.fontSize))
+            entries.append(("custom-\(custom.id.uuidString)", custom.text, settings.paramFontSize))
         }
         let order = settings.paramOrder
         entries.sort { a, b in
@@ -687,21 +687,6 @@ struct PhotoDetailView: View {
                             .buttonStyle(.pressSpring)
                         }
                         .frame(height: 30)
-                        HStack(spacing: 10) {
-                            Text("字号")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .frame(width: 36, alignment: .leading)
-                            Slider(value: customFontBinding(item, custom), in: 8...40)
-                            Text("\(Int(custom.fontSize.rounded()))")
-                                .font(.footnote.monospacedDigit())
-                                .foregroundColor(.secondary)
-                                .frame(width: 28, alignment: .trailing)
-                        }
-                        .frame(height: 28)
-                        .padding(.leading, 34)
-                    }
-
                     // 第二行参数排序（品牌机型固定第一行）
                     Text("参数排序（第二行）")
                         .font(.footnote.weight(.semibold))
@@ -867,22 +852,6 @@ struct PhotoDetailView: View {
     }
 
     /// 第二行全部参数 key，按当前排序（没排过的按默认顺序补后面）
-    private func customFontBinding(_ item: PhotoItem, _ custom: CustomPhotoParam) -> Binding<Double> {
-        Binding(
-            get: {
-                store.items.first { $0.id == item.id }?.settings.customParams
-                    .first { $0.id == custom.id }?.fontSize ?? custom.fontSize
-            },
-            set: { newValue in
-                store.updateSettings(id: item.id) { s in
-                    if let i = s.customParams.firstIndex(where: { $0.id == custom.id }) {
-                        s.customParams[i].fontSize = newValue
-                    }
-                }
-            }
-        )
-    }
-
     private func orderedParamKeys(_ item: PhotoItem) -> [String] {
         var keys = ["focal", "aperture", "shutter", "iso", "lens", "date", "size"]
         keys += item.settings.customParams.map { "custom-\($0.id.uuidString)" }
