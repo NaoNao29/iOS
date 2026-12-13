@@ -245,9 +245,8 @@ struct PhotoView: View {
 
 // MARK: - 合成图（壹印参考样式）：扩大模糊底 + 照片本体 + 阴影 + 两行参数
 //
-// 关键：画布边距是固定比例（左右 32 / 上下合计 50，以 390 宽为基准，壹印图比例），
-// 参数开不开、字号多大、位置在哪，都不改变画布尺寸，
-// 所以底层图和本体的比例永远一致，不会被参数显示影响。
+// 关键：整个画布就是照片本体的比例，左右各留 32（390 基准），
+// 上下空隙由比例自然产生，参数插在空隙里，不额外给它增加地方。
 // 第一行品牌+机型，第二行其他参数，强制单行不换行（太长自动缩小）。
 
 struct PhotoCompositionView: View {
@@ -260,7 +259,6 @@ struct PhotoCompositionView: View {
     private var sf: CGFloat { size.width / 390 }
 
     static let sidePad: CGFloat = 32   // 左右边距（390 基准）
-    static let verticalTotal: CGFloat = 50 // 上下边距合计，固定
 
     private var brandLine: String? {
         var parts: [String] = []
@@ -336,13 +334,14 @@ struct PhotoCompositionView: View {
 
     var body: some View {
         let sidePad = Self.sidePad * sf
-        // 上下分配随参数位置变，但合计固定，画布比例不变
-        let topArea: CGFloat = settings.paramPosition == 1 ? 36 * sf
-            : settings.paramPosition >= 2 ? 25 * sf : 14 * sf
-        let bottomArea: CGFloat = 50 * sf - topArea
+        let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
+        // 上下空隙 = 左右边距按比例折算，画布和本体同比例
+        let verticalTotal = 64 * sf / max(aspect, 0.01)
+        let topArea: CGFloat = settings.paramPosition == 1 ? verticalTotal * 0.72
+            : settings.paramPosition >= 2 ? verticalTotal / 2 : verticalTotal * 0.28
+        let bottomArea: CGFloat = verticalTotal - topArea
         let availW = max(size.width - sidePad * 2, 10)
         let availH = max(size.height - topArea - bottomArea, 10)
-        let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
         let photoW = min(availW, availH * aspect)
         let photoH = photoW / max(aspect, 0.01)
         let photoCenterY = topArea + availH / 2
@@ -416,16 +415,15 @@ struct PhotoCompositionView: View {
         .clipped()
     }
 
-    /// 导出画布：本体按原图像素宽（画质不降低），边距固定比例，
-    /// 与参数显示无关。
+    /// 导出画布：本体按原图像素宽（画质不降低），画布与本体同比例。
     static func exportSize(image: UIImage, exif: PhotoEXIF, settings: PhotoSettings) -> CGSize {
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
         let pixelW = image.size.width * image.scale
         // 本体宽 = 画布宽 - 64sf，sf = 画布宽/390
         let width = pixelW / (1 - 64.0 / 390.0)
         let sf = width / 390
-        let photoH = pixelW / max(aspect, 0.01)
-        let height = verticalTotal * sf + photoH
+        // 画布和本体同比例
+        let height = width / max(aspect, 0.01)
         return CGSize(width: width.rounded(), height: height.rounded())
     }
 }
