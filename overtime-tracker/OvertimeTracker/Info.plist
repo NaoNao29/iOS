@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>9.23</string>
+	<string>9.24</string>
 	<key>CFBundleVersion</key>
-	<string>33</string>
+	<string>34</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把做好的照片保存到你的相册</string>
 	<key>LSRequiresIPhoneOS</key>
