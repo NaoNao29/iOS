@@ -50,7 +50,9 @@ struct PhotoSettings: Codable {
     var paramFontSize: Double = 9.5 // 第二行（其他参数）字号
     var customParams: [CustomPhotoParam] = [] // 用户自定义参数
     var paramOrder: [String] = [] // 旧版参数排序，已弃用保留兼容
-    var customFormat: String = "" // 自定义显示格式，如 "{品牌} {机型}\n{焦距} {光圈} {快门} {ISO}"
+    var customFormat: String = "" // 旧版单框格式，保留兼容
+    var customFormatLine1: String = "" // 自定义格式第一行，如 "{品牌} {机型}"
+    var customFormatLine2: String = "" // 自定义格式第二行，如 "{焦距} {光圈} {快门} {ISO}"
     var exportQuality: Int = 0 // 保存画质：0原画PNG 1高JPEG95 2中JPEG80长边2560 3小JPEG70长边1600
 
     func fontSize(for key: String) -> Double {
@@ -97,6 +99,13 @@ extension PhotoSettings {
         exportQuality = try c.decodeIfPresent(Int.self, forKey: .exportQuality) ?? d.exportQuality
         paramOrder = try c.decodeIfPresent([String].self, forKey: .paramOrder) ?? d.paramOrder
         customFormat = try c.decodeIfPresent(String.self, forKey: .customFormat) ?? d.customFormat
+        customFormatLine1 = try c.decodeIfPresent(String.self, forKey: .customFormatLine1) ?? ""
+        customFormatLine2 = try c.decodeIfPresent(String.self, forKey: .customFormatLine2) ?? ""
+        if customFormatLine1.isEmpty && customFormatLine2.isEmpty && !customFormat.isEmpty {
+            let parts = customFormat.split(separator: "\n", maxSplits: 1).map(String.init)
+            customFormatLine1 = parts.first ?? ""
+            customFormatLine2 = parts.count > 1 ? parts[1] : ""
+        }
     }
 }
 
