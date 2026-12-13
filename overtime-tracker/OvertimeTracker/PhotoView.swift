@@ -11,6 +11,9 @@ struct PhotoView: View {
     @State private var selected: PhotoItem? = nil
     @State private var pendingDelete: PhotoItem? = nil
     @State private var importing = false
+    @State private var selecting = false          // 批量删除选择模式
+    @State private var checkedIDs: Set<UUID> = []
+    @State private var showBatchDeleteConfirm = false
 
     private let columns = [GridItem(.flexible(), spacing: 10),
                            GridItem(.flexible(), spacing: 10),
@@ -35,7 +38,7 @@ struct PhotoView: View {
             }
         }
         .photosPicker(isPresented: $showPicker, selection: $pickerItems,
-                      maxSelectionCount: 20, matching: .images)
+                      maxSelectionCount: 0, matching: .images) // 0 = 不限张数，批量导入
         .onChange(of: pickerItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             importing = true
@@ -64,6 +67,14 @@ struct PhotoView: View {
             }
             Button("取消", role: .cancel) { pendingDelete = nil }
         }
+        .alert("删除选中的 \(checkedIDs.count) 张照片？", isPresented: $showBatchDeleteConfirm) {
+            Button("删除", role: .destructive) {
+                store.delete(ids: checkedIDs)
+                checkedIDs = []
+                selecting = false
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     private var header: some View {
@@ -71,7 +82,8 @@ struct PhotoView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("照片")
                     .font(.title2.weight(.bold))
-                Text(store.items.isEmpty ? "添加照片，做成画框样式" : "共 \(store.items.count) 张，点开调节样式")
+                Text(selecting ? "已选 \(checkedIDs.count) 张"
+                     : store.items.isEmpty ? "添加照片，做成画框样式" : "共 \(store.items.count) 张，点开调节样式")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -80,16 +92,47 @@ struct PhotoView: View {
                 ProgressView()
                     .padding(.trailing, 4)
             }
-            Button {
-                showPicker = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.headline.weight(.semibold))
-                    .frame(width: 40, height: 40)
-                    .liquidGlassCapsule()
+            if selecting {
+                Button(checkedIDs.count == store.items.count ? "取消全选" : "全选") {
+                    checkedIDs = checkedIDs.count == store.items.count
+                        ? [] : Set(store.items.map(\.id))
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.pressSpring)
+                Button {
+                    if !checkedIDs.isEmpty { showBatchDeleteConfirm = true }
+                } label: {
+                    Text("删除")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(checkedIDs.isEmpty ? .secondary : .red)
+                        .padding(.horizontal, 14)
+                        .frame(height: 40)
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(.pressSpring)
+                Button("完成") {
+                    selecting = false
+                    checkedIDs = []
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.pressSpring)
+            } else {
+                if !store.items.isEmpty {
+                    Button("选择") { selecting = true }
+                        .font(.subheadline.weight(.semibold))
+                        .buttonStyle(.pressSpring)
+                }
+                Button {
+                    showPicker = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.headline.weight(.semibold))
+                        .frame(width: 40, height: 40)
+                        .liquidGlassCapsule()
+                }
+                .buttonStyle(.pressSpring)
+                .accessibilityLabel("添加照片")
             }
-            .buttonStyle(.pressSpring)
-            .accessibilityLabel("添加照片")
         }
         .padding(.horizontal, 20)
         .padding(.top, 8)
@@ -125,7 +168,12 @@ struct PhotoView: View {
 
     private func thumbnail(_ item: PhotoItem) -> some View {
         Button {
-            selected = item
+            if selecting {
+                if checkedIDs.contains(item.id) { checkedIDs.remove(item.id) }
+                else { checkedIDs.insert(item.id) }
+            } else {
+                selected = item
+            }
         } label: {
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
@@ -140,6 +188,22 @@ struct PhotoView: View {
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(alignment: .topTrailing) {
+                    if selecting {
+                        Image(systemName: checkedIDs.contains(item.id)
+                              ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundColor(checkedIDs.contains(item.id) ? .blue : .white)
+                            .shadow(color: .black.opacity(0.4), radius: 3)
+                            .padding(6)
+                    }
+                }
+                .overlay {
+                    if selecting && checkedIDs.contains(item.id) {
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(Color.blue, lineWidth: 3)
+                    }
+                }
                 .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.pressSpring)
@@ -153,101 +217,204 @@ struct PhotoView: View {
     }
 }
 
-// MARK: - 合成图（参考图样式）：扩大模糊底 + 照片本体 + 阴影 + 底部参数
+// MARK: - 合成图（参考图样式）：扩大模糊底 + 照片本体 + 阴影 + 参数
 //
 // 所有尺寸按画布宽等比缩放（以 390pt 宽为基准），
 // 所以详情页预览和导出大图长得一模一样，只是分辨率不同。
+// 底层图严格按本体比例放大（宽高比与本体一致），中心对齐本体中心。
+
+struct ParamSegment: Identifiable {
+    let id: String
+    let text: String
+    let fontSize: Double
+    let bold: Bool
+}
 
 struct PhotoCompositionView: View {
     let image: UIImage
+    var backgroundImage: UIImage? = nil // 导出时底层用小图（反正模糊），本体用原图
     let exif: PhotoEXIF
     let settings: PhotoSettings
     let size: CGSize
 
     private var sf: CGFloat { size.width / 390 }
 
-    private var brandLine: String? {
-        var parts: [String] = []
-        if settings.showBrand, let b = exif.brand { parts.append(b) }
-        if settings.showModel, let m = exif.model {
+    static func brandSegments(exif: PhotoEXIF, settings: PhotoSettings) -> [ParamSegment] {
+        var segs: [ParamSegment] = []
+        let brand = settings.showBrand ? exif.brand : nil
+        let model = settings.showModel ? exif.model : nil
+        if let brand, let model, model.lowercased().hasPrefix(brand.lowercased()) {
             // 机型已带品牌前缀就不重复品牌
-            if let b = exif.brand, settings.showBrand,
-               m.lowercased().hasPrefix(b.lowercased()) {
-                parts = [m]
-            } else {
-                parts.append(m)
+            segs.append(ParamSegment(id: "model", text: model,
+                                     fontSize: settings.fontSize(for: "model"), bold: true))
+        } else {
+            if let brand {
+                segs.append(ParamSegment(id: "brand", text: brand,
+                                         fontSize: settings.fontSize(for: "brand"), bold: true))
+            }
+            if let model {
+                segs.append(ParamSegment(id: "model", text: model,
+                                         fontSize: settings.fontSize(for: "model"), bold: true))
             }
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+        return segs
     }
 
-    private var paramLine: String? {
-        var parts: [String] = []
-        if settings.showFocal, let v = exif.focal { parts.append(v) }
-        if settings.showAperture, let v = exif.aperture { parts.append(v) }
-        if settings.showShutter, let v = exif.shutter { parts.append(v) }
-        if settings.showISO, let v = exif.iso { parts.append(v) }
-        if settings.showLens, let v = exif.lens { parts.append(v) }
-        if settings.showDate, let v = exif.date { parts.append(v) }
-        if settings.showSize, let v = exif.size { parts.append(v) }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    static func paramSegments(exif: PhotoEXIF, settings: PhotoSettings) -> [ParamSegment] {
+        var segs: [ParamSegment] = []
+        func add(_ key: String, _ show: Bool, _ value: String?) {
+            if show, let value {
+                segs.append(ParamSegment(id: key, text: value,
+                                         fontSize: settings.fontSize(for: key), bold: false))
+            }
+        }
+        add("focal", settings.showFocal, exif.focal)
+        add("aperture", settings.showAperture, exif.aperture)
+        add("shutter", settings.showShutter, exif.shutter)
+        add("iso", settings.showISO, exif.iso)
+        add("lens", settings.showLens, exif.lens)
+        add("date", settings.showDate, exif.date)
+        add("size", settings.showSize, exif.size)
+        for custom in settings.customParams where custom.show && !custom.text.isEmpty {
+            segs.append(ParamSegment(id: "custom-\(custom.id.uuidString)", text: custom.text,
+                                     fontSize: custom.fontSize, bold: false))
+        }
+        return segs
+    }
+
+    static func hasParams(exif: PhotoEXIF, settings: PhotoSettings) -> Bool {
+        !brandSegments(exif: exif, settings: settings).isEmpty
+            || !paramSegments(exif: exif, settings: settings).isEmpty
+    }
+
+    /// 参数区高度（不含与照片的间距），按最大字号估，预览和导出共用。
+    static func paramsHeight(exif: PhotoEXIF, settings: PhotoSettings, sf: CGFloat) -> CGFloat {
+        let brand = brandSegments(exif: exif, settings: settings)
+        let params = paramSegments(exif: exif, settings: settings)
+        var h: CGFloat = 0
+        if let m = brand.map(\.fontSize).max() { h += CGFloat(m) * 1.35 * sf }
+        if let m = params.map(\.fontSize).max() {
+            if h > 0 { h += 3 * sf }
+            h += CGFloat(m) * 1.35 * sf
+        }
+        return h
+    }
+
+    private var alignment: HorizontalAlignment {
+        switch settings.paramAlignment {
+        case 0: return .leading
+        case 2: return .trailing
+        default: return .center
+        }
+    }
+
+    private var textAlignment: TextAlignment {
+        switch settings.paramAlignment {
+        case 0: return .leading
+        case 2: return .trailing
+        default: return .center
+        }
+    }
+
+    private var paramTextColor: Color {
+        // 不要底层且底色是白时用黑字，其余白字
+        (!settings.showBackground && settings.backgroundStyle == 1) ? .black : .white
+    }
+
+    @ViewBuilder
+    private func paramsView() -> some View {
+        let brand = Self.brandSegments(exif: exif, settings: settings)
+        let params = Self.paramSegments(exif: exif, settings: settings)
+        VStack(alignment: alignment, spacing: 3 * sf) {
+            if !brand.isEmpty {
+                SegmentFlow(segments: brand, sf: sf, alignment: alignment)
+            }
+            if !params.isEmpty {
+                SegmentFlow(segments: params, sf: sf, alignment: alignment)
+            }
+        }
+        .foregroundColor(paramTextColor)
+        .shadow(color: .black.opacity(settings.showBackground ? 0.35 : 0),
+                radius: 4 * sf, x: 0, y: 1 * sf)
+        .multilineTextAlignment(textAlignment)
     }
 
     var body: some View {
-        let hasParams = brandLine != nil || paramLine != nil
+        let hasParams = Self.hasParams(exif: exif, settings: settings)
         let sidePad = 28 * sf
-        let topPad = 36 * sf
-        let bottomArea: CGFloat = hasParams ? 86 * sf : 36 * sf
+        let paramsH = Self.paramsHeight(exif: exif, settings: settings, sf: sf)
+        let outside = hasParams && settings.paramPosition < 2
+        let topArea: CGFloat = (outside && settings.paramPosition == 1)
+            ? paramsH + 36 * sf : 36 * sf
+        let bottomArea: CGFloat = (outside && settings.paramPosition == 0)
+            ? paramsH + 44 * sf : 36 * sf
         let availW = max(size.width - sidePad * 2, 10)
-        let availH = max(size.height - topPad - bottomArea, 10)
+        let availH = max(size.height - topArea - bottomArea, 10)
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
         let photoW = min(availW, availH * aspect)
         let photoH = photoW / max(aspect, 0.01)
+        let photoCenterY = topArea + availH / 2
 
         ZStack {
-            // 底层：同一张照片扩大铺满 + 模糊层。放大溢出，模糊后边缘不露白。
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size.width + settings.blur * sf * 4,
-                       height: size.height + settings.blur * sf * 4)
-                .blur(radius: settings.blur * sf)
-                .clipped()
-            // 底部压暗一点，参数白字才看得清（参考图底部也是渐暗的）
-            LinearGradient(colors: [.clear, .black.opacity(0.28)],
-                           startPoint: .center, endPoint: .bottom)
-
-            VStack(spacing: 0) {
-                Spacer(minLength: topPad)
-                // 照片本体：完整显示不裁切，圆角 + 四周阴影
-                Image(uiImage: image)
+            if settings.showBackground {
+                // 底层：按本体比例放大到盖住画布，中心对齐本体中心，
+                // 比例和本体完全一致，不拉伸不错位
+                let bgW = max(size.width, size.height * aspect) * (1 + settings.blur * sf * 4 / max(size.width, 1))
+                let bgH = bgW / max(aspect, 0.01)
+                Image(uiImage: backgroundImage ?? image)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: photoW, height: photoH)
-                    .clipShape(RoundedRectangle(cornerRadius: settings.cornerRadius * sf))
-                    .shadow(color: .black.opacity(settings.shadowOpacity),
-                            radius: settings.shadowRadius * sf,
-                            x: 0, y: settings.shadowRadius * sf * 0.35)
-                if hasParams {
-                    VStack(spacing: 3 * sf) {
-                        if let brand = brandLine {
-                            Text(brand)
-                                .font(.system(size: 17 * sf, weight: .bold))
-                        }
-                        if let params = paramLine {
-                            Text(params)
-                                .font(.system(size: 13 * sf, weight: .medium))
-                                .multilineTextAlignment(.center)
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.7)
-                        }
-                    }
-                    .foregroundColor(.white)
-                    .shadow(color: .black.opacity(0.35), radius: 4 * sf, x: 0, y: 1 * sf)
-                    .padding(.top, 18 * sf)
-                    .padding(.horizontal, sidePad)
+                    .frame(width: bgW, height: bgH)
+                    .blur(radius: settings.blur * sf)
+                    .offset(y: photoCenterY - size.height / 2)
+                LinearGradient(colors: [.clear, .black.opacity(0.28)],
+                               startPoint: .center, endPoint: .bottom)
+            } else {
+                switch settings.backgroundStyle {
+                case 1: Color.white
+                case 2: Color.gray
+                default: Color.black
                 }
-                Spacer(minLength: 20 * sf)
+            }
+
+            VStack(spacing: 0) {
+                if outside && settings.paramPosition == 1 {
+                    paramsView()
+                        .padding(.horizontal, sidePad)
+                        .padding(.top, 18 * sf)
+                    Spacer(minLength: 18 * sf)
+                } else {
+                    Spacer(minLength: topArea)
+                }
+
+                // 照片本体：完整显示不裁切，圆角 + 四周阴影
+                ZStack(alignment: settings.paramPosition == 3 ? .top : .bottom) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: photoW, height: photoH)
+                        .clipShape(RoundedRectangle(cornerRadius: settings.cornerRadius * sf))
+                        .shadow(color: .black.opacity(settings.shadowOpacity),
+                                radius: settings.shadowRadius * sf,
+                                x: 0, y: settings.shadowRadius * sf * 0.35)
+                    if hasParams && settings.paramPosition >= 2 {
+                        paramsView()
+                            .padding(.horizontal, 16 * sf)
+                            .padding(.vertical, 14 * sf)
+                            .frame(width: photoW,
+                                   alignment: settings.paramAlignment == 0 ? .leading
+                                       : settings.paramAlignment == 2 ? .trailing : .center)
+                    }
+                }
+
+                if outside && settings.paramPosition == 0 {
+                    paramsView()
+                        .padding(.horizontal, sidePad)
+                        .padding(.top, 18 * sf)
+                    Spacer(minLength: 20 * sf)
+                } else {
+                    Spacer(minLength: bottomArea)
+                }
             }
             .frame(width: size.width, height: size.height)
         }
@@ -255,24 +422,93 @@ struct PhotoCompositionView: View {
         .clipped()
     }
 
-    /// 导出画布：横图宽 2000，竖图宽 1600，高度按本体比例 + 边距 + 参数区推导。
+    /// 导出画布：本体按原图像素宽（画质不降低），画布宽由此反推，
+    /// 高度按本体比例 + 边距 + 参数区推导。
     static func exportSize(image: UIImage, exif: PhotoEXIF, settings: PhotoSettings) -> CGSize {
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
-        let width: CGFloat = aspect >= 1 ? 2000 : 1600
+        let pixelW = image.size.width * image.scale
+        // 本体宽 = 画布宽 - 56sf，sf = 画布宽/390
+        let width = pixelW / (1 - 56.0 / 390.0)
         let sf = width / 390
-        let hasParams = (settings.showBrand && exif.brand != nil)
-            || (settings.showModel && exif.model != nil)
-            || (settings.showFocal && exif.focal != nil)
-            || (settings.showAperture && exif.aperture != nil)
-            || (settings.showShutter && exif.shutter != nil)
-            || (settings.showISO && exif.iso != nil)
-            || (settings.showLens && exif.lens != nil)
-            || (settings.showDate && exif.date != nil)
-            || (settings.showSize && exif.size != nil)
-        let photoW = width - 56 * sf
-        let photoH = photoW / max(aspect, 0.01)
-        let height = 36 * sf + photoH + (hasParams ? 86 * sf : 36 * sf)
-        return CGSize(width: width, height: height.rounded())
+        let hasParams = hasParams(exif: exif, settings: settings)
+        let paramsH = paramsHeight(exif: exif, settings: settings, sf: sf)
+        let outside = hasParams && settings.paramPosition < 2
+        let topArea: CGFloat = (outside && settings.paramPosition == 1) ? paramsH + 36 * sf : 36 * sf
+        let bottomArea: CGFloat = (outside && settings.paramPosition == 0) ? paramsH + 44 * sf : 36 * sf
+        let photoH = pixelW / max(aspect, 0.01)
+        let height = topArea + photoH + bottomArea
+        return CGSize(width: width.rounded(), height: height.rounded())
+    }
+}
+
+/// 参数片段流式排版：每个参数自己的字号，一行放不下自动换行。
+struct SegmentFlow: View {
+    let segments: [ParamSegment]
+    let sf: CGFloat
+    let alignment: HorizontalAlignment
+
+    var body: some View {
+        FlowLayout(spacing: 8 * sf, alignment: alignment) {
+            ForEach(segments) { seg in
+                Text(seg.text)
+                    .font(.system(size: CGFloat(seg.fontSize) * sf,
+                                  weight: seg.bold ? .bold : .medium))
+                    .fixedSize()
+            }
+        }
+    }
+}
+
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var alignment: HorizontalAlignment = .center
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, widest: CGFloat = 0
+        for sub in subviews {
+            let s = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + s.width > maxW {
+                widest = max(widest, x - spacing)
+                x = 0
+                y += rowH + spacing * 0.5
+                rowH = 0
+            }
+            x += s.width + spacing
+            rowH = max(rowH, s.height)
+        }
+        widest = max(widest, x - spacing)
+        return CGSize(width: min(widest, maxW), height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var rows: [[(LayoutSubview, CGSize)]] = [[]]
+        var x: CGFloat = 0
+        for sub in subviews {
+            let s = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + s.width > bounds.width {
+                rows.append([])
+                x = 0
+            }
+            rows[rows.count - 1].append((sub, s))
+            x += s.width + spacing
+        }
+        var y = bounds.minY
+        for row in rows {
+            let rowW = row.reduce(0) { $0 + $1.1.width } + spacing * CGFloat(max(row.count - 1, 0))
+            let rowH = row.map(\.1.height).max() ?? 0
+            var rx: CGFloat
+            switch alignment {
+            case .leading: rx = bounds.minX
+            case .trailing: rx = bounds.maxX - rowW
+            default: rx = bounds.minX + (bounds.width - rowW) / 2
+            }
+            for (sub, s) in row {
+                sub.place(at: CGPoint(x: rx, y: y + (rowH - s.height) / 2), proposal: ProposedViewSize(s))
+                rx += s.width + spacing
+            }
+            y += rowH + spacing * 0.5
+        }
     }
 }
 
@@ -288,6 +524,9 @@ struct PhotoDetailView: View {
     @State private var shareImage: UIImage? = nil
     @State private var showDeleteConfirm = false
     @State private var working = false
+    @State private var selectedFontKey = "brand" // 当前调字号的参数
+    @State private var showAddCustom = false
+    @State private var customText = ""
 
     private var item: PhotoItem? {
         store.items.first { $0.id == itemID }
@@ -367,6 +606,18 @@ struct PhotoDetailView: View {
             }
             Button("取消", role: .cancel) {}
         }
+        .alert("添加自定义参数", isPresented: $showAddCustom) {
+            TextField("比如：摄于海边", text: $customText)
+            Button("添加") {
+                let text = customText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, let item {
+                    store.updateSettings(id: item.id) { s in
+                        s.customParams.append(CustomPhotoParam(text: text))
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
     private var topBar: some View {
@@ -392,9 +643,9 @@ struct PhotoDetailView: View {
             Image(systemName: icon)
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white.opacity(dimmed ? 0.55 : 1))
+                .shadow(color: .black.opacity(0.35), radius: 3, x: 0, y: 1)
                 .frame(width: 40, height: 40)
-                .background(Color.black.opacity(0.35), in: Circle())
-                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                .liquidGlassCapsule()
         }
         .buttonStyle(.pressSpring)
         .accessibilityLabel(label)
@@ -411,7 +662,7 @@ struct PhotoDetailView: View {
             sliderRow("阴影大小", value: doubleBinding(item, \.shadowRadius),
                       range: 0...60, text: "\(Int(item.settings.shadowRadius.rounded()))")
             sliderRow("阴影重度", value: doubleBinding(item, \.shadowOpacity),
-                      range: 0...0.8, text: "\(Int((item.settings.shadowOpacity * 100).rounded()))%")
+                      range: 0...1, text: "\(Int((item.settings.shadowOpacity * 100).rounded()))%")
             sliderRow("圆角大小", value: doubleBinding(item, \.cornerRadius),
                       range: 0...40, text: "\(Int(item.settings.cornerRadius.rounded()))")
 
@@ -432,6 +683,94 @@ struct PhotoDetailView: View {
                 paramChip(item, "拍摄时间", \.showDate, item.exif.date)
                 paramChip(item, "尺寸", \.showSize, item.exif.size)
             }
+
+            // 自定义参数：自己加的文字，和识别参数一起显示
+            HStack {
+                Text("自定义参数")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button {
+                    customText = ""
+                    showAddCustom = true
+                } label: {
+                    Label("添加", systemImage: "plus")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.pressSpring)
+            }
+            .padding(.top, 6)
+            ForEach(item.settings.customParams) { custom in
+                HStack(spacing: 10) {
+                    Button {
+                        store.updateSettings(id: item.id) { s in
+                            if let i = s.customParams.firstIndex(where: { $0.id == custom.id }) {
+                                s.customParams[i].show.toggle()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: custom.show ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(custom.show ? .blue : .secondary)
+                    }
+                    .buttonStyle(.pressSpring)
+                    Text(custom.text)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        store.updateSettings(id: item.id) { s in
+                            s.customParams.removeAll { $0.id == custom.id }
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundColor(.red)
+                    }
+                    .buttonStyle(.pressSpring)
+                }
+                .frame(height: 30)
+            }
+
+            Divider().opacity(0.4)
+
+            // 每个参数单独调字号：先选参数，再拖滑杆
+            Text("参数字号")
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(fontKeyOptions(item), id: \.key) { option in
+                        Button(option.title) { selectedFontKey = option.key }
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .foregroundColor(selectedFontKey == option.key ? .white : .primary)
+                            .background(selectedFontKey == option.key
+                                        ? Color.blue.opacity(0.85) : Color.primary.opacity(0.08),
+                                        in: Capsule())
+                            .buttonStyle(.pressSpring)
+                    }
+                }
+            }
+            sliderRow("字号", value: fontSizeBinding(item),
+                      range: 8...32, text: "\(Int(fontSizeValue(item).rounded()))")
+
+            Divider().opacity(0.4)
+
+            // 底层图片要不要 + 不要时的底色
+            Toggle(isOn: boolBinding(item, \.showBackground)) {
+                Text("底层图片").font(.subheadline)
+            }
+            .frame(height: 34)
+            if !item.settings.showBackground {
+                segmentedRow("底色", options: ["黑", "白", "灰"],
+                             selection: intBinding(item, \.backgroundStyle))
+            }
+
+            // 参数显示位置 + 对齐
+            segmentedRow("参数位置", options: ["下方", "上方", "图内下", "图内上"],
+                         selection: intBinding(item, \.paramPosition))
+            segmentedRow("参数对齐", options: ["左", "中", "右"],
+                         selection: intBinding(item, \.paramAlignment))
         }
         .padding(14)
         }
@@ -490,13 +829,89 @@ struct PhotoDetailView: View {
         )
     }
 
+    private func boolBinding(_ item: PhotoItem,
+                             _ keyPath: WritableKeyPath<PhotoSettings, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { store.items.first { $0.id == item.id }?.settings[keyPath: keyPath] ?? false },
+            set: { newValue in store.updateSettings(id: item.id) { $0[keyPath: keyPath] = newValue } }
+        )
+    }
+
+    private func intBinding(_ item: PhotoItem,
+                            _ keyPath: WritableKeyPath<PhotoSettings, Int>) -> Binding<Int> {
+        Binding(
+            get: { store.items.first { $0.id == item.id }?.settings[keyPath: keyPath] ?? 0 },
+            set: { newValue in store.updateSettings(id: item.id) { $0[keyPath: keyPath] = newValue } }
+        )
+    }
+
+    private func segmentedRow(_ title: String, options: [String],
+                              selection: Binding<Int>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.subheadline)
+                .frame(width: 64, alignment: .leading)
+            Picker(title, selection: selection) {
+                ForEach(Array(options.enumerated()), id: \.offset) { idx, name in
+                    Text(name).tag(idx)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+        .frame(height: 38)
+    }
+
+    private func fontKeyOptions(_ item: PhotoItem) -> [(key: String, title: String)] {
+        var options: [(String, String)] = [("brand", "品牌"), ("model", "机型"),
+                                           ("focal", "焦距"), ("aperture", "光圈"),
+                                           ("shutter", "快门"), ("iso", "ISO"),
+                                           ("lens", "镜头"), ("date", "拍摄时间"),
+                                           ("size", "尺寸")]
+        for custom in item.settings.customParams {
+            options.append(("custom-\(custom.id.uuidString)", custom.text))
+        }
+        return options
+    }
+
+    private func fontSizeValue(_ item: PhotoItem) -> Double {
+        if selectedFontKey.hasPrefix("custom-"),
+           let custom = item.settings.customParams.first(
+               where: { "custom-\($0.id.uuidString)" == selectedFontKey }) {
+            return custom.fontSize
+        }
+        return item.settings.fontSize(for: selectedFontKey)
+    }
+
+    private func fontSizeBinding(_ item: PhotoItem) -> Binding<Double> {
+        Binding(
+            get: {
+                guard let current = store.items.first(where: { $0.id == item.id }) else { return 13 }
+                return fontSizeValue(current)
+            },
+            set: { newValue in
+                store.updateSettings(id: item.id) { s in
+                    if selectedFontKey.hasPrefix("custom-"),
+                       let i = s.customParams.firstIndex(
+                           where: { "custom-\($0.id.uuidString)" == selectedFontKey }) {
+                        s.customParams[i].fontSize = newValue
+                    } else {
+                        s.fontSizes[selectedFontKey] = newValue
+                    }
+                }
+            }
+        )
+    }
+
     // MARK: 导出
 
+    /// 按原图分辨率导出（本体不下采样，画质不降低），底层模糊图用小图即可。
     @MainActor
     private func renderExport() -> UIImage? {
-        guard let item, let img = store.image(for: item, maxPixel: 2400) else { return nil }
+        guard let item, let img = store.fullImage(for: item) else { return nil }
         let canvas = PhotoCompositionView.exportSize(image: img, exif: item.exif, settings: item.settings)
-        let view = PhotoCompositionView(image: img, exif: item.exif,
+        let bg = store.image(for: item, maxPixel: 1200)
+        let view = PhotoCompositionView(image: img, backgroundImage: bg,
+                                        exif: item.exif,
                                         settings: item.settings, size: canvas)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 1
@@ -509,7 +924,7 @@ struct PhotoDetailView: View {
         working = true
         Task { @MainActor in
             defer { working = false }
-            guard let img = renderExport() else {
+            guard let img = renderExport(), let png = img.pngData() else {
                 showToast("生成失败")
                 return
             }
@@ -519,8 +934,10 @@ struct PhotoDetailView: View {
                 return
             }
             do {
+                // 存 PNG 数据，避免系统转 JPEG 再压一遍画质
                 try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetCreationRequest.creationRequestForAsset(from: img)
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: png, options: nil)
                 }
                 showToast("已保存到相册")
             } catch {
