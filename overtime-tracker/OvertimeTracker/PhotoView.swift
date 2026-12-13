@@ -43,14 +43,18 @@ struct PhotoView: View {
             guard !newItems.isEmpty else { return }
             importing = true
             Task {
+                var firstAdded: PhotoItem? = nil
                 for picked in newItems {
                     if let data = try? await picked.loadTransferable(type: Data.self) {
-                        await MainActor.run { store.add(data: data) }
+                        let added = await MainActor.run { store.add(data: data) }
+                        if firstAdded == nil { firstAdded = added }
                     }
                 }
                 await MainActor.run {
                     pickerItems = []
                     importing = false
+                    // 添加后自动进入图片编辑（批量导入进第一张）
+                    if let firstAdded { selected = firstAdded }
                 }
             }
         }
@@ -275,18 +279,28 @@ struct PhotoCompositionView: View {
     }
 
     private var paramLine: String? {
-        var parts: [String] = []
-        if settings.showFocal, let v = exif.focal { parts.append(v) }
-        if settings.showAperture, let v = exif.aperture { parts.append(v) }
-        if settings.showShutter, let v = exif.shutter { parts.append(v) }
-        if settings.showISO, let v = exif.iso { parts.append(v) }
-        if settings.showLens, let v = exif.lens { parts.append(v) }
-        if settings.showDate, let v = exif.date { parts.append(v) }
-        if settings.showSize, let v = exif.size { parts.append(v) }
-        for custom in settings.customParams where custom.show && !custom.text.isEmpty {
-            parts.append(custom.text)
+        var entries: [(key: String, text: String)] = []
+        func add(_ key: String, _ show: Bool, _ value: String?) {
+            if show, let value { entries.append((key, value)) }
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+        add("focal", settings.showFocal, exif.focal)
+        add("aperture", settings.showAperture, exif.aperture)
+        add("shutter", settings.showShutter, exif.shutter)
+        add("iso", settings.showISO, exif.iso)
+        add("lens", settings.showLens, exif.lens)
+        add("date", settings.showDate, exif.date)
+        add("size", settings.showSize, exif.size)
+        for custom in settings.customParams where custom.show && !custom.text.isEmpty {
+            entries.append(("custom-\(custom.id.uuidString)", custom.text))
+        }
+        // 按用户排序排第二行，没排过的按默认顺序跟在后面
+        let order = settings.paramOrder
+        entries.sort { a, b in
+            let ia = order.firstIndex(of: a.key) ?? Int.max
+            let ib = order.firstIndex(of: b.key) ?? Int.max
+            return ia < ib
+        }
+        return entries.isEmpty ? nil : entries.map(\.text).joined(separator: " ")
     }
 
     private var hasParams: Bool { brandLine != nil || paramLine != nil }
@@ -664,6 +678,38 @@ struct PhotoDetailView: View {
                         }
                         .frame(height: 30)
                     }
+
+                    // 第二行参数排序（品牌机型固定第一行）
+                    Text("参数排序（第二行）")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.secondary)
+                        .padding(.top, 6)
+                    ForEach(Array(orderedParamKeys(item).enumerated()), id: \.element) { idx, key in
+                        HStack(spacing: 10) {
+                            Text(paramKeyTitle(item, key))
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                moveParam(item, key: key, delta: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .foregroundColor(idx == 0 ? .secondary.opacity(0.4) : .blue)
+                            }
+                            .buttonStyle(.pressSpring)
+                            .disabled(idx == 0)
+                            Button {
+                                moveParam(item, key: key, delta: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .foregroundColor(idx == orderedParamKeys(item).count - 1
+                                                     ? .secondary.opacity(0.4) : .blue)
+                            }
+                            .buttonStyle(.pressSpring)
+                            .disabled(idx == orderedParamKeys(item).count - 1)
+                        }
+                        .frame(height: 30)
+                    }
                 }
 
                 categorySection("font", "字号", icon: "textformat.size") {
@@ -795,6 +841,43 @@ struct PhotoDetailView: View {
             }
             .transition(.opacity.combined(with: .move(edge: .top)))
         }
+    }
+
+    /// 第二行全部参数 key，按当前排序（没排过的按默认顺序补后面）
+    private func orderedParamKeys(_ item: PhotoItem) -> [String] {
+        var keys = ["focal", "aperture", "shutter", "iso", "lens", "date", "size"]
+        keys += item.settings.customParams.map { "custom-\($0.id.uuidString)" }
+        let order = item.settings.paramOrder
+        return keys.sorted { a, b in
+            (order.firstIndex(of: a) ?? Int.max) < (order.firstIndex(of: b) ?? Int.max)
+        }
+    }
+
+    private func paramKeyTitle(_ item: PhotoItem, _ key: String) -> String {
+        switch key {
+        case "focal": return "焦距"
+        case "aperture": return "光圈"
+        case "shutter": return "快门"
+        case "iso": return "ISO"
+        case "lens": return "镜头"
+        case "date": return "拍摄时间"
+        case "size": return "尺寸"
+        default:
+            if let custom = item.settings.customParams.first(
+                where: { "custom-\($0.id.uuidString)" == key }) {
+                return custom.text
+            }
+            return key
+        }
+    }
+
+    private func moveParam(_ item: PhotoItem, key: String, delta: Int) {
+        var keys = orderedParamKeys(item)
+        guard let idx = keys.firstIndex(of: key) else { return }
+        let target = idx + delta
+        guard target >= 0 && target < keys.count else { return }
+        keys.swapAt(idx, target)
+        store.updateSettings(id: item.id) { $0.paramOrder = keys }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>,
