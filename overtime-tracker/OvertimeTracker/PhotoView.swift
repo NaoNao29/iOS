@@ -54,10 +54,10 @@ struct PhotoView: View {
         .fullScreenCover(item: $selected) { item in
             PhotoDetailView(store: store, itemID: item.id)
         }
-        .confirmationDialog("删除这张照片？", isPresented: Binding(
+        .alert("删除这张照片？", isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
-        ), titleVisibility: .visible) {
+        )) {
             Button("删除", role: .destructive) {
                 if let item = pendingDelete { store.delete(item) }
                 pendingDelete = nil
@@ -297,25 +297,36 @@ struct PhotoDetailView: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let item, let img = store.image(for: item, maxPixel: 2400) {
-                    // 画布按全屏尺寸算（加上安全区），模糊底铺满整屏不留黑边
-                    let full = CGSize(width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
-                                      height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
-                    PhotoCompositionView(image: img, exif: item.exif,
-                                         settings: item.settings, size: full)
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                showControls.toggle()
-                            }
-                        }
-                } else {
-                    Text("照片不见了")
-                        .foregroundColor(.white)
-                }
-
-                VStack {
+                VStack(spacing: 10) {
                     topBar
-                    Spacer()
+                    if let item, let img = store.image(for: item, maxPixel: 2400) {
+                        // 整个合成图按本体照片的比例做成一个小画框居中，
+                        // 不再铺满全屏，底部调节面板不会盖住照片和参数
+                        let canvas = PhotoCompositionView.exportSize(image: img, exif: item.exif,
+                                                                     settings: item.settings)
+                        let aspect = canvas.width / max(canvas.height, 1)
+                        let availW = geo.size.width - 32
+                        let availH = geo.size.height - 64 - (showControls ? 408 : 24)
+                        let cardW = min(availW, max(availH, 120) * aspect)
+                        let cardH = cardW / aspect
+                        Spacer(minLength: 0)
+                        PhotoCompositionView(image: img, exif: item.exif,
+                                             settings: item.settings,
+                                             size: CGSize(width: cardW, height: cardH))
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                            .shadow(color: .black.opacity(0.5), radius: 24, x: 0, y: 10)
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                                    showControls.toggle()
+                                }
+                            }
+                        Spacer(minLength: 0)
+                    } else {
+                        Spacer()
+                        Text("照片不见了")
+                            .foregroundColor(.white)
+                        Spacer()
+                    }
                     if showControls, let item {
                         controlPanel(item)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -335,7 +346,7 @@ struct PhotoDetailView: View {
                             .padding(.vertical, 11)
                             .background(Color.black.opacity(0.85))
                             .cornerRadius(24)
-                            .padding(.bottom, showControls ? 360 : 36)
+                            .padding(.bottom, showControls ? 420 : 36)
                     }
                     .transition(.opacity)
                 }
@@ -349,7 +360,7 @@ struct PhotoDetailView: View {
                 ActivityShareView(items: [shareImage])
             }
         }
-        .confirmationDialog("删除这张照片？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+        .alert("删除这张照片？", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) {
                 if let item { store.delete(item) }
                 dismiss()
@@ -393,7 +404,8 @@ struct PhotoDetailView: View {
     // MARK: 调节面板（液态玻璃卡片，不是抽屉）
 
     private func controlPanel(_ item: PhotoItem) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        ScrollView(showsIndicators: false) {
+        VStack(alignment: .leading, spacing: 6) {
             sliderRow("模糊程度", value: doubleBinding(item, \.blur),
                       range: 0...60, text: "\(Int(item.settings.blur.rounded()))")
             sliderRow("阴影大小", value: doubleBinding(item, \.shadowRadius),
@@ -421,7 +433,9 @@ struct PhotoDetailView: View {
                 paramChip(item, "尺寸", \.showSize, item.exif.size)
             }
         }
-        .padding(16)
+        .padding(14)
+        }
+        .frame(maxHeight: 392)
         .liquidGlass(cornerRadius: 24)
         .contentShape(RoundedRectangle(cornerRadius: 24))
         .onTapGesture {} // 吃掉面板上的点按，别误触发收起面板
@@ -439,6 +453,7 @@ struct PhotoDetailView: View {
                 .foregroundColor(.secondary)
                 .frame(width: 42, alignment: .trailing)
         }
+        .frame(height: 34)
     }
 
     private func paramChip(_ item: PhotoItem, _ title: String,
@@ -458,7 +473,7 @@ struct PhotoDetailView: View {
                     .minimumScaleFactor(0.7)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
+            .padding(.vertical, 5)
             .foregroundColor(available ? (on ? .white : .primary) : .secondary.opacity(0.6))
             .background(on && available ? Color.blue.opacity(0.85) : Color.primary.opacity(0.08),
                         in: RoundedRectangle(cornerRadius: 12))
