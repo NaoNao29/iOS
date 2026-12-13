@@ -168,6 +168,7 @@ static void DHRecordGestureEvent(NSString *event);
 static void DHShowSortPanelFromButton(UIButton *sender);
 static void DHSchedulePublishBarGap(UIView *label);   // v1.68
 static void DHGapRefreshForController(UIViewController *vc);   // v1.7-11
+static void DHGapPrefChanged(void);   // v2.3-2
 static BOOL DHPhotoPermissionDenied(void);
 static void DHEnsurePhotoPermission(void (^completion)(BOOL granted));
 static void DHRecordShareProbeFull(id vc, UIView *vcView, NSArray *bottomButtons, UIView *sendButton, NSString *stage);
@@ -498,7 +499,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-1"
+#define DH_PLUGIN_VERSION @"2.3-3"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -6901,6 +6902,7 @@ static void DHApplyCurrentSort(void) {
         case 298: key = @"DYGlowFilterCardMicroApp"; break;
         case 299: key = @"DYGlowFilterAds"; break;
         case 300: key = @"DYGlowSmoothCursorEnabled"; break;
+        case 305: key = @"DYGlowCaptionGapEnabled"; break;   // v2.3-2
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -6922,8 +6924,15 @@ static void DHApplyCurrentSort(void) {
         DHApplyCurrentSort();
     } else if (sender.tag == 241 && sender.isOn) DHApplyCurrentSort();
     else if (sender.tag == 275) DHDiagButtonRefresh();
-    else if (sender.tag == 278) DHFullscreenApplyToggle();
+    else if (sender.tag == 278) {
+        DHFullscreenApplyToggle();
+        DHGapPrefChanged();   // v2.3-3: 文案下移 follows 视频全屏
+        UIView *t = sender.superview;
+        while (t && ![t isKindOfClass:[UITableView class]]) t = t.superview;
+        [(UITableView *)t reloadData];
+    }
     else if (sender.tag == 279 || sender.tag == 280 || sender.tag == 286) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
+    else if (sender.tag == 305) DHGapPrefChanged();
     else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
     else if (sender.tag >= 291 && sender.tag <= 299) {
         DHAdFilterPrefsChanged();
@@ -10733,6 +10742,11 @@ static BOOL DHHotBarTransparentEnabled(void) {
     if (DHPrefObject(@"DYGlowHotBarTransparent") == nil) return YES;
     return DHPrefBool(@"DYGlowHotBarTransparent");
 }
+// v2.3-2 (user, 2026-12-13): 文案下移 switch (tag 305). Off: no
+// publish-line shift at all, applied shifts undone.
+// v2.3-3 (user): default off, and it only works while 视频全屏 is on.
+static BOOL DHGapSwitchOn(void) { return DHPrefBool(@"DYGlowCaptionGapEnabled"); }
+static BOOL DHGapEnabled(void) { return DHGapSwitchOn() && DHFullscreenOn(); }
 static BOOL DHBarKindEnabled(NSInteger kind) {
     if (kind == DHBarKindHot) return DHHotBarTransparentEnabled();
     if (kind == DHBarKindRelated) return DHRelatedBarTransparentEnabled();
@@ -15407,6 +15421,12 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         if (indexPath.row == 4) {
             return DHSettingsSwitchCell(tableView, @"合集背景透明", @"底部「合集」条去掉灰底、变全透明；打开=隐藏灰底，关闭=恢复原色", @"square.stack", DHCollectionBarTransparentEnabled(), 280);
         }
+        if (indexPath.row == 8) {   // v2.3-2
+            BOOL fs = DHFullscreenOn();
+            UITableViewCell *c = DHSettingsSwitchCell(tableView, @"文案下移", fs ? @"底部有相关搜索/合集/上升热点条时，左下角文案下移贴近条；默认关闭" : @"需先打开「视频全屏」才能启用", @"arrow.down.to.line", DHGapSwitchOn(), 305);
+            ((UISwitch *)c.accessoryView).enabled = fs;
+            return c;
+        }
         if (indexPath.row == 7) {   // v1.8-0
             return DHSettingsSwitchCell(tableView, @"上升热点背景透明", @"底部「上升热点」条去掉灰底、变全透明；打开=隐藏灰底，关闭=恢复原色", @"flame", DHHotBarTransparentEnabled(), 286);
         }
@@ -15885,7 +15905,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"发布信息", @"f": @"前几项显示在视频左下角，播放页立即生效；作品显示发布时间对自己和别人的主页作品格子都生效。", @"i": [DHRows(7, @[@7, @8, @9, @10]) arrayByAddingObject:@[@4, @18]]},
             @{@"t": @"播放", @"f": @"视频全屏默认关闭，关掉立即还原。长按倍速只在左右边缘窄条里触发，填 0 关闭。全屏观看按钮：隐藏只是看不见、点原位置照样进横屏；移除连按钮一起去掉。", @"i": @[@[@10, @6], @[@10, @4], @[@7, @2], @[@11, @6]]},
             @{@"t": @"长按复制", @"f": @"", @"i": DHRows(7, @[@3, @4, @5])},
-            @{@"t": @"底部条", @"f": @"打开 = 去掉灰底变全透明，关闭 = 恢复原色。", @"i": DHRows(11, @[@3, @4, @7])},
+            @{@"t": @"底部条", @"f": @"背景透明：打开 = 去掉灰底变全透明，关闭 = 恢复原色。文案下移：关闭后文案保持原位。", @"i": DHRows(11, @[@3, @4, @7, @8])},
         ];
         case 2: return @[
             @{@"t": @"双击 / 长按", @"f": @"在播放页双击 / 长按屏幕的四个区域，可分别指定操作；选“默认”时保持抖音原生行为。", @"i": DHRowRange(9, 8)},
@@ -24042,6 +24062,11 @@ static BOOL DHGapChainHidden(UIView *v) {
 
 static void DHTightenPublishBarGap(UIView *label) {
     if (!label) return;
+    if (!DHGapEnabled()) {   // v2.3-2: switch off, undo any shift and stop
+        DHGapCellState *off = DHGapCellStateForCell(DHGapCellOf(label), NO);
+        if (off && (off.appliedGap != 0 || off.block || off.rightColumn || off.indicator)) DHGapClearAppliedState(off, NO);
+        return;
+    }
     if (!label.window || DHGapChainHidden(label)) {
         dhGapEventUnavailableKeeps++;
         return;
@@ -24178,6 +24203,15 @@ static void DHGapRefreshForController(UIViewController *vc) {
 }
 // v1.7-18: a cleared bar appeared, moved or went away: re-measure its own
 // video, or the video on screen when the bar lives outside any feed cell
+// v2.3-2: 文案下移 switched: off undoes every applied shift, on re-measures
+static void DHGapPrefChanged(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHGapPrefChanged(); }); return; }
+    BOOL on = DHGapEnabled();
+    for (DHGapCellState *state in gDHGapCellStates.allObjects) {
+        if (on) { state.writtenKey = nil; DHGapScheduleState(state); }
+        else DHGapClearAppliedState(state, NO);
+    }
+}
 static void DHGapPoke(UIView *v) {
     DHGapCellState *state = DHGapStateMatchingBarView(v);
     if (!state) {

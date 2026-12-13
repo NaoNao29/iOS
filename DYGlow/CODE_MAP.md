@@ -24,3 +24,5 @@
 - 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:497`；control 包版本 → `control:3`
 - v2.3-0：iOS 26 系统全屏返回手势关闭 `DHNavContentPopGesture`、`DHNavDisableSystemPops`（双指面板自身与宿主导航）；丝滑光标改用 `caretRectForPosition` 实时坐标优先、搜索框恢复滑动动画、移动时常亮停顿后再闪、`UITextSelectionDisplayInteraction.cursorView` 与 `insertionPointColor` 一并隐藏系统光标（所有已挂载输入框）
 - v2.3-1：丝滑光标一框一光标：iOS 26 的 UITextField 由字段编辑器（`_UISearchBarFieldEditor` 等）画光标，`DHSmoothCursorFieldEditorOf` / `DHSmoothCursorOwnerFieldOf` / `DHSmoothCursorManagerForView` 只在编辑器上挂载，颜色取外层输入框 tint，外层 tint 与 insertionPointColor 一并清透明；设置导航 `popViewControllerAnimated:` 统一闸门（转场中或 0.7 秒内非右滑来源的 pop 一律拒绝），诊断新增「pop闸门」行记录放行/拒绝与调用来源
+- v2.3-2：「底部条」新增「文案下移」开关（tag 305，键 DYGlowCaptionGapEnabled，默认开=原行为）：`DHGapEnabled` → `Tweak.xm:10741`；关闭时 `DHTightenPublishBarGap` 撤销并停止下移 → `24057`；切换 `DHGapPrefChanged` → `24199`；设置行 section 11 row 8 → `15419`
+- v2.3-3：「文案下移」默认关，且只在「视频全屏」打开时生效（`DHGapEnabled` = 开关 && `DHFullscreenOn`），全屏关闭时该行开关置灰；切换视频全屏（tag 278）同步撤销/重算下移并刷新设置表
