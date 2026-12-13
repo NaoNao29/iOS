@@ -687,6 +687,8 @@ struct PhotoDetailView: View {
                             .buttonStyle(.pressSpring)
                         }
                         .frame(height: 30)
+                    }
+
                     // 第二行参数排序（品牌机型固定第一行）
                     Text("参数排序（第二行）")
                         .font(.footnote.weight(.semibold))
