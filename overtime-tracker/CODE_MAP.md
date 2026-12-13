@@ -16,14 +16,14 @@
 - 数据模型+脚本 -> VaultStore -> OvertimeTracker/VaultStore.swift:145
 - 左右两列 UI/面板/排序 -> VaultView -> OvertimeTracker/VaultView.swift:17
 
-## 照片（v9.18 新增）
-- 数据：原图存 Documents/Photos/，元数据 photos.json -> PhotoStore -> OvertimeTracker/PhotoStore.swift:79
-- EXIF 识别（品牌/机型/镜头/焦距35mm优先/光圈/快门/ISO/时间/尺寸）-> PhotoStore.parseEXIF -> OvertimeTracker/PhotoStore.swift:171
-- 每张照片设置（模糊/阴影大小/阴影重度/圆角/参数开关）-> PhotoSettings -> OvertimeTracker/PhotoStore.swift:24
+## 照片（v9.18 新增，v9.20 扩）
+- 数据：原图存 Documents/Photos/，元数据 photos.json -> PhotoStore -> OvertimeTracker/PhotoStore.swift:102
+- EXIF 识别（品牌/机型/镜头/焦距35mm优先/光圈/快门/ISO/时间/尺寸）-> PhotoStore.parseEXIF -> OvertimeTracker/PhotoStore.swift:206
+- 每张照片设置（模糊/阴影大小/阴影重度/圆角/参数开关）-> PhotoSettings -> OvertimeTracker/PhotoStore.swift:31
 - 网格+多选添加+长按删除 -> PhotoView -> OvertimeTracker/PhotoView.swift:7
-- 合成图（扩大模糊底+本体圆角阴影+底部参数白字，按画布宽等比）-> PhotoCompositionView -> OvertimeTracker/PhotoView.swift:161
-- 导出画布尺寸（横2000宽/竖1600宽）-> PhotoCompositionView.exportSize -> OvertimeTracker/PhotoView.swift:259
-- 详情大图+调节面板+保存相册/分享/删除 -> PhotoDetailView -> OvertimeTracker/PhotoView.swift:281
+- 合成图（扩大模糊底+本体圆角阴影+底部参数白字，按画布宽等比）-> PhotoCompositionView -> OvertimeTracker/PhotoView.swift:233
+- 导出画布尺寸（本体按原图像素宽，PNG 保存）-> PhotoCompositionView.exportSize -> OvertimeTracker/PhotoView.swift:427
+- 详情大图+调节面板+保存相册/分享/删除 -> PhotoDetailView -> OvertimeTracker/PhotoView.swift:517
 
 ## 构建
 - XcodeGen 配置（版本/plist 键写这里，Info.plist 同步）-> project.yml
