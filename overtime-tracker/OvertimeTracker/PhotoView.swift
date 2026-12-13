@@ -337,13 +337,9 @@ struct PhotoCompositionView: View {
     var body: some View {
         let sidePad = Self.sidePad * sf
         // 上下分配随参数位置变，但合计固定，画布比例不变
-        let topArea: CGFloat
-        let bottomArea: CGFloat
-        switch settings.paramPosition {
-        case 1: topArea = 58 * sf; bottomArea = 18 * sf   // 参数在上方
-        case 2, 3: topArea = 38 * sf; bottomArea = 38 * sf // 参数在图内
-        default: topArea = 18 * sf; bottomArea = 58 * sf   // 参数在下方
-        }
+        let topArea: CGFloat = settings.paramPosition == 1 ? 58 * sf
+            : settings.paramPosition >= 2 ? 38 * sf : 18 * sf
+        let bottomArea: CGFloat = 76 * sf - topArea
         let availW = max(size.width - sidePad * 2, 10)
         let availH = max(size.height - topArea - bottomArea, 10)
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
