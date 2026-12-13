@@ -49,7 +49,8 @@ struct PhotoSettings: Codable {
     var brandFontSize: Double = 12 // 第一行（品牌+机型）字号
     var paramFontSize: Double = 9.5 // 第二行（其他参数）字号
     var customParams: [CustomPhotoParam] = [] // 用户自定义参数
-    var paramOrder: [String] = [] // 第二行参数排序（key 列表），品牌机型固定第一行
+    var paramOrder: [String] = [] // 旧版参数排序，已弃用保留兼容
+    var customFormat: String = "" // 自定义显示格式，如 "{品牌} {机型}\n{焦距} {光圈} {快门} {ISO}"
     var exportQuality: Int = 0 // 保存画质：0原画PNG 1高JPEG95 2中JPEG80长边2560 3小JPEG70长边1600
 
     func fontSize(for key: String) -> Double {
@@ -95,6 +96,7 @@ extension PhotoSettings {
         customParams = try c.decodeIfPresent([CustomPhotoParam].self, forKey: .customParams) ?? d.customParams
         exportQuality = try c.decodeIfPresent(Int.self, forKey: .exportQuality) ?? d.exportQuality
         paramOrder = try c.decodeIfPresent([String].self, forKey: .paramOrder) ?? d.paramOrder
+        customFormat = try c.decodeIfPresent(String.self, forKey: .customFormat) ?? d.customFormat
     }
 }
 
