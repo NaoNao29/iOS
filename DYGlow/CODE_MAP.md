@@ -23,3 +23,4 @@
 - 配置删除/备份/恢复：`DHAboutViewController`、二次确认删除、plist 备份、文件选择与校验恢复 → `Tweak.xm:16629`、`16686`、`16707`、`16717`、`16746`、`16764`、`16787`
 - 当前插件版本源：`DH_PLUGIN_VERSION` → `Tweak.xm:497`；control 包版本 → `control:3`
 - v2.3-0：iOS 26 系统全屏返回手势关闭 `DHNavContentPopGesture`、`DHNavDisableSystemPops`（双指面板自身与宿主导航）；丝滑光标改用 `caretRectForPosition` 实时坐标优先、搜索框恢复滑动动画、移动时常亮停顿后再闪、`UITextSelectionDisplayInteraction.cursorView` 与 `insertionPointColor` 一并隐藏系统光标（所有已挂载输入框）
+- v2.3-1：丝滑光标一框一光标：iOS 26 的 UITextField 由字段编辑器（`_UISearchBarFieldEditor` 等）画光标，`DHSmoothCursorFieldEditorOf` / `DHSmoothCursorOwnerFieldOf` / `DHSmoothCursorManagerForView` 只在编辑器上挂载，颜色取外层输入框 tint，外层 tint 与 insertionPointColor 一并清透明；设置导航 `popViewControllerAnimated:` 统一闸门（转场中或 0.7 秒内非右滑来源的 pop 一律拒绝），诊断新增「pop闸门」行记录放行/拒绝与调用来源

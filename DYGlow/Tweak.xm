@@ -41,6 +41,10 @@ static NSString *DHSmoothCursorSearchInputSummary(void);
 static UITableViewCell *DHSmoothCursorSliderCell(UITableView *tableView, NSInteger row);
 static NSString *DHSmoothCursorSliderTitle(NSInteger tag);
 static NSUInteger dhGlassBackGestureTriggeredCount = 0;
+// v2.3-1: settings nav pop gate
+static NSUInteger dhGlassNavPopAllowedCount = 0;
+static NSUInteger dhGlassNavPopRefusedCount = 0;
+static NSString *dhGlassNavPopTrace = nil;
 static NSUInteger dhGlassBackPopIssuedCount = 0;
 static NSUInteger dhGlassBackPopCompletedCount = 0;
 static NSUInteger dhGlassBackGestureBlockedCount = 0;
@@ -494,7 +498,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-0"
+#define DH_PLUGIN_VERSION @"2.3-1"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1704,12 +1708,12 @@ static NSString *DHDiagnosisReport(void) {
     [r appendFormat:@"丝滑光标: %@ · 已挂载输入框 %lu · 系统光标重显拦截%lu · 挂载详情 %@ · 未支持 UITextInput 光标接口候选 %@\n\n",
         DHSmoothCursorEnabled() ? @"开" : @"关", (unsigned long)DHSmoothCursorMountedCount(),
         (unsigned long)dhSmoothCursorNativeCaretRehideCount, DHSmoothCursorMountedSummary(), DHSmoothCursorUnsupportedSummary()];
-    [r appendFormat:@"右滑返回计数: 手势触发%lu · pop发起%lu · pop完成%lu · 被屏蔽%lu · 并行导航拦截%lu · 导航并发拒绝%lu · 宿主原生返回暂停%lu\n最近导航上下文: %@\n\n",
+    [r appendFormat:@"右滑返回计数: 手势触发%lu · pop发起%lu · pop完成%lu · 被屏蔽%lu · 并行导航拦截%lu · 导航并发拒绝%lu · 宿主原生返回暂停%lu\n最近导航上下文: %@\npop闸门: 放行%lu · 拒绝%lu · 最近%@\n\n",
         (unsigned long)dhGlassBackGestureTriggeredCount, (unsigned long)dhGlassBackPopIssuedCount,
         (unsigned long)dhGlassBackPopCompletedCount, (unsigned long)dhGlassBackGestureBlockedCount,
         (unsigned long)dhGlassBackCompetingNavBlockedCount, (unsigned long)dhGlassBackNavSimultaneityDeniedCount,
         (unsigned long)dhGlassBackPresenterPopSuspendCount,
-        dhGlassBackLastContext ?: @"无"];
+        dhGlassBackLastContext ?: @"无", (unsigned long)dhGlassNavPopAllowedCount, (unsigned long)dhGlassNavPopRefusedCount, dhGlassNavPopTrace ?: @"无"];
     [r appendString:@"【目标类（运行时）】\n"];
     for (NSString *name in DHHookTargetNames()) {
         Class cls = objc_getClass([name UTF8String]);
@@ -17398,6 +17402,9 @@ static void DHUpgradeCheckView(UIView *view) {
 
 static __weak UINavigationController *dhGlassBackPopOwner = nil;
 static NSTimeInterval dhGlassBackPopStart = 0;
+// v2.3-1: every pop of the settings nav goes through one gate, whatever
+// asked for it, so a second pop can never land on top of the first.
+// (pop gate counters declared near the top for the diag)
 // v2.3-0: iOS 26 adds a second system back gesture to every navigation
 // controller (interactiveContentPopGestureRecognizer, swipe anywhere).
 // Only interactivePopGestureRecognizer was turned off, so on a third-level
@@ -17503,6 +17510,42 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (id<UIViewControllerInteractiveTransitioning>)navigationController:(UINavigationController *)nc interactionControllerForAnimationController:(id<UIViewControllerAnimatedTransitioning>)ac {
     return self.dhInteraction;
+}
+- (UIViewController *)popViewControllerAnimated:(BOOL)animated {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    BOOL fromPan = self.dhBackPanOwnsPop && self.dhInteraction && self.dhBackPopStartStackCount == self.viewControllers.count;
+    NSArray<NSString *> *symbols = [NSThread callStackSymbols];
+    NSMutableArray<NSString *> *callers = [NSMutableArray array];
+    for (NSUInteger i = 1; i < symbols.count && callers.count < 3; i++) {
+        NSString *line = symbols[i];
+        NSRange bracket = [line rangeOfString:@"["];
+        NSString *frame = bracket.location != NSNotFound ? [line substringFromIndex:bracket.location] : [[line componentsSeparatedByString:@" 0x"].lastObject substringFromIndex:0];
+        if (frame.length > 70) frame = [frame substringToIndex:70];
+        [callers addObject:frame];
+    }
+    NSString *who = fromPan ? @"右滑" : [callers componentsJoinedByString:@" < "];
+    BOOL busy = self.transitionCoordinator != nil;
+    BOOL tooSoon = !fromPan && self.dhLastBackPopStart > 0 && now - self.dhLastBackPopStart < 0.7;
+    if (self.viewControllers.count < 2 || busy || tooSoon) {
+        dhGlassNavPopRefusedCount++;
+        dhGlassNavPopTrace = [NSString stringWithFormat:@"拒绝(%@) stack=%lu 来源=%@", busy ? @"转场中" : (tooSoon ? @"刚返回过" : @"已到根"),
+            (unsigned long)self.viewControllers.count, who];
+        return nil;
+    }
+    if (!fromPan) self.dhLastBackPopStart = now;
+    dhGlassNavPopAllowedCount++;
+    dhGlassNavPopTrace = [NSString stringWithFormat:@"放行 stack=%lu→%lu 来源=%@", (unsigned long)self.viewControllers.count,
+        (unsigned long)self.viewControllers.count - 1, who];
+    return [super popViewControllerAnimated:animated];
+}
+- (NSArray<__kindof UIViewController *> *)popToViewController:(UIViewController *)vc animated:(BOOL)animated {
+    if (self.transitionCoordinator) { dhGlassNavPopRefusedCount++; dhGlassNavPopTrace = @"拒绝(转场中) popTo"; return nil; }
+    return [super popToViewController:vc animated:animated];
+}
+- (NSArray<__kindof UIViewController *> *)popToRootViewControllerAnimated:(BOOL)animated {
+    if (self.transitionCoordinator) { dhGlassNavPopRefusedCount++; dhGlassNavPopTrace = @"拒绝(转场中) popToRoot"; return nil; }
+    dhGlassNavPopTrace = [NSString stringWithFormat:@"popToRoot stack=%lu", (unsigned long)self.viewControllers.count];
+    return [super popToRootViewControllerAnimated:animated];
 }
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g != self.dhBackPan) return YES;
@@ -17643,6 +17686,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
             BOOL locked = DHGlassBackPopLocked(now);
             if (self.viewControllers.count < 2 || self.dhInteraction || self.transitionCoordinator
                 || (!reservedBySelf && locked) || (dhGlassBackPopOwner && dhGlassBackPopOwner != self)
+                || now - self.dhLastBackPopStart < 0.45
                 || (!reservedBySelf && now - self.dhLastBackPopStart < 0.6)) {
                 dhGlassBackGestureBlockedCount++;
                 if (dhGlassBackPopOwner == self) {
@@ -17660,7 +17704,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
             self.dhBackPanOwnsPop = YES;
             DHNavDisableSystemPops(self);
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
-            UIViewController *popped = [self popViewControllerAnimated:YES];
+            UIViewController *popped = [self popViewControllerAnimated:YES];   // passes the gate as 右滑
             if (!popped) {
                 dhGlassBackPopOwner = nil;
                 dhGlassBackPopStart = 0;
@@ -20209,8 +20253,45 @@ static NSString *DHSmoothCursorMountedSummary(void) {
     return [NSString stringWithFormat:@"%lu类[%@] tint透明%lu/非透明%lu 搜索框%lu视图[%@] tint透明%lu 详情{%@}", (unsigned long)sorted.count, classList, (unsigned long)clearCount, (unsigned long)nonClearCount, (unsigned long)searchCount, searchClassList, (unsigned long)searchClearCount, DHSmoothCursorSearchInputSummary()];
 }
 
+// v2.3-1: iOS 26 UITextField keeps its text engine in a field editor
+// subview (_UISearchBarFieldEditor etc.). Both views pass the caret checks,
+// so the field and its editor each got a manager and each drew a caret: the
+// field's in the editor's coordinate space (shifted left, one step behind),
+// the editor's in the right place. Only the editor draws now.
+static BOOL DHSmoothCursorIsFieldEditor(UIView *view) {
+    if (!view || [view isKindOfClass:[UITextField class]]) return NO;
+    NSString *name = NSStringFromClass(object_getClass(view)).lowercaseString;
+    return [name containsString:@"fieldeditor"] && DHSmoothCursorViewSupportsCaret(view);
+}
+static UIView *DHSmoothCursorFieldEditorOf(UIView *field) {
+    if (![field isKindOfClass:[UITextField class]]) return nil;
+    NSMutableArray<UIView *> *level = [NSMutableArray arrayWithArray:field.subviews ?: @[]];
+    for (NSUInteger depth = 0; depth < 4 && level.count; depth++) {
+        NSMutableArray<UIView *> *next = [NSMutableArray array];
+        for (UIView *view in level) {
+            if (DHSmoothCursorIsFieldEditor(view)) return view;
+            [next addObjectsFromArray:view.subviews ?: @[]];
+        }
+        level = next;
+    }
+    return nil;
+}
+static UITextField *DHSmoothCursorOwnerFieldOf(UIView *editor) {
+    if (!DHSmoothCursorIsFieldEditor(editor)) return nil;
+    NSUInteger depth = 0;
+    for (UIView *ancestor = editor.superview; ancestor && depth < 5; ancestor = ancestor.superview, depth++) {
+        if ([ancestor isKindOfClass:[UITextField class]]) return (UITextField *)ancestor;
+    }
+    return nil;
+}
+
 @interface DHSmoothCursorManager : NSObject
 @property (nonatomic, weak) UIView<UITextInput> *inputView;
+@property (nonatomic, weak) UITextField *ownerField;
+@property (nonatomic, strong) UIColor *originalOwnerTintColor;
+@property (nonatomic, assign) BOOL ownerTintCleared;
+@property (nonatomic, strong) UIColor *originalOwnerInsertionPointColor;
+@property (nonatomic, assign) BOOL ownerInsertionPointColorApplied;
 @property (nonatomic, strong) UIView *caretView;
 @property (nonatomic, strong) NSMapTable<UIView *, NSDictionary *> *nativeCaretStates;
 @property (nonatomic, strong) UIColor *originalTintColor;
@@ -20225,6 +20306,7 @@ static NSString *DHSmoothCursorMountedSummary(void) {
 @property (nonatomic, strong) UIColor *originalInsertionPointColor;
 @property (nonatomic, assign) BOOL insertionPointColorApplied;
 - (instancetype)initWithInputView:(UIView<UITextInput> *)input;
+- (BOOL)inputIsEditing;
 - (void)inputBecameFirstResponder;
 - (void)inputResignedFirstResponder;
 - (void)selectionDidChange;
@@ -20252,6 +20334,10 @@ static BOOL DHSmoothCursorNativeCaretIsSuppressed(UIView *view) {
     if (!cursorView) return NO;
     for (UIView *ancestor = view.superview; ancestor; ancestor = ancestor.superview) {
         DHSmoothCursorManager *manager = objc_getAssociatedObject(ancestor, &kDHSmoothCursorManagerKey);
+        if (!manager && [ancestor isKindOfClass:[UITextField class]]) {
+            UIView *editor = DHSmoothCursorFieldEditorOf(ancestor);
+            if (editor) manager = objc_getAssociatedObject(editor, &kDHSmoothCursorManagerKey);
+        }
         if (manager && manager.active && manager.systemCaretHidden) {
             [manager hideSearchNativeCaretViews];
             return YES;
@@ -20298,7 +20384,14 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     self = [super init];
     if (self) {
         _inputView = input;
-        _originalTintColor = input.tintColor ?: [UIColor systemBlueColor];
+        _ownerField = DHSmoothCursorOwnerFieldOf(input);
+        // v2.3-1: the editor inherits UIKit's default blue; the app's colour
+        // (Douyin's yellow) is set on the owning field.
+        UIColor *ownerTint = _ownerField.tintColor;
+        UIColor *ownTint = input.tintColor;
+        if (ownerTint && !DHSmoothCursorColorIsClear(ownerTint)) _originalTintColor = ownerTint;
+        else if (ownTint && !DHSmoothCursorColorIsClear(ownTint)) _originalTintColor = ownTint;
+        else _originalTintColor = [UIColor systemBlueColor];
         _caretView = [[UIView alloc] initWithFrame:CGRectZero];
         _caretView.backgroundColor = _originalTintColor;
         _caretView.userInteractionEnabled = NO;
@@ -20306,11 +20399,15 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
         _nativeCaretStates = [NSMapTable weakToStrongObjectsMapTable];
         _lastCaretReferenceRect = CGRectNull;
         [input addSubview:_caretView];
-        if ([input isKindOfClass:[UITextField class]]) {
-            [(UITextField *)input addTarget:self action:@selector(textInputChanged:) forControlEvents:UIControlEventEditingChanged];
-        }
+        UITextField *changeSource = [input isKindOfClass:[UITextField class]] ? (UITextField *)input : _ownerField;
+        [changeSource addTarget:self action:@selector(textInputChanged:) forControlEvents:UIControlEventEditingChanged];
     }
     return self;
+}
+- (BOOL)inputIsEditing {
+    UIView *input = self.inputView;
+    if (!input) return NO;
+    return input.isFirstResponder || self.ownerField.isFirstResponder;
 }
 - (void)hideSearchNativeCaretViews {
     // v2.3-0: every mounted input, not just ones named like a search field:
@@ -20318,7 +20415,12 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     // own caret next to ours.
     UIView<UITextInput> *input = self.inputView;
     if (!input) return;
-    for (UIView *cursor in DHSmoothCursorNativeCaretViews(input)) {
+    NSMutableArray<UIView *> *cursors = [NSMutableArray arrayWithArray:DHSmoothCursorNativeCaretViews(self.ownerField ?: input)];
+    if (self.ownerField) {
+        for (UIView *cursor in DHSmoothCursorNativeCaretViews(input)) if (![cursors containsObject:cursor]) [cursors addObject:cursor];
+    }
+    for (UIView *cursor in cursors) {
+        if (cursor == self.caretView) continue;
         if (![self.nativeCaretStates objectForKey:cursor]) {
             [self.nativeCaretStates setObject:@{@"hidden": @(cursor.hidden)} forKey:cursor];
         }
@@ -20350,6 +20452,26 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
             input.tintColor = clear;
             self.applyingTint = NO;
         }
+        UITextField *owner = self.ownerField;
+        if (owner && !DHSmoothCursorColorIsClear(owner.tintColor)) {
+            if (!self.ownerTintCleared) self.originalOwnerTintColor = owner.tintColor;
+            else if (owner.tintColor) self.originalOwnerTintColor = owner.tintColor;
+            self.ownerTintCleared = YES;
+            self.applyingTint = YES;
+            owner.tintColor = clear;
+            self.applyingTint = NO;
+        }
+        if (owner && !self.ownerInsertionPointColorApplied) {
+            @try {
+                id traits = [(NSObject *)owner valueForKey:@"textInputTraits"];
+                if (traits) {
+                    id old = [traits valueForKey:@"insertionPointColor"];
+                    self.originalOwnerInsertionPointColor = [old isKindOfClass:[UIColor class]] ? old : nil;
+                    [traits setValue:clear forKey:@"insertionPointColor"];
+                    self.ownerInsertionPointColorApplied = YES;
+                }
+            } @catch (__unused NSException *e) { self.ownerInsertionPointColorApplied = NO; }
+        }
         // v2.3-0: the iOS 17+ caret takes its colour from the input traits'
         // insertion point colour, cached when editing starts, so a tint change
         // afterwards did not always clear it.
@@ -20365,6 +20487,22 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
             } @catch (__unused NSException *e) { self.insertionPointColorApplied = NO; }
         }
     } else {
+        UITextField *owner = self.ownerField;
+        if (self.ownerInsertionPointColorApplied) {
+            @try {
+                id traits = [(NSObject *)owner valueForKey:@"textInputTraits"];
+                [traits setValue:self.originalOwnerInsertionPointColor forKey:@"insertionPointColor"];
+            } @catch (__unused NSException *e) {}
+            self.ownerInsertionPointColorApplied = NO;
+            self.originalOwnerInsertionPointColor = nil;
+        }
+        if (self.ownerTintCleared) {
+            self.ownerTintCleared = NO;
+            self.applyingTint = YES;
+            owner.tintColor = self.originalOwnerTintColor;
+            self.applyingTint = NO;
+            self.originalOwnerTintColor = nil;
+        }
         if (self.insertionPointColorApplied) {
             @try {
                 id traits = [(NSObject *)input valueForKey:@"textInputTraits"];
@@ -20414,7 +20552,7 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
 }
 - (void)updateCaretAnimated:(BOOL)animated {
     UIView<UITextInput> *input = self.inputView;
-    if (!DHSmoothCursorEnabled() || !self.active || !input || !input.window || !input.isFirstResponder) {
+    if (!DHSmoothCursorEnabled() || !self.active || !input || !input.window || ![self inputIsEditing]) {
         [self restoreSearchNativeCaretViews];
         [self applyNativeCaretHidden:NO];
         [self hideCustomCaret];
@@ -20470,14 +20608,14 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     [self startBlinking];
 }
 - (void)pollCaret {
-    if (!self.inputView || !self.inputView.isFirstResponder) {
+    if (!self.inputView || ![self inputIsEditing]) {
         [self inputResignedFirstResponder];
         return;
     }
     [self updateCaretAnimated:YES];
 }
 - (void)textInputChanged:(UITextField *)field {
-    if (field == self.inputView && self.active) [self updateCaretAnimated:YES];
+    if ((field == self.inputView || field == self.ownerField) && self.active) [self updateCaretAnimated:YES];
 }
 - (void)stopPolling {
     [self.pollTimer invalidate];
@@ -20485,7 +20623,7 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
 }
 - (void)startPolling {
     [self stopPolling];
-    if (!self.active || !self.inputView.isFirstResponder || !DHSmoothCursorEnabled()) return;
+    if (!self.active || ![self inputIsEditing] || !DHSmoothCursorEnabled()) return;
     __weak typeof(self) weakSelf = self;
     self.pollTimer = [NSTimer timerWithTimeInterval:DHSmoothCursorPollInterval() repeats:YES block:^(__unused NSTimer *timer) {
         [weakSelf pollCaret];
@@ -20493,7 +20631,7 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     [[NSRunLoop mainRunLoop] addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
 }
 - (void)inputBecameFirstResponder {
-    if (!DHSmoothCursorEnabled() || !self.inputView.window || !self.inputView.isFirstResponder) return;
+    if (!DHSmoothCursorEnabled() || !self.inputView.window || ![self inputIsEditing]) return;
     if (self.active) { [self updateCaretAnimated:NO]; return; }
     self.active = YES;
     [self updateCaretAnimated:NO];
@@ -20507,10 +20645,10 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     [self hideCustomCaret];
 }
 - (void)selectionDidChange {
-    if (self.active && self.inputView.isFirstResponder) [self updateCaretAnimated:YES];
+    if (self.active && [self inputIsEditing]) [self updateCaretAnimated:YES];
 }
 - (void)settingsDidChange {
-    if (self.active && self.inputView.isFirstResponder) {
+    if (self.active && [self inputIsEditing]) {
         [self stopBlinking];
         if (!self.pollTimer.valid || fabs(self.pollTimer.timeInterval - DHSmoothCursorPollInterval()) > 0.001) [self startPolling];
         [self updateCaretAnimated:NO];
@@ -20518,16 +20656,24 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
 }
 - (void)stop {
     [self inputResignedFirstResponder];
-    if ([self.inputView isKindOfClass:[UITextField class]]) {
-        [(UITextField *)self.inputView removeTarget:self action:@selector(textInputChanged:) forControlEvents:UIControlEventEditingChanged];
-    }
+    UITextField *changeSource = [self.inputView isKindOfClass:[UITextField class]] ? (UITextField *)self.inputView : self.ownerField;
+    [changeSource removeTarget:self action:@selector(textInputChanged:) forControlEvents:UIControlEventEditingChanged];
     [self.caretView removeFromSuperview];
 }
 - (void)dealloc { [self stop]; }
 @end
 
-static void DHSmoothCursorTintDidChange(UIView *view) {
+// v2.3-1: a UITextField's caret is drawn by its field editor's manager.
+static DHSmoothCursorManager *DHSmoothCursorManagerForView(UIView *view) {
+    if (!view) return nil;
     DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    if (manager || ![view isKindOfClass:[UITextField class]]) return manager;
+    UIView *editor = DHSmoothCursorFieldEditorOf(view);
+    return editor ? objc_getAssociatedObject(editor, &kDHSmoothCursorManagerKey) : nil;
+}
+static void DHSmoothCursorTintDidChange(UIView *view) {
+    DHSmoothCursorManager *manager = DHSmoothCursorManagerForView(view);
+    if (manager.applyingTint) return;
     [manager tintColorDidChange];
 }
 
@@ -20567,10 +20713,27 @@ static void DHSmoothCursorAttachToView(UIView *view) {
         DHSmoothCursorRecordUnsupportedCandidate(view);
         return;
     }
-    // A protocol-adopting container can expose text APIs while its real
-    // caret lives in a child view.  Mount only the active first responder so
-    // we never draw a second caret on such a wrapper.
-    if (!view.isFirstResponder) return;
+    // v2.3-1: one caret per field. A UITextField with a field editor hands
+    // the caret to the editor and drops any manager it had itself.
+    if ([view isKindOfClass:[UITextField class]]) {
+        UIView *editor = DHSmoothCursorFieldEditorOf(view);
+        if (editor) {
+            if (objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey)) DHSmoothCursorDetachFromView(view);
+            if (view.isFirstResponder) DHSmoothCursorAttachToView(editor);
+            return;
+        }
+    }
+    UITextField *ownerField = DHSmoothCursorOwnerFieldOf(view);
+    if (ownerField) {
+        if (objc_getAssociatedObject(ownerField, &kDHSmoothCursorManagerKey)) DHSmoothCursorDetachFromView(ownerField);
+        if (!ownerField.isFirstResponder && !view.isFirstResponder) return;
+        if (!ownerField.enabled) return;
+    } else {
+        // A protocol-adopting container can expose text APIs while its real
+        // caret lives in a child view.  Mount only the active first responder so
+        // we never draw a second caret on such a wrapper.
+        if (!view.isFirstResponder) return;
+    }
     [gDHSmoothCursorUnsupportedCandidates removeObject:view];
     objc_setAssociatedObject(view, &kDHSmoothCursorCandidateRecordedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if ([view isKindOfClass:[UITextView class]] && !((UITextView *)view).editable) return;
@@ -20582,13 +20745,13 @@ static void DHSmoothCursorAttachToView(UIView *view) {
         if (!gDHSmoothCursorInputs) gDHSmoothCursorInputs = [NSHashTable weakObjectsHashTable];
         [gDHSmoothCursorInputs addObject:view];
     }
-    if (view.isFirstResponder && !manager.active) [manager inputBecameFirstResponder];
+    if ((view.isFirstResponder || ownerField.isFirstResponder) && !manager.active) [manager inputBecameFirstResponder];
 }
 static void DHSmoothCursorAttachSearchBar(UISearchBar *searchBar) {
     UITextField *searchField = DHSmoothCursorSearchTextField(searchBar);
     if (!searchField) return;
     DHSmoothCursorAttachToView(searchField);
-    DHSmoothCursorManager *manager = objc_getAssociatedObject(searchField, &kDHSmoothCursorManagerKey);
+    DHSmoothCursorManager *manager = DHSmoothCursorManagerForView(searchField);
     [manager tintColorDidChange];
 }
 static void DHSmoothCursorAppendSearchInput(NSMutableArray<UIView *> *inputs, UIView *view) {
@@ -20625,7 +20788,8 @@ static NSString *DHSmoothCursorSearchInputSummary(void) {
             }
         }
         NSString *owner = pluginSearch ? @"插件" : @"抖音";
-        DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+        DHSmoothCursorManager *manager = DHSmoothCursorManagerForView(view);
+        if (manager && manager.inputView != view) owner = [owner stringByAppendingString:@"·编辑器绘制"];
         BOOL tintClear = DHSmoothCursorColorIsClear(view.tintColor);
         NSArray<UIView *> *systemCursors = DHSmoothCursorNativeCaretViews(view);
         NSUInteger visibleSystem = 0;
@@ -20655,12 +20819,12 @@ static void DHSmoothCursorWindowDidChange(UIView *view) {
 }
 static void DHSmoothCursorResponderDidChange(UIView *view, BOOL becameFirstResponder) {
     if (becameFirstResponder) DHSmoothCursorAttachToView(view);
-    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    DHSmoothCursorManager *manager = DHSmoothCursorManagerForView(view);
     if (becameFirstResponder) [manager inputBecameFirstResponder];
-    else [manager inputResignedFirstResponder];
+    else if (![manager inputIsEditing]) [manager inputResignedFirstResponder];
 }
 static void DHSmoothCursorSelectionDidChange(UIView *view) {
-    DHSmoothCursorManager *manager = objc_getAssociatedObject(view, &kDHSmoothCursorManagerKey);
+    DHSmoothCursorManager *manager = DHSmoothCursorManagerForView(view);
     [manager selectionDidChange];
 }
 static void DHSmoothCursorScanViewTree(UIView *root) {
