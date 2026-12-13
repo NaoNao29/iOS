@@ -278,10 +278,11 @@ struct PhotoCompositionView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    private var paramLine: String? {
-        var entries: [(key: String, text: String)] = []
+    /// 第二行片段：普通参数统一字号，自定义参数用它自己的字号
+    private var paramSegments: [(key: String, text: String, fontSize: Double)] {
+        var entries: [(key: String, text: String, fontSize: Double)] = []
         func add(_ key: String, _ show: Bool, _ value: String?) {
-            if show, let value { entries.append((key, value)) }
+            if show, let value { entries.append((key, value, settings.paramFontSize)) }
         }
         add("focal", settings.showFocal, exif.focal)
         add("aperture", settings.showAperture, exif.aperture)
@@ -291,19 +292,29 @@ struct PhotoCompositionView: View {
         add("date", settings.showDate, exif.date)
         add("size", settings.showSize, exif.size)
         for custom in settings.customParams where custom.show && !custom.text.isEmpty {
-            entries.append(("custom-\(custom.id.uuidString)", custom.text))
+            entries.append(("custom-\(custom.id.uuidString)", custom.text, custom.fontSize))
         }
-        // 按用户排序排第二行，没排过的按默认顺序跟在后面
         let order = settings.paramOrder
         entries.sort { a, b in
-            let ia = order.firstIndex(of: a.key) ?? Int.max
-            let ib = order.firstIndex(of: b.key) ?? Int.max
-            return ia < ib
+            (order.firstIndex(of: a.key) ?? Int.max) < (order.firstIndex(of: b.key) ?? Int.max)
         }
-        return entries.isEmpty ? nil : entries.map(\.text).joined(separator: " ")
+        return entries
     }
 
-    private var hasParams: Bool { brandLine != nil || paramLine != nil }
+    private var paramAttributed: AttributedString? {
+        let segs = paramSegments
+        guard !segs.isEmpty else { return nil }
+        var result = AttributedString()
+        for (i, seg) in segs.enumerated() {
+            if i > 0 { result += AttributedString(" ") }
+            var part = AttributedString(seg.text)
+            part.font = .system(size: CGFloat(seg.fontSize) * sf, weight: .medium)
+            result += part
+        }
+        return result
+    }
+
+    private var hasParams: Bool { brandLine != nil || !paramSegments.isEmpty }
 
     private var alignment: HorizontalAlignment {
         switch settings.paramAlignment {
@@ -334,9 +345,8 @@ struct PhotoCompositionView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.2)
             }
-            if let params = paramLine {
+            if let params = paramAttributed {
                 Text(params)
-                    .font(.system(size: CGFloat(settings.paramFontSize) * sf, weight: .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.2)
             }
@@ -677,6 +687,19 @@ struct PhotoDetailView: View {
                             .buttonStyle(.pressSpring)
                         }
                         .frame(height: 30)
+                        HStack(spacing: 10) {
+                            Text("字号")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .frame(width: 36, alignment: .leading)
+                            Slider(value: customFontBinding(item, custom), in: 8...40)
+                            Text("\(Int(custom.fontSize.rounded()))")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundColor(.secondary)
+                                .frame(width: 28, alignment: .trailing)
+                        }
+                        .frame(height: 28)
+                        .padding(.leading, 34)
                     }
 
                     // 第二行参数排序（品牌机型固定第一行）
@@ -844,6 +867,22 @@ struct PhotoDetailView: View {
     }
 
     /// 第二行全部参数 key，按当前排序（没排过的按默认顺序补后面）
+    private func customFontBinding(_ item: PhotoItem, _ custom: CustomPhotoParam) -> Binding<Double> {
+        Binding(
+            get: {
+                store.items.first { $0.id == item.id }?.settings.customParams
+                    .first { $0.id == custom.id }?.fontSize ?? custom.fontSize
+            },
+            set: { newValue in
+                store.updateSettings(id: item.id) { s in
+                    if let i = s.customParams.firstIndex(where: { $0.id == custom.id }) {
+                        s.customParams[i].fontSize = newValue
+                    }
+                }
+            }
+        )
+    }
+
     private func orderedParamKeys(_ item: PhotoItem) -> [String] {
         var keys = ["focal", "aperture", "shutter", "iso", "lens", "date", "size"]
         keys += item.settings.customParams.map { "custom-\($0.id.uuidString)" }
