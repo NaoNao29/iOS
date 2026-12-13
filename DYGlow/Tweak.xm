@@ -494,7 +494,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.2-9"
+#define DH_PLUGIN_VERSION @"2.3-0"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -17398,6 +17398,23 @@ static void DHUpgradeCheckView(UIView *view) {
 
 static __weak UINavigationController *dhGlassBackPopOwner = nil;
 static NSTimeInterval dhGlassBackPopStart = 0;
+// v2.3-0: iOS 26 adds a second system back gesture to every navigation
+// controller (interactiveContentPopGestureRecognizer, swipe anywhere).
+// Only interactivePopGestureRecognizer was turned off, so on a third-level
+// page our pan popped once and the system content pan popped again.
+static UIGestureRecognizer *DHNavContentPopGesture(UINavigationController *nav) {
+    if (!nav) return nil;
+    SEL sel = NSSelectorFromString(@"interactiveContentPopGestureRecognizer");
+    if (![nav respondsToSelector:sel]) return nil;
+    id g = nil;
+    @try { g = [nav valueForKey:@"interactiveContentPopGestureRecognizer"]; } @catch (__unused NSException *e) { g = nil; }
+    return [g isKindOfClass:[UIGestureRecognizer class]] ? (UIGestureRecognizer *)g : nil;
+}
+static void DHNavDisableSystemPops(UINavigationController *nav) {
+    if (!nav) return;
+    nav.interactivePopGestureRecognizer.enabled = NO;
+    DHNavContentPopGesture(nav).enabled = NO;
+}
 static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     UINavigationController *owner = dhGlassBackPopOwner;
     if (owner && dhGlassBackPopStart > 0 && now - dhGlassBackPopStart >= 1.2 && !owner.transitionCoordinator) {
@@ -17427,7 +17444,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     self.delegate = self;
     [self dhInstallBackground];
     DHGlassStyleNavBar(self);
-    self.interactivePopGestureRecognizer.enabled = NO;
+    DHNavDisableSystemPops(self);
     // v1.69 (item 7): the floating card does not touch the screen edge, so
     // a screen-edge pan only fired by luck. A plain pan that starts in the
     // left part of the page and moves right drives the pop instead.
@@ -17443,8 +17460,8 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    // Keep UIKit's native pop recognizer disabled after nested transitions.
-    self.interactivePopGestureRecognizer.enabled = NO;
+    // Keep UIKit's native pop recognizers disabled after nested transitions.
+    DHNavDisableSystemPops(self);
 }
 - (void)dealloc {
     if (self.dhThemeToken) [[NSNotificationCenter defaultCenter] removeObserver:self.dhThemeToken];
@@ -17501,6 +17518,9 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
         top ? (NSStringFromClass(object_getClass(top)) ?: @"?") : @"无页面",
         (unsigned long)self.viewControllers.count, DHSettingsIsFloating(self) ? @"是" : @"否",
         presenterName, (unsigned long)presenterNav.viewControllers.count, presenterNav.interactivePopGestureRecognizer.enabled ? @"开" : @"关"];
+    UIGestureRecognizer *ownContentPop = DHNavContentPopGesture(self);
+    dhGlassBackLastContext = [dhGlassBackLastContext stringByAppendingFormat:@" 系统全屏返回%@",
+        ownContentPop ? (ownContentPop.enabled ? @"开" : @"关") : @"无"];
     if (dhGlassBackPopOwner && dhGlassBackPopOwner != self) {
         dhGlassBackCompetingNavBlockedCount++;
         dhGlassBackGestureBlockedCount++;
@@ -17544,6 +17564,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     if (g != self.dhBackPan) return NO;
     BOOL otherNavigationBack = [other isKindOfClass:[UIScreenEdgePanGestureRecognizer class]]
+        || other == self.interactivePopGestureRecognizer || other == DHNavContentPopGesture(self)
         || ([other isKindOfClass:[UIPanGestureRecognizer class]] && [other.delegate isKindOfClass:[DHGlassNavController class]]);
     if (otherNavigationBack) {
         dhGlassBackNavSimultaneityDeniedCount++;
@@ -17577,7 +17598,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
     self.dhBackPanOwnsPop = NO;
     self.dhBackGestureReserved = NO;
     self.dhBackPopStartStackCount = 0;
-    self.interactivePopGestureRecognizer.enabled = NO;
+    DHNavDisableSystemPops(self);
     [self dhLayoutTopFade];
 }
 - (void)dhLayoutTopFade {
@@ -17637,6 +17658,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
             dhGlassBackPopOwner = self;
             self.dhBackPopStartStackCount = self.viewControllers.count;
             self.dhBackPanOwnsPop = YES;
+            DHNavDisableSystemPops(self);
             self.dhInteraction = [[UIPercentDrivenInteractiveTransition alloc] init];
             UIViewController *popped = [self popViewControllerAnimated:YES];
             if (!popped) {
@@ -17698,6 +17720,8 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 @property (nonatomic, strong) id dhThemeToken;
 @property (nonatomic, weak) UIGestureRecognizer *dhPresenterPopGesture;
 @property (nonatomic, assign) BOOL dhPresenterPopGestureWasEnabled;
+@property (nonatomic, weak) UIGestureRecognizer *dhPresenterContentPopGesture;
+@property (nonatomic, assign) BOOL dhPresenterContentPopGestureWasEnabled;
 @end
 @implementation DHFloatingPanelController
 - (instancetype)init {
@@ -17745,6 +17769,7 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
 }
 - (void)dealloc {
     self.dhPresenterPopGesture.enabled = self.dhPresenterPopGestureWasEnabled;
+    self.dhPresenterContentPopGesture.enabled = self.dhPresenterContentPopGestureWasEnabled;
     if (self.dhThemeToken) [[NSNotificationCenter defaultCenter] removeObserver:self.dhThemeToken];
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -17761,11 +17786,22 @@ static BOOL DHGlassBackPopLocked(NSTimeInterval now) {
             dhGlassBackPresenterPopSuspendCount++;
         }
     }
+    UIGestureRecognizer *presenterContentPop = DHNavContentPopGesture(presenterNav);
+    if (presenterContentPop && !self.dhPresenterContentPopGesture) {
+        self.dhPresenterContentPopGesture = presenterContentPop;
+        self.dhPresenterContentPopGestureWasEnabled = presenterContentPop.enabled;
+        if (presenterContentPop.enabled) {
+            presenterContentPop.enabled = NO;
+            dhGlassBackPresenterPopSuspendCount++;
+        }
+    }
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     self.dhPresenterPopGesture.enabled = self.dhPresenterPopGestureWasEnabled;
     self.dhPresenterPopGesture = nil;
+    self.dhPresenterContentPopGesture.enabled = self.dhPresenterContentPopGestureWasEnabled;
+    self.dhPresenterContentPopGesture = nil;
 }
 - (void)dhInstallCardBackground {
     [self.dhCardBG removeFromSuperview];
@@ -20053,16 +20089,33 @@ static BOOL DHSmoothCursorIsSearchInput(UIView *view) {
     }
     return NO;
 }
+// v2.3-0: iOS 17+ draws the caret through UITextSelectionDisplayInteraction;
+// its cursorView is the real system caret even when it does not sit under a
+// class name we recognise, so it is collected from the interaction as well.
+static void DHSmoothCursorAddInteractionCursors(UIView *view, NSMutableArray<UIView *> *found) {
+    static Class displayClass = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ displayClass = NSClassFromString(@"UITextSelectionDisplayInteraction"); });
+    if (!displayClass || ![view respondsToSelector:@selector(interactions)]) return;
+    for (id<UIInteraction> interaction in view.interactions) {
+        if (![(NSObject *)interaction isKindOfClass:displayClass]) continue;
+        id cursor = nil;
+        @try { cursor = [(NSObject *)interaction valueForKey:@"cursorView"]; } @catch (__unused NSException *e) { cursor = nil; }
+        if ([cursor isKindOfClass:[UIView class]] && ![found containsObject:cursor]) [found addObject:(UIView *)cursor];
+    }
+}
 static NSArray<UIView *> *DHSmoothCursorNativeCaretViews(UIView *input) {
     if (!input) return @[];
     NSMutableArray<UIView *> *found = [NSMutableArray array];
+    DHSmoothCursorAddInteractionCursors(input, found);
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:input.subviews ?: @[]];
     while (stack.count) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         NSString *className = NSStringFromClass(object_getClass(view)).lowercaseString;
-        if ([className containsString:@"textcursor"] || [className containsString:@"cursorview"]
-            || [className containsString:@"caretview"]) [found addObject:view];
+        if (([className containsString:@"textcursor"] || [className containsString:@"cursorview"]
+            || [className containsString:@"caretview"]) && ![found containsObject:view]) [found addObject:view];
+        DHSmoothCursorAddInteractionCursors(view, found);
         [stack addObjectsFromArray:view.subviews ?: @[]];
     }
     return found;
@@ -20074,7 +20127,14 @@ static BOOL DHSmoothCursorCaretRectIsUsable(CGRect rect) {
         && rect.size.height > 0;
 }
 static CGRect DHSmoothCursorCaretRectForInput(UIView<UITextInput> *input, UITextPosition *position, NSString **source) {
+    // v2.3-0: the live UITextInput rect first. It is laid out at the moment
+    // of the edit, while the hidden system caret view only moves on UIKit's
+    // next layout pass, so following it made our caret lag one step behind.
     if (source) *source = @"UITextInput";
+    CGRect liveRect = CGRectNull;
+    @try { liveRect = [input caretRectForPosition:position]; }
+    @catch (__unused NSException *exception) { liveRect = CGRectNull; }
+    if (DHSmoothCursorCaretRectIsUsable(liveRect)) return liveRect;
     if (DHSmoothCursorIsSearchInput(input)) {
         CGRect nativeRect = CGRectNull;
         CGFloat tallest = 0;
@@ -20162,6 +20222,8 @@ static NSString *DHSmoothCursorMountedSummary(void) {
 @property (nonatomic, assign) CGRect lastFrame;
 @property (nonatomic, assign) CGRect lastCaretReferenceRect;
 @property (nonatomic, copy) NSString *caretRectSource;
+@property (nonatomic, strong) UIColor *originalInsertionPointColor;
+@property (nonatomic, assign) BOOL insertionPointColorApplied;
 - (instancetype)initWithInputView:(UIView<UITextInput> *)input;
 - (void)inputBecameFirstResponder;
 - (void)inputResignedFirstResponder;
@@ -20178,6 +20240,7 @@ static NSString *DHSmoothCursorMountedSummary(void) {
 - (void)hideCustomCaret;
 - (void)stopBlinking;
 - (void)startBlinking;
+- (void)startBlinkingAfter:(CFTimeInterval)delay;
 - (void)stop;
 @end
 
@@ -20189,7 +20252,7 @@ static BOOL DHSmoothCursorNativeCaretIsSuppressed(UIView *view) {
     if (!cursorView) return NO;
     for (UIView *ancestor = view.superview; ancestor; ancestor = ancestor.superview) {
         DHSmoothCursorManager *manager = objc_getAssociatedObject(ancestor, &kDHSmoothCursorManagerKey);
-        if (manager && manager.active && DHSmoothCursorIsSearchInput(ancestor)) {
+        if (manager && manager.active && manager.systemCaretHidden) {
             [manager hideSearchNativeCaretViews];
             return YES;
         }
@@ -20250,8 +20313,11 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     return self;
 }
 - (void)hideSearchNativeCaretViews {
+    // v2.3-0: every mounted input, not just ones named like a search field:
+    // Douyin's home / message search boxes are custom classes and kept their
+    // own caret next to ours.
     UIView<UITextInput> *input = self.inputView;
-    if (!input || !DHSmoothCursorIsSearchInput(input)) return;
+    if (!input) return;
     for (UIView *cursor in DHSmoothCursorNativeCaretViews(input)) {
         if (![self.nativeCaretStates objectForKey:cursor]) {
             [self.nativeCaretStates setObject:@{@"hidden": @(cursor.hidden)} forKey:cursor];
@@ -20284,7 +20350,29 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
             input.tintColor = clear;
             self.applyingTint = NO;
         }
+        // v2.3-0: the iOS 17+ caret takes its colour from the input traits'
+        // insertion point colour, cached when editing starts, so a tint change
+        // afterwards did not always clear it.
+        if (!self.insertionPointColorApplied) {
+            @try {
+                id traits = [(NSObject *)input valueForKey:@"textInputTraits"];
+                if (traits) {
+                    id old = [traits valueForKey:@"insertionPointColor"];
+                    self.originalInsertionPointColor = [old isKindOfClass:[UIColor class]] ? old : nil;
+                    [traits setValue:clear forKey:@"insertionPointColor"];
+                    self.insertionPointColorApplied = YES;
+                }
+            } @catch (__unused NSException *e) { self.insertionPointColorApplied = NO; }
+        }
     } else {
+        if (self.insertionPointColorApplied) {
+            @try {
+                id traits = [(NSObject *)input valueForKey:@"textInputTraits"];
+                [traits setValue:self.originalInsertionPointColor forKey:@"insertionPointColor"];
+            } @catch (__unused NSException *e) {}
+            self.insertionPointColorApplied = NO;
+            self.originalInsertionPointColor = nil;
+        }
         if (self.systemCaretHidden) {
             if (current && !DHSmoothCursorColorIsClear(current)) self.originalTintColor = current;
             UIColor *restore = self.originalTintColor ?: [UIColor systemBlueColor];
@@ -20312,9 +20400,11 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     [self.caretView.layer removeAnimationForKey:@"dh_smooth_cursor_blink"];
     self.caretView.alpha = 1.0;
 }
-- (void)startBlinking {
+- (void)startBlinking { [self startBlinkingAfter:0]; }
+- (void)startBlinkingAfter:(CFTimeInterval)delay {
     if (self.caretView.hidden || [self.caretView.layer animationForKey:@"dh_smooth_cursor_blink"]) return;
     CABasicAnimation *blink = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    if (delay > 0) blink.beginTime = CACurrentMediaTime() + delay;
     blink.fromValue = @1.0;
     blink.toValue = @0.12;
     blink.duration = DHSmoothCursorBlinkInterval();
@@ -20363,7 +20453,7 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     self.caretView.hidden = NO;
     [input bringSubviewToFront:self.caretView];
     if (changed) {
-        if (animated && self.hasLastFrame && !DHSmoothCursorIsSearchInput(input)) {
+        if (animated && self.hasLastFrame) {
             [UIView animateWithDuration:DHSmoothCursorDuration() delay:0
                 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                 animations:^{ self.caretView.frame = target; } completion:nil];
@@ -20372,6 +20462,10 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
         }
         self.lastFrame = target;
         self.hasLastFrame = YES;
+        // v2.3-0: stay solid while moving / typing, blink again after a pause
+        [self stopBlinking];
+        [self startBlinkingAfter:0.5];
+        return;
     }
     [self startBlinking];
 }
@@ -20383,7 +20477,7 @@ static NSString *DHSmoothCursorSliderTitle(NSInteger tag) {
     [self updateCaretAnimated:YES];
 }
 - (void)textInputChanged:(UITextField *)field {
-    if (field == self.inputView && self.active) [self updateCaretAnimated:!DHSmoothCursorIsSearchInput(field)];
+    if (field == self.inputView && self.active) [self updateCaretAnimated:YES];
 }
 - (void)stopPolling {
     [self.pollTimer invalidate];
