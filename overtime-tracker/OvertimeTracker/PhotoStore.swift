@@ -20,10 +20,17 @@ struct PhotoEXIF: Codable {
     var size: String? = nil       // 4000×3000
 }
 
+struct CustomPhotoParam: Codable, Identifiable {
+    var id: UUID = UUID()
+    var text: String
+    var show: Bool = true
+    var fontSize: Double = 13
+}
+
 struct PhotoSettings: Codable {
     var blur: Double = 28            // 模糊程度 0-60
     var shadowRadius: Double = 24    // 阴影大小 0-60
-    var shadowOpacity: Double = 0.45 // 阴影重度 0-0.8
+    var shadowOpacity: Double = 0.45 // 阴影重度 0-1
     var cornerRadius: Double = 16    // 本体圆角 0-40
     var showBrand: Bool = true
     var showModel: Bool = false
@@ -34,6 +41,16 @@ struct PhotoSettings: Codable {
     var showLens: Bool = false
     var showDate: Bool = false
     var showSize: Bool = false
+    var showBackground: Bool = true  // 要不要底层图片
+    var backgroundStyle: Int = 0     // 不要底层时底色：0黑 1白 2灰
+    var paramPosition: Int = 0       // 参数位置：0照片下方 1照片上方 2图内底部 3图内顶部
+    var paramAlignment: Int = 1      // 参数对齐：0左 1中 2右
+    var fontSizes: [String: Double] = [:] // 每个参数单独字号，key 见 PhotoCompositionView
+    var customParams: [CustomPhotoParam] = [] // 用户自定义参数
+
+    func fontSize(for key: String) -> Double {
+        fontSizes[key] ?? ((key == "brand" || key == "model") ? 17 : 13)
+    }
 }
 
 struct PhotoItem: Codable, Identifiable {
@@ -62,6 +79,12 @@ extension PhotoSettings {
         showLens = try c.decodeIfPresent(Bool.self, forKey: .showLens) ?? d.showLens
         showDate = try c.decodeIfPresent(Bool.self, forKey: .showDate) ?? d.showDate
         showSize = try c.decodeIfPresent(Bool.self, forKey: .showSize) ?? d.showSize
+        showBackground = try c.decodeIfPresent(Bool.self, forKey: .showBackground) ?? d.showBackground
+        backgroundStyle = try c.decodeIfPresent(Int.self, forKey: .backgroundStyle) ?? d.backgroundStyle
+        paramPosition = try c.decodeIfPresent(Int.self, forKey: .paramPosition) ?? d.paramPosition
+        paramAlignment = try c.decodeIfPresent(Int.self, forKey: .paramAlignment) ?? d.paramAlignment
+        fontSizes = try c.decodeIfPresent([String: Double].self, forKey: .fontSizes) ?? d.fontSizes
+        customParams = try c.decodeIfPresent([CustomPhotoParam].self, forKey: .customParams) ?? d.customParams
     }
 }
 
@@ -126,8 +149,15 @@ final class PhotoStore: ObservableObject {
     }
 
     func delete(_ item: PhotoItem) {
-        try? FileManager.default.removeItem(at: fileURL(for: item))
-        items.removeAll { $0.id == item.id }
+        delete(ids: [item.id])
+    }
+
+    /// 批量删除
+    func delete(ids: Set<UUID>) {
+        for item in items where ids.contains(item.id) {
+            try? FileManager.default.removeItem(at: fileURL(for: item))
+        }
+        items.removeAll { ids.contains($0.id) }
         save()
     }
 
@@ -152,6 +182,11 @@ final class PhotoStore: ObservableObject {
         let img = UIImage(cgImage: cg)
         cache.setObject(img, forKey: key)
         return img
+    }
+
+    /// 原图（不下采样），导出用，保证画质不降低。
+    func fullImage(for item: PhotoItem) -> UIImage? {
+        UIImage(contentsOfFile: fileURL(for: item).path)
     }
 
     // MARK: EXIF
