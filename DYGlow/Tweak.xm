@@ -248,6 +248,7 @@ static NSString *dhMsgFoldProbe = nil;      // v2.3-6
 static CFAbsoluteTime dhMsgForceBlockUntil = 0;   // v2.3-6: 一键已读 always blocks receipts for 10s
 static BOOL DHMsgForceBlockActive(void) { return CFAbsoluteTimeGetCurrent() < dhMsgForceBlockUntil; }   // v2.3-5: message page probe (for 收起聊天 / 一键已读)
 static char kDHMsgIsInteractionKey, kDHMsgHidByUsKey, kDHMsgLongPressKey;   // v2.3-6
+static void DHMsgInstallTitleLongPress(UIViewController *vc);   // v2.3-6 forward decl (build fix)
 static char kDHTapRectKey;   // v2.3-4: rect of the tapped settings row, for popover anchoring
 static char kDHIconPickerDelegateKey;
 @interface DHIconPickerDelegate : NSObject <PHPickerViewControllerDelegate>
