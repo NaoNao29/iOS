@@ -6,6 +6,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
+#import "DHIconPackLine.h"   // v2.3-4: built-in icon pack Line
 #import <string.h>
 #import <stdlib.h>
 #import <stdint.h>
@@ -237,6 +238,10 @@ static CGFloat DHGlobalScaleValue(BOOL right);
 static NSArray<NSArray<NSString *> *> *DHIconSpecs(void);   // v1.7-24
 static NSString *DHIconPath(NSString *file);
 static void DHIconCacheReset(void);
+static BOOL DHIconFileExists(NSString *file);   // v2.3-4: plain or @3x
+static NSString *DHIcon3xName(NSString *file);
+static NSString *DHIconPackName(void);
+static char kDHTapRectKey;   // v2.3-4: rect of the tapped settings row, for popover anchoring
 static char kDHIconPickerDelegateKey;
 @interface DHIconPickerDelegate : NSObject <PHPickerViewControllerDelegate>
 @property (nonatomic, copy) NSString *fileName;
@@ -499,7 +504,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-3"
+#define DH_PLUGIN_VERSION @"2.3-4"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -15342,9 +15347,10 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         if (indexPath.row == 4) return DHSettingsNavCell(tableView, @"昵称文案缩放", DHScaleDisplay(NO), @"arrow.down.right.and.arrow.up.left");
         if (indexPath.row >= 5 && indexPath.row < 5 + (NSInteger)DHIconSpecs().count) {
             NSArray *spec = DHIconSpecs()[(NSUInteger)(indexPath.row - 5)];
-            BOOL has = [[NSFileManager defaultManager] fileExistsAtPath:DHIconPath(spec[1])];
+            BOOL has = DHIconFileExists(spec[1]);
             return DHSettingsNavCell(tableView, spec[0], has ? @"已设置" : @"默认", spec[2]);
         }
+        if (indexPath.row == 12) return DHSettingsNavCell(tableView, @"内置图标", DHIconPackName(), @"square.grid.2x2");   // v2.3-4
         if (indexPath.row == 1) return DHSettingsNavCell(tableView, @"主题颜色", DHAccentOptions()[DHAccentIndex()][0], @"paintpalette");
         if (indexPath.row == 3) return DHSettingsNavCell(tableView, @"双指面板风格", DHPanelStyleName(DHPanelStyle()), @"square.on.square");
         return DHSettingsNavCell(tableView, @"主题", @"", @"circle.lefthalf.filled");
@@ -15593,7 +15599,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
 - (void)dhPickIconAtIndex:(NSInteger)idx {   // v1.7-24
     NSArray *spec = DHIconSpecs()[(NSUInteger)idx];
     NSString *file = spec[1];
-    BOOL has = [[NSFileManager defaultManager] fileExistsAtPath:DHIconPath(file)];
+    BOOL has = DHIconFileExists(file);
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:spec[0] message:@"选一张透明底 PNG 效果最好，滑到下一个视频后生效。" preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     [sheet addAction:[UIAlertAction actionWithTitle:@"从相册选择" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
@@ -15611,15 +15617,47 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     if (has) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
             [[NSFileManager defaultManager] removeItemAtPath:DHIconPath(file) error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:DHIconPath(DHIcon3xName(file)) error:nil];   // v2.3-4
             DHIconCacheReset();
             DHShowToast(@"已恢复默认，滑到下一个视频生效");
             [weakSelf.tableView reloadData];
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    // v2.3-4: open from the tapped row (it was pinned to y=100, so it floated by the status bar).
+    NSValue *tap = objc_getAssociatedObject(self, &kDHTapRectKey);
+    CGRect src = tap ? [tap CGRectValue] : CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
     sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 100, 1, 1);
+    sheet.popoverPresentationController.sourceRect = src;
+    sheet.popoverPresentationController.permittedArrowDirections = UIPopoverArrowDirectionUp | UIPopoverArrowDirectionDown;
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)dhPickIconPack {   // v2.3-4: one tap applies or clears the whole built-in pack
+    __weak typeof(self) weakSelf = self;
+    NSInteger cur = [DHIconPackName() isEqualToString:@"Line"] ? 1 : 0;
+    [DHGlassOptionPanelViewController showFrom:self title:@"内置图标" options:@[@"默认", @"Line"] current:cur onSelect:^(NSInteger index) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        // Either way the single-icon overrides go, so the pack (or default) shows everywhere.
+        for (NSArray *spec in DHIconSpecs()) {
+            [fm removeItemAtPath:DHIconPath(spec[1]) error:nil];
+            [fm removeItemAtPath:DHIconPath(DHIcon3xName(spec[1])) error:nil];
+        }
+        BOOL ok = YES;
+        if (index == 1) {
+            for (NSArray *item in DHIconPackLineData()) {
+                NSData *png = [[NSData alloc] initWithBase64EncodedString:item[1] options:0];
+                if (!png || ![png writeToFile:DHIconPath([item[0] stringByAppendingString:@"@3x.png"]) atomically:YES]) ok = NO;
+            }
+            [DHDefaults() setObject:@"Line" forKey:@"DYGlowIconPack"];
+        } else {
+            [DHDefaults() removeObjectForKey:@"DYGlowIconPack"];
+        }
+        [DHDefaults() synchronize]; DHPrefCacheReset();
+        DHIconCacheReset();
+        DHShowToast(!ok ? @"图标写入失败" : (index == 1 ? @"已套用 Line，滑到下一个视频生效" : @"已恢复默认，滑到下一个视频生效"));
+        [weakSelf.tableView reloadData];
+    }];
 }
 
 - (void)dhPickDurationStyle {
@@ -15819,6 +15857,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         else if (indexPath.row == 3) [self dhPickPanelStyle];
         else if (indexPath.row == 4) [self dhPickScaleRight:NO];
         else if (indexPath.row >= 5 && indexPath.row < 5 + (NSInteger)DHIconSpecs().count) [self dhPickIconAtIndex:indexPath.row - 5];
+        else if (indexPath.row == 12) [self dhPickIconPack];   // v2.3-4
     } else if (indexPath.section == 7) {
         if (indexPath.row == 6) [self dhPickDurationStyle];
         else if (indexPath.row == 9) [self dhPickPublishFormat];
@@ -15881,6 +15920,9 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     return [super tableView:tableView cellForRowAtIndexPath:[self dhRealPath:indexPath]];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    // v2.3-4: remember where the tapped row is, so a popover opens from it.
+    CGRect r = [tableView convertRect:[tableView rectForRowAtIndexPath:indexPath] toView:self.view];
+    objc_setAssociatedObject(self, &kDHTapRectKey, [NSValue valueWithCGRect:r], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [super tableView:tableView didSelectRowAtIndexPath:[self dhRealPath:indexPath]];
 }
 @end
@@ -15935,7 +15977,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         case 9: return @[
             @{@"t": @"外观", @"f": @"主题颜色统一图标、开关和卡片；双指面板可选毛玻璃或液态玻璃。", @"i": DHRows(6, @[@0, @1, @3])},
             @{@"t": @"缩放与大小", @"f": @"不填为默认大小，播放页立即生效。", @"i": DHRows(6, @[@2, @4])},
-            @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@5, @6, @7, @8, @9, @10, @11])},
+            @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@12, @5, @6, @7, @8, @9, @10, @11])},
             @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和区域手势照常。", @"i": @[@[@10, @7]]},
         ];
         case 13: return @[   // v1.9-9
@@ -21550,6 +21592,17 @@ static NSString *DHIconDir(void) {
     return dir;
 }
 static NSString *DHIconPath(NSString *file) { return [DHIconDir() stringByAppendingPathComponent:file]; }
+// v2.3-4: the built-in pack is stored as name@3x.png (pixel-exact at 3x);
+// a user's own pick is name.png and wins over it.
+static NSString *DHIcon3xName(NSString *file) { return [[file stringByDeletingPathExtension] stringByAppendingString:@"@3x.png"]; }
+static BOOL DHIconFileExists(NSString *file) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    return [fm fileExistsAtPath:DHIconPath(file)] || [fm fileExistsAtPath:DHIconPath(DHIcon3xName(file))];
+}
+static NSString *DHIconPackName(void) {
+    id v = [DHDefaults() objectForKey:@"DYGlowIconPack"];
+    return ([v isKindOfClass:[NSString class]] && [v isEqualToString:@"Line"]) ? @"Line" : @"默认";
+}
 static NSCache *dhIconCache = nil;
 static NSMutableSet<NSString *> *dhIconMissing = nil;   // files known absent, so setImage: never touches disk twice
 static void DHIconCacheReset(void) { [dhIconCache removeAllObjects]; [dhIconMissing removeAllObjects]; }
@@ -21560,10 +21613,15 @@ static UIImage *DHIconImage(NSString *file, CGFloat fit) {
     UIImage *img = [dhIconCache objectForKey:file];
     if (img) return img;
     UIImage *src = [UIImage imageWithContentsOfFile:DHIconPath(file)];
+    if (!src) {   // v2.3-4: built-in pack, loaded at scale 3 so 132px = 44pt
+        NSData *d3 = [NSData dataWithContentsOfFile:DHIconPath(DHIcon3xName(file))];
+        if (d3) src = [UIImage imageWithData:d3 scale:3.0];
+    }
     if (!src || src.size.width <= 0 || src.size.height <= 0) { [dhIconMissing addObject:file]; return nil; }
     img = src;
-    if (fit > 0) {
-        CGFloat k = MIN(fit / src.size.width, fit / src.size.height);
+    CGFloat k0 = fit > 0 ? MIN(fit / src.size.width, fit / src.size.height) : 1.0;
+    if (fit > 0 && fabs(k0 - 1.0) > 0.01) {   // v2.3-4: already the right size → no resample
+        CGFloat k = k0;
         CGSize sz = CGSizeMake(src.size.width * k, src.size.height * k);
         UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz];
         img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) { [src drawInRect:CGRectMake(0, 0, sz.width, sz.height)]; }];
