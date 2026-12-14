@@ -23166,9 +23166,7 @@ static void DHMsgPageRunProbe(UIViewController *vc) {
     @try {
         NSMutableString *r = [NSMutableString string];
         NSArray *needles = @[@"read", @"unread", @"fold", @"collapse", @"section", @"dataSource", @"reload", @"snapshot"];
-        [r appendFormat:@"VC: %@
-VC方法: %@
-", NSStringFromClass([vc class]), DHProbeSelectors([vc class], needles, 40)];
+        [r appendFormat:@"VC: %@\nVC方法: %@\n", NSStringFromClass([vc class]), DHProbeSelectors([vc class], needles, 40)];
         NSMutableArray *lists = [NSMutableArray array];
         DHFindViewsOfClass(vc.view, [UIScrollView class], lists);
         NSInteger shown = 0;
@@ -23176,13 +23174,10 @@ VC方法: %@
             if (![sv isKindOfClass:[UITableView class]] && ![sv isKindOfClass:[UICollectionView class]]) continue;
             if (shown++ >= 3) break;
             id ds = [sv respondsToSelector:@selector(dataSource)] ? [(id)sv dataSource] : nil;
-            [r appendFormat:@"列表: %@ frame=%@ ds=%@
-ds方法: %@
-", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame), ds ? NSStringFromClass([ds class]) : @"nil", ds ? DHProbeSelectors([ds class], needles, 30) : @"-"];
+            [r appendFormat:@"列表: %@ frame=%@ ds=%@\nds方法: %@\n", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame), ds ? NSStringFromClass([ds class]) : @"nil", ds ? DHProbeSelectors([ds class], needles, 30) : @"-"];
             NSMutableSet *cells = [NSMutableSet set];
             for (UIView *c in sv.subviews) if ([c isKindOfClass:[UITableViewCell class]] || [c isKindOfClass:[UICollectionViewCell class]]) [cells addObject:NSStringFromClass([c class])];
-            [r appendFormat:@"cell: %@
-", [[cells allObjects] componentsJoinedByString:@", "]];
+            [r appendFormat:@"cell: %@\n", [[cells allObjects] componentsJoinedByString:@", "]];
         }
         NSMutableArray *labels = [NSMutableArray array];
         DHFindViewsOfClass(vc.view.window ?: vc.view, [UILabel class], labels);
@@ -23192,17 +23187,14 @@ ds方法: %@
             if (f.origin.y > 160) continue;
             NSMutableArray *chain = [NSMutableArray array];
             UIView *a = l; for (int d = 0; a && d < 4; d++, a = a.superview) [chain addObject:NSStringFromClass([a class])];
-            [r appendFormat:@"标题: %@ %@
-", [chain componentsJoinedByString:@" < "], NSStringFromCGRect(f)];
+            [r appendFormat:@"标题: %@ %@\n", [chain componentsJoinedByString:@" < "], NSStringFromCGRect(f)];
             break;
         }
         NSArray *rn = @[@"markAll", @"AllRead", @"markRead", @"unread", @"shared", @"default", @"conversations"];
         for (NSString *cn in @[@"BDECPigeonConversationManager", @"TIMXMarkReadSendToServerManager", @"AWEIMConversationManager", @"IESIMConversationManager", @"TIMXConversationManager"]) {
             Class c = NSClassFromString(cn);
-            if (!c) { [r appendFormat:@"%@: 不存在
-", cn]; continue; }
-            [r appendFormat:@"%@: %@ | 类方法: %@
-", cn, DHProbeSelectors(c, rn, 25), DHProbeSelectors(object_getClass(c), rn, 10)];
+            if (!c) { [r appendFormat:@"%@: 不存在\n", cn]; continue; }
+            [r appendFormat:@"%@: %@ | 类方法: %@\n", cn, DHProbeSelectors(c, rn, 25), DHProbeSelectors(object_getClass(c), rn, 10)];
         }
         dhMsgPageProbe = r;
     } @catch (NSException *e) { dhMsgPageProbe = [NSString stringWithFormat:@"探查异常: %@", e.reason]; }

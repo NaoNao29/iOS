@@ -27,4 +27,4 @@
 - v2.3-2：「底部条」新增「文案下移」开关（tag 305，键 DYGlowCaptionGapEnabled，默认开=原行为）：`DHGapEnabled` → `Tweak.xm:10741`；关闭时 `DHTightenPublishBarGap` 撤销并停止下移 → `24057`；切换 `DHGapPrefChanged` → `24199`；设置行 section 11 row 8 → `15419`
 - v2.3-3：「文案下移」默认关，且只在「视频全屏」打开时生效（`DHGapEnabled` = 开关 && `DHFullscreenOn`），全屏关闭时该行开关置灰；切换视频全屏（tag 278）同步撤销/重算下移并刷新设置表
 - v2.3-4：内置图标包 Line（一键套用/清除，@3x 内嵌 `DHIconPackLine.h` 的 `DHIconPackLineData`，键 DYGlowIconPack）：设置行「内置图标」→ `Tweak.xm:15353`，`dhPickIconPack` → `15636`，点击路由 row 12 → `15860`；`DHIcon3xName`/`DHIconFileExists`/`DHIconPackName` → `21597`/`21598`/`21602`，自选 name.png 优先于包内 name@3x.png；图标选择 sheet 从点击行弹出（kDHTapRectKey）
-- v2.3-5：图标大小 80–150%（默认 115%，仅自选/Line 包图标，同画布缩放）：`DHIconScale` → `Tweak.xm:21628`，设置行「图标大小」→ `15357`；消息页探查（收起聊天/一键已读）`DHMsgPageRunProbe` → `23165`，hook `AWEIMChatListViewController viewDidAppear:`（group DHG33）→ `23210`
+- v2.3-5：图标大小 80–150%（默认 115%，仅自选/Line 包图标，同画布缩放）：`DHIconScale` → `Tweak.xm:21628`，设置行「图标大小」→ `15357`；消息页探查（收起聊天/一键已读）`DHMsgPageRunProbe` → `23165`，hook `AWEIMChatListViewController viewDidAppear:`（group DHG33）→ `23202`（构建修复：探查多行字符串改 \n 转义，内容不变）
