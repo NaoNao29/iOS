@@ -337,7 +337,13 @@ struct PhotoCompositionView: View {
     }
 
     private var paramTextColor: Color {
-        (!settings.showBackground && settings.backgroundStyle == 1) ? .black : .white
+        (settings.backgroundMode == 1 && settings.backgroundStyle == 1) ? .black : .white
+    }
+
+    /// 不使用底层时参数只能在图内：下方→图内下，上方→图内上
+    private var effectivePosition: Int {
+        guard settings.backgroundMode == 2 else { return settings.paramPosition }
+        return (settings.paramPosition == 1 || settings.paramPosition == 3) ? 3 : 2
     }
 
     /// 自定义格式填数据：{品牌} {机型} {焦距} {光圈} {快门} {ISO} {镜头} {时间} {尺寸} {自定义}
@@ -401,17 +407,17 @@ struct PhotoCompositionView: View {
             }
         }
         .foregroundColor(paramTextColor)
-        .shadow(color: .black.opacity(settings.showBackground ? 0.35 : 0),
+        .shadow(color: .black.opacity(settings.backgroundMode == 1 ? 0 : 0.35),
                 radius: 4 * sf, x: 0, y: 1 * sf)
     }
 
     var body: some View {
-        let sidePad = Self.sidePad * sf
+        let sidePad = settings.backgroundMode == 2 ? 0 : Self.sidePad * sf
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
         // 上下空隙 = 左右边距按比例折算，画布和本体同比例
-        let verticalTotal = 64 * sf / max(aspect, 0.01)
-        let topArea: CGFloat = settings.paramPosition == 1 ? verticalTotal * 0.72
-            : settings.paramPosition >= 2 ? verticalTotal / 2 : verticalTotal * 0.28
+        let verticalTotal = settings.backgroundMode == 2 ? 0 : 64 * sf / max(aspect, 0.01)
+        let topArea: CGFloat = effectivePosition == 1 ? verticalTotal * 0.72
+            : effectivePosition >= 2 ? verticalTotal / 2 : verticalTotal * 0.28
         let bottomArea: CGFloat = verticalTotal - topArea
         let availW = max(size.width - sidePad * 2, 10)
         let availH = max(size.height - topArea - bottomArea, 10)
@@ -420,7 +426,7 @@ struct PhotoCompositionView: View {
         let photoCenterY = topArea + availH / 2
 
         ZStack {
-            if settings.showBackground {
+            if settings.backgroundMode == 0 {
                 // 底层：按本体比例放大盖住画布，中心对齐本体中心
                 let bgW = max(size.width, size.height * aspect) * (1 + settings.blur * sf * 4 / max(size.width, 1))
                 let bgH = bgW / max(aspect, 0.01)
@@ -437,7 +443,7 @@ struct PhotoCompositionView: View {
                                endRadius: size.width * 0.85)
                 LinearGradient(colors: [.clear, .black.opacity(0.28)],
                                startPoint: .center, endPoint: .bottom)
-            } else {
+            } else if settings.backgroundMode == 1 {
                 switch settings.backgroundStyle {
                 case 1: Color.white
                 case 2: Color.gray
@@ -446,7 +452,7 @@ struct PhotoCompositionView: View {
             }
 
             VStack(spacing: 0) {
-                if hasParams && settings.paramPosition == 1 {
+                if hasParams && effectivePosition == 1 {
                     paramsView()
                         .frame(maxWidth: .infinity, alignment: frameAlignment)
                         .padding(.horizontal, sidePad)
@@ -455,16 +461,16 @@ struct PhotoCompositionView: View {
                     Spacer(minLength: topArea)
                 }
 
-                ZStack(alignment: settings.paramPosition == 3 ? .top : .bottom) {
+                ZStack(alignment: effectivePosition == 3 ? .top : .bottom) {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
                         .frame(width: photoW, height: photoH)
-                        .clipShape(RoundedRectangle(cornerRadius: settings.cornerRadius * sf))
-                        .shadow(color: .black.opacity(settings.shadowOpacity),
+                        .clipShape(RoundedRectangle(cornerRadius: settings.backgroundMode == 2 ? 0 : settings.cornerRadius * sf))
+                        .shadow(color: .black.opacity(settings.backgroundMode == 2 ? 0 : settings.shadowOpacity),
                                 radius: settings.shadowRadius * sf,
                                 x: 0, y: settings.shadowRadius * sf * 0.35)
-                    if hasParams && settings.paramPosition >= 2 {
+                    if hasParams && effectivePosition >= 2 {
                         paramsView()
                             .padding(.horizontal, 16 * sf)
                             .padding(.vertical, 14 * sf)
@@ -473,7 +479,7 @@ struct PhotoCompositionView: View {
                 }
                 .frame(height: availH)
 
-                if hasParams && settings.paramPosition == 0 {
+                if hasParams && effectivePosition == 0 {
                     paramsView()
                         .frame(maxWidth: .infinity, alignment: frameAlignment)
                         .padding(.horizontal, sidePad)
@@ -493,7 +499,8 @@ struct PhotoCompositionView: View {
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
         let pixelW = image.size.width * image.scale
         // 本体宽 = 画布宽 - 64sf，sf = 画布宽/390
-        let width = pixelW / (1 - 64.0 / 390.0)
+        let width = settings.backgroundMode == 2
+            ? pixelW : pixelW / (1 - 64.0 / 390.0)
         let sf = width / 390
         // 画布和本体同比例
         let height = width / max(aspect, 0.01)
@@ -677,13 +684,16 @@ struct PhotoDetailView: View {
                               range: 0...1, text: "\(Int((item.settings.shadowOpacity * 100).rounded()))%")
                     sliderRow("圆角大小", value: doubleBinding(item, \.cornerRadius),
                               range: 0...40, text: "\(Int(item.settings.cornerRadius.rounded()))")
-                    Toggle(isOn: boolBinding(item, \.showBackground)) {
-                        Text("底层图片").font(.subheadline)
-                    }
-                    .frame(height: 34)
-                    if !item.settings.showBackground {
+                    segmentedRow("背景", options: ["底层图片", "纯色", "不使用"],
+                                 selection: intBinding(item, \.backgroundMode))
+                    if item.settings.backgroundMode == 1 {
                         segmentedRow("底色", options: ["黑", "白", "灰"],
                                      selection: intBinding(item, \.backgroundStyle))
+                    }
+                    if item.settings.backgroundMode == 2 {
+                        Text("画布就是本体图片大小，参数只能显示在图内")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
 
@@ -760,7 +770,8 @@ struct PhotoDetailView: View {
 
                 categorySection("position", "参数位置", icon: "arrow.up.and.down.and.arrow.left.and.right") {
                     segmentedRow("位置", options: ["下方", "上方", "图内下", "图内上"],
-                                 selection: intBinding(item, \.paramPosition))
+                                 selection: intBinding(item, \.paramPosition),
+                                 disabled: item.settings.backgroundMode == 2 ? [0, 1] : [])
                     segmentedRow("对齐", options: ["左", "中", "右"],
                                  selection: intBinding(item, \.paramAlignment))
                 }
@@ -938,7 +949,8 @@ struct PhotoDetailView: View {
                 pixelH = CGFloat(parts[1])
             }
         }
-        let canvasW = pixelW / (1 - 64.0 / 390.0)
+        let canvasW = item.settings.backgroundMode == 2
+            ? pixelW : pixelW / (1 - 64.0 / 390.0)
         let canvasH = canvasW * pixelH / max(pixelW, 1)
         func dims(_ maxEdge: CGFloat?) -> String {
             var w = canvasW, h = canvasH
@@ -1070,17 +1082,30 @@ struct PhotoDetailView: View {
     }
 
     private func segmentedRow(_ title: String, options: [String],
-                              selection: Binding<Int>) -> some View {
+                              selection: Binding<Int>,
+                              disabled: Set<Int> = []) -> some View {
         HStack(spacing: 10) {
             Text(title)
                 .font(.subheadline)
                 .frame(width: 64, alignment: .leading)
-            Picker(title, selection: selection) {
+            HStack(spacing: 3) {
                 ForEach(Array(options.enumerated()), id: \.offset) { idx, name in
-                    Text(name).tag(idx)
+                    let isDisabled = disabled.contains(idx)
+                    Button(name) { selection.wrappedValue = idx }
+                        .font(.footnote.weight(selection.wrappedValue == idx ? .semibold : .regular))
+                        .foregroundColor(isDisabled ? .secondary.opacity(0.5)
+                                         : selection.wrappedValue == idx ? .white : .primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background(selection.wrappedValue == idx && !isDisabled
+                                    ? Color.blue.opacity(0.85) : Color.clear,
+                                    in: Capsule())
+                        .disabled(isDisabled)
+                        .buttonStyle(.pressSpring)
                 }
             }
-            .pickerStyle(.segmented)
+            .padding(3)
+            .background(Color.primary.opacity(0.08), in: Capsule())
         }
         .frame(height: 38)
     }
