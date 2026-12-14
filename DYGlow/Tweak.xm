@@ -242,13 +242,6 @@ static BOOL DHIconFileExists(NSString *file);   // v2.3-4: plain or @3x
 static NSString *DHIcon3xName(NSString *file);
 static NSString *DHIconPackName(void);
 static CGFloat DHIconScale(void);   // v2.3-5: 图标大小, custom/pack icons only
-static NSString *dhMsgPageProbe = nil;
-static NSString *dhMsgReadAllProbe = nil;   // v2.3-6
-static NSString *dhMsgFoldProbe = nil;      // v2.3-6
-static CFAbsoluteTime dhMsgForceBlockUntil = 0;   // v2.3-6: 一键已读 always blocks receipts for 10s
-static BOOL DHMsgForceBlockActive(void) { return CFAbsoluteTimeGetCurrent() < dhMsgForceBlockUntil; }   // v2.3-5: message page probe (for 收起聊天 / 一键已读)
-static char kDHMsgIsInteractionKey, kDHMsgHidByUsKey, kDHMsgLongPressKey;   // v2.3-6
-static void DHMsgInstallTitleLongPress(UIViewController *vc);   // v2.3-6 forward decl (build fix)
 static char kDHTapRectKey;   // v2.3-4: rect of the tapped settings row, for popover anchoring
 static char kDHIconPickerDelegateKey;
 @interface DHIconPickerDelegate : NSObject <PHPickerViewControllerDelegate>
@@ -512,7 +505,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-6"
+#define DH_PLUGIN_VERSION @"2.3-7"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1937,7 +1930,6 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
-    [r appendFormat:@"收起聊天: %@\n一键已读: %@\n", dhMsgFoldProbe ?: @"（还没见过互动消息行）", dhMsgReadAllProbe ?: @"（还没用过）"];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -19516,12 +19508,6 @@ static char kDHHiddenByUsKey;
 - (void)renderWithHolder:(id)holder {
     %orig;
     NSInteger m = DHMessageInteractionMode();
-    {   // v2.3-6: tag the 互动消息 cell for the 收起聊天 bar
-        id c0 = DHValueForKeySafe(holder, @"chatModel"); if (!c0) c0 = DHValueForKeySafe(holder, @"model"); if (!c0) c0 = holder;
-        id tv0 = DHValueForKeySafe(c0, @"type"); NSString *sid0 = DHValueForKeySafe(c0, @"sessionID");
-        BOOL isI = ([tv0 respondsToSelector:@selector(integerValue)] && [tv0 integerValue] == 1003) || ([sid0 isKindOfClass:[NSString class]] && [sid0 isEqualToString:@"-1003"]);
-        objc_setAssociatedObject(self, &kDHMsgIsInteractionKey, @(isI), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
     if (m == 0) { DHAdjustFade(self.contentView, 1, CGSizeZero); return; }
     id chat = DHValueForKeySafe(holder, @"chatModel");
     if (!chat) chat = DHValueForKeySafe(holder, @"model");
@@ -23147,215 +23133,16 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 // p_publishLoadedMessageReadIndex is deliberately NOT
 // blocked: it publishes the read index locally (the
 // UI/list update depends on it).
-static __weak id dhPigeonManager = nil;   // v2.3-6: no shared accessor, so remember the live one
 %hook BDECPigeonConversationManager
-- (id)conversationsQueue { dhPigeonManager = self; return %orig; }
-- (void)allBizConversationsWithPigeonBizTypes:(id)types inboxes:(id)inboxes completion:(id)completion { dhPigeonManager = self; %orig; }
 - (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
-    dhPigeonManager = self;
-    if (DHBlockChatReadReceiptEnabled() || DHMsgForceBlockActive()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
     %orig;
 }
 - (void)sendConversationAllReadMesssageWithBizConversationID:(id)bizConversationID conGroupId:(id)conGroupId pigeonBizType:(id)pigeonBizType {
-    if (DHBlockChatReadReceiptEnabled() || DHMsgForceBlockActive()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
     %orig;
 }
 %end
-// ---------- v2.3-5: message page probe ----------
-// One read-only pass when the message list appears, so 收起聊天 and
-// 长按「消息」一键已读 can be built on the real classes of this Douyin build.
-static NSString *DHProbeSelectors(Class c, NSArray<NSString *> *needles, NSInteger cap) {
-    if (!c) return @"(无)";
-    NSMutableArray *hits = [NSMutableArray array];
-    for (Class k = c; k && k != [NSObject class] && hits.count < (NSUInteger)cap; k = class_getSuperclass(k)) {
-        unsigned int n = 0;
-        Method *ms = class_copyMethodList(k, &n);
-        for (unsigned int i = 0; i < n && hits.count < (NSUInteger)cap; i++) {
-            NSString *name = NSStringFromSelector(method_getName(ms[i]));
-            for (NSString *nd in needles) if ([name rangeOfString:nd options:NSCaseInsensitiveSearch].location != NSNotFound) { [hits addObject:name]; break; }
-        }
-        if (ms) free(ms);
-    }
-    return hits.count ? [hits componentsJoinedByString:@", "] : @"(无匹配)";
-}
-static void DHMsgPageRunProbe(UIViewController *vc) {
-    @try {
-        NSMutableString *r = [NSMutableString string];
-        NSArray *needles = @[@"read", @"unread", @"fold", @"collapse", @"section", @"dataSource", @"reload", @"snapshot"];
-        [r appendFormat:@"VC: %@\nVC方法: %@\n", NSStringFromClass([vc class]), DHProbeSelectors([vc class], needles, 40)];
-        NSMutableArray *lists = [NSMutableArray array];
-        DHFindViewsOfClass(vc.view, [UIScrollView class], lists);
-        NSInteger shown = 0;
-        for (UIScrollView *sv in lists) {
-            if (![sv isKindOfClass:[UITableView class]] && ![sv isKindOfClass:[UICollectionView class]]) continue;
-            if (shown++ >= 3) break;
-            id ds = [sv respondsToSelector:@selector(dataSource)] ? [(id)sv dataSource] : nil;
-            [r appendFormat:@"列表: %@ frame=%@ ds=%@\nds方法: %@\n", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame), ds ? NSStringFromClass([ds class]) : @"nil", ds ? DHProbeSelectors([ds class], needles, 30) : @"-"];
-            NSMutableSet *cells = [NSMutableSet set];
-            for (UIView *c in sv.subviews) if ([c isKindOfClass:[UITableViewCell class]] || [c isKindOfClass:[UICollectionViewCell class]]) [cells addObject:NSStringFromClass([c class])];
-            [r appendFormat:@"cell: %@\n", [[cells allObjects] componentsJoinedByString:@", "]];
-        }
-        NSMutableArray *labels = [NSMutableArray array];
-        DHFindViewsOfClass(vc.view.window ?: vc.view, [UILabel class], labels);
-        for (UILabel *l in labels) {
-            if (![l.text isEqualToString:@"消息"]) continue;
-            CGRect f = [l convertRect:l.bounds toView:nil];
-            if (f.origin.y > 160) continue;
-            NSMutableArray *chain = [NSMutableArray array];
-            UIView *a = l; for (int d = 0; a && d < 4; d++, a = a.superview) [chain addObject:NSStringFromClass([a class])];
-            [r appendFormat:@"标题: %@ %@\n", [chain componentsJoinedByString:@" < "], NSStringFromCGRect(f)];
-            break;
-        }
-        NSArray *rn = @[@"markAll", @"AllRead", @"markRead", @"unread", @"shared", @"default", @"conversations"];
-        for (NSString *cn in @[@"BDECPigeonConversationManager", @"TIMXMarkReadSendToServerManager", @"AWEIMConversationManager", @"IESIMConversationManager", @"TIMXConversationManager"]) {
-            Class c = NSClassFromString(cn);
-            if (!c) { [r appendFormat:@"%@: 不存在\n", cn]; continue; }
-            [r appendFormat:@"%@: %@ | 类方法: %@\n", cn, DHProbeSelectors(c, rn, 25), DHProbeSelectors(object_getClass(c), rn, 10)];
-        }
-        dhMsgPageProbe = r;
-    } @catch (NSException *e) { dhMsgPageProbe = [NSString stringWithFormat:@"探查异常: %@", e.reason]; }
-}
-%group DHG33
-%hook AWEIMChatListViewController
-- (void)viewDidAppear:(BOOL)animated {
-    %orig;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DHMsgInstallTitleLongPress((UIViewController *)self); });   // v2.3-6
-    if (!dhMsgPageProbe) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DHMsgPageRunProbe((UIViewController *)self); });
-}
-%end
-%end
-
-
-// ---------- v2.3-6: 收起聊天 + 长按「消息」一键已读 ----------
-// Fold: no rows are removed or shifted (swipe actions, taps and
-// trackers keep their index paths). Rows below 互动消息 get height 0
-// and are hidden; the 互动消息 cell grows 28pt and carries the bar.
-static NSIndexPath *dhMsgInteractionIP = nil;
-static const NSInteger kDHMsgFoldBarTag = 0xD6B1;
-static BOOL DHMsgFolded(void) { return DHPrefBool(@"DYGlowMsgChatsCollapsed"); }
-static BOOL DHMsgRowFoldable(NSIndexPath *ip) {
-    if (!dhMsgInteractionIP || !ip || !DHMsgFolded()) return NO;
-    if (ip.section > dhMsgInteractionIP.section) return YES;
-    return ip.section == dhMsgInteractionIP.section && ip.row > dhMsgInteractionIP.row;
-}
-static BOOL DHMsgIsInteractionIP(NSIndexPath *ip) { return dhMsgInteractionIP && ip && [ip isEqual:dhMsgInteractionIP]; }
-@interface DHMsgFoldTarget : NSObject
-+ (instancetype)shared;
-@end
-@implementation DHMsgFoldTarget
-+ (instancetype)shared { static DHMsgFoldTarget *t; static dispatch_once_t o; dispatch_once(&o, ^{ t = [DHMsgFoldTarget new]; }); return t; }
-- (void)toggle:(UIButton *)b {
-    BOOL now = !DHMsgFolded();
-    [DHDefaults() setBool:now forKey:@"DYGlowMsgChatsCollapsed"];
-    [DHDefaults() synchronize]; DHPrefCacheReset();
-    UIView *v = b; while (v && ![v isKindOfClass:[UITableView class]]) v = v.superview;
-    [(UITableView *)v reloadData];
-}
-- (void)longPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    UIViewController *vc = DHFindViewControllerNamed(@"AWEIMChatListViewController");
-    if (!vc) return;
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"全部标为已读" message:@"只清除本地未读，对方不会收到已读回执。" preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"全部已读" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) { [self readAll:vc]; }]];
-    [vc presentViewController:ac animated:YES completion:nil];
-}
-- (void)readAll:(UIViewController *)vc {
-    dhMsgForceBlockUntil = CFAbsoluteTimeGetCurrent() + 10.0;
-    id mgr = dhPigeonManager;
-    SEL sel = NSSelectorFromString(@"clearAllConversationsUnreadCountWithInbox:");
-    if (!mgr || ![mgr respondsToSelector:sel]) {
-        dhMsgReadAllProbe = mgr ? @"管理器没有 clearAll 方法" : @"还没拿到会话管理器（进一次聊天再试）";
-        DHShowToast(@"暂时不可用，进一次聊天后再试");
-        return;
-    }
-    Method m = class_getInstanceMethod([mgr class], sel);
-    char t[16] = {0};
-    if (m) method_getArgumentType(m, 2, t, sizeof(t));
-    @try {
-        if (t[0] == '@') ((void (*)(id, SEL, id))objc_msgSend)(mgr, sel, @0);
-        else ((void (*)(id, SEL, long long))objc_msgSend)(mgr, sel, 0);
-        dhMsgReadAllProbe = [NSString stringWithFormat:@"已调用 clearAll(inbox=0, 参数类型 %s) @%@", t, [NSDate date]];
-        DHShowToast(@"已全部标为已读");
-    } @catch (NSException *e) {
-        dhMsgReadAllProbe = [NSString stringWithFormat:@"调用异常: %@", e.reason];
-        DHShowToast(@"一键已读失败");
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if ([vc respondsToSelector:@selector(p_reloadWhenAppear)]) ((void (*)(id, SEL))objc_msgSend)(vc, @selector(p_reloadWhenAppear));
-        NSMutableArray *tvs = [NSMutableArray array];
-        DHFindViewsOfClass(vc.view, [UITableView class], tvs);
-        for (UITableView *tv in tvs) [tv reloadData];
-    });
-}
-@end
-static void DHMsgInstallTitleLongPress(UIViewController *vc) {
-    UIWindow *w = vc.view.window;
-    if (!w) return;
-    NSMutableArray *labels = [NSMutableArray array];
-    DHFindViewsOfClass(w, [UILabel class], labels);
-    for (UILabel *l in labels) {
-        if (![l.text isEqualToString:@"消息"]) continue;
-        CGRect f = [l convertRect:l.bounds toView:nil];
-        if (f.origin.y > 160 || fabs(CGRectGetMidX(f) - CGRectGetMidX(w.bounds)) > 60) continue;
-        if (objc_getAssociatedObject(l, &kDHMsgLongPressKey)) return;
-        UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:[DHMsgFoldTarget shared] action:@selector(longPress:)];
-        g.minimumPressDuration = 0.5;
-        l.userInteractionEnabled = YES;
-        [l addGestureRecognizer:g];
-        objc_setAssociatedObject(l, &kDHMsgLongPressKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-}
-static void DHMsgConfigureBar(UITableViewCell *cell, BOOL show) {
-    UIButton *bar = (UIButton *)[cell viewWithTag:kDHMsgFoldBarTag];
-    if (!show) { [bar removeFromSuperview]; return; }
-    if (!bar) {
-        bar = [UIButton buttonWithType:UIButtonTypeSystem];
-        bar.tag = kDHMsgFoldBarTag;
-        bar.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-        bar.tintColor = [UIColor secondaryLabelColor];
-        [bar addTarget:[DHMsgFoldTarget shared] action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
-        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-        [cell addSubview:bar];
-    }
-    [bar setTitle:(DHMsgFolded() ? @"展开聊天 ⌄" : @"收起聊天 ⌃") forState:UIControlStateNormal];
-    bar.frame = CGRectMake(0, cell.bounds.size.height - 28, cell.bounds.size.width, 28);
-    [cell bringSubviewToFront:bar];
-}
-static CGFloat (*dhOrigMsgHeight)(id, SEL, UITableView *, NSIndexPath *) = NULL;
-static CGFloat DHMsgHeight(id self_, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
-    CGFloat h = dhOrigMsgHeight ? dhOrigMsgHeight(self_, _cmd, tv, ip) : tv.rowHeight;
-    if (DHMsgRowFoldable(ip)) return 0.0;
-    if (DHMsgIsInteractionIP(ip)) return (h > 0 ? h : 72.0) + 28.0;
-    return h;
-}
-static void (*dhOrigMsgWillDisplay)(id, SEL, UITableView *, UITableViewCell *, NSIndexPath *) = NULL;
-static void DHMsgWillDisplay(id self_, SEL _cmd, UITableView *tv, UITableViewCell *cell, NSIndexPath *ip) {
-    if (dhOrigMsgWillDisplay) dhOrigMsgWillDisplay(self_, _cmd, tv, cell, ip);
-    if ([objc_getAssociatedObject(cell, &kDHMsgIsInteractionKey) boolValue]) {
-        BOOL first = (dhMsgInteractionIP == nil);
-        if (![ip isEqual:dhMsgInteractionIP]) dhMsgInteractionIP = ip;
-        dhMsgFoldProbe = [NSString stringWithFormat:@"互动消息在 %ld-%ld，%@", (long)ip.section, (long)ip.row, DHMsgFolded() ? @"已收起" : @"展开"];
-        if (first && DHMsgFolded()) dispatch_async(dispatch_get_main_queue(), ^{ [tv reloadData]; });
-    }
-    BOOL fold = DHMsgRowFoldable(ip);
-    BOOL hidByUs = objc_getAssociatedObject(cell, &kDHMsgHidByUsKey) != nil;
-    if (fold) { cell.hidden = YES; objc_setAssociatedObject(cell, &kDHMsgHidByUsKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    else if (hidByUs) { cell.hidden = NO; objc_setAssociatedObject(cell, &kDHMsgHidByUsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    DHMsgConfigureBar(cell, DHMsgIsInteractionIP(ip) && !fold);
-}
-static void DHMsgHookOrAdd(Class c, SEL sel, IMP imp, IMP *orig, const char *types) {
-    if (!c) return;
-    if (class_getInstanceMethod(c, sel)) MSHookMessageEx(c, sel, imp, orig);
-    else class_addMethod(c, sel, imp, types);
-}
-static void DHMsgInstallFoldHooks(void) {
-    Class c = NSClassFromString(@"AWEIMChatListViewController");
-    if (!c) return;
-    DHMsgHookOrAdd(c, @selector(tableView:heightForRowAtIndexPath:), (IMP)DHMsgHeight, (IMP *)&dhOrigMsgHeight, "d@:@@");
-    DHMsgHookOrAdd(c, @selector(tableView:willDisplayCell:forRowAtIndexPath:), (IMP)DHMsgWillDisplay, (IMP *)&dhOrigMsgWillDisplay, "v@:@@@");
-}
 
 // Read receipt: TIMX runTaskWithTaskId: is the call that actually sends
 // it (found on device, v1.36); blocked while 屏蔽聊天已读 is on. Local
@@ -23363,7 +23150,7 @@ static void DHMsgInstallFoldHooks(void) {
 %group DHG32
 %hook TIMXMarkReadSendToServerManager
 - (void)runTaskWithTaskId:(id)taskId {
-    if (DHBlockChatReadReceiptEnabled() || DHMsgForceBlockActive()) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
     %orig;
 }
 %end
@@ -25234,8 +25021,6 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
     // read-point / getter / presenter / tab-probe init any more.
     @try { %init(DHG32); } @catch (NSException *e) { }   // read-receipt send block
-    if (NSClassFromString(@"AWEIMChatListViewController")) { @try { %init(DHG33); } @catch (NSException *e) { } }
-    @try { DHMsgInstallFoldHooks(); } @catch (NSException *e) { }   // v2.3-6 收起聊天   // v2.3-5 message page probe
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
