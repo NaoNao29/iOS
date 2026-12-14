@@ -41,7 +41,8 @@ struct PhotoSettings: Codable {
     var showLens: Bool = false
     var showDate: Bool = false
     var showSize: Bool = false
-    var showBackground: Bool = true  // 要不要底层图片
+    var showBackground: Bool = true  // 旧开关，保留兼容
+    var backgroundMode: Int = 0      // 0 底层图片，1 纯色背景，2 不使用（画布=本体大小）
     var backgroundStyle: Int = 0     // 不要底层时底色：0黑 1白 2灰
     var paramPosition: Int = 0       // 参数位置：0照片下方 1照片上方 2图内底部 3图内顶部
     var paramAlignment: Int = 1      // 参数对齐：0左 1中 2右
@@ -88,6 +89,8 @@ extension PhotoSettings {
         showDate = try c.decodeIfPresent(Bool.self, forKey: .showDate) ?? d.showDate
         showSize = try c.decodeIfPresent(Bool.self, forKey: .showSize) ?? d.showSize
         showBackground = try c.decodeIfPresent(Bool.self, forKey: .showBackground) ?? d.showBackground
+        backgroundMode = try c.decodeIfPresent(Int.self, forKey: .backgroundMode)
+            ?? (showBackground ? 0 : 1)
         backgroundStyle = try c.decodeIfPresent(Int.self, forKey: .backgroundStyle) ?? d.backgroundStyle
         paramPosition = try c.decodeIfPresent(Int.self, forKey: .paramPosition) ?? d.paramPosition
         paramAlignment = try c.decodeIfPresent(Int.self, forKey: .paramAlignment) ?? d.paramAlignment
