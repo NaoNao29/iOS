@@ -241,6 +241,8 @@ static void DHIconCacheReset(void);
 static BOOL DHIconFileExists(NSString *file);   // v2.3-4: plain or @3x
 static NSString *DHIcon3xName(NSString *file);
 static NSString *DHIconPackName(void);
+static CGFloat DHIconScale(void);   // v2.3-5: 图标大小, custom/pack icons only
+static NSString *dhMsgPageProbe = nil;   // v2.3-5: message page probe (for 收起聊天 / 一键已读)
 static char kDHTapRectKey;   // v2.3-4: rect of the tapped settings row, for popover anchoring
 static char kDHIconPickerDelegateKey;
 @interface DHIconPickerDelegate : NSObject <PHPickerViewControllerDelegate>
@@ -504,7 +506,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-4"
+#define DH_PLUGIN_VERSION @"2.3-5"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1929,6 +1931,7 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
+    [r appendFormat:@"消息页探查(v2.3-5):\n%@\n", dhMsgPageProbe ?: @"（还没打开过消息页）"];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -15351,6 +15354,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsNavCell(tableView, spec[0], has ? @"已设置" : @"默认", spec[2]);
         }
         if (indexPath.row == 12) return DHSettingsNavCell(tableView, @"内置图标", DHIconPackName(), @"square.grid.2x2");   // v2.3-4
+        if (indexPath.row == 13) return DHSettingsNavCell(tableView, @"图标大小", [NSString stringWithFormat:@"%.0f%%", DHIconScale() * 100.0], @"plus.magnifyingglass");   // v2.3-5
         if (indexPath.row == 1) return DHSettingsNavCell(tableView, @"主题颜色", DHAccentOptions()[DHAccentIndex()][0], @"paintpalette");
         if (indexPath.row == 3) return DHSettingsNavCell(tableView, @"双指面板风格", DHPanelStyleName(DHPanelStyle()), @"square.on.square");
         return DHSettingsNavCell(tableView, @"主题", @"", @"circle.lefthalf.filled");
@@ -15633,6 +15637,27 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)dhPickIconScale {   // v2.3-5
+    NSArray<NSNumber *> *vals = @[@80, @90, @100, @105, @110, @115, @120, @125, @130, @140, @150];
+    NSMutableArray *opts = [NSMutableArray array];
+    NSInteger cur = 5, i = 0;
+    NSInteger now = (NSInteger)llround(DHIconScale() * 100.0);
+    for (NSNumber *v in vals) {
+        [opts addObject:[NSString stringWithFormat:@"%ld%%%@", (long)v.integerValue, v.integerValue == 115 ? @"（默认）" : @""]];
+        if (v.integerValue == now) cur = i;
+        i++;
+    }
+    __weak typeof(self) weakSelf = self;
+    [DHGlassOptionPanelViewController showFrom:self title:@"图标大小" options:opts current:cur onSelect:^(NSInteger index) {
+        if (index < 0 || index >= (NSInteger)vals.count) return;
+        [DHDefaults() setObject:@(vals[(NSUInteger)index].doubleValue / 100.0) forKey:@"DYGlowIconScale"];
+        [DHDefaults() synchronize]; DHPrefCacheReset();
+        DHIconCacheReset();
+        DHShowToast(@"已保存，滑到下一个视频生效");
+        [weakSelf.tableView reloadData];
+    }];
+}
+
 - (void)dhPickIconPack {   // v2.3-4: one tap applies or clears the whole built-in pack
     __weak typeof(self) weakSelf = self;
     NSInteger cur = [DHIconPackName() isEqualToString:@"Line"] ? 1 : 0;
@@ -15858,6 +15883,7 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         else if (indexPath.row == 4) [self dhPickScaleRight:NO];
         else if (indexPath.row >= 5 && indexPath.row < 5 + (NSInteger)DHIconSpecs().count) [self dhPickIconAtIndex:indexPath.row - 5];
         else if (indexPath.row == 12) [self dhPickIconPack];   // v2.3-4
+        else if (indexPath.row == 13) [self dhPickIconScale];  // v2.3-5
     } else if (indexPath.section == 7) {
         if (indexPath.row == 6) [self dhPickDurationStyle];
         else if (indexPath.row == 9) [self dhPickPublishFormat];
@@ -15977,7 +16003,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         case 9: return @[
             @{@"t": @"外观", @"f": @"主题颜色统一图标、开关和卡片；双指面板可选毛玻璃或液态玻璃。", @"i": DHRows(6, @[@0, @1, @3])},
             @{@"t": @"缩放与大小", @"f": @"不填为默认大小，播放页立即生效。", @"i": DHRows(6, @[@2, @4])},
-            @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@12, @5, @6, @7, @8, @9, @10, @11])},
+            @{@"t": @"图标自定义", @"f": @"替换首页右侧栏和底栏拍摄按钮的图标，滑到下一个视频后生效。", @"i": DHRows(6, @[@12, @13, @5, @6, @7, @8, @9, @10, @11])},
             @{@"t": @"呼出设置", @"f": @"在首页两根手指同时按住约半秒即可打开；只认两根手指，单指的长按、倍速和区域手势照常。", @"i": @[@[@10, @7]]},
         ];
         case 13: return @[   // v1.9-9
@@ -21599,6 +21625,12 @@ static BOOL DHIconFileExists(NSString *file) {
     NSFileManager *fm = [NSFileManager defaultManager];
     return [fm fileExistsAtPath:DHIconPath(file)] || [fm fileExistsAtPath:DHIconPath(DHIcon3xName(file))];
 }
+static CGFloat DHIconScale(void) {
+    id v = [DHDefaults() objectForKey:@"DYGlowIconScale"];
+    double d = [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 1.15;
+    if (d < 0.5 || d > 2.0) d = 1.15;
+    return (CGFloat)d;
+}
 static NSString *DHIconPackName(void) {
     id v = [DHDefaults() objectForKey:@"DYGlowIconPack"];
     return ([v isKindOfClass:[NSString class]] && [v isEqualToString:@"Line"]) ? @"Line" : @"默认";
@@ -21620,11 +21652,19 @@ static UIImage *DHIconImage(NSString *file, CGFloat fit) {
     if (!src || src.size.width <= 0 || src.size.height <= 0) { [dhIconMissing addObject:file]; return nil; }
     img = src;
     CGFloat k0 = fit > 0 ? MIN(fit / src.size.width, fit / src.size.height) : 1.0;
-    if (fit > 0 && fabs(k0 - 1.0) > 0.01) {   // v2.3-4: already the right size → no resample
+    CGFloat gs = DHIconScale();   // v2.3-5: glyph scale inside the same canvas
+    if ((fit > 0 && fabs(k0 - 1.0) > 0.01) || fabs(gs - 1.0) > 0.01) {   // v2.3-4: already the right size → no resample
         CGFloat k = k0;
         CGSize sz = CGSizeMake(src.size.width * k, src.size.height * k);
-        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz];
-        img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) { [src drawInRect:CGRectMake(0, 0, sz.width, sz.height)]; }];
+        // The canvas keeps its size (button frame and hit area unchanged);
+        // the drawing is scaled about the centre, so the PNG's own padding
+        // absorbs the growth. Anything past the canvas is clipped.
+        CGSize dz = CGSizeMake(sz.width * gs, sz.height * gs);
+        CGRect dr = CGRectMake((sz.width - dz.width) / 2.0, (sz.height - dz.height) / 2.0, dz.width, dz.height);
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+        fmt.scale = MAX(src.scale, [UIScreen mainScreen].scale);
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt];
+        img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) { [src drawInRect:dr]; }];
     }
     img = [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     [dhIconCache setObject:img forKey:file];
@@ -23105,6 +23145,77 @@ static BOOL DHPrivacyIsBlockObject(id object) {
     %orig;
 }
 %end
+// ---------- v2.3-5: message page probe ----------
+// One read-only pass when the message list appears, so 收起聊天 and
+// 长按「消息」一键已读 can be built on the real classes of this Douyin build.
+static NSString *DHProbeSelectors(Class c, NSArray<NSString *> *needles, NSInteger cap) {
+    if (!c) return @"(无)";
+    NSMutableArray *hits = [NSMutableArray array];
+    for (Class k = c; k && k != [NSObject class] && hits.count < (NSUInteger)cap; k = class_getSuperclass(k)) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(k, &n);
+        for (unsigned int i = 0; i < n && hits.count < (NSUInteger)cap; i++) {
+            NSString *name = NSStringFromSelector(method_getName(ms[i]));
+            for (NSString *nd in needles) if ([name rangeOfString:nd options:NSCaseInsensitiveSearch].location != NSNotFound) { [hits addObject:name]; break; }
+        }
+        if (ms) free(ms);
+    }
+    return hits.count ? [hits componentsJoinedByString:@", "] : @"(无匹配)";
+}
+static void DHMsgPageRunProbe(UIViewController *vc) {
+    @try {
+        NSMutableString *r = [NSMutableString string];
+        NSArray *needles = @[@"read", @"unread", @"fold", @"collapse", @"section", @"dataSource", @"reload", @"snapshot"];
+        [r appendFormat:@"VC: %@
+VC方法: %@
+", NSStringFromClass([vc class]), DHProbeSelectors([vc class], needles, 40)];
+        NSMutableArray *lists = [NSMutableArray array];
+        DHFindViewsOfClass(vc.view, [UIScrollView class], lists);
+        NSInteger shown = 0;
+        for (UIScrollView *sv in lists) {
+            if (![sv isKindOfClass:[UITableView class]] && ![sv isKindOfClass:[UICollectionView class]]) continue;
+            if (shown++ >= 3) break;
+            id ds = [sv respondsToSelector:@selector(dataSource)] ? [(id)sv dataSource] : nil;
+            [r appendFormat:@"列表: %@ frame=%@ ds=%@
+ds方法: %@
+", NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame), ds ? NSStringFromClass([ds class]) : @"nil", ds ? DHProbeSelectors([ds class], needles, 30) : @"-"];
+            NSMutableSet *cells = [NSMutableSet set];
+            for (UIView *c in sv.subviews) if ([c isKindOfClass:[UITableViewCell class]] || [c isKindOfClass:[UICollectionViewCell class]]) [cells addObject:NSStringFromClass([c class])];
+            [r appendFormat:@"cell: %@
+", [[cells allObjects] componentsJoinedByString:@", "]];
+        }
+        NSMutableArray *labels = [NSMutableArray array];
+        DHFindViewsOfClass(vc.view.window ?: vc.view, [UILabel class], labels);
+        for (UILabel *l in labels) {
+            if (![l.text isEqualToString:@"消息"]) continue;
+            CGRect f = [l convertRect:l.bounds toView:nil];
+            if (f.origin.y > 160) continue;
+            NSMutableArray *chain = [NSMutableArray array];
+            UIView *a = l; for (int d = 0; a && d < 4; d++, a = a.superview) [chain addObject:NSStringFromClass([a class])];
+            [r appendFormat:@"标题: %@ %@
+", [chain componentsJoinedByString:@" < "], NSStringFromCGRect(f)];
+            break;
+        }
+        NSArray *rn = @[@"markAll", @"AllRead", @"markRead", @"unread", @"shared", @"default", @"conversations"];
+        for (NSString *cn in @[@"BDECPigeonConversationManager", @"TIMXMarkReadSendToServerManager", @"AWEIMConversationManager", @"IESIMConversationManager", @"TIMXConversationManager"]) {
+            Class c = NSClassFromString(cn);
+            if (!c) { [r appendFormat:@"%@: 不存在
+", cn]; continue; }
+            [r appendFormat:@"%@: %@ | 类方法: %@
+", cn, DHProbeSelectors(c, rn, 25), DHProbeSelectors(object_getClass(c), rn, 10)];
+        }
+        dhMsgPageProbe = r;
+    } @catch (NSException *e) { dhMsgPageProbe = [NSString stringWithFormat:@"探查异常: %@", e.reason]; }
+}
+%group DHG33
+%hook AWEIMChatListViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (!dhMsgPageProbe) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DHMsgPageRunProbe((UIViewController *)self); });
+}
+%end
+%end
+
 // Read receipt: TIMX runTaskWithTaskId: is the call that actually sends
 // it (found on device, v1.36); blocked while 屏蔽聊天已读 is on. Local
 // unread clearing is left to Douyin.
@@ -24982,6 +25093,7 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
     // read-point / getter / presenter / tab-probe init any more.
     @try { %init(DHG32); } @catch (NSException *e) { }   // read-receipt send block
+    if (NSClassFromString(@"AWEIMChatListViewController")) { @try { %init(DHG33); } @catch (NSException *e) { } }   // v2.3-5 message page probe
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
