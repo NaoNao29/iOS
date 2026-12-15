@@ -652,6 +652,70 @@ private struct GlassSegmented<T: Hashable>: View {
 
 // MARK: - 右边的一行记录
 
+// MARK: - 链接识别：网址/域名自动认出来，点图标先确认再跳 Safari，防误触
+
+private enum VaultLinkDetector {
+    /// 从备注、文案、账号里找第一个网址或域名（邮箱里的域名不算）
+    static func firstURL(note: String, content: String, account: String) -> URL? {
+        for text in [note, content, account] {
+            if let url = firstURL(in: text) { return url }
+        }
+        return nil
+    }
+
+    static func firstURL(in text: String) -> URL? {
+        let pattern = #"(https?://[^\s]+)|((?:[A-Za-z0-9-]+\.)+(?:com|cn|net|org|io|ai|app|dev|me|top|xyz|info|co|gov|edu|tv|cc|site|online|link|cloud|tech|store|blog|news|world|life|pro|vip|fun|work|today|live|page|website|space|wiki|run|art|design|studio|digital|network|media|tools|one|club|team)(?:/[^\s]*)?)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            // 邮箱地址里的域名不算链接（前面是 @ 或字母数字）
+            if match.range.location > 0 {
+                let before = ns.substring(with: NSRange(location: match.range.location - 1, length: 1))
+                if before == "@" || before.rangeOfCharacter(from: .alphanumerics) != nil {
+                    continue
+                }
+            }
+            var raw = ns.substring(with: match.range)
+            while let last = raw.last, "。，、；：！？）】》\"\'".contains(last) {
+                raw.removeLast()
+            }
+            if !raw.lowercased().hasPrefix("http") {
+                raw = "https://" + raw
+            }
+            if let url = URL(string: raw), url.host != nil {
+                return url
+            }
+        }
+        return nil
+    }
+}
+
+/// 链接图标按钮：点它弹确认框，确认才打开，编辑记录点别处不受影响
+private struct VaultLinkButton: View {
+    let url: URL
+    @Environment(\.openURL) private var openURL
+    @State private var showConfirm = false
+
+    var body: some View {
+        Button {
+            showConfirm = true
+        } label: {
+            Image(systemName: "arrow.up.right.square.fill")
+                .font(.title3)
+                .foregroundColor(.blue)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressSpring)
+        .alert("打开这个链接？", isPresented: $showConfirm) {
+            Button("打开 Safari") { openURL(url) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(url.absoluteString)
+        }
+    }
+}
+
 private struct VaultRow: View {
     let item: VaultItem
     let showTag: Bool
@@ -740,6 +804,15 @@ private struct VaultRow: View {
             .shadow(color: lifted ? .black.opacity(0.3) : .clear, radius: 10, y: 4)
         }
         .buttonStyle(.pressSpring)
+        .overlay(alignment: .trailing) {
+            if !reordering,
+               let url = VaultLinkDetector.firstURL(note: item.note,
+                                                    content: item.content,
+                                                    account: item.account) {
+                VaultLinkButton(url: url)
+                    .padding(.trailing, 26)
+            }
+        }
     }
 
     // 备注下面那行小字：这条到底记的是什么
@@ -803,7 +876,7 @@ private struct NewCategoryView: View {
 
             VStack(alignment: .leading, spacing: 16) {
                 GlassSegmented(
-                    options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                    options: VaultKind.allCases.map { ($0, $0.rawValue) },
                     selection: $kind
                 )
 
@@ -996,20 +1069,27 @@ private struct VaultEditorView: View {
 
             VStack(alignment: .leading, spacing: 16) {
                 if let presetTag = presetTag {
-                    // 从某个分类里新增：分类和类型都定好了，不用再选
-                    HStack {
-                        Text("分类")
-                            .font(.headline)
-                        Spacer()
-                        Text(presetTag)
-                            .font(.headline)
+                    // 从某个分类里新增：分类定好了，类型可以自己选
+                    // （账号分类里也能加文案，文案分类里也能加账号）
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("分类")
+                                .font(.headline)
+                            Spacer()
+                            Text(presetTag)
+                                .font(.headline)
+                        }
+                        GlassSegmented(
+                            options: VaultKind.allCases.map { ($0, $0.rawValue) },
+                            selection: $kind
+                        )
                     }
                     .padding(12)
                     .liquidGlass(cornerRadius: 18)
                 } else {
                     // 账号标签 / 文案标签
                     GlassSegmented(
-                        options: VaultKind.allCases.map { ($0, "\($0.rawValue)标签") },
+                        options: VaultKind.allCases.map { ($0, $0.rawValue) },
                         selection: $kind
                     )
 
@@ -1031,10 +1111,8 @@ private struct VaultEditorView: View {
                                 Menu {
                                     ForEach(vault.tags, id: \.self) { t in
                                         Button(t) {
+                                            // 只换分类，不强改类型：分类里两种记录都能放
                                             tag = t
-                                            if let cat = vault.categories.first(where: { $0.name == t }) {
-                                                kind = cat.kind
-                                            }
                                         }
                                     }
                                 } label: {
@@ -1158,6 +1236,22 @@ private struct VaultEditorView: View {
                 }
                 .padding(12)
                 .liquidGlass(cornerRadius: 18)
+
+                if let url = VaultLinkDetector.firstURL(note: note, content: content, account: account) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link")
+                            .foregroundColor(.blue)
+                        Text(url.absoluteString)
+                            .font(.subheadline)
+                            .foregroundColor(.blue)
+                            .lineLimit(1)
+                        Spacer()
+                        VaultLinkButton(url: url)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlass(cornerRadius: 18)
+                }
             }
         }
         .padding(20)
