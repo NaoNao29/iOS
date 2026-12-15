@@ -240,6 +240,36 @@ struct PhotoView: View {
     }
 }
 
+/// 缩略图异步解码：先占位，解好再填，避免启动/滚动时主线程卡住白屏
+private struct PhotoThumbnailImage: View {
+    let store: PhotoStore
+    let item: PhotoItem
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Color.secondary.opacity(0.2)
+                    .overlay(Image(systemName: "photo").foregroundColor(.secondary))
+            }
+        }
+        .task(id: item.id) {
+            if let hit = store.cachedImage(for: item, maxPixel: 600) {
+                image = hit
+                return
+            }
+            let decoded = await Task.detached(priority: .userInitiated) {
+                store.image(for: item, maxPixel: 600)
+            }.value
+            image = decoded
+        }
+    }
+}
+
 // MARK: - 合成图（壹印参考样式）：扩大模糊底 + 照片本体 + 阴影 + 两行参数
 //
 // 关键：整个画布就是照片本体的比例，左右各留 32（390 基准），
