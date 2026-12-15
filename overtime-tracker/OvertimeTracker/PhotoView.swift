@@ -198,14 +198,7 @@ struct PhotoView: View {
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
-                    if let img = store.image(for: item, maxPixel: 600) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Color.secondary.opacity(0.2)
-                            .overlay(Image(systemName: "photo").foregroundColor(.secondary))
-                    }
+                    PhotoThumbnailImage(store: store, item: item)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .overlay(alignment: .topTrailing) {
