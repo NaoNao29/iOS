@@ -226,7 +226,13 @@ final class PhotoStore: ObservableObject {
         save()
     }
 
+    /// 只查缓存不解码，界面渲染时用，避免主线程卡住
+    func cachedImage(for item: PhotoItem, maxPixel: Int) -> UIImage? {
+        cache.object(forKey: "\(item.id.uuidString)-\(maxPixel)" as NSString)
+    }
+
     /// 下采样取图（带方向校正），网格用小图、详情/导出用大图，避免原图全进内存。
+    /// 解码较慢，调用方应放后台线程。
     func image(for item: PhotoItem, maxPixel: Int) -> UIImage? {
         let key = "\(item.id.uuidString)-\(maxPixel)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
