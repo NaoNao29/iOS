@@ -1513,7 +1513,7 @@ struct PhotoDetailView: View {
                     scaleX: smallScale, y: smallScale))
                 small = small.clampedToExtent()
                     .applyingGaussianBlur(
-                        sigma: max(settings.blur * sf * 480 / max(bgRect.width, 1), 0.1))
+                        sigma: max(settings.blur * sf * 0.45 * 480 / max(bgRect.width, 1), 0.1))
                     .cropped(to: CGRect(x: 0, y: 0, width: 480,
                                         height: ci.extent.height * smallScale))
                 if let cg = ciContext.createCGImage(small, from: small.extent) {
@@ -1734,7 +1734,7 @@ private struct LiveLayersView: UIViewRepresentable {
             let scale = 480 / max(image.extent.width, 1)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             image = image.clampedToExtent()
-                .applyingGaussianBlur(sigma: max(blurRadius * 480 / max(bgRect.width, 1), 0.1))
+                .applyingGaussianBlur(sigma: max(blurRadius * 0.45 * 480 / max(bgRect.width, 1), 0.1))
                 .cropped(to: CGRect(x: 0, y: 0, width: 480,
                                     height: image.extent.height * scale))
             if let cg = ciContext.createCGImage(image, from: image.extent) {
