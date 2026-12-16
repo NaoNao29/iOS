@@ -1695,8 +1695,6 @@ struct PhotoDetailView: View {
                    space: CGColorSpaceCreateDeviceRGB(),
                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                        | CGBitmapInfo.byteOrder32Little.rawValue) {
-                context.translateBy(x: 0, y: canvasSize.height)
-                context.scaleBy(x: 1, y: -1)
                 context.draw(cgImage, in: CGRect(origin: .zero, size: canvasSize))
             }
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
