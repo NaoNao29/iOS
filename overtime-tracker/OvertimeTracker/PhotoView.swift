@@ -1524,7 +1524,11 @@ struct PhotoDetailView: View {
                 .image { ctx in
                     let cg = ctx.cgContext
                     if settings.backgroundMode == 0, let blurred {
-                        blurred.draw(in: bgRect)
+                        let vAspect = frame.size.width / max(frame.size.height, 1)
+                        let bH = bgRect.width / max(vAspect, 0.01)
+                        blurred.draw(in: CGRect(x: bgRect.minX,
+                                                y: bgRect.midY - bH / 2,
+                                                width: bgRect.width, height: bH))
                         // 四周压暗 + 底部渐暗，和静态层一致
                         let colors = [UIColor.clear.cgColor,
                                       UIColor.black.withAlphaComponent(0.30).cgColor]
@@ -1570,7 +1574,11 @@ struct PhotoDetailView: View {
                     let path = UIBezierPath(roundedRect: photoRect, cornerRadius: corner)
                     cg.addPath(path.cgPath)
                     cg.clip()
-                    frame.draw(in: photoRect)
+                    let vAspect = frame.size.width / max(frame.size.height, 1)
+                    let fH = photoRect.width / max(vAspect, 0.01)
+                    frame.draw(in: CGRect(x: photoRect.minX,
+                                          y: photoRect.midY - fH / 2,
+                                          width: photoRect.width, height: fH))
                     cg.restoreGState()
                     paramsOverlay?.draw(in: CGRect(origin: .zero, size: canvasSize))
                 }
@@ -1652,7 +1660,9 @@ private struct LiveLayersView: UIViewRepresentable {
         let bgImageView = UIImageView()
         let darkLayer = CAGradientLayer()
         let radialLayer = CAGradientLayer()
+        let mainContainer = UIView()
         let mainLayer = AVPlayerLayer()
+        var videoAspect: CGFloat = 0.75
         var bgRect: CGRect = .zero
         var mainRect: CGRect = .zero
         var cornerRadius: CGFloat = 0
@@ -1676,11 +1686,12 @@ private struct LiveLayersView: UIViewRepresentable {
             radialLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
             radialLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
             mainLayer.videoGravity = .resizeAspectFill
-            mainLayer.masksToBounds = true
+            mainContainer.clipsToBounds = true
+            mainContainer.layer.addSublayer(mainLayer)
             addSubview(bgImageView)
             layer.addSublayer(radialLayer)
             layer.addSublayer(darkLayer)
-            layer.addSublayer(mainLayer)
+            addSubview(mainContainer)
             alpha = 0
         }
         required init?(coder: NSCoder) { fatalError() }
@@ -1689,11 +1700,18 @@ private struct LiveLayersView: UIViewRepresentable {
             super.layoutSubviews()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            bgImageView.frame = bgRect
+            // 视频比例和照片不同：按宽度对齐，上下多出的裁掉，和静态图同 framing
+            let bgH = bgRect.width / max(videoAspect, 0.01)
+            bgImageView.frame = CGRect(x: bgRect.minX,
+                                       y: bgRect.midY - bgH / 2,
+                                       width: bgRect.width, height: bgH)
             radialLayer.frame = bounds
             darkLayer.frame = bounds
-            mainLayer.frame = mainRect
-            mainLayer.cornerRadius = cornerRadius
+            mainContainer.frame = mainRect
+            mainContainer.layer.cornerRadius = cornerRadius
+            let mainH = mainRect.width / max(videoAspect, 0.01)
+            mainLayer.frame = CGRect(x: 0, y: (mainRect.height - mainH) / 2,
+                                     width: mainRect.width, height: mainH)
             CATransaction.commit()
             bgImageView.isHidden = bgRect == .zero
             radialLayer.isHidden = bgRect == .zero
@@ -1749,6 +1767,13 @@ private struct LiveLayersView: UIViewRepresentable {
         view.mainRect = mainRect
         view.cornerRadius = cornerRadius
         view.blurRadius = blurRadius
+        let asset = AVURLAsset(url: url)
+        if let track = asset.tracks(withMediaType: .video).first {
+            let size = track.naturalSize.applying(track.preferredTransform)
+            if size.width != 0, size.height != 0 {
+                view.videoAspect = abs(size.width) / abs(size.height)
+            }
+        }
         let player = AVPlayer(url: url)
         view.mainLayer.player = player
         context.coordinator.player = player
