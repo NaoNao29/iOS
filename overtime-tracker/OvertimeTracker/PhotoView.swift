@@ -347,6 +347,8 @@ struct PhotoCompositionView: View {
     let exif: PhotoEXIF
     let settings: PhotoSettings
     let size: CGSize
+    var liveURL: URL? = nil
+    var onLiveFinish: (() -> Void)? = nil
 
     private var sf: CGFloat { size.width / 390 }
 
@@ -539,6 +541,22 @@ struct PhotoCompositionView: View {
                 }
             }
 
+            if let liveURL {
+                let bgW = max(size.width, size.height * aspect) * (1 + settings.blur * sf * 4 / max(size.width, 1))
+                let bgH = bgW / max(aspect, 0.01)
+                LiveLayersView(
+                    url: liveURL,
+                    bgRect: settings.backgroundMode == 0
+                        ? CGRect(x: (size.width - bgW) / 2, y: photoCenterY - bgH / 2,
+                                 width: bgW, height: bgH)
+                        : .zero,
+                    mainRect: CGRect(x: (size.width - photoW) / 2, y: photoCenterY - photoH / 2,
+                                     width: photoW, height: photoH),
+                    cornerRadius: settings.backgroundMode == 2 ? 0 : settings.cornerRadius * sf,
+                    onFinish: { onLiveFinish?() })
+                    .frame(width: size.width, height: size.height)
+            }
+
             VStack(spacing: 0) {
                 if hasParams && effectivePosition == 1 {
                     paramsView()
@@ -554,6 +572,7 @@ struct PhotoCompositionView: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: photoW, height: photoH)
+                        .opacity(liveURL == nil ? 1 : 0)
                         .clipShape(RoundedRectangle(cornerRadius: settings.backgroundMode == 2 ? 0 : settings.cornerRadius * sf))
                         .shadow(color: .black.opacity(settings.backgroundMode == 2 ? 0 : settings.shadowOpacity),
                                 radius: settings.shadowRadius * sf,
@@ -643,21 +662,16 @@ struct PhotoDetailView: View {
                         Spacer(minLength: 0)
                         PhotoCompositionView(image: img, exif: item.exif,
                                              settings: item.settings,
-                                             size: CGSize(width: cardW, height: cardH))
-                            .overlay {
-                                if playingLive, let videoURL = store.videoURL(for: item) {
-                                    LiveVideoView(url: videoURL) { playingLive = false }
-                                        .frame(width: cardW, height: cardH)
-                                        .clipped()
-                                        .onTapGesture { playingLive = false }
-                                }
-                            }
+                                             size: CGSize(width: cardW, height: cardH),
+                                             liveURL: playingLive ? store.videoURL(for: item) : nil,
+                                             onLiveFinish: { playingLive = false })
                             .overlay(alignment: .bottomLeading) {
-                                if item.videoFileName != nil && !playingLive {
+                                if item.videoFileName != nil {
                                     Button {
-                                        playingLive = true
+                                        playingLive.toggle()
                                     } label: {
-                                        Label("实况", systemImage: "play.circle.fill")
+                                        Label(playingLive ? "停止" : "实况",
+                                              systemImage: playingLive ? "stop.circle.fill" : "play.circle.fill")
                                             .font(.footnote.weight(.semibold))
                                             .foregroundColor(.white)
                                             .padding(.horizontal, 10)
@@ -1371,36 +1385,84 @@ struct ActivityShareView: UIViewControllerRepresentable {
 
 
 /// 实况图配对视频播放：播完自动停，点一下也能停
-private struct LiveVideoView: UIViewRepresentable {
+/// 实况播放：底层模糊视频 + 本体视频共用一个播放器同步动，首帧准备好才淡入（不黑屏）
+private struct LiveLayersView: UIViewRepresentable {
     let url: URL
+    let bgRect: CGRect
+    let mainRect: CGRect
+    let cornerRadius: CGFloat
     var onFinish: () -> Void
 
-    final class PlayerUIView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    final class LiveUIView: UIView {
+        let bgLayer = AVPlayerLayer()
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
+        let darkView = UIView()
+        let mainLayer = AVPlayerLayer()
+        var bgRect: CGRect = .zero
+        var mainRect: CGRect = .zero
+        var cornerRadius: CGFloat = 0
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            bgLayer.videoGravity = .resizeAspectFill
+            mainLayer.videoGravity = .resizeAspectFill
+            mainLayer.masksToBounds = true
+            darkView.backgroundColor = UIColor.black.withAlphaComponent(0.22)
+            layer.addSublayer(bgLayer)
+            addSubview(blurView)
+            addSubview(darkView)
+            layer.addSublayer(mainLayer)
+            alpha = 0
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bgLayer.frame = bgRect
+            mainLayer.frame = mainRect
+            mainLayer.cornerRadius = cornerRadius
+            CATransaction.commit()
+            blurView.frame = bounds
+            darkView.frame = bounds
+            blurView.isHidden = bgRect == .zero
+            darkView.isHidden = bgRect == .zero
+        }
     }
 
-    func makeUIView(context: Context) -> PlayerUIView {
-        let view = PlayerUIView()
-        view.backgroundColor = .black
+    func makeUIView(context: Context) -> LiveUIView {
+        let view = LiveUIView()
         let player = AVPlayer(url: url)
-        view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspectFill
+        view.bgLayer.player = player
+        view.mainLayer.player = player
         context.coordinator.player = player
         context.coordinator.onFinish = onFinish
         NotificationCenter.default.addObserver(
-            context.coordinator,
-            selector: #selector(Coordinator.didFinish),
-            name: .AVPlayerItemDidPlayToEndTime,
-            object: player.currentItem)
+            context.coordinator, selector: #selector(Coordinator.didFinish),
+            name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
+        // 首帧能显示了才淡入，之前静态图垫在下面，不黑屏
+        context.coordinator.observation = view.mainLayer.observe(\.isReadyForDisplay) { [weak view] layer, _ in
+            if layer.isReadyForDisplay {
+                DispatchQueue.main.async {
+                    UIView.animate(withDuration: 0.18) { view?.alpha = 1 }
+                }
+            }
+        }
         player.play()
         return view
     }
 
-    func updateUIView(_ uiView: PlayerUIView, context: Context) {}
+    func updateUIView(_ uiView: LiveUIView, context: Context) {
+        uiView.bgRect = bgRect
+        uiView.mainRect = mainRect
+        uiView.cornerRadius = cornerRadius
+        uiView.setNeedsLayout()
+    }
 
-    static func dismantleUIView(_ uiView: PlayerUIView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: LiveUIView, coordinator: Coordinator) {
         coordinator.player?.pause()
+        coordinator.observation?.invalidate()
         NotificationCenter.default.removeObserver(coordinator)
     }
 
@@ -1408,6 +1470,7 @@ private struct LiveVideoView: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var player: AVPlayer?
+        var observation: NSKeyValueObservation?
         var onFinish: (() -> Void)?
         @objc func didFinish() {
             DispatchQueue.main.async { self.onFinish?() }
