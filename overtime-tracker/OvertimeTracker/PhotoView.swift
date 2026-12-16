@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import Photos
+import AVFoundation
 
 // MARK: - 照片页：网格 + 添加
 
@@ -43,10 +44,15 @@ struct PhotoView: View {
             guard !newItems.isEmpty else { return }
             importing = true
             Task {
+                // 实况图要读配对视频，需要相册读取权限（没给就只导入静态图）
+                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                 var firstAdded: PhotoItem? = nil
                 for picked in newItems {
                     if let data = try? await picked.loadTransferable(type: Data.self) {
-                        let added = await MainActor.run { store.add(data: data) }
+                        let videoData = await Self.livePhotoVideoData(for: picked)
+                        let added = await MainActor.run {
+                            store.add(data: data, videoData: videoData)
+                        }
                         if firstAdded == nil { firstAdded = added }
                     }
                 }
@@ -186,6 +192,25 @@ struct PhotoView: View {
         return f.string(from: date)
     }
 
+    /// 实况图：取配对视频数据，不是实况或没权限返回 nil
+    private static func livePhotoVideoData(for picked: PhotosPickerItem) async -> Data? {
+        guard let identifier = picked.itemIdentifier else { return nil }
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        guard let asset = assets.firstObject,
+              asset.mediaSubtypes.contains(.photoLive) else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let video = resources.first(where: { $0.type == .pairedVideo }) else { return nil }
+        return await withCheckedContinuation { continuation in
+            var data = Data()
+            PHAssetResourceManager.default().requestData(
+                for: video, options: nil,
+                dataReceivedHandler: { data.append($0) },
+                completionHandler: { error in
+                    continuation.resume(returning: error == nil ? data : nil)
+                })
+        }
+    }
+
     private func thumbnail(_ item: PhotoItem) -> some View {
         Button {
             if selecting {
@@ -208,6 +233,17 @@ struct PhotoView: View {
                             .font(.title3)
                             .foregroundColor(checkedIDs.contains(item.id) ? .blue : .white)
                             .shadow(color: .black.opacity(0.4), radius: 3)
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if item.videoFileName != nil {
+                        Text("实况")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.45), in: Capsule())
                             .padding(6)
                     }
                 }
@@ -550,6 +586,7 @@ struct PhotoDetailView: View {
     @State private var exportFileSize: String? = nil
     @FocusState private var formatField: Int?
     @State private var showAddCustom = false
+    @State private var playingLive = false
     @State private var customText = ""
 
     private var item: PhotoItem? {
@@ -578,6 +615,30 @@ struct PhotoDetailView: View {
                         PhotoCompositionView(image: img, exif: item.exif,
                                              settings: item.settings,
                                              size: CGSize(width: cardW, height: cardH))
+                            .overlay {
+                                if playingLive, let videoURL = store.videoURL(for: item) {
+                                    LiveVideoView(url: videoURL) { playingLive = false }
+                                        .frame(width: cardW, height: cardH)
+                                        .clipped()
+                                        .onTapGesture { playingLive = false }
+                                }
+                            }
+                            .overlay(alignment: .bottomLeading) {
+                                if item.videoFileName != nil && !playingLive {
+                                    Button {
+                                        playingLive = true
+                                    } label: {
+                                        Label("实况", systemImage: "play.circle.fill")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color.black.opacity(0.5), in: Capsule())
+                                    }
+                                    .buttonStyle(.pressSpring)
+                                    .padding(10)
+                                }
+                            }
                             .clipShape(RoundedRectangle(cornerRadius: 18))
                             .shadow(color: .black.opacity(0.5), radius: 24, x: 0, y: 10)
                             .onTapGesture {
@@ -1196,15 +1257,55 @@ struct PhotoDetailView: View {
                 return
             }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    let request = PHAssetCreationRequest.forAsset()
-                    request.addResource(with: .photo, data: exported.data, options: nil)
+                // 实况图：做好的图 + 原配对视频，一起存成实况图
+                if let item, let videoURL = store.videoURL(for: item),
+                   let liveData = await Self.livePhotoJPEGData(from: exported.data,
+                                                               videoURL: videoURL) {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        let request = PHAssetCreationRequest.forAsset()
+                        request.addResource(with: .photo, data: liveData, options: nil)
+                        request.addResource(with: .pairedVideo, fileURL: videoURL, options: nil)
+                    }
+                    showToast("已保存实况图到相册")
+                } else {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        let request = PHAssetCreationRequest.forAsset()
+                        request.addResource(with: .photo, data: exported.data, options: nil)
+                    }
+                    showToast("已保存到相册")
                 }
-                showToast("已保存到相册")
             } catch {
                 showToast("保存失败")
             }
         }
+    }
+
+    /// 给做好的图写入和配对视频相同的 asset identifier，系统才认成一张实况图
+    private static func livePhotoJPEGData(from data: Data, videoURL: URL) async -> Data? {
+        let asset = AVURLAsset(url: videoURL)
+        guard let metadata = try? await asset.load(.metadata) else { return nil }
+        var identifier: String? = nil
+        for item in metadata {
+            if item.identifier == .quickTimeMetadataContentIdentifier {
+                identifier = try? await item.load(.stringValue)
+            }
+        }
+        guard let identifier,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return nil }
+        _ = type
+        var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+            as? [String: Any]) ?? [:]
+        var makerApple = (properties[kCGImagePropertyMakerAppleDictionary as String]
+            as? [String: Any]) ?? [:]
+        makerApple["17"] = identifier
+        properties[kCGImagePropertyMakerAppleDictionary as String] = makerApple
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImageFromSource(destination, source, 0, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
     }
 
     private func share() {
@@ -1237,4 +1338,50 @@ struct ActivityShareView: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+
+/// 实况图配对视频播放：播完自动停，点一下也能停
+private struct LiveVideoView: UIViewRepresentable {
+    let url: URL
+    var onFinish: () -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        let player = AVPlayer(url: url)
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspectFill
+        view.layer.addSublayer(layer)
+        context.coordinator.player = player
+        context.coordinator.layer = layer
+        context.coordinator.onFinish = onFinish
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.didFinish),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: player.currentItem)
+        player.play()
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.layer?.frame = uiView.bounds
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.player?.pause()
+        NotificationCenter.default.removeObserver(coordinator)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator: NSObject {
+        var player: AVPlayer?
+        var layer: AVPlayerLayer?
+        var onFinish: (() -> Void)?
+        @objc func didFinish() {
+            DispatchQueue.main.async { self.onFinish?() }
+        }
+    }
 }
