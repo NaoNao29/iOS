@@ -795,6 +795,29 @@ struct PhotoDetailView: View {
                                             .background(Color.black.opacity(0.5), in: Capsule())
                                     }
                                     .buttonStyle(.pressSpring)
+                                    .onLongPressGesture {
+                                        Task {
+                                            var text = "牛马日记实况诊断\n"
+                                            if let url = store.videoURL(for: item) {
+                                                let asset = AVURLAsset(url: url)
+                                                if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                                                   let natural = try? await track.load(.naturalSize),
+                                                   let transform = try? await track.load(.preferredTransform) {
+                                                    let size = natural.applying(transform)
+                                                    text += "视频尺寸 \(Int(abs(size.width)))×\(Int(abs(size.height))) 比例 \(String(format: "%.3f", abs(size.width / size.height)))\n"
+                                                    text += "视频原始 \(Int(natural.width))×\(Int(natural.height)) transform \(transform)\n"
+                                                }
+                                            }
+                                            if let img = store.fullImage(for: item) {
+                                                text += "照片尺寸 \(Int(img.size.width * img.scale))×\(Int(img.size.height * img.scale)) 比例 \(String(format: "%.3f", img.size.width / img.size.height))\n"
+                                            }
+                                            text += "画布 \(Int(cardW))×\(Int(cardH)) 模糊 \(Int(item.settings.blur)) 背景模式 \(item.settings.backgroundMode)\n"
+                                            await MainActor.run {
+                                                UIPasteboard.general.string = text
+                                                showToast("诊断已复制，粘贴发我")
+                                            }
+                                        }
+                                    }
                                     if playingLive, let info = liveInfo {
                                         Text(info)
                                             .font(.caption2)
