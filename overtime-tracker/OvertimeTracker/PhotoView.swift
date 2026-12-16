@@ -757,7 +757,7 @@ struct PhotoDetailView: View {
                                                                      settings: item.settings)
                         let aspect = canvas.width / max(canvas.height, 1)
                         let availW = geo.size.width - 32
-                        let availH = geo.size.height - 150 - (showControls ? 420 : 24)
+                        let availH = geo.size.height - 86 - (showControls ? 420 : 24)
                         let cardW = min(availW, max(availH, 120) * aspect)
                         let cardH = cardW / aspect
                         Spacer(minLength: 0)
@@ -850,8 +850,8 @@ struct PhotoDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 56)
-                .padding(.bottom, 30)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
 
                 if let toast {
                     VStack {
