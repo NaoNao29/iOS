@@ -65,6 +65,7 @@ struct PhotoSettings: Codable {
 struct PhotoItem: Codable, Identifiable {
     var id: UUID = UUID()
     var fileName: String
+    var videoFileName: String? = nil // 实况图的配对视频文件名
     var createdAt: Date = Date()
     var exif: PhotoEXIF = PhotoEXIF()
     var settings: PhotoSettings = PhotoSettings()
@@ -120,6 +121,7 @@ extension PhotoItem {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         fileName = try c.decode(String.self, forKey: .fileName)
+        videoFileName = try c.decodeIfPresent(String.self, forKey: .videoFileName)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         exif = try c.decodeIfPresent(PhotoEXIF.self, forKey: .exif) ?? PhotoEXIF()
         settings = try c.decodeIfPresent(PhotoSettings.self, forKey: .settings) ?? PhotoSettings()
@@ -189,9 +191,14 @@ final class PhotoStore: ObservableObject {
         dir.appendingPathComponent(item.fileName)
     }
 
+    func videoURL(for item: PhotoItem) -> URL? {
+        guard let videoFileName = item.videoFileName else { return nil }
+        return dir.appendingPathComponent(videoFileName)
+    }
+
     /// 导入一张照片的原始数据，自动识别 EXIF。成功返回新条目。
     @discardableResult
-    func add(data: Data) -> PhotoItem? {
+    func add(data: Data, videoData: Data? = nil) -> PhotoItem? {
         guard UIImage(data: data) != nil else { return nil }
         let ext = Self.fileExtension(for: data)
         let name = UUID().uuidString + "." + ext
@@ -201,6 +208,13 @@ final class PhotoStore: ObservableObject {
             return nil
         }
         var item = PhotoItem(fileName: name)
+        if let videoData {
+            let videoName = UUID().uuidString + ".mov"
+            if (try? videoData.write(to: dir.appendingPathComponent(videoName),
+                                     options: .atomic)) != nil {
+                item.videoFileName = videoName
+            }
+        }
         item.exif = Self.parseEXIF(data: data)
         items.insert(item, at: 0)
         save()
@@ -215,6 +229,9 @@ final class PhotoStore: ObservableObject {
     func delete(ids: Set<UUID>) {
         for item in items where ids.contains(item.id) {
             try? FileManager.default.removeItem(at: fileURL(for: item))
+            if let videoURL = videoURL(for: item) {
+                try? FileManager.default.removeItem(at: videoURL)
+            }
         }
         items.removeAll { ids.contains($0.id) }
         save()
