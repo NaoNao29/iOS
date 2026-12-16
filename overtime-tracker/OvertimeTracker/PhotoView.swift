@@ -1546,7 +1546,11 @@ struct PhotoDetailView: View {
         meta.identifier = .quickTimeMetadataContentIdentifier
         meta.value = identifier as NSString
         meta.dataType = kCMMetadataBaseDataType_UTF8 as String
-        writer.metadata = [meta]
+        let stillMeta = AVMutableMetadataItem()
+        stillMeta.identifier = .quickTimeMetadataStillImageTime
+        stillMeta.value = NSNumber(value: -1)
+        stillMeta.dataType = kCMMetadataBaseDataType_SInt8 as String
+        writer.metadata = [meta, stillMeta]
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(canvasSize.width),
