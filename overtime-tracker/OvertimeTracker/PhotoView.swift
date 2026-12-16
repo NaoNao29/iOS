@@ -795,7 +795,7 @@ struct PhotoDetailView: View {
                                             .background(Color.black.opacity(0.5), in: Capsule())
                                     }
                                     .buttonStyle(.pressSpring)
-                                    .onLongPressGesture {
+                                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in
                                         Task {
                                             var text = "牛马日记实况诊断\n"
                                             if let url = store.videoURL(for: item) {
@@ -817,7 +817,7 @@ struct PhotoDetailView: View {
                                                 showToast("诊断已复制，粘贴发我")
                                             }
                                         }
-                                    }
+                                    })
                                     if playingLive, let info = liveInfo {
                                         Text(info)
                                             .font(.caption2)
