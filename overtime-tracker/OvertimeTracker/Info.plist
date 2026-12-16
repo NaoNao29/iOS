@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>9.42</string>
+	<string>9.43</string>
 	<key>CFBundleVersion</key>
-	<string>52</string>
+	<string>53</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>读取实况图的动态部分一起导入</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
