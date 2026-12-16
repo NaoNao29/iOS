@@ -400,6 +400,29 @@ struct PhotoCompositionView: View {
 
     private var sf: CGFloat { size.width / 390 }
 
+    // 静态底层预模糊（边缘钳制，不发虚发暗），缓存避免重复算
+    private static let blurCache = NSCache<NSString, UIImage>()
+    private func blurredBackground(width: CGFloat) -> UIImage {
+        let source = backgroundImage ?? image
+        let key = "\(ObjectIdentifier(source))_\(Int(settings.blur))_\(Int(width))" as NSString
+        if let cached = Self.blurCache.object(forKey: key) { return cached }
+        guard let cg = source.cgImage else { return source }
+        var ci = CIImage(cgImage: cg)
+        if source.imageOrientation != .up {
+            ci = ci.oriented(forExifOrientation: Int32(source.imageOrientation.rawValue + 1))
+        }
+        let scale = 480 / max(ci.extent.width, 1)
+        ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let sigma = max(settings.blur * sf * 480 / max(width, 1), 0.1)
+        ci = ci.clampedToExtent().applyingGaussianBlur(sigma: sigma)
+            .cropped(to: CGRect(x: 0, y: 0, width: 480, height: ci.extent.height))
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        guard let out = ctx.createCGImage(ci, from: ci.extent) else { return source }
+        let result = UIImage(cgImage: out)
+        Self.blurCache.setObject(result, forKey: key)
+        return result
+    }
+
     static let sidePad: CGFloat = 32   // 左右边距（390 基准）
 
     private var brandLine: String? {
@@ -568,11 +591,10 @@ struct PhotoCompositionView: View {
                 // 底层：按本体比例放大盖住画布，中心对齐本体中心
                 let bgW = max(size.width, size.height * aspect)
                 let bgH = bgW / max(aspect, 0.01)
-                Image(uiImage: backgroundImage ?? image)
+                Image(uiImage: blurredBackground(width: bgW))
                     .resizable()
                     .scaledToFill()
                     .frame(width: bgW, height: bgH)
-                    .blur(radius: settings.blur * sf)
                     .offset(y: photoCenterY - size.height / 2)
                 // 底部渐暗托参数字
                 LinearGradient(colors: [.clear, .black.opacity(0.28)],
