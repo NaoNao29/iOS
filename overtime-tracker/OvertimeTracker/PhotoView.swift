@@ -735,6 +735,7 @@ struct PhotoDetailView: View {
     @FocusState private var formatField: Int?
     @State private var showAddCustom = false
     @State private var playingLive = false
+    @State private var liveInfo: String? = nil
     @State private var customText = ""
 
     private var item: PhotoItem? {
@@ -756,7 +757,7 @@ struct PhotoDetailView: View {
                                                                      settings: item.settings)
                         let aspect = canvas.width / max(canvas.height, 1)
                         let availW = geo.size.width - 32
-                        let availH = geo.size.height - 76 - (showControls ? 420 : 24)
+                        let availH = geo.size.height - 150 - (showControls ? 420 : 24)
                         let cardW = min(availW, max(availH, 120) * aspect)
                         let cardH = cardW / aspect
                         Spacer(minLength: 0)
@@ -767,8 +768,23 @@ struct PhotoDetailView: View {
                                              onLiveFinish: { playingLive = false })
                             .overlay(alignment: .bottomLeading) {
                                 if item.videoFileName != nil {
+                                    VStack(alignment: .leading, spacing: 4) {
                                     Button {
                                         playingLive.toggle()
+                                        if playingLive, let url = store.videoURL(for: item) {
+                                            Task {
+                                                let asset = AVURLAsset(url: url)
+                                                if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                                                   let natural = try? await track.load(.naturalSize),
+                                                   let transform = try? await track.load(.preferredTransform) {
+                                                    let size = natural.applying(transform)
+                                                    let photo = store.fullImage(for: item)?.size ?? .zero
+                                                    await MainActor.run {
+                                                        liveInfo = "视频 \(Int(abs(size.width)))×\(Int(abs(size.height))) 照片 \(Int(photo.width))×\(Int(photo.height))"
+                                                    }
+                                                }
+                                            }
+                                        }
                                     } label: {
                                         Label(playingLive ? "停止" : "实况",
                                               systemImage: playingLive ? "stop.circle.fill" : "play.circle.fill")
@@ -779,6 +795,15 @@ struct PhotoDetailView: View {
                                             .background(Color.black.opacity(0.5), in: Capsule())
                                     }
                                     .buttonStyle(.pressSpring)
+                                    if playingLive, let info = liveInfo {
+                                        Text(info)
+                                            .font(.caption2)
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.black.opacity(0.5), in: Capsule())
+                                    }
+                                    }
                                     .padding(10)
                                 }
                             }
@@ -802,8 +827,8 @@ struct PhotoDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 14)
+                .padding(.top, 56)
+                .padding(.bottom, 30)
 
                 if let toast {
                     VStack {
