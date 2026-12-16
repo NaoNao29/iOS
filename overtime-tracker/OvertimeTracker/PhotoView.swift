@@ -1547,7 +1547,8 @@ struct PhotoDetailView: View {
         meta.value = identifier as NSString
         meta.dataType = kCMMetadataBaseDataType_UTF8 as String
         let stillMeta = AVMutableMetadataItem()
-        stillMeta.identifier = .quickTimeMetadataStillImageTime
+        stillMeta.keySpace = .quickTimeMetadata
+        stillMeta.key = "com.apple.quicktime.still-image-time" as NSString
         stillMeta.value = NSNumber(value: -1)
         stillMeta.dataType = kCMMetadataBaseDataType_SInt8 as String
         writer.metadata = [meta, stillMeta]
