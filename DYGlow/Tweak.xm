@@ -25048,10 +25048,10 @@ static int DHLPPatchCryptids(void) {
             struct load_command *lc = (struct load_command *)cur;
             if (!lc->cmdsize) break;
             if (lc->cmd == LC_ENCRYPTION_INFO_64) {
-                struct encryption_info_command_64 *ei = (void *)lc;
+                struct encryption_info_command_64 *ei = (struct encryption_info_command_64 *)lc;
                 if (ei->cryptid == 0) { DHLPMakeWritable(&ei->cryptid, 4); ei->cryptid = 1; fixed++; }
             } else if (lc->cmd == LC_ENCRYPTION_INFO) {
-                struct encryption_info_command *ei = (void *)lc;
+                struct encryption_info_command *ei = (struct encryption_info_command *)lc;
                 if (ei->cryptid == 0) { DHLPMakeWritable(&ei->cryptid, 4); ei->cryptid = 1; fixed++; }
             }
             cur += lc->cmdsize;
