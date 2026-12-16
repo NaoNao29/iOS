@@ -1859,7 +1859,7 @@ private struct LiveLayersView: UIViewRepresentable {
             image = image.clampedToExtent()
                 .applyingGaussianBlur(sigma: max(blurRadius * 0.45 * 480 / max(bgRect.width, 1), 0.1))
                 .cropped(to: CGRect(x: 0, y: 0, width: 480,
-                                    height: image.extent.height * scale))
+                                    height: image.extent.height))
             if let cg = ciContext.createCGImage(image, from: image.extent) {
                 bgImageView.image = UIImage(cgImage: cg)
             }
