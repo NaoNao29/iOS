@@ -1802,7 +1802,7 @@ private struct LiveLayersView: UIViewRepresentable {
             radialLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
             radialLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
             mainLayer.videoGravity = .resizeAspectFill
-            shadowView.backgroundColor = .black
+            shadowView.backgroundColor = .clear
             mainContainer.clipsToBounds = true
             mainContainer.layer.addSublayer(mainLayer)
             addSubview(bgImageView)
