@@ -1755,6 +1755,9 @@ private struct LiveLayersView: UIViewRepresentable {
             }
             image = image.transformed(by: CGAffineTransform(
                 translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+            // CIImage 坐标系和 UIKit 上下相反，翻回来不然底层上下颠倒
+            image = image.transformed(by: CGAffineTransform(
+                a: 1, b: 0, c: 0, d: -1, tx: 0, ty: image.extent.height))
             // 缩到 480 宽再按静态层同样的半径模糊，尽量和静态模糊层一个样
             let scale = 480 / max(image.extent.width, 1)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
