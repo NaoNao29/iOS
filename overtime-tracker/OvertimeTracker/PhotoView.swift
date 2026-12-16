@@ -1791,13 +1791,13 @@ private struct LiveLayersView: UIViewRepresentable {
             radialLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
             mainLayer.videoGravity = .resizeAspectFill
             shadowView.backgroundColor = .black
-            addSubview(shadowView)
             mainContainer.clipsToBounds = true
             mainContainer.layer.addSublayer(mainLayer)
             addSubview(bgImageView)
             layer.addSublayer(radialLayer)
             layer.addSublayer(darkLayer)
             addSubview(mainContainer)
+            insertSubview(shadowView, belowSubview: mainContainer)
             alpha = 0
         }
         required init?(coder: NSCoder) { fatalError() }
