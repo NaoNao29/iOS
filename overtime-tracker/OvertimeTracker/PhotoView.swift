@@ -603,6 +603,57 @@ struct PhotoCompositionView: View {
         .clipped()
     }
 
+    /// 只含参数文字的透明图，合成实况视频时盖在每一帧上
+    @MainActor
+    func paramsOverlayImage() -> UIImage? {
+        let sidePad = settings.backgroundMode == 2 ? 0 : Self.sidePad * sf
+        let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
+        let verticalTotal = settings.backgroundMode == 2 ? 0 : 64 * sf / max(aspect, 0.01)
+        let topArea: CGFloat = effectivePosition == 1 ? verticalTotal * 0.72
+            : effectivePosition >= 2 ? verticalTotal / 2 : verticalTotal * 0.28
+        let bottomArea: CGFloat = verticalTotal - topArea
+        let availW = max(size.width - sidePad * 2, 10)
+        let availH = max(size.height - topArea - bottomArea, 10)
+        let photoW = min(availW, availH * aspect)
+        let overlay = ZStack {
+            Color.clear
+            VStack(spacing: 0) {
+                if hasParams && effectivePosition == 1 {
+                    paramsView()
+                        .frame(maxWidth: .infinity, alignment: frameAlignment)
+                        .padding(.horizontal, sidePad)
+                        .frame(height: topArea)
+                } else {
+                    Spacer(minLength: topArea)
+                }
+                ZStack(alignment: effectivePosition == 3 ? .top : .bottom) {
+                    Color.clear.frame(width: photoW, height: availH)
+                    if hasParams && effectivePosition >= 2 {
+                        paramsView()
+                            .padding(.horizontal, 16 * sf)
+                            .padding(.vertical, 14 * sf)
+                            .frame(width: photoW, alignment: frameAlignment)
+                    }
+                }
+                .frame(height: availH)
+                if hasParams && effectivePosition == 0 {
+                    paramsView()
+                        .frame(maxWidth: .infinity, alignment: frameAlignment)
+                        .padding(.horizontal, sidePad)
+                        .frame(height: bottomArea)
+                } else {
+                    Spacer(minLength: bottomArea)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+        }
+        .frame(width: size.width, height: size.height)
+        let renderer = ImageRenderer(content: overlay)
+        renderer.scale = 1
+        renderer.proposedSize = ProposedViewSize(size)
+        return renderer.uiImage
+    }
+
     /// 导出画布：本体按原图像素宽（画质不降低），画布与本体同比例。
     static func exportSize(image: UIImage, exif: PhotoEXIF, settings: PhotoSettings) -> CGSize {
         let aspect = image.size.height > 0 ? image.size.width / image.size.height : 1
@@ -1302,16 +1353,46 @@ struct PhotoDetailView: View {
                 return
             }
             do {
-                // 实况图：做好的图 + 原配对视频，一起存成实况图
+                // 实况图：把整张合成图逐帧做成视频（底图模糊层一起动），再和做好的图配对
                 if let item, let videoURL = store.videoURL(for: item),
-                   let liveData = await Self.livePhotoJPEGData(from: exported.data,
-                                                               videoURL: videoURL) {
-                    try await PHPhotoLibrary.shared().performChanges {
-                        let request = PHAssetCreationRequest.forAsset()
-                        request.addResource(with: .photo, data: liveData, options: nil)
-                        request.addResource(with: .pairedVideo, fileURL: videoURL, options: nil)
+                   let img = store.fullImage(for: item) {
+                    showToast("正在生成实况图…", duration: 30)
+                    let identifier = UUID().uuidString
+                    let canvas = PhotoCompositionView.exportSize(
+                        image: img, exif: item.exif, settings: item.settings)
+                    let scale = min(1080 / max(canvas.width, 1), 1)
+                    var renderSize = CGSize(width: (canvas.width * scale / 2).rounded() * 2,
+                                            height: (canvas.height * scale / 2).rounded() * 2)
+                    if renderSize.width < 2 { renderSize.width = 2 }
+                    if renderSize.height < 2 { renderSize.height = 2 }
+                    let overlay = PhotoCompositionView(
+                        image: img, exif: item.exif, settings: item.settings,
+                        size: renderSize).paramsOverlayImage()
+                    let settings = item.settings
+                    let renderedURL = await Task.detached(priority: .userInitiated) {
+                        await Self.renderLiveCompositionVideo(
+                            sourceURL: videoURL, canvasSize: renderSize,
+                            imageAspect: img.size.width / max(img.size.height, 1),
+                            settings: settings, paramsOverlay: overlay,
+                            identifier: identifier)
+                    }.value
+                    if let renderedURL,
+                       let liveData = Self.livePhotoJPEGData(from: exported.data,
+                                                             identifier: identifier) {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            let request = PHAssetCreationRequest.forAsset()
+                            request.addResource(with: .photo, data: liveData, options: nil)
+                            request.addResource(with: .pairedVideo, fileURL: renderedURL,
+                                                options: nil)
+                        }
+                        showToast("已保存实况图到相册")
+                    } else {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            let request = PHAssetCreationRequest.forAsset()
+                            request.addResource(with: .photo, data: exported.data, options: nil)
+                        }
+                        showToast("实况生成失败，已保存静态图")
                     }
-                    showToast("已保存实况图到相册")
                 } else {
                     try await PHPhotoLibrary.shared().performChanges {
                         let request = PHAssetCreationRequest.forAsset()
@@ -1326,17 +1407,8 @@ struct PhotoDetailView: View {
     }
 
     /// 给做好的图写入和配对视频相同的 asset identifier，系统才认成一张实况图
-    private static func livePhotoJPEGData(from data: Data, videoURL: URL) async -> Data? {
-        let asset = AVURLAsset(url: videoURL)
-        guard let metadata = try? await asset.load(.metadata) else { return nil }
-        var identifier: String? = nil
-        for item in metadata {
-            if item.identifier == .quickTimeMetadataContentIdentifier {
-                identifier = try? await item.load(.stringValue)
-            }
-        }
-        guard let identifier,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
+    private static func livePhotoJPEGData(from data: Data, identifier: String) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source) else { return nil }
         _ = type
         var properties = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
@@ -1351,6 +1423,186 @@ struct PhotoDetailView: View {
         CGImageDestinationAddImageFromSource(destination, source, 0, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data
+    }
+
+
+    /// 把合成图逐帧渲染成视频：底层模糊视频 + 本体视频 + 参数，存回相册播放时整张一起动
+    private static func renderLiveCompositionVideo(
+        sourceURL: URL, canvasSize: CGSize, imageAspect: CGFloat,
+        settings: PhotoSettings, paramsOverlay: UIImage?,
+        identifier: String) async -> URL? {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let transform = (try? await track.load(.preferredTransform)) ?? .identity
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("live-\(UUID().uuidString).mov")
+        guard let writer = try? AVAssetWriter(outputURL: outURL, fileType: .mov)
+        else { return nil }
+        let meta = AVMutableMetadataItem()
+        meta.identifier = .quickTimeMetadataContentIdentifier
+        meta.value = identifier as NSString
+        meta.dataType = kCMMetadataBaseDataType_UTF8 as String
+        writer.metadata = [meta]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(canvasSize.width),
+            AVVideoHeightKey: Int(canvasSize.height)
+        ])
+        input.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input, sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(canvasSize.width),
+                kCVPixelBufferHeightKey as String: Int(canvasSize.height)
+            ])
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input)
+        guard reader.startReading(), writer.startWriting() else { return nil }
+        writer.startSession(atSourceTime: .zero)
+
+        // 合成几何（和 PhotoCompositionView 同一套公式）
+        let sf = canvasSize.width / 390
+        let aspect = max(imageAspect, 0.01)
+        let sidePad = settings.backgroundMode == 2 ? 0 : 32 * sf
+        let verticalTotal = settings.backgroundMode == 2 ? 0 : 64 * sf / aspect
+        let position = settings.backgroundMode == 2
+            ? ((settings.paramPosition == 1 || settings.paramPosition == 3) ? 3 : 2)
+            : settings.paramPosition
+        let topArea: CGFloat = position == 1 ? verticalTotal * 0.72
+            : position >= 2 ? verticalTotal / 2 : verticalTotal * 0.28
+        let availW = max(canvasSize.width - sidePad * 2, 10)
+        let availH = max(canvasSize.height - verticalTotal, 10)
+        let photoW = min(availW, availH * aspect)
+        let photoH = photoW / aspect
+        let photoCenterY = topArea + availH / 2
+        let photoRect = CGRect(x: (canvasSize.width - photoW) / 2,
+                               y: photoCenterY - photoH / 2,
+                               width: photoW, height: photoH)
+        let bgW = max(canvasSize.width, canvasSize.height * aspect)
+            * (1 + settings.blur * sf * 4 / max(canvasSize.width, 1))
+        let bgRect = CGRect(x: (canvasSize.width - bgW) / 2,
+                            y: photoCenterY - (bgW / aspect) / 2,
+                            width: bgW, height: bgW / aspect)
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+
+        var frameCount = 0
+        while let sample = output.copyNextSampleBuffer() {
+            guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let time = CMSampleBufferGetPresentationTimeStamp(sample)
+            var ci = CIImage(cvPixelBuffer: buffer).transformed(by: transform)
+            ci = ci.transformed(by: CGAffineTransform(
+                translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
+            guard let frameCG = ciContext.createCGImage(ci, from: ci.extent)
+            else { continue }
+            let frame = UIImage(cgImage: frameCG)
+            // 底层模糊帧
+            var blurred: UIImage? = nil
+            if settings.backgroundMode == 0 {
+                let smallScale = 480 / max(ci.extent.width, 1)
+                var small = ci.transformed(by: CGAffineTransform(
+                    scaleX: smallScale, y: smallScale))
+                small = small.clampedToExtent()
+                    .applyingGaussianBlur(
+                        sigma: max(settings.blur * sf * 480 / max(bgRect.width, 1), 0.1))
+                    .cropped(to: CGRect(x: 0, y: 0, width: 480,
+                                        height: ci.extent.height * smallScale))
+                if let cg = ciContext.createCGImage(small, from: small.extent) {
+                    blurred = UIImage(cgImage: cg)
+                }
+            }
+            let composed = UIGraphicsImageRenderer(size: canvasSize, format: format)
+                .image { ctx in
+                    let cg = ctx.cgContext
+                    if settings.backgroundMode == 0, let blurred {
+                        blurred.draw(in: bgRect)
+                        // 四周压暗 + 底部渐暗，和静态层一致
+                        let colors = [UIColor.clear.cgColor,
+                                      UIColor.black.withAlphaComponent(0.30).cgColor]
+                        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                                 colors: colors as CFArray,
+                                                 locations: [0.35, 0.85]) {
+                            cg.drawRadialGradient(
+                                grad,
+                                startCenter: CGPoint(x: canvasSize.width / 2,
+                                                     y: canvasSize.height / 2),
+                                startRadius: canvasSize.width * 0.35,
+                                endCenter: CGPoint(x: canvasSize.width / 2,
+                                                   y: canvasSize.height / 2),
+                                endRadius: canvasSize.width * 0.85, options: [])
+                        }
+                        let linColors = [UIColor.clear.cgColor,
+                                         UIColor.black.withAlphaComponent(0.28).cgColor]
+                        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                                 colors: linColors as CFArray,
+                                                 locations: [0.5, 1.0]) {
+                            cg.drawLinearGradient(
+                                grad,
+                                start: CGPoint(x: 0, y: canvasSize.height / 2),
+                                end: CGPoint(x: 0, y: canvasSize.height), options: [])
+                        }
+                    } else if settings.backgroundMode == 1 {
+                        let color: UIColor = settings.backgroundStyle == 1 ? .white
+                            : settings.backgroundStyle == 2 ? .gray : .black
+                        color.setFill()
+                        cg.fill(CGRect(origin: .zero, size: canvasSize))
+                    }
+                    // 本体（圆角 + 阴影）
+                    cg.saveGState()
+                    if settings.backgroundMode != 2 {
+                        cg.setShadow(offset: CGSize(
+                            width: 0, height: settings.shadowRadius * sf * 0.35),
+                            blur: settings.shadowRadius * sf,
+                            color: UIColor.black.withAlphaComponent(
+                                settings.shadowOpacity).cgColor)
+                    }
+                    let corner = settings.backgroundMode == 2
+                        ? 0 : settings.cornerRadius * sf
+                    let path = UIBezierPath(roundedRect: photoRect, cornerRadius: corner)
+                    cg.addPath(path.cgPath)
+                    cg.clip()
+                    frame.draw(in: photoRect)
+                    cg.restoreGState()
+                    paramsOverlay?.draw(in: CGRect(origin: .zero, size: canvasSize))
+                }
+            guard let cgImage = composed.cgImage,
+                  let pool = adaptor.pixelBufferPool else { continue }
+            var pixelBuffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+            guard let pixelBuffer else { continue }
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer),
+               let context = CGContext(
+                   data: base, width: Int(canvasSize.width),
+                   height: Int(canvasSize.height), bitsPerComponent: 8,
+                   bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                   space: CGColorSpaceCreateDeviceRGB(),
+                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                       | CGBitmapInfo.byteOrder32Little.rawValue) {
+                context.translateBy(x: 0, y: canvasSize.height)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(cgImage, in: CGRect(origin: .zero, size: canvasSize))
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            while !input.isReadyForMoreMediaData {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            adaptor.append(pixelBuffer, withPresentationTime: time)
+            frameCount += 1
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed, frameCount > 0 else { return nil }
+        return outURL
     }
 
     private func share() {
@@ -1369,9 +1621,9 @@ struct PhotoDetailView: View {
         }
     }
 
-    private func showToast(_ text: String) {
+    private func showToast(_ text: String, duration: Double = 1.8) {
         withAnimation { toast = text }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
             withAnimation { toast = nil }
         }
     }
