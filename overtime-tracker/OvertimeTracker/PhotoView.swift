@@ -49,8 +49,7 @@ struct PhotoView: View {
                     // 先按实况图拿（静态图+配对视频一起，不用相册权限），不是实况再拿静态图
                     var data: Data? = nil
                     var videoData: Data? = nil
-                    if let live = try? await picked.loadTransferable(type: PHLivePhoto.self),
-                       let live {
+                    if let live = try? await picked.loadTransferable(type: PHLivePhoto.self) {
                         let resources = PHAssetResource.assetResources(for: live)
                         if let photo = resources.first(where: { $0.type == .photo }) {
                             data = await Self.resourceData(photo)
