@@ -1837,6 +1837,15 @@ private struct LiveLayersView: UIViewRepresentable {
                 roundedRect: CGRect(origin: .zero, size: mainRect.size),
                 cornerRadius: cornerRadius).cgPath
             shadowView.isHidden = shadowOpacity <= 0
+            // 阴影只画在本体外圈，底层内圈不留阴影
+            let maskPath = UIBezierPath(rect: bounds)
+            maskPath.append(UIBezierPath(
+                roundedRect: mainRect, cornerRadius: cornerRadius))
+            let maskLayer = CAShapeLayer()
+            maskLayer.path = maskPath.cgPath
+            maskLayer.fillRule = .evenOdd
+            maskLayer.frame = bounds
+            shadowView.layer.mask = maskLayer
             let mainH = mainRect.width / max(videoAspect, 0.01)
             mainLayer.frame = CGRect(x: 0, y: (mainRect.height - mainH) / 2,
                                      width: mainRect.width, height: mainH)
