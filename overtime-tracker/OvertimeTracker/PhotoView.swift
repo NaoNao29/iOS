@@ -574,11 +574,7 @@ struct PhotoCompositionView: View {
                     .frame(width: bgW, height: bgH)
                     .blur(radius: settings.blur * sf)
                     .offset(y: photoCenterY - size.height / 2)
-                // 四周压暗（壹印图边缘是暗的），底部再渐暗托参数字
-                RadialGradient(colors: [.clear, .black.opacity(0.30)],
-                               center: .center,
-                               startRadius: size.width * 0.35,
-                               endRadius: size.width * 0.85)
+                // 底部渐暗托参数字
                 LinearGradient(colors: [.clear, .black.opacity(0.28)],
                                startPoint: .center, endPoint: .bottom)
             } else if settings.backgroundMode == 1 {
@@ -1642,21 +1638,7 @@ struct PhotoDetailView: View {
                         blurred.draw(in: CGRect(x: bgRect.minX,
                                                 y: bgRect.midY - bH / 2,
                                                 width: bgRect.width, height: bH))
-                        // 四周压暗 + 底部渐暗，和静态层一致
-                        let colors = [UIColor.clear.cgColor,
-                                      UIColor.black.withAlphaComponent(0.30).cgColor]
-                        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                                 colors: colors as CFArray,
-                                                 locations: [0.35, 0.85]) {
-                            cg.drawRadialGradient(
-                                grad,
-                                startCenter: CGPoint(x: canvasSize.width / 2,
-                                                     y: canvasSize.height / 2),
-                                startRadius: canvasSize.width * 0.35,
-                                endCenter: CGPoint(x: canvasSize.width / 2,
-                                                   y: canvasSize.height / 2),
-                                endRadius: canvasSize.width * 0.85, options: [])
-                        }
+                        // 底部渐暗托参数字
                         let linColors = [UIColor.clear.cgColor,
                                          UIColor.black.withAlphaComponent(0.28).cgColor]
                         if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
@@ -1854,7 +1836,7 @@ private struct LiveLayersView: UIViewRepresentable {
                                      width: mainRect.width, height: mainH)
             CATransaction.commit()
             bgImageView.isHidden = bgRect == .zero
-            radialLayer.isHidden = bgRect == .zero
+            radialLayer.isHidden = true
             darkLayer.isHidden = bgRect == .zero
         }
 
