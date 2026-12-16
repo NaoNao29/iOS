@@ -216,6 +216,11 @@ static NSUserDefaults *DHDefaults(void);
 static void DHPrefCacheReset(void);
 static id DHPrefObject(NSString *key);
 static BOOL DHPrefBool(NSString *key);
+// v2.3-8: 登录/支付适配 + 状态（定义在 %ctor 前的移植块里，这里前置声明供设置页使用）
+static BOOL DHLoginPayAdaptEnabled(void);
+static NSString *DHLPAccountUID(void);
+static NSString *DHLPGrouponClass(void);
+static NSString *DHLPPayClass(void);
 // v1.28 (item 8): 视频全屏（DYKiller 0.7.4 移植，见 DHFullscreen.xm）。
 // 开关 key 两边一致：DYGlowFullscreenEnabled，默认关。
 extern BOOL DHFullscreenOn(void);
@@ -505,7 +510,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-7"
+#define DH_PLUGIN_VERSION @"2.3-8"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -6909,6 +6914,7 @@ static void DHApplyCurrentSort(void) {
         case 299: key = @"DYGlowFilterAds"; break;
         case 300: key = @"DYGlowSmoothCursorEnabled"; break;
         case 305: key = @"DYGlowCaptionGapEnabled"; break;   // v2.3-2
+        case 306: key = @"DYGlowLoginPayAdapt"; break;   // v2.3-8
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -15469,7 +15475,22 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         // v1.18 (item 12): privacy. Copy per the user's screenshots.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
         if (indexPath.row == 2) return DHSettingsSwitchCell(tableView, @"屏蔽版本更新弹窗", @"不再弹出低版本的“立即升级”提示", @"arrow.up.circle", DHBlockUpgradeAlertEnabled(), 282);
+        if (indexPath.row == 3) return DHSettingsSwitchCell(tableView, @"登录/支付适配", @"自签 / TrollStore 抖音专用：修正加密标记、把包名身份改回官方值、屏蔽 mobileprovision，让登录和支付能正常走；越狱原装包无需关心。默认开", @"key.horizontal", DHLoginPayAdaptEnabled(), 306);
         return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后对方收不到已读回执；本地红点、tab 总数照常清除", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
+    } else if (indexPath.section == 14) {
+        // v2.3-8: 登录/支付状态（只读），放「诊断」页
+        if (indexPath.row == 0) {
+            NSString *uid = DHLPAccountUID();
+            return DHSettingsNavCell(tableView, @"登录账号", uid.length ? [@"UID " stringByAppendingString:uid] : @"当前没有检测到登录账号", @"person.crop.circle");
+        }
+        if (indexPath.row == 1) {
+            NSString *cn = DHLPGrouponClass();
+            BOOL ok = cn != nil && DHLPAccountUID().length > 0;
+            return DHSettingsNavCell(tableView, @"团购能力", ok ? [@"可用 · " stringByAppendingString:cn] : (cn ? @"能力在，但未登录" : @"不可用"), @"bag");
+        }
+        NSString *cn = DHLPPayClass();
+        BOOL ok = cn != nil && DHLPAccountUID().length > 0;
+        return DHSettingsNavCell(tableView, @"支付能力", ok ? [@"可用 · " stringByAppendingString:cn] : (cn ? @"能力在，但未登录" : @"不可用"), @"creditcard");
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
         BOOL isLong = (indexPath.row % 2) == 1;
@@ -15997,6 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         case 8: return @[
             @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。", @"i": DHRowRange(12, 2)},
             @{@"t": @"弹窗", @"f": @"只是不显示弹窗；低版本被服务器拦下的登录、发布等操作仍会失败。", @"i": @[@[@12, @2]]},
+            @{@"t": @"登录/支付", @"f": @"只对自签 / TrollStore 抖音有意义，越狱原装包开着也不影响。关掉后全部走原始实现。", @"i": @[@[@12, @3]]},
         ];
         case 9: return @[
             @{@"t": @"外观", @"f": @"主题颜色统一图标、开关和卡片；双指面板可选毛玻璃或液态玻璃。", @"i": DHRows(6, @[@0, @1, @3])},
@@ -16010,6 +16032,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         ];
         default: return @[
             @{@"t": @"", @"f": @"诊断报告记录各功能的运行情况，出问题时复制给开发者。", @"i": DHRows(10, @[@2, @3])},
+            @{@"t": @"登录/支付状态", @"f": @"只读检测：读到 userID 才算已登录；团购/支付需能力类存在且已登录才算可用。", @"i": DHRowRange(14, 3)},
         ];
     }
 }
@@ -24970,8 +24993,443 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 }
 @end
 
+#pragma mark - v2.3-8: 登录/支付适配 (ported from TempleLab/DTempleSu · DAILoginPay + DAIStatusProbe)
+// A：让自签 / TrollStore 抖音能正常登录与支付——cryptid 0->1、把 bundle 身份改回官方值、
+//    屏蔽 embedded.mobileprovision、改写带包名的请求头、抹掉注入多出来的 LC_LOAD_DYLIB。
+//    默认常开（开关 DYGlowLoginPayAdapt，默认 YES）；关掉后全部走原始实现。
+// B：只读状态——当前登录 UID、团购/支付能力是否可用，供「诊断」页显示。
+#import <mach-o/dyld.h>
+#import <mach-o/dyld_images.h>
+#import <mach-o/loader.h>
+#import <mach/task.h>
+#import <mach/task_info.h>
+#import <mach/mach.h>
+#include <dlfcn.h>
+
+static BOOL DHLoginPayAdaptEnabled(void) {
+    if (DHPrefObject(@"DYGlowLoginPayAdapt") == nil) return YES;   // 默认开
+    return DHPrefBool(@"DYGlowLoginPayAdapt");
+}
+
+static const uint8_t kDHLP_RBA[] = {0x08,0x04,0x06,0x45,0x18,0x18,0x45,0x02,0x1b,0x03,0x04,0x05,0x0e,0x45,0x1e,0x0c,0x08,0x45,0x2a,0x1c,0x0e,0x06,0x0e};
+static const uint8_t kDHLP_IDA[] = {0x28,0x2d,0x29,0x1e,0x05,0x0f,0x07,0x0e,0x22,0x0f,0x0e,0x05,0x1f,0x02,0x0d,0x02,0x0e,0x19,0x6b,0x08,0x04,0x06,0x45,0x18,0x18,0x45,0x02,0x1b,0x03,0x04,0x05,0x0e,0x45,0x1e,0x0c,0x08,0x45,0x2a,0x1c,0x0e,0x06,0x0e,0x6b,0x2a,0x1b,0x1b,0x22,0x0f,0x0e,0x05,0x1f,0x02,0x0d,0x02,0x0e,0x19,0x3b,0x19,0x0e,0x0d,0x02,0x13,0x6b,0x58,0x21,0x3f,0x3b,0x2e,0x2a,0x5f,0x3e,0x3e,0x5c,0x45,0x6b,0x28,0x23,0x2a,0x25,0x25,0x2e,0x27,0x34,0x25,0x2a,0x26,0x2e,0x6b,0x2a,0x1b,0x1b,0x4b,0x38,0x1f,0x04,0x19,0x0e,0x6b,0x2a,0x3b,0x3b,0x34,0x38,0x3f,0x24,0x39,0x2e,0x34,0x2a,0x3b,0x3b,0x34,0x22,0x2f,0x6b,0x5a,0x5a,0x59,0x53,0x6b,0x38,0x38,0x2a,0x1b,0x1b,0x22,0x2f};
+static char gDHLP_IDB[128];
+
+static const char *DHLPdec(const uint8_t *src, int n, char *out) {
+    for (int i = 0; i < n; i++) out[i] = (char)(src[i] ^ 0x6B);
+    out[n] = 0;
+    return out;
+}
+static NSString *DHLPRealBundle(void) {
+    static NSString *v = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ char b[24]; DHLPdec(kDHLP_RBA, sizeof(kDHLP_RBA), b); v = @(b); });
+    return v;
+}
+static __unsafe_unretained NSBundle *gDHLPMain = nil;
+
+static void DHLPMakeWritable(void *a, size_t l) {
+    if (!l) return;
+    vm_address_t pg = (vm_address_t)a & ~(vm_page_size - 1);
+    vm_size_t sz = (((vm_address_t)a + l) - pg + vm_page_size - 1) & ~(vm_page_size - 1);
+    vm_protect(mach_task_self(), pg, sz, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+}
+// cryptid 0->1（自签后段加密标记会被抹为 0，登录校验要求非 0）
+static int DHLPPatchCryptids(void) {
+    int fixed = 0;
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "/Aweme.app/")) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        uintptr_t cur = (uintptr_t)(h + 1);
+        for (uint32_t j = 0; j < h->ncmds; j++) {
+            struct load_command *lc = (struct load_command *)cur;
+            if (!lc->cmdsize) break;
+            if (lc->cmd == LC_ENCRYPTION_INFO_64) {
+                struct encryption_info_command_64 *ei = (void *)lc;
+                if (ei->cryptid == 0) { DHLPMakeWritable(&ei->cryptid, 4); ei->cryptid = 1; fixed++; }
+            } else if (lc->cmd == LC_ENCRYPTION_INFO) {
+                struct encryption_info_command *ei = (void *)lc;
+                if (ei->cryptid == 0) { DHLPMakeWritable(&ei->cryptid, 4); ei->cryptid = 1; fixed++; }
+            }
+            cur += lc->cmdsize;
+        }
+    }
+    return fixed;
+}
+static BOOL DHLPNonSystemDylib(const char *p) {
+    if (!p || !*p) return NO;
+    if (!strncmp(p, "/usr/lib/", 9)) return NO;
+    if (!strncmp(p, "/System/", 8)) return NO;
+    if (!strncmp(p, "@rpath/", 7)) return NO;
+    return YES;
+}
+static void DHLPHandleLoadCommand(struct load_command *lc, char *path) {
+    static const char *fake = "/usr/lib/libSystem.B.dylib";
+    DHLPMakeWritable(lc, lc->cmdsize);
+    size_t avail = lc->cmdsize - offsetof(struct dylib_command, dylib);
+    memset(path, 0, avail);
+    if (avail > strlen(fake) + 1) strcpy(path, fake);
+}
+// 抹掉注入多出来的 LC_LOAD_DYLIB（只改内存里的头，不影响已加载的插件运行）
+static void DHLPHideInjectedLCs(void) {
+    uint32_t total = _dyld_image_count();
+    for (uint32_t i = 0; i < total; i++) {
+        const char *iname = _dyld_get_image_name(i);
+        if (!iname || !strstr(iname, "/Aweme.app/")) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        uintptr_t cur = (uintptr_t)(h + 1);
+        for (uint32_t j = 0; j < h->ncmds; j++) {
+            struct load_command *lc = (struct load_command *)cur;
+            if (!lc->cmdsize) break;
+            if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == 0x80000018 || lc->cmd == 0x8000001f || lc->cmd == 0x80000023) {
+                struct dylib_command *dc = (struct dylib_command *)lc;
+                char *path = (char *)lc + dc->dylib.name.offset;
+                if (DHLPNonSystemDylib(path)) DHLPHandleLoadCommand(lc, path);
+            }
+            cur += lc->cmdsize;
+        }
+    }
+}
+// bundle 身份：把 Info.plist 里的几个标识键改回官方值
+static NSDictionary *DHLPIdentityKeys(void) {
+    static NSDictionary *d = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        DHLPdec(kDHLP_IDA, sizeof(kDHLP_IDA), gDHLP_IDB);
+        char *p = gDHLP_IDB;
+        NSString *k1 = @(p); p += strlen(p) + 1; NSString *v1 = @(p); p += strlen(p) + 1;
+        NSString *k2 = @(p); p += strlen(p) + 1; NSString *v2 = @(p); p += strlen(p) + 1;
+        NSString *k3 = @(p); p += strlen(p) + 1; NSString *v3 = @(p); p += strlen(p) + 1;
+        NSString *k4 = @(p); p += strlen(p) + 1; NSString *v4 = @(p); p += strlen(p) + 1;
+        NSString *k5 = @(p);
+        d = @{ k1: v1, k2: v2, k3: v3, k4: @1142110895, k5: v4 };
+    });
+    return d;
+}
+static NSString *(*o_dhlp_bid)(id, SEL);
+static NSString *h_dhlp_bid(id self, SEL _cmd) { if (self == gDHLPMain) return DHLPRealBundle(); return o_dhlp_bid(self, _cmd); }
+static NSDictionary *(*o_dhlp_info)(id, SEL);
+static NSDictionary *h_dhlp_info(id self, SEL _cmd) {
+    NSDictionary *d = o_dhlp_info(self, _cmd);
+    if (self != gDHLPMain || !d) return d;
+    static NSDictionary *cached = nil;
+    if (!cached) { NSMutableDictionary *m = [d mutableCopy]; if (m) { [m addEntriesFromDictionary:DHLPIdentityKeys()]; cached = [m copy]; } }
+    return cached ?: d;
+}
+static id (*o_dhlp_key)(id, SEL, NSString *);
+static id h_dhlp_key(id self, SEL _cmd, NSString *k) {
+    if (self == gDHLPMain) { id v = DHLPIdentityKeys()[k]; if (v) return v; }
+    return o_dhlp_key(self, _cmd, k);
+}
+// mobileprovision 屏蔽：按资源名把 embedded.mobileprovision 的查找挡掉
+static NSString *(*o_dhlp_pathRes)(id, SEL, NSString *, NSString *);
+static NSString *h_dhlp_pathRes(id self, SEL _cmd, NSString *n, NSString *e) {
+    if ([n isEqualToString:@"embedded"] && [e isEqualToString:@"mobileprovision"]) return nil;
+    return o_dhlp_pathRes(self, _cmd, n, e);
+}
+static NSString *(*o_dhlp_pathResDir)(id, SEL, NSString *, NSString *, NSString *);
+static NSString *h_dhlp_pathResDir(id self, SEL _cmd, NSString *n, NSString *e, NSString *d) {
+    if ([n isEqualToString:@"embedded"] && [e isEqualToString:@"mobileprovision"]) return nil;
+    return o_dhlp_pathResDir(self, _cmd, n, e, d);
+}
+static NSURL *(*o_dhlp_urlRes)(id, SEL, NSString *, NSString *);
+static NSURL *h_dhlp_urlRes(id self, SEL _cmd, NSString *n, NSString *e) {
+    if ([n isEqualToString:@"embedded"] && [e isEqualToString:@"mobileprovision"]) return nil;
+    return o_dhlp_urlRes(self, _cmd, n, e);
+}
+static NSURL *(*o_dhlp_receipt)(id, SEL);
+static NSURL *h_dhlp_receipt(id self, SEL _cmd) {
+    NSURL *u = o_dhlp_receipt(self, _cmd);
+    if (self == gDHLPMain) {
+        if (u.path && [u.path rangeOfString:@"sandboxReceipt"].location != NSNotFound)
+            return [NSURL fileURLWithPath:[u.path stringByReplacingOccurrencesOfString:@"sandboxReceipt" withString:@"receipt"]];
+        if (!u) return [NSURL fileURLWithPath:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"StoreKit/receipt"]];
+    }
+    return u;
+}
+// header 改写：带包名的请求头统一改回官方值
+static BOOL DHLPIsBundleHeader(NSString *f) {
+    if (!f) return NO;
+    NSUInteger n = f.length;
+    if (n < 8 || n > 17) return NO;
+    const char *c = f.UTF8String;
+    if (!c) return NO;
+    char c0 = (char)(c[0] | 0x20);
+    if (c0 != 'x' && c0 != 'b' && c0 != 'a') return NO;
+    static const char *names[] = {"X-Bundle-ID", "X-App-Bundle-ID", "bundle_id", "bundleId", "bundle-identifier", "bundle_identifier", "app-bundle-id", NULL};
+    for (int i = 0; names[i]; i++) if (strcasecmp(c, names[i]) == 0) return YES;
+    return NO;
+}
+static void (*o_dhlp_setVal)(id, SEL, NSString *, NSString *);
+static void h_dhlp_setVal(id self, SEL _cmd, NSString *v, NSString *f) { if (DHLPIsBundleHeader(f)) v = DHLPRealBundle(); o_dhlp_setVal(self, _cmd, v, f); }
+static void (*o_dhlp_addVal)(id, SEL, NSString *, NSString *);
+static void h_dhlp_addVal(id self, SEL _cmd, NSString *v, NSString *f) { if (DHLPIsBundleHeader(f)) v = DHLPRealBundle(); o_dhlp_addVal(self, _cmd, v, f); }
+static void (*o_dhlp_setHdr)(id, SEL, NSDictionary *);
+static void h_dhlp_setHdr(id self, SEL _cmd, NSDictionary *h) {
+    if (!h) { o_dhlp_setHdr(self, _cmd, h); return; }
+    NSMutableDictionary *m = [h mutableCopy];
+    for (NSString *k in h) if (DHLPIsBundleHeader(k)) m[k] = DHLPRealBundle();
+    o_dhlp_setHdr(self, _cmd, m);
+}
+
+// ---- v2.3-8: 反检测布尔扫描 (ported DAISweepBools) ----
+// 抖音风控把一批环境指征挂在 HMDPlaceHolder 上；自签环境下这些值会异常，
+// 直接把 NSA 列表强制为 NO、TSA 列表强制为 YES，让风控读到正常值。
+static const uint8_t DH_NSA[] = {0x02,0x18,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x39,0x0e,0x08,0x0e,0x02,0x1b,0x1f,0x38,0x0a,0x05,0x0f,0x09,0x04,0x13,0x6b,0x02,0x18,0x38,0x02,0x06,0x1e,0x07,0x0a,0x1f,0x04,0x19,0x6b,0x02,0x18,0x21,0x0a,0x02,0x07,0x09,0x19,0x04,0x00,0x0e,0x05,0x6b,0x02,0x18,0x21,0x0a,0x02,0x07,0x29,0x19,0x0e,0x0a,0x00,0x6b,0x02,0x18,0x21,0x0a,0x02,0x07,0x29,0x19,0x04,0x00,0x0e,0x05,0x6b,0x02,0x18,0x21,0x0a,0x02,0x07,0x09,0x19,0x0e,0x0a,0x00,0x6b,0x03,0x0a,0x18,0x21,0x0a,0x02,0x07,0x29,0x19,0x0e,0x0a,0x00,0x2d,0x02,0x07,0x0e,0x18,0x6b,0x02,0x18,0x22,0x05,0x01,0x0e,0x08,0x1f,0x0e,0x0f,0x6b,0x02,0x18,0x3b,0x07,0x1e,0x0c,0x22,0x05,0x01,0x0e,0x08,0x1f,0x0e,0x0f,0x6b,0x02,0x18,0x29,0x0e,0x02,0x05,0x0c,0x2f,0x0e,0x09,0x1e,0x0c,0x0c,0x0e,0x0f,0x6b,0x02,0x18,0x3b,0x0e,0x19,0x18,0x04,0x05,0x38,0x02,0x0c,0x05,0x6b,0x03,0x0a,0x18,0x3b,0x0e,0x19,0x18,0x04,0x05,0x38,0x02,0x0c,0x05,0x6b,0x02,0x18,0x28,0x19,0x0a,0x08,0x00,0x0e,0x0f,0x6b,0x02,0x18,0x3f,0x0a,0x06,0x1b,0x0e,0x19,0x0e,0x0f,0x6b,0x02,0x18,0x28,0x03,0x0a,0x05,0x05,0x0e,0x07,0x3f,0x0e,0x18,0x1f,0x2d,0x07,0x02,0x0c,0x03,0x1f,0x6b,0x02,0x18,0x3f,0x0e,0x18,0x1f,0x2d,0x07,0x02,0x0c,0x03,0x1f,0x2a,0x1b,0x1b,0x22,0x05,0x18,0x1f,0x0a,0x07,0x07,0x0e,0x0f};
+static const uint8_t DH_TSA[] = {0x02,0x18,0x2d,0x19,0x04,0x06,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x6b,0x02,0x18,0x2d,0x19,0x04,0x06,0x2a,0x1b,0x1b,0x18,0x1f,0x04,0x19,0x0e,0x6b,0x02,0x18,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x29,0x1e,0x02,0x07,0x0f,0x6b,0x02,0x18,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x28,0x03,0x0a,0x05,0x05,0x0e,0x07,0x6b,0x02,0x18,0x28,0x03,0x0a,0x05,0x05,0x0e,0x07,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x6b,0x02,0x18,0x28,0x03,0x0a,0x05,0x05,0x0e,0x07,0x3f,0x0e,0x18,0x1f,0x2d,0x07,0x02,0x0c,0x03,0x1f,0x24,0x19,0x2a,0x1b,0x1b,0x38,0x1f,0x04,0x19,0x0e,0x6b,0x02,0x18,0x2d,0x19,0x04,0x06,0x02,0x3f,0x1e,0x05,0x0e,0x18};
+static char gDH_NSB[240], gDH_TSB[125];
+// 把 ^0x6B 解出的以 0 分隔的选择子名，写进调用方自带的指针数组（ptrs 至少 24 项），
+// 避免共用一个 static 缓冲区被第二次调用覆盖。
+static void DHLPlist(const uint8_t *src, int n, char *buf, const char **ptrs, int *count) {
+    DHLPdec(src, n, buf);
+    int c = 0;
+    for (int i = 0; i < n && c < 23; i++) { if (i == 0 || buf[i-1] == 0) ptrs[c++] = buf + i; }
+    ptrs[c] = NULL;
+    if (count) *count = c;
+}
+static void DHLP_force_no(Method m) {
+    if (!m) return;
+    const char *t = method_getTypeEncoding(m);
+    if (!t || (t[0] != 'c' && t[0] != 'B' && t[0] != 'i')) return;
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id _s){ return NO; }));
+}
+static void DHLP_force_yes(Method m) {
+    if (!m) return;
+    const char *t = method_getTypeEncoding(m);
+    if (!t || (t[0] != 'c' && t[0] != 'B' && t[0] != 'i')) return;
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id _s){ return YES; }));
+}
+static void DHLoginPaySweepBools(void) {
+    int fcnt = 0, tcnt = 0;
+    const char *falseSels[24], *trueSels[24];
+    DHLPlist(DH_NSA, sizeof(DH_NSA), gDH_NSB, falseSels, &fcnt);
+    DHLPlist(DH_TSA, sizeof(DH_TSA), gDH_TSB, trueSels, &tcnt);
+    Class cls = NSClassFromString(@"HMDPlaceHolder");
+    if (!cls) return;
+    for (int k = 0; k < fcnt; k++) { Method m = class_getInstanceMethod(cls, sel_registerName(falseSels[k])); if (m) DHLP_force_no(m); }
+    for (int k = 0; k < tcnt; k++) { Method m = class_getInstanceMethod(cls, sel_registerName(trueSels[k])); if (m) DHLP_force_yes(m); }
+}
+
+// ---- v2.3-8: 自身从 dyld 镜像表隐藏 (ported DAIEnvCheck) ----
+// 把插件自己（以及非系统/白名单镜像）从 dyld_all_image_infos 的 infoArray 里摘掉，
+// 抖音遍历已加载镜像时就看不到注入项。只改内存快照，不影响实际加载。
+static const uint8_t DH_ENV_S1[] = {0x47,0x52,0x40,0x58,0x6c,0x5a,0x5d,0x55,0x5c};   // task_info
+static const uint8_t DH_ENV_S2[] = {0x45,0x5e,0x6c,0x43,0x41,0x5c,0x47,0x56,0x50,0x47}; // vm_protect
+static const uint8_t DH_ENV_S3[] = {0x57,0x5f,0x52,0x57,0x57,0x41};                     // dladdr
+static char gDHEnvS1[16], gDHEnvS2[16], gDHEnvS3[16];
+static const char *DHEnvDec(const uint8_t *a, int n, char *out) {
+    for (int i = 0; i < n; i++) out[i] = (char)(a[i] ^ 0x33);
+    out[n] = 0;
+    return out;
+}
+static const struct mach_header *gDHEnvSelf = NULL;
+static int gDHEnvIndex = -1;
+// 文件名白名单：这些镜像不摘。原表经 ^0x5A 编码，解出来是以 0 分隔的一串文件名。
+static const uint8_t DH_ENV_W[] = {
+0x1b,0x2d,0x3f,0x37,0x3f,0x5a,0x1b,0x1b,0x1b,0x0d,0x1f,0x16,0x35,0x3b,0x3e,0x17,0x3b,0x34,0x3b,0x3d,0x3f,0x28,0x5a,0x1b,0x0d,0x1f,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x29,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x5a,0x1b,0x0d,0x1f,0x09,0x3f,0x3b,0x28,0x39,0x32,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x5a,0x1b,0x0d,0x1f,0x0c,0x33,0x3e,0x3f,0x35,0x0d,0x33,0x3e,0x3d,0x3f,0x2e,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x18,0x28,0x35,0x3b,0x3e,0x39,0x3b,0x29,0x2e,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x19,0x35,0x28,0x3f,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x1e,0x03,0x09,0x32,0x3b,0x28,0x3f,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x14,0x35,0x2e,0x33,0x3c,0x33,0x39,0x3b,0x2e,0x33,0x35,0x34,0x09,0x3f,0x28,0x2c,0x33,0x39,0x3f,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x09,0x33,0x28,0x33,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x0c,0x33,0x3e,0x3f,0x35,0x14,0x35,0x2e,0x33,0x3c,0x33,0x39,0x3b,0x2e,0x33,0x35,0x34,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x0d,0x33,0x3e,0x3d,0x3f,0x2e,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x1b,0x2d,0x3f,0x37,0x3f,0x0d,0x33,0x3e,0x3d,0x3f,0x2e,0x13,0x34,0x2e,0x3f,0x34,0x2e,0x29,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x18,0x23,0x2e,0x3f,0x08,0x2e,0x29,0x1f,0x34,0x3d,0x33,0x34,0x3f,0x11,0x33,0x2e,0x5a,0x1f,0x3c,0x3c,0x3f,0x39,0x2e,0x09,0x1e,0x11,0x1c,0x28,0x3b,0x37,0x3f,0x2d,0x35,0x28,0x31,0x5a,0x15,0x37,0x34,0x33,0x09,0x2e,0x28,0x3f,0x3b,0x37,0x5a,0x08,0x0e,0x19,0x16,0x33,0x2c,0x3f,0x5a,0x08,0x0e,0x19,0x16,0x33,0x2c,0x3f,0x14,0x13,0x19,0x15,0x1f,0x22,0x2e,0x3f,0x34,0x29,0x33,0x35,0x34,0x5a,0x08,0x0e,0x19,0x16,0x33,0x2c,0x3f,0x09,0x39,0x28,0x3f,0x3f,0x34,0x19,0x3b,0x2a,0x2e,0x2f,0x28,0x3f,0x28,0x5a,0x09,0x2e,0x28,0x3f,0x3b,0x37,0x19,0x35,0x28,0x3f,0x5a,0x0e,0x0e,0x1c,0x1c,0x37,0x2a,0x3f,0x3d,0x5a,0x0e,0x02,0x09,0x2e,0x3b,0x28,0x2e,0x09,0x1e,0x11,0x5a,0x38,0x35,0x28,0x33,0x34,0x3d,0x29,0x29,0x36,0x5a,0x38,0x23,0x2e,0x3f,0x3b,0x2f,0x3e,0x33,0x35,0x5a,0x38,0x23,0x2e,0x3f,0x2c,0x39,0x6a,0x5a,0x38,0x23,0x2e,0x3f,0x2c,0x39,0x6b,0x3f,0x34,0x39,0x5a,0x33,0x29,0x3f,0x39,0x3d,0x37,0x5a,0x36,0x33,0x38,0x2c,0x39,0x34,0x5a,0x34,0x3b,0x2e,0x33,0x2c,0x3f,0x29,0x3f,0x28,0x2c,0x3f,0x28,0x5a
+};
+static char gDHEnvWBuf[512];
+static int gDHEnvWLen = 0;
+static void DHEnvWInit(void) {
+    if (gDHEnvWLen) return;
+    int n = (int)sizeof(DH_ENV_W);
+    if (n > (int)sizeof(gDHEnvWBuf) - 1) n = (int)sizeof(gDHEnvWBuf) - 1;
+    for (int i = 0; i < n; i++) gDHEnvWBuf[i] = (char)(DH_ENV_W[i] ^ 0x5A);
+    gDHEnvWBuf[n] = 0;
+    gDHEnvWLen = n;
+}
+static BOOL DHEnvAllowed(const char *p) {
+    if (!p || !p[0]) return YES;
+    if (p[0] == '/' && (p[1]=='S' || p[1]=='u' || p[1]=='L')) {
+        if (!strncmp(p, "/System/", 8) || !strncmp(p, "/usr/lib/", 9) || !strncmp(p, "/Library/", 9)) return YES;
+    }
+    const char *b = strrchr(p, '/');
+    b = b ? b + 1 : p;
+    DHEnvWInit();
+    for (int i = 0; i < gDHEnvWLen; ) {
+        const char *e = gDHEnvWBuf + i;
+        size_t l = strlen(e);
+        if (l == 0) break;
+        if (!strcmp(b, e)) return YES;
+        i += (int)l + 1;
+    }
+    return NO;
+}
+static struct dyld_all_image_infos *DHEnvInfos(void) {
+    typedef kern_return_t (*TI)(mach_port_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
+    static TI f = NULL; static BOOL tried = NO;
+    if (!tried) { tried = YES; f = (TI)dlsym(RTLD_DEFAULT, DHEnvDec(DH_ENV_S1, sizeof(DH_ENV_S1), gDHEnvS1)); }
+    struct dyld_all_image_infos *r = NULL;
+    if (f) {
+        struct task_dyld_info ti; mach_msg_type_number_t c = TASK_DYLD_INFO_COUNT;
+        if (f(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&ti, &c) == KERN_SUCCESS)
+            r = (struct dyld_all_image_infos *)(uintptr_t)ti.all_image_info_addr;
+    }
+    return r;
+}
+static kern_return_t DHEnvProt(vm_address_t a, vm_size_t s) {
+    typedef kern_return_t (*VP)(vm_map_t, vm_address_t, vm_size_t, boolean_t, vm_prot_t);
+    static VP f = NULL; static BOOL tried = NO;
+    if (!tried) { tried = YES; f = (VP)dlsym(RTLD_DEFAULT, DHEnvDec(DH_ENV_S2, sizeof(DH_ENV_S2), gDHEnvS2)); }
+    if (!f) return KERN_FAILURE;
+    return f(mach_task_self(), a, s, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+}
+static int DHEnvTakeOne(void) {
+    struct dyld_all_image_infos *inf = DHEnvInfos();
+    if (!inf || !inf->infoArray) return -1;
+    uint32_t n = inf->infoArrayCount;
+    struct dyld_image_info *arr = (struct dyld_image_info *)inf->infoArray;
+    int idx = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        const char *p = arr[i].imageFilePath;
+        if (arr[i].imageLoadAddress == gDHEnvSelf || !DHEnvAllowed(p)) { idx = (int)i; break; }
+    }
+    if (idx < 0) return -1;
+    vm_address_t pg = (vm_address_t)arr & ~(vm_page_size - 1);
+    vm_size_t span = ((vm_address_t)arr + n * sizeof(struct dyld_image_info)) - pg;
+    if (DHEnvProt(pg, span) != KERN_SUCCESS) return -2;
+    if (idx + 1 < (int)n) memmove(&arr[idx], &arr[idx + 1], (n - idx - 1) * sizeof(struct dyld_image_info));
+    vm_address_t ip = (vm_address_t)inf & ~(vm_page_size - 1);
+    if (DHEnvProt(ip, vm_page_size * 2) != KERN_SUCCESS) return -3;
+    inf->infoArrayCount = n - 1;
+    return idx;
+}
+static void DHLoginPayHideSelf(void) {
+    Dl_info di;
+    typedef int (*DL)(const void *, Dl_info *);
+    static DL f = NULL; static BOOL tried = NO;
+    if (!tried) { tried = YES; f = (DL)dlsym(RTLD_DEFAULT, DHEnvDec(DH_ENV_S3, sizeof(DH_ENV_S3), gDHEnvS3)); }
+    if (!f || !f((const void *)&DHLoginPayHideSelf, &di) || !di.dli_fbase) return;
+    gDHEnvSelf = (const struct mach_header *)di.dli_fbase;
+    for (int i = 0; i < 128; i++) {
+        int r = DHEnvTakeOne();
+        if (r < 0) break;
+        if (i == 0) gDHEnvIndex = r;
+    }
+}
+
+static void DHLoginPaySessionStart(void) {
+    if (!DHLoginPayAdaptEnabled()) return;
+    gDHLPMain = [NSBundle mainBundle];
+    @try { DHLPPatchCryptids(); } @catch (__unused NSException *e) {}
+    @try { DHLPHideInjectedLCs(); } @catch (__unused NSException *e) {}
+    @try { DHLoginPayHideSelf(); } @catch (__unused NSException *e) {}
+    Class nb = objc_getClass("NSBundle");
+    if (nb) {
+        Method m;
+        m = class_getInstanceMethod(nb, sel_registerName("bundleIdentifier"));
+        if (m) { o_dhlp_bid = (NSString *(*)(id, SEL))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_bid); }
+        m = class_getInstanceMethod(nb, sel_registerName("infoDictionary"));
+        if (m) { o_dhlp_info = (NSDictionary *(*)(id, SEL))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_info); }
+        m = class_getInstanceMethod(nb, sel_registerName("objectForInfoDictionaryKey:"));
+        if (m) { o_dhlp_key = (id (*)(id, SEL, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_key); }
+        m = class_getInstanceMethod(nb, sel_registerName("pathForResource:ofType:"));
+        if (m) { o_dhlp_pathRes = (NSString *(*)(id, SEL, NSString *, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_pathRes); }
+        m = class_getInstanceMethod(nb, sel_registerName("pathForResource:ofType:inDirectory:"));
+        if (m) { o_dhlp_pathResDir = (NSString *(*)(id, SEL, NSString *, NSString *, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_pathResDir); }
+        m = class_getInstanceMethod(nb, sel_registerName("URLForResource:withExtension:"));
+        if (m) { o_dhlp_urlRes = (NSURL *(*)(id, SEL, NSString *, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_urlRes); }
+        m = class_getInstanceMethod(nb, sel_registerName("appStoreReceiptURL"));
+        if (m) { o_dhlp_receipt = (NSURL *(*)(id, SEL))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_receipt); }
+    }
+    Class sq = objc_getClass("NSURLSessionConfiguration");
+    if (sq) {
+        Method m = class_getInstanceMethod(sq, sel_registerName("setHTTPAdditionalHeaders:"));
+        if (m) { o_dhlp_setHdr = (void (*)(id, SEL, NSDictionary *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_setHdr); }
+    }
+    Class mr = objc_getClass("NSMutableURLRequest");
+    if (mr) {
+        Method m = class_getInstanceMethod(mr, sel_registerName("setValue:forHTTPHeaderField:"));
+        if (m) { o_dhlp_setVal = (void (*)(id, SEL, NSString *, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_setVal); }
+        m = class_getInstanceMethod(mr, sel_registerName("addValue:forHTTPHeaderField:"));
+        if (m) { o_dhlp_addVal = (void (*)(id, SEL, NSString *, NSString *))method_getImplementation(m); method_setImplementation(m, (IMP)h_dhlp_addVal); }
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try { DHLPPatchCryptids(); DHLoginPaySweepBools(); } @catch (__unused NSException *e) {}
+    });
+}
+
+// ---- B：登录/支付状态（只读） ----
+static id DHLPKV(id obj, NSString *key) { if (!obj || !key) return nil; @try { return [obj valueForKey:key]; } @catch (NSException *e) { return nil; } }
+static NSString *DHLPStr(id v) {
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    return nil;
+}
+static id DHLPCurrentLoginUser(void) {
+    NSArray<NSString *> *clsNames = @[@"AWEUserService", @"DYUserServiceImp", @"AWEAccountManager", @"IESLiveUserServiceImpl"];
+    NSArray<NSString *> *singletonSels = @[@"sharedService", @"sharedInstance", @"defaultService", @"sharedManager", @"defaultManager"];
+    NSArray<NSString *> *userSels = @[@"currentLoginUser", @"currentUser", @"user"];
+    for (NSString *cn in clsNames) {
+        Class cls = NSClassFromString(cn);
+        if (!cls) continue;
+        for (NSString *ss in singletonSels) {
+            SEL s = NSSelectorFromString(ss);
+            if (![cls respondsToSelector:s]) continue;
+            id inst = nil;
+            @try { inst = ((id (*)(id, SEL))objc_msgSend)(cls, s); } @catch (NSException *e) { inst = nil; }
+            if (!inst) continue;
+            for (NSString *us in userSels) {
+                id u = DHLPKV(inst, us);
+                if (u && DHLPStr(DHLPKV(u, @"userID")).length > 0) return u;
+            }
+        }
+    }
+    return nil;
+}
+static NSString *DHLPAccountUID(void) {
+    static NSString *cached = nil; static NSTimeInterval at = 0;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (now - at < 2.0 && at > 0) return cached;
+    at = now;
+    id user = DHLPCurrentLoginUser();
+    NSString *uid = user ? DHLPStr(DHLPKV(user, @"userID")) : nil;
+    cached = uid.length > 0 ? uid : nil;
+    return cached;
+}
+static NSString *DHLPSearchClassContaining(NSString *keyword) {
+    if (keyword.length == 0) return nil;
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return nil;
+    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+    if (!classes) return nil;
+    NSString *hit = nil;
+    count = objc_getClassList(classes, count);
+    for (int i = 0; i < count; i++) {
+        NSString *name = NSStringFromClass(classes[i]);
+        if (name.length > 0 && [name rangeOfString:keyword].location != NSNotFound) { hit = name; break; }
+    }
+    free(classes);
+    return hit;
+}
+static NSString *DHLPGrouponClass(void) {
+    static NSString *cached; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSString *kw in @[@"GrouponContainerViewController", @"GrouponTabManager", @"GrouponImpl", @"GrouponSubPageVCManager", @"Groupon"]) {
+            NSString *hit = DHLPSearchClassContaining(kw); if (hit.length > 0) { cached = hit; break; }
+        }
+    });
+    return cached;
+}
+static NSString *DHLPPayClass(void) {
+    static NSString *cached; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSString *kw in @[@"PayServiceImpl", @"PayService", @"BDUGPayManager", @"IAPService", @"WalletService"]) {
+            NSString *hit = DHLPSearchClassContaining(kw); if (hit.length > 0) { cached = hit; break; }
+        }
+    });
+    return cached;
+}
+
+
 %ctor {
     %init;
+    // v2.3-8: 登录/支付适配，越早越好（抖音自己的登录校验前）
+    @try { DHLoginPaySessionStart(); } @catch (__unused NSException *e) {}
     // v1.64: plugin pages get Douyin's card colour on every cell (Douyin's
     // global cell appearance made them transparent on the grey page).
     {
