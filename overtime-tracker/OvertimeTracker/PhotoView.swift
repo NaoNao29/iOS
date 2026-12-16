@@ -554,6 +554,7 @@ struct PhotoCompositionView: View {
                     mainRect: CGRect(x: (size.width - photoW) / 2, y: photoCenterY - photoH / 2,
                                      width: photoW, height: photoH),
                     cornerRadius: settings.backgroundMode == 2 ? 0 : settings.cornerRadius * sf,
+                    blurRadius: settings.blur * sf,
                     onFinish: { onLiveFinish?() })
                     .frame(width: size.width, height: size.height)
             }
@@ -1392,6 +1393,7 @@ private struct LiveLayersView: UIViewRepresentable {
     let bgRect: CGRect
     let mainRect: CGRect
     let cornerRadius: CGFloat
+    let blurRadius: CGFloat
     var onFinish: () -> Void
 
     final class LiveUIView: UIView {
@@ -1401,6 +1403,7 @@ private struct LiveLayersView: UIViewRepresentable {
         var bgRect: CGRect = .zero
         var mainRect: CGRect = .zero
         var cornerRadius: CGFloat = 0
+        var blurRadius: CGFloat = 28
         var videoOutput: AVPlayerItemVideoOutput?
         var videoTransform: CGAffineTransform = .identity
         var displayLink: CADisplayLink?
@@ -1469,7 +1472,7 @@ private struct LiveLayersView: UIViewRepresentable {
             let scale = 160 / max(image.extent.width, 1)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             image = image.clampedToExtent()
-                .applyingGaussianBlur(sigma: 10)
+                .applyingGaussianBlur(sigma: max(blurRadius * 160 / max(bgRect.width, 1), 0.1))
                 .cropped(to: CGRect(x: 0, y: 0, width: 160,
                                     height: image.extent.height * scale))
             if let cg = ciContext.createCGImage(image, from: image.extent) {
@@ -1483,6 +1486,7 @@ private struct LiveLayersView: UIViewRepresentable {
         view.bgRect = bgRect
         view.mainRect = mainRect
         view.cornerRadius = cornerRadius
+        view.blurRadius = blurRadius
         let player = AVPlayer(url: url)
         view.mainLayer.player = player
         context.coordinator.player = player
@@ -1506,6 +1510,7 @@ private struct LiveLayersView: UIViewRepresentable {
         uiView.bgRect = bgRect
         uiView.mainRect = mainRect
         uiView.cornerRadius = cornerRadius
+        uiView.blurRadius = blurRadius
         uiView.setNeedsLayout()
     }
 
