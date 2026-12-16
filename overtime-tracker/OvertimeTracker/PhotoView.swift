@@ -1675,18 +1675,23 @@ struct PhotoDetailView: View {
                         color.setFill()
                         cg.fill(CGRect(origin: .zero, size: canvasSize))
                     }
-                    // 本体（圆角 + 阴影）
-                    cg.saveGState()
-                    if settings.backgroundMode != 2 {
+                    // 本体（圆角 + 阴影）：阴影先单独画，裁剪会把阴影裁掉
+                    let corner = settings.backgroundMode == 2
+                        ? 0 : settings.cornerRadius * sf
+                    let path = UIBezierPath(roundedRect: photoRect, cornerRadius: corner)
+                    if settings.backgroundMode != 2, settings.shadowOpacity > 0 {
+                        cg.saveGState()
                         cg.setShadow(offset: CGSize(
                             width: 0, height: settings.shadowRadius * sf * 0.35),
                             blur: settings.shadowRadius * sf,
                             color: UIColor.black.withAlphaComponent(
                                 settings.shadowOpacity).cgColor)
+                        UIColor.black.setFill()
+                        cg.addPath(path.cgPath)
+                        cg.fillPath()
+                        cg.restoreGState()
                     }
-                    let corner = settings.backgroundMode == 2
-                        ? 0 : settings.cornerRadius * sf
-                    let path = UIBezierPath(roundedRect: photoRect, cornerRadius: corner)
+                    cg.saveGState()
                     cg.addPath(path.cgPath)
                     cg.clip()
                     let vAspect = frame.size.width / max(frame.size.height, 1)
