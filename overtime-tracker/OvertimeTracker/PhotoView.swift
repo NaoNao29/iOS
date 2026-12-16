@@ -16,6 +16,15 @@ struct PhotoView: View {
     @State private var selecting = false          // 批量删除选择模式
     @State private var checkedIDs: Set<UUID> = []
     @State private var showBatchDeleteConfirm = false
+    @State private var dragStartIndex: Int? = nil   // 滑动多选起点
+    @State private var dragSelecting = true         // 这次滑动是选中还是取消
+
+    private var gridHeight: CGFloat {
+        let width = UIScreen.main.bounds.width
+        let cell = (width - 40 - 20) / 3
+        let rows = ceil(Double(store.items.count) / 3)
+        return CGFloat(rows) * cell + CGFloat(max(rows - 1, 0)) * 10 + 24
+    }
 
     private let columns = [GridItem(.flexible(), spacing: 10),
                            GridItem(.flexible(), spacing: 10),
@@ -28,13 +37,51 @@ struct PhotoView: View {
                 emptyState
             } else {
                 ScrollView(showsIndicators: false) {
-                    LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(store.items) { item in
-                            thumbnail(item)
+                    GeometryReader { geo in
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(store.items) { item in
+                                thumbnail(item)
+                            }
                         }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 24)
+                        .coordinateSpace(name: "photoGrid")
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12,
+                                        coordinateSpace: .named("photoGrid"))
+                                .onChanged { value in
+                                    guard selecting else { return }
+                                    // 横向滑动才连选，纵向留给滚动
+                                    if dragStartIndex == nil,
+                                       abs(value.translation.width)
+                                           < abs(value.translation.height) {
+                                        return
+                                    }
+                                    let cell = (geo.size.width - 40 - 20) / 3
+                                    let col = Int((value.location.x - 20) / (cell + 10))
+                                    let row = Int(value.location.y / (cell + 10))
+                                    guard col >= 0, col < 3, row >= 0 else { return }
+                                    let index = row * 3 + col
+                                    guard index < store.items.count else { return }
+                                    if dragStartIndex == nil {
+                                        dragStartIndex = index
+                                        dragSelecting = !checkedIDs.contains(
+                                            store.items[index].id)
+                                    }
+                                    let lo = min(dragStartIndex!, index)
+                                    let hi = max(dragStartIndex!, index)
+                                    for i in lo...hi {
+                                        if dragSelecting {
+                                            checkedIDs.insert(store.items[i].id)
+                                        } else {
+                                            checkedIDs.remove(store.items[i].id)
+                                        }
+                                    }
+                                }
+                                .onEnded { _ in dragStartIndex = nil }
+                        )
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 24)
+                    .frame(height: gridHeight)
                 }
                 .scrollContentBackground(.hidden)
             }
@@ -709,7 +756,7 @@ struct PhotoDetailView: View {
                                                                      settings: item.settings)
                         let aspect = canvas.width / max(canvas.height, 1)
                         let availW = geo.size.width - 32
-                        let availH = geo.size.height - 150 - (showControls ? 420 : 24)
+                        let availH = geo.size.height - 76 - (showControls ? 420 : 24)
                         let cardW = min(availW, max(availH, 120) * aspect)
                         let cardH = cardW / aspect
                         Spacer(minLength: 0)
@@ -755,8 +802,8 @@ struct PhotoDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 62)
-                .padding(.bottom, 30)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
 
                 if let toast {
                     VStack {
