@@ -142,7 +142,7 @@ struct PhotoView: View {
                         .buttonStyle(.pressSpring)
                 }
                 Button {
-                    showPicker = true
+                    openPicker()
                 } label: {
                     Image(systemName: "plus")
                         .font(.headline.weight(.semibold))
@@ -170,7 +170,7 @@ struct PhotoView: View {
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
             Button {
-                showPicker = true
+                openPicker()
             } label: {
                 Text("添加照片")
                     .font(.subheadline.weight(.semibold))
@@ -190,6 +190,14 @@ struct PhotoView: View {
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = Calendar.current.isDateInToday(date) ? "今天 HH:mm" : "M月d日 HH:mm"
         return f.string(from: date)
+    }
+
+    /// 先要相册读取权限再打开选择器，不然实况图的视频部分拿不到
+    private func openPicker() {
+        Task { @MainActor in
+            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            showPicker = true
+        }
     }
 
     /// 实况图：取配对视频数据，不是实况或没权限返回 nil
