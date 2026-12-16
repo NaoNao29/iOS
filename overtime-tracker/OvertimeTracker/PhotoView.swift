@@ -44,12 +44,26 @@ struct PhotoView: View {
             guard !newItems.isEmpty else { return }
             importing = true
             Task {
-                // 实况图要读配对视频，需要相册读取权限（没给就只导入静态图）
-                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
                 var firstAdded: PhotoItem? = nil
                 for picked in newItems {
-                    if let data = try? await picked.loadTransferable(type: Data.self) {
-                        let videoData = await Self.livePhotoVideoData(for: picked)
+                    // 先按实况图拿（静态图+配对视频一起，不用相册权限），不是实况再拿静态图
+                    var data: Data? = nil
+                    var videoData: Data? = nil
+                    if let live = try? await picked.loadTransferable(type: PHLivePhoto.self),
+                       let live {
+                        let resources = PHAssetResource.assetResources(for: live)
+                        if let photo = resources.first(where: { $0.type == .photo }) {
+                            data = await Self.resourceData(photo)
+                        }
+                        if let video = resources.first(where: { $0.type == .pairedVideo }) {
+                            videoData = await Self.resourceData(video)
+                        }
+                    }
+                    if data == nil {
+                        data = try? await picked.loadTransferable(type: Data.self)
+                        videoData = await Self.livePhotoVideoData(for: picked)
+                    }
+                    if let data {
                         let added = await MainActor.run {
                             store.add(data: data, videoData: videoData)
                         }
@@ -192,11 +206,19 @@ struct PhotoView: View {
         return f.string(from: date)
     }
 
-    /// 先要相册读取权限再打开选择器，不然实况图的视频部分拿不到
     private func openPicker() {
-        Task { @MainActor in
-            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-            showPicker = true
+        showPicker = true
+    }
+
+    private static func resourceData(_ resource: PHAssetResource) async -> Data? {
+        await withCheckedContinuation { continuation in
+            var data = Data()
+            PHAssetResourceManager.default().requestData(
+                for: resource, options: nil,
+                dataReceivedHandler: { data.append($0) },
+                completionHandler: { error in
+                    continuation.resume(returning: error == nil && !data.isEmpty ? data : nil)
+                })
         }
     }
 
@@ -616,7 +638,7 @@ struct PhotoDetailView: View {
                                                                      settings: item.settings)
                         let aspect = canvas.width / max(canvas.height, 1)
                         let availW = geo.size.width - 32
-                        let availH = geo.size.height - 64 - (showControls ? 408 : 24)
+                        let availH = geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - 76 - (showControls ? 420 : 24)
                         let cardW = min(availW, max(availH, 120) * aspect)
                         let cardH = cardW / aspect
                         Spacer(minLength: 0)
@@ -667,8 +689,8 @@ struct PhotoDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 14)
+                .padding(.top, geo.safeAreaInsets.top + 8)
+                .padding(.bottom, geo.safeAreaInsets.bottom + 10)
 
                 if let toast {
                     VStack {
