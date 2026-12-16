@@ -566,7 +566,7 @@ struct PhotoCompositionView: View {
         ZStack {
             if settings.backgroundMode == 0 {
                 // 底层：按本体比例放大盖住画布，中心对齐本体中心
-                let bgW = max(size.width, size.height * aspect) * (1 + settings.blur * sf * 4 / max(size.width, 1))
+                let bgW = max(size.width, size.height * aspect)
                 let bgH = bgW / max(aspect, 0.01)
                 Image(uiImage: backgroundImage ?? image)
                     .resizable()
@@ -590,7 +590,7 @@ struct PhotoCompositionView: View {
             }
 
             if let liveURL {
-                let bgW = max(size.width, size.height * aspect) * (1 + settings.blur * sf * 4 / max(size.width, 1))
+                let bgW = max(size.width, size.height * aspect)
                 let bgH = bgW / max(aspect, 0.01)
                 LiveLayersView(
                     url: liveURL,
@@ -1583,7 +1583,6 @@ struct PhotoDetailView: View {
                                y: photoCenterY - photoH / 2,
                                width: photoW, height: photoH)
         let bgW = max(canvasSize.width, canvasSize.height * aspect)
-            * (1 + settings.blur * sf * 4 / max(canvasSize.width, 1))
         let bgRect = CGRect(x: (canvasSize.width - bgW) / 2,
                             y: photoCenterY - (bgW / aspect) / 2,
                             width: bgW, height: bgW / aspect)
