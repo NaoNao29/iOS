@@ -1555,7 +1555,17 @@ struct PhotoDetailView: View {
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(canvasSize.width),
-            AVVideoHeightKey: Int(canvasSize.height)
+            AVVideoHeightKey: Int(canvasSize.height),
+            AVVideoCleanApertureKey: [
+                AVVideoCleanApertureWidthKey: Int(canvasSize.width),
+                AVVideoCleanApertureHeightKey: Int(canvasSize.height),
+                AVVideoCleanApertureHorizontalOffsetKey: 0,
+                AVVideoCleanApertureVerticalOffsetKey: 0
+            ],
+            AVVideoPixelAspectRatioKey: [
+                AVVideoPixelAspectRatioHorizontalSpacingKey: 1,
+                AVVideoPixelAspectRatioVerticalSpacingKey: 1
+            ]
         ])
         input.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
