@@ -591,9 +591,9 @@ struct PhotoCompositionView: View {
                 // 底层：按本体比例放大盖住画布，中心对齐本体中心
                 let bgW = max(size.width, size.height * aspect)
                 let bgH = bgW / max(aspect, 0.01)
+                    + abs(photoCenterY - size.height / 2) * 2
                 Image(uiImage: blurredBackground(width: bgW))
                     .resizable()
-                    .scaledToFill()
                     .frame(width: bgW, height: bgH)
                     .offset(y: photoCenterY - size.height / 2)
                 // 底部渐暗托参数字
@@ -610,6 +610,7 @@ struct PhotoCompositionView: View {
             if let liveURL {
                 let bgW = max(size.width, size.height * aspect)
                 let bgH = bgW / max(aspect, 0.01)
+                    + abs(photoCenterY - size.height / 2) * 2
                 LiveLayersView(
                     url: liveURL,
                     bgRect: settings.backgroundMode == 0
@@ -1616,9 +1617,10 @@ struct PhotoDetailView: View {
                                y: photoCenterY - photoH / 2,
                                width: photoW, height: photoH)
         let bgW = max(canvasSize.width, canvasSize.height * aspect)
+        let bgH = bgW / aspect + abs(photoCenterY - canvasSize.height / 2) * 2
         let bgRect = CGRect(x: (canvasSize.width - bgW) / 2,
-                            y: photoCenterY - (bgW / aspect) / 2,
-                            width: bgW, height: bgW / aspect)
+                            y: photoCenterY - bgH / 2,
+                            width: bgW, height: bgH)
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -1655,11 +1657,7 @@ struct PhotoDetailView: View {
                 .image { ctx in
                     let cg = ctx.cgContext
                     if settings.backgroundMode == 0, let blurred {
-                        let vAspect = frame.size.width / max(frame.size.height, 1)
-                        let bH = bgRect.width / max(vAspect, 0.01)
-                        blurred.draw(in: CGRect(x: bgRect.minX,
-                                                y: bgRect.midY - bH / 2,
-                                                width: bgRect.width, height: bH))
+                        blurred.draw(in: bgRect)
                         // 底部渐暗托参数字
                         let linColors = [UIColor.clear.cgColor,
                                          UIColor.black.withAlphaComponent(0.28).cgColor]
@@ -1794,7 +1792,7 @@ private struct LiveLayersView: UIViewRepresentable {
 
         override init(frame: CGRect) {
             super.init(frame: frame)
-            bgImageView.contentMode = .scaleAspectFill
+            bgImageView.contentMode = .scaleToFill
             bgImageView.clipsToBounds = true
             darkLayer.colors = [UIColor.clear.cgColor,
                                 UIColor.black.withAlphaComponent(0.28).cgColor]
@@ -1823,10 +1821,7 @@ private struct LiveLayersView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             // 视频比例和照片不同：按宽度对齐，上下多出的裁掉，和静态图同 framing
-            let bgH = bgRect.width / max(videoAspect, 0.01)
-            bgImageView.frame = CGRect(x: bgRect.minX,
-                                       y: bgRect.midY - bgH / 2,
-                                       width: bgRect.width, height: bgH)
+            bgImageView.frame = bgRect
             radialLayer.frame = bounds
             darkLayer.frame = bounds
             mainContainer.frame = mainRect
