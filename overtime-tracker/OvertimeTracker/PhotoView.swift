@@ -602,6 +602,8 @@ struct PhotoCompositionView: View {
                                      width: photoW, height: photoH),
                     cornerRadius: settings.backgroundMode == 2 ? 0 : settings.cornerRadius * sf,
                     blurRadius: settings.blur * sf,
+                    shadowRadius: settings.shadowRadius * sf,
+                    shadowOpacity: settings.backgroundMode == 2 ? 0 : settings.shadowOpacity,
                     onFinish: { onLiveFinish?() })
                     .frame(width: size.width, height: size.height)
             }
@@ -1594,7 +1596,9 @@ struct PhotoDetailView: View {
         while let sample = output.copyNextSampleBuffer() {
             guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
             let time = CMSampleBufferGetPresentationTimeStamp(sample)
-            var ci = CIImage(cvPixelBuffer: buffer).transformed(by: transform)
+            let flipY = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: 0)
+            let ciTransform = flipY.concatenating(transform).concatenating(flipY)
+            var ci = CIImage(cvPixelBuffer: buffer).transformed(by: ciTransform)
             ci = ci.transformed(by: CGAffineTransform(
                 translationX: -ci.extent.origin.x, y: -ci.extent.origin.y))
             guard let frameCG = ciContext.createCGImage(ci, from: ci.extent)
@@ -1749,6 +1753,8 @@ private struct LiveLayersView: UIViewRepresentable {
     let mainRect: CGRect
     let cornerRadius: CGFloat
     let blurRadius: CGFloat
+    let shadowRadius: CGFloat
+    let shadowOpacity: CGFloat
     var onFinish: () -> Void
 
     final class LiveUIView: UIView {
@@ -1762,6 +1768,9 @@ private struct LiveLayersView: UIViewRepresentable {
         var mainRect: CGRect = .zero
         var cornerRadius: CGFloat = 0
         var blurRadius: CGFloat = 28
+        var shadowRadius: CGFloat = 24
+        var shadowOpacity: CGFloat = 0.45
+        let shadowView = UIView()
         var videoOutput: AVPlayerItemVideoOutput?
         var videoTransform: CGAffineTransform = .identity
         var displayLink: CADisplayLink?
@@ -1781,6 +1790,8 @@ private struct LiveLayersView: UIViewRepresentable {
             radialLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
             radialLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
             mainLayer.videoGravity = .resizeAspectFill
+            shadowView.backgroundColor = .black
+            addSubview(shadowView)
             mainContainer.clipsToBounds = true
             mainContainer.layer.addSublayer(mainLayer)
             addSubview(bgImageView)
@@ -1804,6 +1815,16 @@ private struct LiveLayersView: UIViewRepresentable {
             darkLayer.frame = bounds
             mainContainer.frame = mainRect
             mainContainer.layer.cornerRadius = cornerRadius
+            shadowView.frame = mainRect
+            shadowView.layer.cornerRadius = cornerRadius
+            shadowView.layer.shadowColor = UIColor.black.cgColor
+            shadowView.layer.shadowOpacity = Float(shadowOpacity)
+            shadowView.layer.shadowRadius = shadowRadius
+            shadowView.layer.shadowOffset = CGSize(width: 0, height: shadowRadius * 0.35)
+            shadowView.layer.shadowPath = UIBezierPath(
+                roundedRect: CGRect(origin: .zero, size: mainRect.size),
+                cornerRadius: cornerRadius).cgPath
+            shadowView.isHidden = shadowOpacity <= 0
             let mainH = mainRect.width / max(videoAspect, 0.01)
             mainLayer.frame = CGRect(x: 0, y: (mainRect.height - mainH) / 2,
                                      width: mainRect.width, height: mainH)
@@ -1840,7 +1861,9 @@ private struct LiveLayersView: UIViewRepresentable {
             guard output.hasNewPixelBuffer(forItemTime: time),
                   let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil)
             else { return }
-            var image = CIImage(cvPixelBuffer: buffer).transformed(by: videoTransform)
+            let flipY = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: 0)
+            let ciTransform = flipY.concatenating(videoTransform).concatenating(flipY)
+            var image = CIImage(cvPixelBuffer: buffer).transformed(by: ciTransform)
             if image.extent.height > 0 {
                 let a = image.extent.width / image.extent.height
                 if abs(a - videoAspect) > 0.01 {
@@ -1850,9 +1873,6 @@ private struct LiveLayersView: UIViewRepresentable {
             }
             image = image.transformed(by: CGAffineTransform(
                 translationX: -image.extent.origin.x, y: -image.extent.origin.y))
-            // CIImage 坐标系和 UIKit 上下相反，翻回来不然底层上下颠倒
-            image = image.transformed(by: CGAffineTransform(
-                a: 1, b: 0, c: 0, d: -1, tx: 0, ty: image.extent.height))
             // 缩到 480 宽再按静态层同样的半径模糊，尽量和静态模糊层一个样
             let scale = 480 / max(image.extent.width, 1)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -1872,6 +1892,8 @@ private struct LiveLayersView: UIViewRepresentable {
         view.mainRect = mainRect
         view.cornerRadius = cornerRadius
         view.blurRadius = blurRadius
+        view.shadowRadius = shadowRadius
+        view.shadowOpacity = shadowOpacity
         let asset = AVURLAsset(url: url)
         Task { [weak view] in
             guard let track = try? await asset.loadTracks(withMediaType: .video).first,
