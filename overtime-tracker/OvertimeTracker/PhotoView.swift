@@ -1746,6 +1746,13 @@ private struct LiveLayersView: UIViewRepresentable {
                   let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil)
             else { return }
             var image = CIImage(cvPixelBuffer: buffer).transformed(by: videoTransform)
+            if image.extent.height > 0 {
+                let a = image.extent.width / image.extent.height
+                if abs(a - videoAspect) > 0.01 {
+                    videoAspect = a
+                    setNeedsLayout()
+                }
+            }
             image = image.transformed(by: CGAffineTransform(
                 translationX: -image.extent.origin.x, y: -image.extent.origin.y))
             // 缩到 480 宽再按静态层同样的半径模糊，尽量和静态模糊层一个样
@@ -1768,10 +1775,16 @@ private struct LiveLayersView: UIViewRepresentable {
         view.cornerRadius = cornerRadius
         view.blurRadius = blurRadius
         let asset = AVURLAsset(url: url)
-        if let track = asset.tracks(withMediaType: .video).first {
-            let size = track.naturalSize.applying(track.preferredTransform)
-            if size.width != 0, size.height != 0 {
-                view.videoAspect = abs(size.width) / abs(size.height)
+        Task { [weak view] in
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let natural = try? await track.load(.naturalSize),
+                  let transform = try? await track.load(.preferredTransform)
+            else { return }
+            let size = natural.applying(transform)
+            guard size.width != 0, size.height != 0 else { return }
+            await MainActor.run {
+                view?.videoAspect = abs(size.width) / abs(size.height)
+                view?.setNeedsLayout()
             }
         }
         let player = AVPlayer(url: url)
