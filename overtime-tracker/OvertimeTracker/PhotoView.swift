@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import Photos
 import AVFoundation
+import CoreImage
 
 // MARK: - 照片页：网格 + 添加
 
@@ -1385,7 +1386,7 @@ struct ActivityShareView: UIViewControllerRepresentable {
 
 
 /// 实况图配对视频播放：播完自动停，点一下也能停
-/// 实况播放：底层模糊视频 + 本体视频共用一个播放器同步动，首帧准备好才淡入（不黑屏）
+/// 实况播放：本体视频 + 底层逐帧模糊的同一视频，同步动；首帧准备好才淡入（不黑屏）
 private struct LiveLayersView: UIViewRepresentable {
     let url: URL
     let bgRect: CGRect
@@ -1394,23 +1395,28 @@ private struct LiveLayersView: UIViewRepresentable {
     var onFinish: () -> Void
 
     final class LiveUIView: UIView {
-        let bgLayer = AVPlayerLayer()
-        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
-        let darkView = UIView()
+        let bgImageView = UIImageView()
+        let darkLayer = CAGradientLayer()
         let mainLayer = AVPlayerLayer()
         var bgRect: CGRect = .zero
         var mainRect: CGRect = .zero
         var cornerRadius: CGFloat = 0
+        var videoOutput: AVPlayerItemVideoOutput?
+        var videoTransform: CGAffineTransform = .identity
+        var displayLink: CADisplayLink?
+        private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
         override init(frame: CGRect) {
             super.init(frame: frame)
-            bgLayer.videoGravity = .resizeAspectFill
+            bgImageView.contentMode = .scaleAspectFill
+            bgImageView.clipsToBounds = true
+            darkLayer.colors = [UIColor.clear.cgColor,
+                                UIColor.black.withAlphaComponent(0.28).cgColor]
+            darkLayer.locations = [0.5, 1.0]
             mainLayer.videoGravity = .resizeAspectFill
             mainLayer.masksToBounds = true
-            darkView.backgroundColor = UIColor.black.withAlphaComponent(0.22)
-            layer.addSublayer(bgLayer)
-            addSubview(blurView)
-            addSubview(darkView)
+            addSubview(bgImageView)
+            layer.addSublayer(darkLayer)
             layer.addSublayer(mainLayer)
             alpha = 0
         }
@@ -1420,28 +1426,70 @@ private struct LiveLayersView: UIViewRepresentable {
             super.layoutSubviews()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            bgLayer.frame = bgRect
+            bgImageView.frame = bgRect
+            darkLayer.frame = bounds
             mainLayer.frame = mainRect
             mainLayer.cornerRadius = cornerRadius
             CATransaction.commit()
-            blurView.frame = bounds
-            darkView.frame = bounds
-            blurView.isHidden = bgRect == .zero
-            darkView.isHidden = bgRect == .zero
+            bgImageView.isHidden = bgRect == .zero
+            darkLayer.isHidden = bgRect == .zero
+        }
+
+        func startBlurFrames(player: AVPlayer) {
+            guard bgRect != .zero, let item = player.currentItem else { return }
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            item.add(output)
+            videoOutput = output
+            if let track = item.asset.tracks(withMediaType: .video).first {
+                videoTransform = track.preferredTransform
+            }
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            link.preferredFramesPerSecond = 24
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        func stopBlurFrames() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        @objc private func tick() {
+            guard let output = videoOutput else { return }
+            let time = output.itemTime(forHostTime: CACurrentMediaTime())
+            guard output.hasNewPixelBuffer(forItemTime: time),
+                  let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil)
+            else { return }
+            var image = CIImage(cvPixelBuffer: buffer).transformed(by: videoTransform)
+            image = image.transformed(by: CGAffineTransform(
+                translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+            // 先缩小再模糊，又快又糊
+            let scale = 160 / max(image.extent.width, 1)
+            image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            image = image.clampedToExtent()
+                .applyingGaussianBlur(sigma: 10)
+                .cropped(to: CGRect(x: 0, y: 0, width: 160,
+                                    height: image.extent.height * scale))
+            if let cg = ciContext.createCGImage(image, from: image.extent) {
+                bgImageView.image = UIImage(cgImage: cg)
+            }
         }
     }
 
     func makeUIView(context: Context) -> LiveUIView {
         let view = LiveUIView()
+        view.bgRect = bgRect
+        view.mainRect = mainRect
+        view.cornerRadius = cornerRadius
         let player = AVPlayer(url: url)
-        view.bgLayer.player = player
         view.mainLayer.player = player
         context.coordinator.player = player
         context.coordinator.onFinish = onFinish
         NotificationCenter.default.addObserver(
             context.coordinator, selector: #selector(Coordinator.didFinish),
             name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
-        // 首帧能显示了才淡入，之前静态图垫在下面，不黑屏
         context.coordinator.observation = view.mainLayer.observe(\.isReadyForDisplay) { [weak view] layer, _ in
             if layer.isReadyForDisplay {
                 DispatchQueue.main.async {
@@ -1449,6 +1497,7 @@ private struct LiveLayersView: UIViewRepresentable {
                 }
             }
         }
+        view.startBlurFrames(player: player)
         player.play()
         return view
     }
@@ -1461,6 +1510,7 @@ private struct LiveLayersView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: LiveUIView, coordinator: Coordinator) {
+        uiView.stopBlurFrames()
         coordinator.player?.pause()
         coordinator.observation?.invalidate()
         NotificationCenter.default.removeObserver(coordinator)
