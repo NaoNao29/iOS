@@ -1399,6 +1399,7 @@ private struct LiveLayersView: UIViewRepresentable {
     final class LiveUIView: UIView {
         let bgImageView = UIImageView()
         let darkLayer = CAGradientLayer()
+        let radialLayer = CAGradientLayer()
         let mainLayer = AVPlayerLayer()
         var bgRect: CGRect = .zero
         var mainRect: CGRect = .zero
@@ -1416,9 +1417,16 @@ private struct LiveLayersView: UIViewRepresentable {
             darkLayer.colors = [UIColor.clear.cgColor,
                                 UIColor.black.withAlphaComponent(0.28).cgColor]
             darkLayer.locations = [0.5, 1.0]
+            radialLayer.type = .radial
+            radialLayer.colors = [UIColor.clear.cgColor,
+                                  UIColor.black.withAlphaComponent(0.30).cgColor]
+            radialLayer.locations = [0.35, 0.85]
+            radialLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
+            radialLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
             mainLayer.videoGravity = .resizeAspectFill
             mainLayer.masksToBounds = true
             addSubview(bgImageView)
+            layer.addSublayer(radialLayer)
             layer.addSublayer(darkLayer)
             layer.addSublayer(mainLayer)
             alpha = 0
@@ -1430,11 +1438,13 @@ private struct LiveLayersView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             bgImageView.frame = bgRect
+            radialLayer.frame = bounds
             darkLayer.frame = bounds
             mainLayer.frame = mainRect
             mainLayer.cornerRadius = cornerRadius
             CATransaction.commit()
             bgImageView.isHidden = bgRect == .zero
+            radialLayer.isHidden = bgRect == .zero
             darkLayer.isHidden = bgRect == .zero
         }
 
@@ -1468,12 +1478,12 @@ private struct LiveLayersView: UIViewRepresentable {
             var image = CIImage(cvPixelBuffer: buffer).transformed(by: videoTransform)
             image = image.transformed(by: CGAffineTransform(
                 translationX: -image.extent.origin.x, y: -image.extent.origin.y))
-            // 先缩小再模糊，又快又糊
-            let scale = 160 / max(image.extent.width, 1)
+            // 缩到 480 宽再按静态层同样的半径模糊，尽量和静态模糊层一个样
+            let scale = 480 / max(image.extent.width, 1)
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             image = image.clampedToExtent()
-                .applyingGaussianBlur(sigma: max(blurRadius * 160 / max(bgRect.width, 1), 0.1))
-                .cropped(to: CGRect(x: 0, y: 0, width: 160,
+                .applyingGaussianBlur(sigma: max(blurRadius * 480 / max(bgRect.width, 1), 0.1))
+                .cropped(to: CGRect(x: 0, y: 0, width: 480,
                                     height: image.extent.height * scale))
             if let cg = ciContext.createCGImage(image, from: image.extent) {
                 bgImageView.image = UIImage(cgImage: cg)
