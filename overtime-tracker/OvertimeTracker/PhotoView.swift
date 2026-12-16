@@ -637,7 +637,7 @@ struct PhotoDetailView: View {
                                                                      settings: item.settings)
                         let aspect = canvas.width / max(canvas.height, 1)
                         let availW = geo.size.width - 32
-                        let availH = geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - 76 - (showControls ? 420 : 24)
+                        let availH = geo.size.height - 150 - (showControls ? 420 : 24)
                         let cardW = min(availW, max(availH, 120) * aspect)
                         let cardH = cardW / aspect
                         Spacer(minLength: 0)
@@ -688,8 +688,8 @@ struct PhotoDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, geo.safeAreaInsets.top + 8)
-                .padding(.bottom, geo.safeAreaInsets.bottom + 10)
+                .padding(.top, 62)
+                .padding(.bottom, 30)
 
                 if let toast {
                     VStack {
@@ -1375,15 +1375,18 @@ private struct LiveVideoView: UIViewRepresentable {
     let url: URL
     var onFinish: () -> Void
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    final class PlayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView()
         view.backgroundColor = .black
         let player = AVPlayer(url: url)
-        let layer = AVPlayerLayer(player: player)
-        layer.videoGravity = .resizeAspectFill
-        view.layer.addSublayer(layer)
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspectFill
         context.coordinator.player = player
-        context.coordinator.layer = layer
         context.coordinator.onFinish = onFinish
         NotificationCenter.default.addObserver(
             context.coordinator,
@@ -1394,11 +1397,9 @@ private struct LiveVideoView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.layer?.frame = uiView.bounds
-    }
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {}
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: PlayerUIView, coordinator: Coordinator) {
         coordinator.player?.pause()
         NotificationCenter.default.removeObserver(coordinator)
     }
@@ -1407,7 +1408,6 @@ private struct LiveVideoView: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var player: AVPlayer?
-        var layer: AVPlayerLayer?
         var onFinish: (() -> Void)?
         @objc func didFinish() {
             DispatchQueue.main.async { self.onFinish?() }
