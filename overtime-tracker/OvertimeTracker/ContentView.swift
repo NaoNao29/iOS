@@ -148,6 +148,7 @@ struct ContentView: View {
     @State private var showClearTodayConfirm: Bool = false
     @State private var showClearMonthConfirm: Bool = false
     @State private var selectedTab: Int = 0
+    @Environment(\.scenePhase) private var scenePhase
     @State private var exemptionText: String = "0"
     @State private var monthDirection: Int = 1 // 切月时日历往哪边滑：1 下个月（从右边进），-1 上个月（从左边进）
     @FocusState private var exemptionFocused: Bool
@@ -311,6 +312,20 @@ struct ContentView: View {
                     Label("照片", systemImage: "photo.on.rectangle")
                 }
                 .tag(3)
+
+                // 第五页：剪贴板（打开 App 自动识别复制的文本/图片）
+                ZStack {
+                    backgroundLayers
+                    ClipboardView()
+                }
+                .tabItem {
+                    Label("剪贴板", systemImage: "doc.on.clipboard")
+                }
+                .tag(4)
+            }
+            .onAppear { ClipboardStore.shared.capture() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { ClipboardStore.shared.capture() }
             }
             .background(Color.clear)
             .sensoryFeedback(.success, trigger: savedTrigger)
