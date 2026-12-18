@@ -867,16 +867,27 @@ private struct ClipboardCard: View {
                     .foregroundColor(isSelected ? .blue : .secondary)
                     .padding(.top, 8)
             }
-            if item.kind == "image" {
-                ClipboardThumb(url: imageURL)
-                    .frame(width: 72, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else {
-                Image(systemName: item.isNumber ? "phone.fill" : "text.alignleft")
-                    .font(.title3)
-                    .foregroundColor(item.isNumber ? .green : .blue)
-                    .frame(width: 40, height: 40)
-                    .liquidGlass(cornerRadius: 12)
+            VStack(spacing: 5) {
+                if item.kind == "image" {
+                    ClipboardThumb(url: imageURL)
+                        .frame(width: 72, height: 72)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Image(systemName: item.isNumber ? "phone.fill" : "text.alignleft")
+                        .font(.title3)
+                        .foregroundColor(item.isNumber ? .green : .blue)
+                        .frame(width: 40, height: 40)
+                        .liquidGlass(cornerRadius: 12)
+                }
+                if let custom = item.customCategory {
+                    Text(custom)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.blue)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
                 if item.kind == "image" {
@@ -894,14 +905,6 @@ private struct ClipboardCard: View {
                         .font(.caption)
                         .foregroundColor(.orange)
                         .lineLimit(2)
-                }
-                if let custom = item.customCategory {
-                    Text(custom)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.blue)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.12), in: Capsule())
                 }
             }
             Spacer(minLength: 0)
