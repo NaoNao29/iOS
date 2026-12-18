@@ -939,13 +939,13 @@ private struct ClipboardCard: View {
             VStack(spacing: 5) {
                 if item.kind == "image" {
                     ClipboardThumb(url: imageURL)
-                        .frame(width: 72, height: 72)
+                        .frame(width: 56, height: 56)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 } else {
                     Image(systemName: item.isNumber ? "phone.fill" : "text.alignleft")
                         .font(.title3)
                         .foregroundColor(item.isNumber ? .green : .blue)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 34, height: 34)
                         .liquidGlass(cornerRadius: 12)
                 }
                 if let custom = item.customCategory {
@@ -979,8 +979,9 @@ private struct ClipboardCard: View {
                                value: copiedFlash)
             }
         }
-        .padding(14)
-        .padding(.bottom, 16)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .padding(.bottom, 13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomLeading) {
             if !selecting, let note = item.note, !note.isEmpty {
@@ -988,8 +989,8 @@ private struct ClipboardCard: View {
                     .font(.caption)
                     .foregroundColor(.orange)
                     .lineLimit(1)
-                    .padding(.leading, item.kind == "image" ? 98 : 66)
-                    .padding(.bottom, 10)
+                    .padding(.leading, item.kind == "image" ? 80 : 58)
+                    .padding(.bottom, 7)
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -998,7 +999,7 @@ private struct ClipboardCard: View {
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .fixedSize()
-                    .padding(.trailing, 14)
+                    .padding(.trailing, 12)
                     .padding(.bottom, 10)
             }
         }
