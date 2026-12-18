@@ -723,7 +723,7 @@ private struct ClipboardCard: View {
                         }
                 )
         }
-        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var cardBody: some View {
