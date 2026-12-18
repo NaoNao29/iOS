@@ -494,16 +494,13 @@ struct ClipboardView: View {
                         }
                         .onDrop(of: [.text], delegate: CategoryDropDelegate(
                             target: name, dragging: $draggingCategory, store: store))
-                        .contextMenu {
-                            if store.customCategories.contains(name) {
-                                Button(role: .destructive) {
-                                    if category == name { category = "全部" }
-                                    store.removeCategory(name)
-                                } label: {
-                                    Label("删除分类", systemImage: "trash")
-                                }
-                            }
-                        }
+                        .modifier(CategoryDeleteMenu(
+                            name: name,
+                            isCustom: store.customCategories.contains(name),
+                            onDelete: {
+                                if category == name { category = "全部" }
+                                store.removeCategory(name)
+                            }))
                 }
                 Button {
                     newCategoryName = ""
@@ -1190,5 +1187,24 @@ struct ItemDropDelegate: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         dragging = nil
         return true
+    }
+}
+
+
+struct CategoryDeleteMenu: ViewModifier {
+    let name: String
+    let isCustom: Bool
+    let onDelete: () -> Void
+
+    func body(content: Content) -> some View {
+        if isCustom {
+            content.contextMenu {
+                Button(role: .destructive) { onDelete() } label: {
+                    Label("删除分类", systemImage: "trash")
+                }
+            }
+        } else {
+            content
+        }
     }
 }
