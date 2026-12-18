@@ -244,6 +244,7 @@ struct ClipboardView: View {
     @State private var noteItem: ClipboardItem? = nil
     @State private var showAddCategory = false
     @State private var openCardID: UUID? = nil
+    @State private var refreshSpin = 0.0
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -394,6 +395,27 @@ struct ClipboardView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Spacer()
+            Button {
+                withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) {
+                    refreshSpin += 360
+                }
+                if store.capture(force: true) {
+                    showToast("已刷新，有新内容")
+                } else {
+                    showToast("已刷新，没有新内容")
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(refreshSpin))
+                    Text("刷新")
+                }
+                .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .liquidGlassCapsule()
+            }
+            .buttonStyle(.pressSpring)
             if !store.items.isEmpty {
                 Button {
                     showClearConfirm = true
