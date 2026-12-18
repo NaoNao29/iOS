@@ -659,6 +659,21 @@ struct ClipboardView: View {
         .padding(.horizontal, 16)
     }
 
+    private func moveItemSteps(_ item: ClipboardItem, _ steps: Int) {
+        guard steps != 0 else { return }
+        let list = filtered
+        guard let idx = list.firstIndex(where: { $0.id == item.id }) else { return }
+        let targetIdx = min(max(idx + steps, 0), list.count - 1)
+        guard targetIdx != idx else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            store.moveItem(item.id, before: list[targetIdx].id)
+            // 往下移时 moveItem 把它插到目标前面，补一位到目标后面
+            if steps > 0, targetIdx + 1 < list.count {
+                store.moveItem(item.id, before: list[targetIdx + 1].id)
+            }
+        }
+    }
+
     private func card(_ item: ClipboardItem) -> some View {
         ClipboardCard(
             item: item,
@@ -686,6 +701,7 @@ struct ClipboardView: View {
             },
             onEdit: { editingItem = item },
             onNote: { noteItem = item },
+            onMoveSteps: { steps in moveItemSteps(item, steps) },
             onSetCategory: { name in
                 store.setCategory(id: item.id, category: name)
                 showToast(name == nil ? "已回到默认分类" : "已移到「\(name!)」")
@@ -736,12 +752,15 @@ private struct ClipboardCard: View {
     let onCopy: () -> Void
     let onEdit: () -> Void
     let onNote: () -> Void
+    let onMoveSteps: (Int) -> Void
     let onSetCategory: (String?) -> Void
     let onAddCategory: () -> Void
     let onDelete: () -> Void
 
     @State private var offsetX: CGFloat = 0
     @State private var copiedFlash = false
+    @State private var handleOffsetY: CGFloat = 0
+    @State private var handleSteps = 0
     @State private var dragStart: CGFloat = 0
     private let revealWidth: CGFloat = 128
 
@@ -822,6 +841,40 @@ private struct ClipboardCard: View {
                 )
         }
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(alignment: .trailing) {
+            if !selecting && offsetX == 0 {
+                Image(systemName: "line.3.horizontal")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary.opacity(0.7))
+                    .frame(width: 28, height: 44)
+                    .contentShape(Rectangle())
+                    .offset(y: handleOffsetY)
+                    .gesture(
+                        DragGesture(minimumDistance: 4)
+                            .onChanged { value in
+                                handleOffsetY = value.translation.height
+                                let steps = Int((value.translation.height / 90)
+                                    .rounded())
+                                if steps != handleSteps {
+                                    handleSteps = steps
+                                    UIImpactFeedbackGenerator(style: .light)
+                                        .impactOccurred()
+                                }
+                            }
+                            .onEnded { value in
+                                let steps = Int((value.translation.height / 90)
+                                    .rounded())
+                                withAnimation(.spring(response: 0.35,
+                                                      dampingFraction: 0.85)) {
+                                    handleOffsetY = 0
+                                }
+                                handleSteps = 0
+                                if steps != 0 { onMoveSteps(steps) }
+                            }
+                    )
+                    .padding(.trailing, 2)
+            }
+        }
     }
 
     private var cardBody: some View {
@@ -880,6 +933,7 @@ private struct ClipboardCard: View {
             }
         }
         .padding(14)
+        .padding(.trailing, 22)
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomTrailing) {
