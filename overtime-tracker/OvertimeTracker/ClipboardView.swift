@@ -285,6 +285,9 @@ struct ClipboardView: View {
     @State private var categoryDragSteps = 0
     @State private var itemDragOffset: CGFloat = 0
     @State private var itemDragSteps = 0
+    @State private var categoryDragBase: CGFloat = 0
+    @State private var itemDragBase: CGFloat = 0
+    @State private var suppressCategoryTapUntil = Date.distantPast
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -486,6 +489,10 @@ struct ClipboardView: View {
             VStack(spacing: 8) {
                 ForEach(store.orderedCategories(), id: \.self) { name in
                     categoryButton(name, name, categoryIcon(name), categoryCount(name))
+                        .scaleEffect(draggingCategory == name ? 1.04 : 1.0)
+                        .shadow(color: .black.opacity(
+                            draggingCategory == name ? 0.25 : 0),
+                                radius: 10, y: 5)
                         .offset(y: draggingCategory == name ? categoryDragOffset : 0)
                         .zIndex(draggingCategory == name ? 1 : 0)
                         .simultaneousGesture(
@@ -500,7 +507,7 @@ struct ClipboardView: View {
                                                 .impactOccurred()
                                         }
                                         guard let drag else { return }
-                                        categoryDragOffset = drag.translation.height
+                                        categoryDragOffset = drag.translation.height - categoryDragBase
                                         let steps = Int((drag.translation.height / 56)
                                             .rounded())
                                         if steps != categoryDragSteps {
@@ -508,6 +515,9 @@ struct ClipboardView: View {
                                             categoryDragSteps = steps
                                             UIImpactFeedbackGenerator(style: .light)
                                                 .impactOccurred()
+                                            categoryDragBase += CGFloat(delta) * 56
+                                            categoryDragOffset = drag.translation.height
+                                                - categoryDragBase
                                             moveCategorySteps(name, delta)
                                         }
                                     default:
@@ -522,6 +532,9 @@ struct ClipboardView: View {
                                     }
                                     draggingCategory = nil
                                     categoryDragSteps = 0
+                                    categoryDragBase = 0
+                                    suppressCategoryTapUntil = Date()
+                                        .addingTimeInterval(0.4)
                                     _ = steps
                                 }
                         )
@@ -593,6 +606,7 @@ struct ClipboardView: View {
     private func categoryButton(_ value: String, _ title: String, _ icon: String, _ count: Int) -> some View {
         let isOn = category == value
         return Button {
+            guard Date() > suppressCategoryTapUntil else { return }
             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                 category = value
                 openCardID = nil
@@ -627,6 +641,10 @@ struct ClipboardView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(filtered) { item in
                         card(item)
+                            .scaleEffect(draggingItemID == item.id ? 1.02 : 1.0)
+                            .shadow(color: .black.opacity(
+                                draggingItemID == item.id ? 0.25 : 0),
+                                    radius: 12, y: 6)
                             .offset(y: draggingItemID == item.id ? itemDragOffset : 0)
                             .zIndex(draggingItemID == item.id ? 1 : 0)
                             .simultaneousGesture(
@@ -641,14 +659,17 @@ struct ClipboardView: View {
                                                     .impactOccurred()
                                             }
                                             guard let drag else { return }
-                                            itemDragOffset = drag.translation.height
-                                            let steps = Int((drag.translation.height / 96)
+                                            itemDragOffset = drag.translation.height - itemDragBase
+                                            let steps = Int((drag.translation.height / 84)
                                                 .rounded())
                                             if steps != itemDragSteps {
                                                 let delta = steps - itemDragSteps
                                                 itemDragSteps = steps
                                                 UIImpactFeedbackGenerator(style: .light)
                                                     .impactOccurred()
+                                                itemDragBase += CGFloat(delta) * 84
+                                                itemDragOffset = drag.translation.height
+                                                    - itemDragBase
                                                 moveItemSteps(item, delta)
                                             }
                                         default:
@@ -663,6 +684,7 @@ struct ClipboardView: View {
                                         }
                                         draggingItemID = nil
                                         itemDragSteps = 0
+                                        itemDragBase = 0
                                         _ = steps
                                     }
                             )
