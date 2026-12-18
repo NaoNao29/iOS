@@ -504,9 +504,11 @@ struct ClipboardView: View {
                                         let steps = Int((drag.translation.height / 56)
                                             .rounded())
                                         if steps != categoryDragSteps {
+                                            let delta = steps - categoryDragSteps
                                             categoryDragSteps = steps
                                             UIImpactFeedbackGenerator(style: .light)
                                                 .impactOccurred()
+                                            moveCategorySteps(name, delta)
                                         }
                                     default:
                                         break
@@ -520,9 +522,7 @@ struct ClipboardView: View {
                                     }
                                     draggingCategory = nil
                                     categoryDragSteps = 0
-                                    if steps != 0 {
-                                        moveCategorySteps(name, steps)
-                                    }
+                                    _ = steps
                                 }
                         )
                         .modifier(CategoryDeleteMenu(
@@ -610,7 +610,7 @@ struct ClipboardView: View {
             .foregroundColor(isOn ? .blue : .primary)
             .frame(width: 88, height: 48)
             .modifier(CategoryGlass(isOn: isOn))
-            .scaleEffect(isOn ? 1.04 : 1.0)
+            .scaleEffect(1.0)
             .animation(.spring(response: 0.35, dampingFraction: 0.7), value: isOn)
         }
         .buttonStyle(.pressSpring)
@@ -645,9 +645,11 @@ struct ClipboardView: View {
                                             let steps = Int((drag.translation.height / 96)
                                                 .rounded())
                                             if steps != itemDragSteps {
+                                                let delta = steps - itemDragSteps
                                                 itemDragSteps = steps
                                                 UIImpactFeedbackGenerator(style: .light)
                                                     .impactOccurred()
+                                                moveItemSteps(item, delta)
                                             }
                                         default:
                                             break
@@ -661,9 +663,7 @@ struct ClipboardView: View {
                                         }
                                         draggingItemID = nil
                                         itemDragSteps = 0
-                                        if steps != 0 {
-                                            moveItemSteps(item, steps)
-                                        }
+                                        _ = steps
                                     }
                             )
                             .transition(.asymmetric(
