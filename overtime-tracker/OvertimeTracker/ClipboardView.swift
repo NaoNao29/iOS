@@ -696,7 +696,7 @@ private struct ClipboardCard: View {
             .scaleEffect(0.92 + 0.08 * min(1, max(0, -offsetX / revealWidth)),
                          anchor: .trailing)
             .onChange(of: isOpen) { _, open in
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                withAnimation(.interpolatingSpring(stiffness: 180, damping: 24)) {
                     offsetX = open ? -revealWidth : 0
                 }
                 dragStart = open ? -revealWidth : 0
@@ -705,19 +705,32 @@ private struct ClipboardCard: View {
             cardBody
                 .offset(x: offsetX)
                 .gesture(
-                    DragGesture(minimumDistance: 18)
+                    DragGesture(minimumDistance: 6)
                         .onChanged { value in
                             guard !selecting else { return }
                             let dx = value.translation.width
                             let dy = value.translation.height
-                            guard abs(dx) > abs(dy) else { return }
-                            offsetX = min(0, max(-revealWidth, dragStart + dx))
+                            guard abs(dx) > abs(dy) * 0.6 else { return }
+                            var raw = dragStart + dx
+                            // 橡皮筋：拖过展开宽度/拖回原位右边都变钝
+                            if raw < -revealWidth {
+                                raw = -revealWidth + (raw + revealWidth) * 0.25
+                            } else if raw > 0 {
+                                raw = raw * 0.25
+                            }
+                            offsetX = raw
                         }
                         .onEnded { value in
                             guard !selecting else { return }
-                            let target: CGFloat = offsetX < -revealWidth / 2
+                            let predicted = dragStart
+                                + value.predictedEndTranslation.width
+                            let target: CGFloat = predicted < -revealWidth / 2
                                 ? -revealWidth : 0
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+                            let velocity = (value.predictedEndTranslation.width
+                                - value.translation.width) / 120
+                            withAnimation(.interpolatingSpring(
+                                stiffness: 180, damping: 24,
+                                initialVelocity: Double(velocity))) {
                                 offsetX = target
                             }
                             dragStart = target
