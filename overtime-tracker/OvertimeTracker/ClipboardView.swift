@@ -1021,6 +1021,15 @@ private struct ClipboardNoteSheet: View {
                 Text("备注")
                     .font(.headline)
                 Spacer()
+                Button("清空") {
+                    note = ""
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.red)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .liquidGlassCapsule()
+                .buttonStyle(.pressSpring)
                 Button("保存") {
                     onSave(note)
                     dismiss()
