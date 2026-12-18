@@ -990,7 +990,7 @@ private struct ClipboardCard: View {
             }
         } preview: {
             // 长按放大预览单独给一份完整卡片，不被左滑裁剪切掉
-            cardBody
+            AnyView(cardBody)
                 .frame(width: 320)
         }
     }
