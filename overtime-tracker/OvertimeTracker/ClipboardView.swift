@@ -108,17 +108,9 @@ final class ClipboardStore: ObservableObject {
         UserDefaults.standard.set(count, forKey: lastCountKey)
 
         // 图片优先（一份内容可能同时带图片和文字说明）
-        // 截图也会进剪贴板：像素尺寸正好等于屏幕分辨率的图当截图跳过，
-        // 只收复制的图片（复制的图正好和屏幕同尺寸的概率极低）
+        // 截图复制也是复制，照常收进来，不按尺寸拦
         if pasteboard.hasImages, let image = pasteboard.image {
-            let px = CGSize(width: image.size.width * image.scale,
-                            height: image.size.height * image.scale)
-            let screen = UIScreen.main.nativeBounds.size
-            let isScreenshot = (px == screen)
-                || (px.width == screen.height && px.height == screen.width)
-            if !isScreenshot {
-                return addImage(image)
-            }
+            return addImage(image)
         }
         if pasteboard.hasStrings, let text = pasteboard.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
