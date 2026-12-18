@@ -25,7 +25,7 @@
 - 导出画布尺寸（本体按原图像素宽，PNG 保存）-> PhotoCompositionView.exportSize -> OvertimeTracker/PhotoView.swift:427
 - 详情大图+调节面板+保存相册/分享/删除 -> PhotoDetailView -> OvertimeTracker/PhotoView.swift:517
 
-## 剪贴板（v9.55 新增 tab，v9.56 改版）
+## 剪贴板（v9.55 新增 tab，v9.56 改版，v9.57 分类紧凑+自动识别/清空移顶部）
 - 数据+自动识别（changeCount 去重，Documents/Clipboard/，clipboard.json）-> ClipboardStore -> OvertimeTracker/ClipboardView.swift
 - 左竖列分类（全部/文本/号码/图片，液态玻璃）+ 右内容；号码识别去空格（normalizedNumber）；选择多选删除；长按编辑 -> ClipboardView -> OvertimeTracker/ClipboardView.swift
 - iOS 剪贴板不提供复制来源 App，卡片图标按类型（文本/号码/图片 SF Symbol）
