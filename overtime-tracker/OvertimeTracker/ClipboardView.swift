@@ -108,8 +108,17 @@ final class ClipboardStore: ObservableObject {
         UserDefaults.standard.set(count, forKey: lastCountKey)
 
         // 图片优先（一份内容可能同时带图片和文字说明）
+        // 截图也会进剪贴板：像素尺寸正好等于屏幕分辨率的图当截图跳过，
+        // 只收复制的图片（复制的图正好和屏幕同尺寸的概率极低）
         if pasteboard.hasImages, let image = pasteboard.image {
-            return addImage(image)
+            let px = CGSize(width: image.size.width * image.scale,
+                            height: image.size.height * image.scale)
+            let screen = UIScreen.main.nativeBounds.size
+            let isScreenshot = (px == screen)
+                || (px.width == screen.height && px.height == screen.width)
+            if !isScreenshot {
+                return addImage(image)
+            }
         }
         if pasteboard.hasStrings, let text = pasteboard.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -242,6 +251,7 @@ struct ClipboardView: View {
     @State private var editingItem: ClipboardItem? = nil
     @State private var noteItem: ClipboardItem? = nil
     @State private var showAddCategory = false
+    @State private var openCardID: UUID? = nil
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -273,6 +283,15 @@ struct ClipboardView: View {
             }
         }
         .padding(.top, 8)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                if openCardID != nil {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        openCardID = nil
+                    }
+                }
+            }
+        )
         .overlay(alignment: .bottom) {
             if let toast {
                 Text(toast)
@@ -436,7 +455,7 @@ struct ClipboardView: View {
                     }
                     .foregroundColor(.secondary)
                     .frame(width: 88, height: 48)
-                    .liquidGlass(cornerRadius: 18)
+                    .liquidGlass(cornerRadius: 12)
                 }
                 .buttonStyle(.pressSpring)
             }
@@ -558,6 +577,10 @@ struct ClipboardView: View {
             isSelected: selected.contains(item.id),
             timeText: timeText(item.createdAt),
             customCategories: store.customCategories,
+            isOpen: openCardID == item.id,
+            onOpenChange: { open in
+                openCardID = open ? item.id : nil
+            },
             onTap: {
                 if selecting {
                     if selected.contains(item.id) { selected.remove(item.id) }
@@ -617,6 +640,8 @@ private struct ClipboardCard: View {
     let isSelected: Bool
     let timeText: String
     let customCategories: [String]
+    let isOpen: Bool
+    let onOpenChange: (Bool) -> Void
     let onTap: () -> Void
     let onCopy: () -> Void
     let onEdit: () -> Void
@@ -634,7 +659,7 @@ private struct ClipboardCard: View {
             // 左滑露出的按钮
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { offsetX = 0 }
+                    onOpenChange(false)
                     onNote()
                 } label: {
                     VStack(spacing: 3) {
@@ -644,7 +669,7 @@ private struct ClipboardCard: View {
                     .foregroundColor(.white)
                     .frame(width: 56)
                     .frame(maxHeight: .infinity)
-                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 12))
                 }
                 Button {
                     onDelete()
@@ -656,10 +681,16 @@ private struct ClipboardCard: View {
                     .foregroundColor(.white)
                     .frame(width: 56)
                     .frame(maxHeight: .infinity)
-                    .background(Color.red, in: RoundedRectangle(cornerRadius: 16))
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
             .opacity(offsetX < -4 ? 1 : 0)
+            .onChange(of: isOpen) { _, open in
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    offsetX = open ? -revealWidth : 0
+                }
+                dragStart = open ? -revealWidth : 0
+            }
 
             cardBody
                 .offset(x: offsetX)
@@ -680,6 +711,7 @@ private struct ClipboardCard: View {
                                 offsetX = target
                             }
                             dragStart = target
+                            onOpenChange(target != 0)
                         }
                 )
         }
@@ -732,29 +764,32 @@ private struct ClipboardCard: View {
             }
             Spacer(minLength: 0)
             if !selecting {
-                VStack(alignment: .trailing, spacing: 5) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
-                    Text(timeText)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .fixedSize()
-                }
+                Image(systemName: "doc.on.doc")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: 18)
+        .overlay(alignment: .bottomTrailing) {
+            if !selecting {
+                Text(timeText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+            }
+        }
+        .liquidGlass(cornerRadius: 12)
         .overlay(
-            RoundedRectangle(cornerRadius: 18)
+            RoundedRectangle(cornerRadius: 12)
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .contentShape(RoundedRectangle(cornerRadius: 12))
         .onTapGesture {
             if offsetX != 0 {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { offsetX = 0 }
-                dragStart = 0
+                onOpenChange(false)
             } else {
                 onTap()
             }
@@ -851,9 +886,9 @@ private struct CategoryGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if isOn {
-            content.liquidGlassTint(.blue, cornerRadius: 18)
+            content.liquidGlassTint(.blue, cornerRadius: 12)
         } else {
-            content.liquidGlass(cornerRadius: 18)
+            content.liquidGlass(cornerRadius: 12)
         }
     }
 }
