@@ -281,6 +281,10 @@ struct ClipboardView: View {
     @State private var refreshSpin = 0.0
     @State private var draggingCategory: String? = nil
     @State private var draggingItemID: UUID? = nil
+    @State private var categoryDragOffset: CGFloat = 0
+    @State private var categoryDragSteps = 0
+    @State private var itemDragOffset: CGFloat = 0
+    @State private var itemDragSteps = 0
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -486,6 +490,45 @@ struct ClipboardView: View {
             VStack(spacing: 8) {
                 ForEach(store.orderedCategories(), id: \.self) { name in
                     categoryButton(name, name, categoryIcon(name), categoryCount(name))
+                        .offset(y: draggingCategory == name ? categoryDragOffset : 0)
+                        .zIndex(draggingCategory == name ? 1 : 0)
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.35)
+                                .sequenced(before: DragGesture(minimumDistance: 4))
+                                .onChanged { value in
+                                    switch value {
+                                    case .second(true, let drag):
+                                        if draggingCategory == nil {
+                                            draggingCategory = name
+                                            UIImpactFeedbackGenerator(style: .medium)
+                                                .impactOccurred()
+                                        }
+                                        guard let drag else { return }
+                                        categoryDragOffset = drag.translation.height
+                                        let steps = Int((drag.translation.height / 56)
+                                            .rounded())
+                                        if steps != categoryDragSteps {
+                                            categoryDragSteps = steps
+                                            UIImpactFeedbackGenerator(style: .light)
+                                                .impactOccurred()
+                                        }
+                                    default:
+                                        break
+                                    }
+                                }
+                                .onEnded { _ in
+                                    let steps = categoryDragSteps
+                                    withAnimation(.spring(response: 0.35,
+                                                          dampingFraction: 0.85)) {
+                                        categoryDragOffset = 0
+                                    }
+                                    draggingCategory = nil
+                                    categoryDragSteps = 0
+                                    if steps != 0 {
+                                        moveCategorySteps(name, steps)
+                                    }
+                                }
+                        )
                         .modifier(CategoryDeleteMenu(
                             name: name,
                             isCustom: store.customCategories.contains(name),
@@ -516,6 +559,19 @@ struct ClipboardView: View {
         }
         .scrollContentBackground(.hidden)
         .frame(width: 98)
+    }
+
+    private func moveCategorySteps(_ name: String, _ steps: Int) {
+        let list = store.orderedCategories()
+        guard let idx = list.firstIndex(of: name) else { return }
+        let targetIdx = min(max(idx + steps, 0), list.count - 1)
+        guard targetIdx != idx else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            store.moveCategory(name, before: list[targetIdx])
+            if steps > 0, targetIdx + 1 < list.count {
+                store.moveCategory(name, before: list[targetIdx + 1])
+            }
+        }
     }
 
     private func categoryIcon(_ name: String) -> String {
@@ -575,6 +631,45 @@ struct ClipboardView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(filtered) { item in
                         card(item)
+                            .offset(y: draggingItemID == item.id ? itemDragOffset : 0)
+                            .zIndex(draggingItemID == item.id ? 1 : 0)
+                            .simultaneousGesture(
+                                LongPressGesture(minimumDuration: 0.35)
+                                    .sequenced(before: DragGesture(minimumDistance: 4))
+                                    .onChanged { value in
+                                        switch value {
+                                        case .second(true, let drag):
+                                            if draggingItemID == nil {
+                                                draggingItemID = item.id
+                                                UIImpactFeedbackGenerator(style: .medium)
+                                                    .impactOccurred()
+                                            }
+                                            guard let drag else { return }
+                                            itemDragOffset = drag.translation.height
+                                            let steps = Int((drag.translation.height / 96)
+                                                .rounded())
+                                            if steps != itemDragSteps {
+                                                itemDragSteps = steps
+                                                UIImpactFeedbackGenerator(style: .light)
+                                                    .impactOccurred()
+                                            }
+                                        default:
+                                            break
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        let steps = itemDragSteps
+                                        withAnimation(.spring(response: 0.35,
+                                                              dampingFraction: 0.85)) {
+                                            itemDragOffset = 0
+                                        }
+                                        draggingItemID = nil
+                                        itemDragSteps = 0
+                                        if steps != 0 {
+                                            moveItemSteps(item, steps)
+                                        }
+                                    }
+                            )
                             .transition(.asymmetric(
                                 insertion: .move(edge: .top)
                                     .combined(with: .opacity),
