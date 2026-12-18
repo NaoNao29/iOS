@@ -319,7 +319,12 @@ struct ContentView: View {
                     ClipboardView()
                 }
                 .tabItem {
-                    Label("剪贴板", systemImage: "doc.on.clipboard")
+                    Label {
+                        Text("剪贴板")
+                    } icon: {
+                        Image(systemName: "doc.on.clipboard")
+                            .imageScale(.small)
+                    }
                 }
                 .tag(4)
             }
