@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import UIKit
 
 // MARK: - 剪贴板页
@@ -58,6 +59,8 @@ final class ClipboardStore: ObservableObject {
         } else {
             autoCapture = UserDefaults.standard.bool(forKey: "clipboardAutoCapture")
         }
+        categoryOrder = UserDefaults.standard.stringArray(
+            forKey: "clipboardCategoryOrder") ?? []
         customCategories = UserDefaults.standard.stringArray(
             forKey: "clipboardCustomCategories") ?? []
         load()
@@ -221,6 +224,37 @@ final class ClipboardStore: ObservableObject {
         save()
     }
 
+    @Published var categoryOrder: [String] = [] {
+        didSet { UserDefaults.standard.set(categoryOrder, forKey: "clipboardCategoryOrder") }
+    }
+
+    func orderedCategories() -> [String] {
+        let all = ["全部", "文本", "号码", "图片"] + customCategories
+        let known = categoryOrder.filter { all.contains($0) }
+        return known + all.filter { !known.contains($0) }
+    }
+
+    func moveCategory(_ name: String, before target: String) {
+        guard name != target else { return }
+        var order = orderedCategories()
+        guard let from = order.firstIndex(of: name),
+              let to = order.firstIndex(of: target) else { return }
+        order.remove(at: from)
+        order.insert(name, at: to)
+        categoryOrder = order
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func moveItem(_ id: UUID, before targetID: UUID) {
+        guard id != targetID,
+              let from = items.firstIndex(where: { $0.id == id }),
+              let to = items.firstIndex(where: { $0.id == targetID }) else { return }
+        let item = items.remove(at: from)
+        items.insert(item, at: to)
+        save()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     func clearAll() {
         for item in items {
             if let url = imageURL(for: item) {
@@ -245,6 +279,8 @@ struct ClipboardView: View {
     @State private var showAddCategory = false
     @State private var openCardID: UUID? = nil
     @State private var refreshSpin = 0.0
+    @State private var draggingCategory: String? = nil
+    @State private var draggingItemID: UUID? = nil
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -448,19 +484,24 @@ struct ClipboardView: View {
     private var categoryColumn: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 8) {
-                categoryButton("全部", "全部", "square.grid.2x2", store.items.count)
-                categoryButton("文本", "文本", "text.alignleft", textCount)
-                categoryButton("号码", "号码", "phone", numberCount)
-                categoryButton("图片", "图片", "photo", imageCount)
-                ForEach(store.customCategories, id: \.self) { name in
-                    categoryButton(name, name, "folder",
-                                   store.items.filter { $0.customCategory == name }.count)
+                ForEach(store.orderedCategories(), id: \.self) { name in
+                    categoryButton(name, name, categoryIcon(name), categoryCount(name))
+                        .opacity(draggingCategory == name ? 0.45 : 1)
+                        .onDrag {
+                            draggingCategory = name
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            return NSItemProvider(object: name as NSString)
+                        }
+                        .onDrop(of: [.text], delegate: CategoryDropDelegate(
+                            target: name, dragging: $draggingCategory, store: store))
                         .contextMenu {
-                            Button(role: .destructive) {
-                                if category == name { category = "全部" }
-                                store.removeCategory(name)
-                            } label: {
-                                Label("删除分类", systemImage: "trash")
+                            if store.customCategories.contains(name) {
+                                Button(role: .destructive) {
+                                    if category == name { category = "全部" }
+                                    store.removeCategory(name)
+                                } label: {
+                                    Label("删除分类", systemImage: "trash")
+                                }
                             }
                         }
                 }
@@ -486,6 +527,26 @@ struct ClipboardView: View {
         }
         .scrollContentBackground(.hidden)
         .frame(width: 98)
+    }
+
+    private func categoryIcon(_ name: String) -> String {
+        switch name {
+        case "全部": return "square.grid.2x2"
+        case "文本": return "text.alignleft"
+        case "号码": return "phone"
+        case "图片": return "photo"
+        default: return "folder"
+        }
+    }
+
+    private func categoryCount(_ name: String) -> Int {
+        switch name {
+        case "全部": return store.items.count
+        case "文本": return textCount
+        case "号码": return numberCount
+        case "图片": return imageCount
+        default: return store.items.filter { $0.customCategory == name }.count
+        }
     }
 
     private func categoryButton(_ value: String, _ title: String, _ icon: String, _ count: Int) -> some View {
@@ -1034,5 +1095,50 @@ private struct ClipboardThumb: View {
                 DispatchQueue.main.async { image = loaded }
             }
         }
+    }
+}
+
+
+struct CategoryDropDelegate: DropDelegate {
+    let target: String
+    @Binding var dragging: String?
+    let store: ClipboardStore
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging != target else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            store.moveCategory(dragging, before: target)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
+}
+
+struct ItemDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var dragging: UUID?
+    let store: ClipboardStore
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging != targetID else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            store.moveItem(dragging, before: targetID)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
     }
 }
