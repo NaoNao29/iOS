@@ -789,7 +789,7 @@ private struct ClipboardCard: View {
                 } else {
                     Text(item.displayText)
                         .font(.subheadline)
-                        .lineLimit(4)
+                        .lineLimit(3)
                         .multilineTextAlignment(.leading)
                 }
                 if let note = item.note, !note.isEmpty {
@@ -819,6 +819,7 @@ private struct ClipboardCard: View {
             }
         }
         .padding(14)
+        .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomTrailing) {
             if !selecting {
