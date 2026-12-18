@@ -259,39 +259,6 @@ struct ContentView: View {
                 }
                 .tag(0)
 
-                // 明细页：本月明细、复制汇总、清零本月、累计总时长
-                ZStack {
-                    backgroundLayers
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: 14) {
-                            detailCard
-                            copyButton
-                            if !monthRecords.isEmpty {
-                                Button("清零本月（\(monthFormatter.string(from: viewedMonth))）") {
-                                    showClearMonthConfirm = true
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.red)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .buttonStyle(.pressSpring)
-                            }
-                            Text("累计总加班：\(OvertimeStore.formatHours(store.totalHoursAllTime()))")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
-                                .padding(.bottom, 24)
-                                .contentTransition(.numericText())
-                                .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.totalHoursAllTime())
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.top, 12)
-                    }
-                    .scrollContentBackground(.hidden)
-                }
-                .tabItem {
-                    Label("明细", systemImage: "list.bullet")
-                }
-                .tag(1)
 
                 // 第三页：账号 / 备忘录
                 ZStack {
@@ -301,7 +268,7 @@ struct ContentView: View {
                 .tabItem {
                     Label("备忘", systemImage: "note.text")
                 }
-                .tag(2)
+                .tag(1)
 
                 // 第四页：照片（扩大模糊底 + 本体阴影 + 参数）
                 ZStack {
@@ -311,7 +278,7 @@ struct ContentView: View {
                 .tabItem {
                     Label("照片", systemImage: "photo.on.rectangle")
                 }
-                .tag(3)
+                .tag(2)
 
                 // 第五页：剪贴板（打开 App 自动识别复制的文本/图片）
                 ZStack {
@@ -326,7 +293,7 @@ struct ContentView: View {
                             .imageScale(.small)
                     }
                 }
-                .tag(4)
+                .tag(3)
             }
             .onAppear { ClipboardStore.shared.capture() }
             .onChange(of: scenePhase) { _, phase in
