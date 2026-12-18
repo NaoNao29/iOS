@@ -17,6 +17,8 @@ struct ClipboardItem: Codable, Identifiable {
     var text: String? = nil
     var imageFileName: String? = nil
     var createdAt: Date = Date()
+    var customCategory: String? = nil   // 自定义分类名，nil=默认分类
+    var note: String? = nil             // 备注
 
     /// 去掉空格（和中间的 -）后是不是号码：可选 + 开头、其余全数字、长度 >= 5
     var isNumber: Bool {
@@ -35,6 +37,9 @@ final class ClipboardStore: ObservableObject {
     static let shared = ClipboardStore()
 
     @Published var items: [ClipboardItem] = []
+    @Published var customCategories: [String] = [] {
+        didSet { UserDefaults.standard.set(customCategories, forKey: "clipboardCustomCategories") }
+    }
     @Published var autoCapture: Bool {
         didSet { UserDefaults.standard.set(autoCapture, forKey: "clipboardAutoCapture") }
     }
@@ -53,6 +58,8 @@ final class ClipboardStore: ObservableObject {
         } else {
             autoCapture = UserDefaults.standard.bool(forKey: "clipboardAutoCapture")
         }
+        customCategories = UserDefaults.standard.stringArray(
+            forKey: "clipboardCustomCategories") ?? []
         load()
     }
 
@@ -185,6 +192,34 @@ final class ClipboardStore: ObservableObject {
         save()
     }
 
+    func addCategory(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !customCategories.contains(trimmed),
+              !["全部", "文本", "号码", "图片"].contains(trimmed) else { return }
+        customCategories.append(trimmed)
+    }
+
+    func removeCategory(_ name: String) {
+        customCategories.removeAll { $0 == name }
+        for i in items.indices where items[i].customCategory == name {
+            items[i].customCategory = nil
+        }
+        save()
+    }
+
+    func setCategory(id: UUID, category: String?) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].customCategory = category
+        save()
+    }
+
+    func setNote(id: UUID, note: String) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        items[idx].note = trimmed.isEmpty ? nil : trimmed
+        save()
+    }
+
     func clearAll() {
         for item in items {
             if let url = imageURL(for: item) {
@@ -198,21 +233,25 @@ final class ClipboardStore: ObservableObject {
 
 struct ClipboardView: View {
     @ObservedObject private var store = ClipboardStore.shared
-    @State private var category = 0   // 0全部 1文本 2号码 3图片
+    @State private var category = "全部"
     @State private var toast: String? = nil
     @State private var showClearConfirm = false
     @State private var selecting = false
     @State private var selected: Set<UUID> = []
     @State private var showDeleteConfirm = false
     @State private var editingItem: ClipboardItem? = nil
+    @State private var noteItem: ClipboardItem? = nil
+    @State private var showAddCategory = false
+    @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
     private var filtered: [ClipboardItem] {
         switch category {
-        case 1: return store.items.filter { $0.kind == "text" && !$0.isNumber }
-        case 2: return store.items.filter { $0.isNumber }
-        case 3: return store.items.filter { $0.kind == "image" }
-        default: return store.items
+        case "文本": return store.items.filter { $0.kind == "text" && !$0.isNumber }
+        case "号码": return store.items.filter { $0.isNumber }
+        case "图片": return store.items.filter { $0.kind == "image" }
+        case "全部": return store.items
+        default: return store.items.filter { $0.customCategory == category }
         }
     }
 
@@ -275,6 +314,21 @@ struct ClipboardView: View {
                 showToast("已保存")
             }
         }
+        .sheet(item: $noteItem) { item in
+            ClipboardNoteSheet(item: item) { note in
+                store.setNote(id: item.id, note: note)
+                showToast("备注已保存")
+            }
+        }
+        .alert("添加分类", isPresented: $showAddCategory) {
+            TextField("分类名称", text: $newCategoryName)
+            Button("取消", role: .cancel) {}
+            Button("添加") {
+                store.addCategory(newCategoryName)
+                let name = newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if store.customCategories.contains(name) { category = name }
+            }
+        }
     }
 
     private var header: some View {
@@ -318,20 +372,10 @@ struct ClipboardView: View {
         .padding(.horizontal, 20)
     }
 
-    // 顶部一行：自动识别开关 + 清空，都是小胶囊
+    // 顶部一行靠右：清空在左、自动识别在右（文字在开关左边）
     private var topBar: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Toggle("", isOn: $store.autoCapture)
-                    .labelsHidden()
-                    .scaleEffect(0.7)
-                    .frame(width: 36)
-                Text("自动识别")
-                    .font(.caption.weight(.semibold))
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .liquidGlassCapsule()
+            Spacer()
             if !store.items.isEmpty {
                 Button {
                     showClearConfirm = true
@@ -345,23 +389,64 @@ struct ClipboardView: View {
                 }
                 .buttonStyle(.pressSpring)
             }
-            Spacer()
+            HStack(spacing: 6) {
+                Text("自动识别")
+                    .font(.caption.weight(.semibold))
+                Toggle("", isOn: $store.autoCapture)
+                    .labelsHidden()
+                    .scaleEffect(0.7)
+                    .frame(width: 36)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .liquidGlassCapsule()
         }
         .padding(.horizontal, 20)
     }
 
-    // 左边竖列分类（紧凑单行）
+    // 左边竖列分类（紧凑单行）+ 自定义分类 + 添加
     private var categoryColumn: some View {
-        VStack(spacing: 8) {
-            categoryButton(0, "全部", "square.grid.2x2", store.items.count)
-            categoryButton(1, "文本", "text.alignleft", textCount)
-            categoryButton(2, "号码", "phone", numberCount)
-            categoryButton(3, "图片", "photo", imageCount)
-            Spacer(minLength: 12)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 8) {
+                categoryButton("全部", "square.grid.2x2", store.items.count)
+                categoryButton("文本", "text.alignleft", textCount)
+                categoryButton("号码", "phone", numberCount)
+                categoryButton("图片", "photo", imageCount)
+                ForEach(store.customCategories, id: \.self) { name in
+                    categoryButton(name, "folder",
+                                   store.items.filter { $0.customCategory == name }.count)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                if category == name { category = "全部" }
+                                store.removeCategory(name)
+                            } label: {
+                                Label("删除分类", systemImage: "trash")
+                            }
+                        }
+                }
+                Button {
+                    newCategoryName = ""
+                    showAddCategory = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus")
+                            .font(.subheadline.weight(.semibold))
+                        Text("分类")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundColor(.secondary)
+                    .frame(width: 88, height: 48)
+                    .liquidGlass(cornerRadius: 18)
+                }
+                .buttonStyle(.pressSpring)
+            }
+            .padding(.bottom, 24)
         }
+        .scrollContentBackground(.hidden)
+        .frame(width: 88)
     }
 
-    private func categoryButton(_ value: Int, _ title: String, _ icon: String, _ count: Int) -> some View {
+    private func categoryButton(_ value: String, _ title: String, _ icon: String, _ count: Int) -> some View {
         let isOn = category == value
         return Button {
             category = value
@@ -453,7 +538,7 @@ struct ClipboardView: View {
             Image(systemName: "doc.on.clipboard")
                 .font(.system(size: 44))
                 .foregroundColor(.secondary)
-            Text(category == 3 ? "还没有图片" : category == 2 ? "还没有号码" : category == 1 ? "还没有文本" : "剪贴板是空的")
+            Text(category == "全部" ? "剪贴板是空的" : "「\(category)」里还没有内容")
                 .font(.headline)
             Text("在别处复制文本或图片，再打开这个 App，\n内容会自动出现在这里。")
                 .font(.subheadline)
@@ -466,83 +551,40 @@ struct ClipboardView: View {
     }
 
     private func card(_ item: ClipboardItem) -> some View {
-        let isSelected = selected.contains(item.id)
-        return HStack(alignment: .top, spacing: 12) {
-            if selecting {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundColor(isSelected ? .blue : .secondary)
-                    .padding(.top, 8)
-            }
-            if item.kind == "image" {
-                ClipboardThumb(url: store.imageURL(for: item))
-                    .frame(width: 72, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else {
-                Image(systemName: item.isNumber ? "phone.fill" : "text.alignleft")
-                    .font(.title3)
-                    .foregroundColor(item.isNumber ? .green : .blue)
-                    .frame(width: 40, height: 40)
-                    .liquidGlass(cornerRadius: 12)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                if item.kind == "image" {
-                    Text("图片")
-                        .font(.subheadline.weight(.semibold))
+        ClipboardCard(
+            item: item,
+            imageURL: store.imageURL(for: item),
+            selecting: selecting,
+            isSelected: selected.contains(item.id),
+            timeText: timeText(item.createdAt),
+            customCategories: store.customCategories,
+            onTap: {
+                if selecting {
+                    if selected.contains(item.id) { selected.remove(item.id) }
+                    else { selected.insert(item.id) }
                 } else {
-                    Text(item.displayText)
-                        .font(.subheadline)
-                        .lineLimit(4)
-                        .multilineTextAlignment(.leading)
+                    store.copyBack(item)
+                    showToast("已复制")
                 }
-                Text(timeText(item.createdAt))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            Spacer(minLength: 0)
-            if !selecting {
-                Image(systemName: "doc.on.doc")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlass(cornerRadius: 18)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 18))
-        .onTapGesture {
-            if selecting {
-                if isSelected { selected.remove(item.id) } else { selected.insert(item.id) }
-            } else {
+            },
+            onCopy: {
                 store.copyBack(item)
                 showToast("已复制")
-            }
-        }
-        .contextMenu {
-            Button {
-                store.copyBack(item)
-                showToast("已复制")
-            } label: {
-                Label("复制", systemImage: "doc.on.doc")
-            }
-            if item.kind == "text" {
-                Button {
-                    editingItem = item
-                } label: {
-                    Label("编辑", systemImage: "pencil")
-                }
-            }
-            Button(role: .destructive) {
+            },
+            onEdit: { editingItem = item },
+            onNote: { noteItem = item },
+            onSetCategory: { name in
+                store.setCategory(id: item.id, category: name)
+                showToast(name == nil ? "已回到默认分类" : "已移到「\(name!)」")
+            },
+            onAddCategory: {
+                newCategoryName = ""
+                showAddCategory = true
+            },
+            onDelete: {
                 store.delete(item)
                 selected.remove(item.id)
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-        }
+            })
     }
 
     private func timeText(_ date: Date) -> String {
@@ -563,6 +605,243 @@ struct ClipboardView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             if toast == text { toast = nil }
         }
+    }
+}
+
+
+/// 单张卡片：左滑露出「备注 / 删除」，长按菜单可换分类、备注
+private struct ClipboardCard: View {
+    let item: ClipboardItem
+    let imageURL: URL?
+    let selecting: Bool
+    let isSelected: Bool
+    let timeText: String
+    let customCategories: [String]
+    let onTap: () -> Void
+    let onCopy: () -> Void
+    let onEdit: () -> Void
+    let onNote: () -> Void
+    let onSetCategory: (String?) -> Void
+    let onAddCategory: () -> Void
+    let onDelete: () -> Void
+
+    @State private var offsetX: CGFloat = 0
+    @State private var dragStart: CGFloat = 0
+    private let revealWidth: CGFloat = 128
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            // 左滑露出的按钮
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { offsetX = 0 }
+                    onNote()
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "note.text")
+                        Text("备注").font(.caption2.weight(.semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(width: 56)
+                    .frame(maxHeight: .infinity)
+                    .background(Color.orange, in: RoundedRectangle(cornerRadius: 16))
+                }
+                Button {
+                    onDelete()
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "trash")
+                        Text("删除").font(.caption2.weight(.semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(width: 56)
+                    .frame(maxHeight: .infinity)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 16))
+                }
+            }
+            .opacity(offsetX < -4 ? 1 : 0)
+
+            cardBody
+                .offset(x: offsetX)
+                .gesture(
+                    DragGesture(minimumDistance: 18)
+                        .onChanged { value in
+                            guard !selecting else { return }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            guard abs(dx) > abs(dy) else { return }
+                            offsetX = min(0, max(-revealWidth, dragStart + dx))
+                        }
+                        .onEnded { value in
+                            guard !selecting else { return }
+                            let target: CGFloat = offsetX < -revealWidth / 2
+                                ? -revealWidth : 0
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                offsetX = target
+                            }
+                            dragStart = target
+                        }
+                )
+        }
+        .clipped()
+    }
+
+    private var cardBody: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if selecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .blue : .secondary)
+                    .padding(.top, 8)
+            }
+            if item.kind == "image" {
+                ClipboardThumb(url: imageURL)
+                    .frame(width: 72, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                Image(systemName: item.isNumber ? "phone.fill" : "text.alignleft")
+                    .font(.title3)
+                    .foregroundColor(item.isNumber ? .green : .blue)
+                    .frame(width: 40, height: 40)
+                    .liquidGlass(cornerRadius: 12)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                if item.kind == "image" {
+                    Text("图片")
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text(item.displayText)
+                        .font(.subheadline)
+                        .lineLimit(4)
+                        .multilineTextAlignment(.leading)
+                }
+                if let note = item.note, !note.isEmpty {
+                    Label(note, systemImage: "note.text")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .lineLimit(2)
+                }
+                if let custom = item.customCategory {
+                    Text(custom)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.12), in: Capsule())
+                }
+            }
+            Spacer(minLength: 0)
+            if !selecting {
+                VStack(alignment: .trailing, spacing: 5) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                    Text(timeText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize()
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlass(cornerRadius: 18)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18))
+        .onTapGesture {
+            if offsetX != 0 {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { offsetX = 0 }
+                dragStart = 0
+            } else {
+                onTap()
+            }
+        }
+        .contextMenu {
+            Button { onCopy() } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
+            if item.kind == "text" {
+                Button { onEdit() } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+            }
+            Menu {
+                Button {
+                    onSetCategory(nil)
+                } label: {
+                    Label("默认分类", systemImage: item.customCategory == nil ? "checkmark" : "tray")
+                }
+                ForEach(customCategories, id: \.self) { name in
+                    Button {
+                        onSetCategory(name)
+                    } label: {
+                        Label(name, systemImage: item.customCategory == name ? "checkmark" : "folder")
+                    }
+                }
+                Button { onAddCategory() } label: {
+                    Label("新建分类…", systemImage: "plus")
+                }
+            } label: {
+                Label("更换分类", systemImage: "folder")
+            }
+            Button { onNote() } label: {
+                Label(item.note == nil ? "添加备注" : "修改备注", systemImage: "note.text")
+            }
+            Button(role: .destructive) { onDelete() } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+}
+
+private struct ClipboardNoteSheet: View {
+    let item: ClipboardItem
+    let onSave: (String) -> Void
+    @State private var note: String
+    @Environment(\.dismiss) private var dismiss
+
+    init(item: ClipboardItem, onSave: @escaping (String) -> Void) {
+        self.item = item
+        self.onSave = onSave
+        _note = State(initialValue: item.note ?? "")
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Button("取消") { dismiss() }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule()
+                    .buttonStyle(.pressSpring)
+                Spacer()
+                Text("备注")
+                    .font(.headline)
+                Spacer()
+                Button("保存") {
+                    onSave(note)
+                    dismiss()
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .liquidGlassCapsule()
+                .buttonStyle(.pressSpring)
+            }
+            TextField("写点备注，清空保存就是删掉备注", text: $note, axis: .vertical)
+                .font(.body)
+                .lineLimit(3...6)
+                .padding(14)
+                .liquidGlass(cornerRadius: 18)
+            Spacer()
+        }
+        .padding(20)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 }
 
