@@ -268,6 +268,10 @@ struct ClipboardView: View {
             HStack(alignment: .top, spacing: 12) {
                 categoryColumn
                 contentArea
+                    .animation(.spring(response: 0.45, dampingFraction: 0.85),
+                               value: category)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.85),
+                               value: filtered.map { $0.id })
             }
             .padding(.horizontal, 16)
             if selecting {
@@ -295,7 +299,7 @@ struct ClipboardView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
+        .animation(.spring(response: 0.45, dampingFraction: 0.75), value: toast)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: selecting)
         .onAppear { store.capture() }
         .onChange(of: scenePhase) { _, phase in
@@ -355,8 +359,11 @@ struct ClipboardView: View {
             }
             Spacer()
             Button {
-                selecting.toggle()
-                if !selecting { selected = [] }
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    selecting.toggle()
+                    if !selecting { selected = [] }
+                    openCardID = nil
+                }
             } label: {
                 Label(selecting ? "完成" : "选择", systemImage: "checkmark.circle")
                     .font(.subheadline.weight(.semibold))
@@ -460,7 +467,10 @@ struct ClipboardView: View {
     private func categoryButton(_ value: String, _ title: String, _ icon: String, _ count: Int) -> some View {
         let isOn = category == value
         return Button {
-            category = value
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                category = value
+                openCardID = nil
+            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon)
@@ -474,6 +484,8 @@ struct ClipboardView: View {
             .foregroundColor(isOn ? .blue : .primary)
             .frame(width: 88, height: 48)
             .modifier(CategoryGlass(isOn: isOn))
+            .scaleEffect(isOn ? 1.04 : 1.0)
+            .animation(.spring(response: 0.35, dampingFraction: 0.7), value: isOn)
         }
         .buttonStyle(.pressSpring)
     }
@@ -483,6 +495,7 @@ struct ClipboardView: View {
         if filtered.isEmpty {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
         } else {
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 10) {
@@ -643,6 +656,7 @@ private struct ClipboardCard: View {
     let onDelete: () -> Void
 
     @State private var offsetX: CGFloat = 0
+    @State private var copiedFlash = false
     @State private var dragStart: CGFloat = 0
     private let revealWidth: CGFloat = 128
 
@@ -676,9 +690,11 @@ private struct ClipboardCard: View {
                     .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-            .opacity(offsetX < -4 ? 1 : 0)
+            .opacity(min(1, max(0, -offsetX / 60)))
+            .scaleEffect(0.92 + 0.08 * min(1, max(0, -offsetX / revealWidth)),
+                         anchor: .trailing)
             .onChange(of: isOpen) { _, open in
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                     offsetX = open ? -revealWidth : 0
                 }
                 dragStart = open ? -revealWidth : 0
@@ -699,7 +715,7 @@ private struct ClipboardCard: View {
                             guard !selecting else { return }
                             let target: CGFloat = offsetX < -revealWidth / 2
                                 ? -revealWidth : 0
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
                                 offsetX = target
                             }
                             dragStart = target
@@ -740,6 +756,7 @@ private struct ClipboardCard: View {
                         .multilineTextAlignment(.leading)
                 }
                 if let note = item.note, !note.isEmpty {
+                    // 备注行
                     Label(note, systemImage: "note.text")
                         .font(.caption)
                         .foregroundColor(.orange)
@@ -756,9 +773,12 @@ private struct ClipboardCard: View {
             }
             Spacer(minLength: 0)
             if !selecting {
-                Image(systemName: "doc.on.doc")
+                Image(systemName: copiedFlash ? "checkmark.circle.fill" : "doc.on.doc")
                     .font(.subheadline)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(copiedFlash ? .green : .secondary)
+                    .scaleEffect(copiedFlash ? 1.25 : 1.0)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.55),
+                               value: copiedFlash)
             }
         }
         .padding(14)
@@ -779,10 +799,18 @@ private struct ClipboardCard: View {
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
         )
         .contentShape(RoundedRectangle(cornerRadius: 12))
+        .scaleEffect(copiedFlash ? 0.985 : 1.0)
+        .animation(.spring(response: 0.3, dampingFraction: 0.6), value: copiedFlash)
         .onTapGesture {
             if offsetX != 0 {
                 onOpenChange(false)
             } else {
+                if !selecting {
+                    copiedFlash = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                        copiedFlash = false
+                    }
+                }
                 onTap()
             }
         }
