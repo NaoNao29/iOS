@@ -586,6 +586,22 @@ struct ClipboardView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(filtered) { item in
                         card(item)
+                            .opacity(draggingItemID == item.id ? 0.45 : 1)
+                            .onDrag {
+                                draggingItemID = item.id
+                                UIImpactFeedbackGenerator(style: .medium)
+                                    .impactOccurred()
+                                return NSItemProvider(
+                                    object: item.id.uuidString as NSString)
+                            }
+                            .onDrop(of: [.text], delegate: ItemDropDelegate(
+                                targetID: item.id,
+                                dragging: $draggingItemID, store: store))
+                            .transition(.asymmetric(
+                                insertion: .move(edge: .top)
+                                    .combined(with: .opacity),
+                                removal: .move(edge: .leading)
+                                    .combined(with: .opacity)))
                     }
                 }
                 .padding(.bottom, 24)
