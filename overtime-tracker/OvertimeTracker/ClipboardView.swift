@@ -863,6 +863,10 @@ private struct ClipboardCard: View {
             Button(role: .destructive) { onDelete() } label: {
                 Label("删除", systemImage: "trash")
             }
+        } preview: {
+            // 长按放大预览单独给一份完整卡片，不被左滑裁剪切掉
+            cardBody
+                .frame(width: 320)
         }
     }
 }
