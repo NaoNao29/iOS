@@ -458,10 +458,12 @@ struct ClipboardView: View {
                 }
                 .buttonStyle(.pressSpring)
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 5)
             .padding(.bottom, 24)
         }
         .scrollContentBackground(.hidden)
-        .frame(width: 88)
+        .frame(width: 98)
     }
 
     private func categoryButton(_ value: String, _ title: String, _ icon: String, _ count: Int) -> some View {
