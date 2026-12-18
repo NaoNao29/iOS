@@ -899,13 +899,6 @@ private struct ClipboardCard: View {
                         .lineLimit(3)
                         .multilineTextAlignment(.leading)
                 }
-                if let note = item.note, !note.isEmpty {
-                    // 备注行
-                    Label(note, systemImage: "note.text")
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                        .lineLimit(2)
-                }
             }
             Spacer(minLength: 0)
             if !selecting {
@@ -920,6 +913,16 @@ private struct ClipboardCard: View {
         .padding(14)
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottomLeading) {
+            if !selecting, let note = item.note, !note.isEmpty {
+                Label(note, systemImage: "note.text")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .lineLimit(1)
+                    .padding(.leading, item.kind == "image" ? 98 : 66)
+                    .padding(.bottom, 10)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             if !selecting {
                 Text(timeText)
