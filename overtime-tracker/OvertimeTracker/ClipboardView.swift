@@ -841,40 +841,6 @@ private struct ClipboardCard: View {
                 )
         }
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(alignment: .trailing) {
-            if !selecting && offsetX == 0 {
-                Image(systemName: "line.3.horizontal")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary.opacity(0.7))
-                    .frame(width: 28, height: 44)
-                    .contentShape(Rectangle())
-                    .offset(y: handleOffsetY)
-                    .gesture(
-                        DragGesture(minimumDistance: 4)
-                            .onChanged { value in
-                                handleOffsetY = value.translation.height
-                                let steps = Int((value.translation.height / 90)
-                                    .rounded())
-                                if steps != handleSteps {
-                                    handleSteps = steps
-                                    UIImpactFeedbackGenerator(style: .light)
-                                        .impactOccurred()
-                                }
-                            }
-                            .onEnded { value in
-                                let steps = Int((value.translation.height / 90)
-                                    .rounded())
-                                withAnimation(.spring(response: 0.35,
-                                                      dampingFraction: 0.85)) {
-                                    handleOffsetY = 0
-                                }
-                                handleSteps = 0
-                                if steps != 0 { onMoveSteps(steps) }
-                            }
-                    )
-                    .padding(.trailing, 2)
-            }
-        }
     }
 
     private var cardBody: some View {
@@ -933,7 +899,6 @@ private struct ClipboardCard: View {
             }
         }
         .padding(14)
-        .padding(.trailing, 22)
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomTrailing) {
