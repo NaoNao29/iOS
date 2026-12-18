@@ -408,12 +408,12 @@ struct ClipboardView: View {
     private var categoryColumn: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 8) {
-                categoryButton("全部", "square.grid.2x2", store.items.count)
-                categoryButton("文本", "text.alignleft", textCount)
-                categoryButton("号码", "phone", numberCount)
-                categoryButton("图片", "photo", imageCount)
+                categoryButton("全部", "全部", "square.grid.2x2", store.items.count)
+                categoryButton("文本", "文本", "text.alignleft", textCount)
+                categoryButton("号码", "号码", "phone", numberCount)
+                categoryButton("图片", "图片", "photo", imageCount)
                 ForEach(store.customCategories, id: \.self) { name in
-                    categoryButton(name, "folder",
+                    categoryButton(name, name, "folder",
                                    store.items.filter { $0.customCategory == name }.count)
                         .contextMenu {
                             Button(role: .destructive) {
