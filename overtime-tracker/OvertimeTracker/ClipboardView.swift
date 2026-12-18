@@ -6,6 +6,7 @@ import UIKit
 // 打开 App / 切回前台时自动识别系统剪贴板当前内容（文本或图片），
 // 存进这里。靠 changeCount 判断有没有新复制，同一份内容不重复存。
 // 数据存沙盒 Documents/Clipboard/，图片存文件，元数据 clipboard.json。
+// v9.57：分类卡片改紧凑单行；自动识别/清空移到顶部胶囊。
 // v9.56：分类竖列在左（全部/文本/号码/图片）+ 内容在右，液态玻璃；
 // 号码自动识别并去掉空格；选择多选删除；长按编辑。
 // 注：iOS 剪贴板 API 不提供复制来源 App，卡片图标只能按类型显示。
@@ -222,6 +223,7 @@ struct ClipboardView: View {
     var body: some View {
         VStack(spacing: 12) {
             header
+            topBar
             HStack(alignment: .top, spacing: 12) {
                 categoryColumn
                 contentArea
@@ -316,25 +318,20 @@ struct ClipboardView: View {
         .padding(.horizontal, 20)
     }
 
-    // 左边竖列分类
-    private var categoryColumn: some View {
-        VStack(spacing: 10) {
-            categoryButton(0, "全部", "square.grid.2x2", store.items.count)
-            categoryButton(1, "文本", "text.alignleft", textCount)
-            categoryButton(2, "号码", "phone", numberCount)
-            categoryButton(3, "图片", "photo", imageCount)
-            Spacer(minLength: 12)
-            VStack(spacing: 6) {
+    // 顶部一行：自动识别开关 + 清空，都是小胶囊
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 Toggle("", isOn: $store.autoCapture)
                     .labelsHidden()
-                    .scaleEffect(0.85)
+                    .scaleEffect(0.7)
+                    .frame(width: 36)
                 Text("自动识别")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .font(.caption.weight(.semibold))
             }
-            .frame(width: 82)
-            .padding(.vertical, 10)
-            .liquidGlass(cornerRadius: 18)
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .liquidGlassCapsule()
             if !store.items.isEmpty {
                 Button {
                     showClearConfirm = true
@@ -342,12 +339,25 @@ struct ClipboardView: View {
                     Label("清空", systemImage: "trash")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.red)
-                        .frame(width: 82)
-                        .padding(.vertical, 10)
-                        .liquidGlass(cornerRadius: 18)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .liquidGlassCapsule()
                 }
                 .buttonStyle(.pressSpring)
             }
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+    }
+
+    // 左边竖列分类（紧凑单行）
+    private var categoryColumn: some View {
+        VStack(spacing: 8) {
+            categoryButton(0, "全部", "square.grid.2x2", store.items.count)
+            categoryButton(1, "文本", "text.alignleft", textCount)
+            categoryButton(2, "号码", "phone", numberCount)
+            categoryButton(3, "图片", "photo", imageCount)
+            Spacer(minLength: 12)
         }
     }
 
@@ -356,9 +366,9 @@ struct ClipboardView: View {
         return Button {
             category = value
         } label: {
-            VStack(spacing: 3) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.body.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                 Text("\(count)")
@@ -366,8 +376,7 @@ struct ClipboardView: View {
                     .foregroundColor(isOn ? .blue.opacity(0.8) : .secondary)
             }
             .foregroundColor(isOn ? .blue : .primary)
-            .frame(width: 82)
-            .padding(.vertical, 12)
+            .frame(width: 88, height: 48)
             .modifier(CategoryGlass(isOn: isOn))
         }
         .buttonStyle(.pressSpring)
