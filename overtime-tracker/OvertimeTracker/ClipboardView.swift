@@ -309,10 +309,6 @@ struct ClipboardView: View {
             HStack(alignment: .top, spacing: 12) {
                 categoryColumn
                 contentArea
-                    .animation(.spring(response: 0.45, dampingFraction: 0.85),
-                               value: category)
-                    .animation(.spring(response: 0.45, dampingFraction: 0.85),
-                               value: filtered.map { $0.id })
             }
             .padding(.horizontal, 16)
             if selecting {
@@ -1006,7 +1002,7 @@ private struct ClipboardCard: View {
                     .padding(.bottom, 10)
             }
         }
-        .liquidGlass(cornerRadius: 12)
+        .modifier(CardGlass(isSwiping: offsetX != 0))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
@@ -1277,6 +1273,20 @@ struct CategoryDeleteMenu: ViewModifier {
             }
         } else {
             content
+        }
+    }
+}
+
+
+struct CardGlass: ViewModifier {
+    let isSwiping: Bool
+
+    func body(content: Content) -> some View {
+        if isSwiping {
+            content.background(.ultraThinMaterial,
+                               in: RoundedRectangle(cornerRadius: 12))
+        } else {
+            content.liquidGlass(cornerRadius: 12)
         }
     }
 }
