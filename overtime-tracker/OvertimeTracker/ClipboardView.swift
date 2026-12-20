@@ -288,6 +288,7 @@ struct ClipboardView: View {
     @State private var categoryDragBase: CGFloat = 0
     @State private var itemDragBase: CGFloat = 0
     @State private var suppressCategoryTapUntil = Date.distantPast
+    @State private var cardHeights: [UUID: CGFloat] = [:]
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -641,6 +642,13 @@ struct ClipboardView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(filtered) { item in
                         card(item)
+                            .background(GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { cardHeights[item.id] = geo.size.height }
+                                    .onChange(of: geo.size.height) { _, h in
+                                        cardHeights[item.id] = h
+                                    }
+                            })
                             .scaleEffect(draggingItemID == item.id ? 1.02 : 1.0)
                             .shadow(color: .black.opacity(
                                 draggingItemID == item.id ? 0.25 : 0),
@@ -660,17 +668,38 @@ struct ClipboardView: View {
                                             }
                                             guard let drag else { return }
                                             itemDragOffset = drag.translation.height - itemDragBase
-                                            let steps = Int((drag.translation.height / 84)
-                                                .rounded())
-                                            if steps != itemDragSteps {
-                                                let delta = steps - itemDragSteps
-                                                itemDragSteps = steps
-                                                UIImpactFeedbackGenerator(style: .light)
-                                                    .impactOccurred()
-                                                itemDragBase += CGFloat(delta) * 84
-                                                itemDragOffset = drag.translation.height
-                                                    - itemDragBase
-                                                moveItemSteps(item, delta)
+                                            // 按相邻卡真实高度+间距换位，首尾不吞偏移
+                                            var guardCount = 0
+                                            while guardCount < 20 {
+                                                guardCount += 1
+                                                let list = filtered
+                                                guard let idx = list.firstIndex(
+                                                    where: { $0.id == item.id })
+                                                else { break }
+                                                if itemDragOffset > 0, idx + 1 < list.count {
+                                                    let neighbor = list[idx + 1]
+                                                    let step = (cardHeights[neighbor.id] ?? 66) + 10
+                                                    if itemDragOffset > step / 2 {
+                                                        itemDragBase += step
+                                                        itemDragOffset -= step
+                                                        UIImpactFeedbackGenerator(style: .light)
+                                                            .impactOccurred()
+                                                        moveItemSteps(item, 1)
+                                                        continue
+                                                    }
+                                                } else if itemDragOffset < 0, idx > 0 {
+                                                    let neighbor = list[idx - 1]
+                                                    let step = (cardHeights[neighbor.id] ?? 66) + 10
+                                                    if itemDragOffset < -step / 2 {
+                                                        itemDragBase -= step
+                                                        itemDragOffset += step
+                                                        UIImpactFeedbackGenerator(style: .light)
+                                                            .impactOccurred()
+                                                        moveItemSteps(item, -1)
+                                                        continue
+                                                    }
+                                                }
+                                                break
                                             }
                                         default:
                                             break
