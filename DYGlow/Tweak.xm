@@ -12,8 +12,6 @@
 #import <stdint.h>
 #import <objc/message.h>
 #import <os/lock.h>
-#import <mach-o/dyld.h>
-#import <sys/time.h>
 #import <UIKit/UIGestureRecognizerSubclass.h>
 
 // DYGlow — Douyin enhancements (Theos tweak).
@@ -233,7 +231,11 @@ static void DHShareMenuHideRowsInView(UIView *root);
 static BOOL DHPrivacyShouldBlockProfileRecordURLString(NSString *urlString);
 static void DHPrivacyNoteVisitBlocked(NSString *source);
 static void DHPrivacyNoteReadBlocked(NSString *source);
-static NSString *DHReadProbeReport(void);   // read-probe build: 【已读诊断】
+// v2.3-9: 屏蔽聊天已读 local read point + unread correction (DHUR*).
+static NSString *DHURReport(void);
+static void DHURDumpHolderOnce(id holder);
+static void DHURSyncSwitch(void);
+static void DHURStart(void);
 static BOOL DHPrivacyIsBlockObject(id object);
 // v1.18 (item 13): global scale.
 static void DHGlobalScaleRefreshAll(void);
@@ -509,7 +511,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-8"
+#define DH_PLUGIN_VERSION @"2.3-9"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1272,12 +1274,6 @@ static BOOL DHBlockProfileVisitEnabled(void) {
 static BOOL DHBlockChatReadReceiptEnabled(void) {
     return DHPrefBool(@"DYGlowBlockChatReadReceipt");
 }
-// read-probe build: experiment, default OFF. When on (and 屏蔽聊天已读
-// is on) the TIMX MarkReadSendToServer task runs, the two pigeon
-// receipt sends stay blocked.
-static BOOL DHReadProbeAllowSelfSyncEnabled(void) {
-    return DHPrefBool(@"DYGlowReadProbeAllowSelfSync");
-}
 // v1.19 (item 5): diagnosis floating button, default OFF — the
 // report itself is always reachable from the settings page.
 // v1.64: hide Douyin's "版本更新 / 当前应用版本过低" popup, default on.
@@ -1939,8 +1935,8 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
         dhPrivacyVisitBlockedProbe ?: @"（未拦截过访客上传）",
         DHBlockChatReadReceiptEnabled() ? @"开" : @"关", (long)dhPrivacyReadBlockedCount,
         dhPrivacyReadBlockedProbe ?: @"（未拦截过已读上报）"];
+    [r appendString:DHURReport()];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
-    [r appendString:DHReadProbeReport()];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
@@ -6920,7 +6916,6 @@ static void DHApplyCurrentSort(void) {
         case 299: key = @"DYGlowFilterAds"; break;
         case 300: key = @"DYGlowSmoothCursorEnabled"; break;
         case 305: key = @"DYGlowCaptionGapEnabled"; break;   // v2.3-2
-        case 307: key = @"DYGlowReadProbeAllowSelfSync"; break;   // read-probe build
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -6951,6 +6946,7 @@ static void DHApplyCurrentSort(void) {
     }
     else if (sender.tag == 279 || sender.tag == 280 || sender.tag == 286) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
     else if (sender.tag == 305) DHGapPrefChanged();
+    else if (sender.tag == 274) DHURSyncSwitch();   // v2.3-9: off clears the read points
     else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
     else if (sender.tag >= 291 && sender.tag <= 299) {
         DHAdFilterPrefsChanged();
@@ -15480,9 +15476,8 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
     } else if (indexPath.section == 12) {
         // v1.18 (item 12): privacy. Copy per the user's screenshots.
         if (indexPath.row == 0) return DHSettingsSwitchCell(tableView, @"屏蔽主页访客", @"启用后 当你进入别人主页时将不会上传访客记录！对方就看不到你访问了Ta的主页咯", @"eye.slash", DHBlockProfileVisitEnabled(), 273);
-        if (indexPath.row == 3) return DHSettingsSwitchCell(tableView, @"已读实验：放行自己同步", @"可能让对方看到已读，测试用。屏蔽聊天已读开着时，放行自己账号的已读同步（TIMX），对方的已读回执仍拦截；默认关", @"testtube.2", DHReadProbeAllowSelfSyncEnabled(), 307);
         if (indexPath.row == 2) return DHSettingsSwitchCell(tableView, @"屏蔽版本更新弹窗", @"不再弹出低版本的“立即升级”提示", @"arrow.up.circle", DHBlockUpgradeAlertEnabled(), 282);
-        return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"启用后对方收不到已读回执；本地红点、tab 总数照常清除", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
+        return DHSettingsSwitchCell(tableView, @"屏蔽聊天已读", @"对方收不到已读；重新同步时未读数按本地已读修正", @"envelope.badge", DHBlockChatReadReceiptEnabled(), 274);
     } else {
         NSInteger zone = indexPath.row / 2 + 1;
         BOOL isLong = (indexPath.row % 2) == 1;
@@ -16008,7 +16003,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
             @{@"t": @"个人主页 · 收藏", @"f": @"隐藏只是看不见、点原位置照样有效；移除连位置一起去掉，后面的分类往前补。", @"i": DHRows(4, @[@19, @21, @22, @23, @24, @25])},
         ];
         case 8: return @[
-            @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：只拦已读回执的发送，本地红点、tab 总数照常清除。已读实验（诊断用）：放行自己账号的已读同步，可能让对方看到已读。", @"i": DHRows(12, @[@0, @1, @3])},
+            @{@"t": @"隐私", @"f": @"屏蔽主页访客：进入别人主页时不上传访客记录；屏蔽聊天已读：对方收不到已读；抖音重新同步会话时，未读数按本地已读修正。", @"i": DHRowRange(12, 2)},
             @{@"t": @"弹窗", @"f": @"只是不显示弹窗；低版本被服务器拦下的登录、发布等操作仍会失败。", @"i": @[@[@12, @2]]},
         ];
         case 9: return @[
@@ -16815,6 +16810,7 @@ static BOOL gDHPanelSearchEditing = NO;
 	NSMutableDictionary *preferences = [NSMutableDictionary dictionary];
 	for (id key in DHDefaults().dictionaryRepresentation) {
 		if (![key isKindOfClass:[NSString class]] || ![(NSString *)key hasPrefix:@"DYGlow"]) continue;
+		if ([(NSString *)key isEqualToString:@"DYGlowReadPointMap"]) continue;   // v2.3-9: state, not a setting
 		id value = [DHDefaults() objectForKey:key];
 		if (value) preferences[key] = value;
 	}
@@ -19520,6 +19516,7 @@ static char kDHHiddenByUsKey;
 %hook AWEIMChatListCommonCell
 - (void)renderWithHolder:(id)holder {
     %orig;
+    DHURDumpHolderOnce(holder);   // v2.3-9: one-time model dump for the diag
     NSInteger m = DHMessageInteractionMode();
     if (m == 0) { DHAdjustFade(self.contentView, 1, CGSizeZero); return; }
     id chat = DHValueForKeySafe(holder, @"chatModel");
@@ -23131,637 +23128,6 @@ static BOOL DHPrivacyIsBlockObject(id object) {
 }
 %end
 
-// ===== 已读诊断 probe (read-probe build, version unchanged) =====
-// Question: with 屏蔽聊天已读 on, do unread counts stack because the
-// own-account read sync (TIMX MarkReadSendToServer) never reaches the
-// server, so a later server re-pull restores the stale count?
-// Everything here is read-only logging, except the experiment switch
-// DYGlowReadProbeAllowSelfSync (default off) which lets the TIMX task
-// through while the two pigeon send methods stay blocked.
-// Bounded: event ring 60 lines, call ring 40 lines, each line <= 600
-// chars; dynamic hooks capped at DHRP_MAX_HOOKS.
-#define DHRP_RING_MAX 60
-#define DHRP_CALL_RING_MAX 40
-#define DHRP_LINE_MAX 600
-#define DHRP_MAX_HOOKS 160
-#define DHRP_MAX_CLASSES 80
-
-typedef struct {
-    SEL sel;
-    IMP orig;
-    const char *cls;
-    int kind;          // 1 = unread/badge setter, 2 = logged call, 3 = logged sync-ish call
-    int nargs;         // user args (excluding self/_cmd)
-    char args[6];      // first type char of each user arg
-} DHRPHookEntry;
-
-static os_unfair_lock dhRPLock = OS_UNFAIR_LOCK_INIT;
-static NSMutableArray<NSString *> *dhRPRing = nil;
-static NSMutableArray<NSString *> *dhRPCallRing = nil;
-static NSMutableDictionary<NSString *, NSNumber *> *dhRPPathCounts = nil;
-static DHRPHookEntry dhRPHooks[DHRP_MAX_HOOKS];
-static long dhRPHookCalls[DHRP_MAX_HOOKS];
-static int dhRPHookCount = 0;
-static NSMutableArray<NSString *> *dhRPScannedClasses = nil;
-static NSString *dhRPInstallState = nil;
-static NSString *dhRPMethodListCache = nil;
-static long dhRPCountChanges = 0;
-static long dhRPCountJumps = 0;
-static long dhRPTIMXDumps = 0;
-static CFAbsoluteTime dhRPLaunchTime = 0;
-static CFAbsoluteTime dhRPActiveTime = 0;
-static CFAbsoluteTime dhRPBackgroundTime = 0;
-static CFAbsoluteTime dhRPLastSyncTime = 0;
-static const char *dhRPLastSyncName = NULL;
-static id dhRPLastTabValue = nil;
-static __thread int dhRPDepth = 0;
-static __thread int dhRPStackIdx[8];
-static char kDHRPGetterKey;
-
-static NSString *DHRPStamp(void) {
-    struct timeval tv; gettimeofday(&tv, NULL);
-    time_t t = tv.tv_sec; struct tm lt; localtime_r(&t, &lt);
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    return [NSString stringWithFormat:@"%02d:%02d:%02d.%03d 启动+%.0fs", lt.tm_hour, lt.tm_min, lt.tm_sec, (int)(tv.tv_usec / 1000),
-        dhRPLaunchTime > 0 ? now - dhRPLaunchTime : 0.0];
-}
-
-static void DHRPAppendTo(NSMutableArray<NSString *> * __strong *ring, NSUInteger cap, NSString *line) {
-    if (!line) return;
-    if (line.length > DHRP_LINE_MAX) line = [[line substringToIndex:DHRP_LINE_MAX] stringByAppendingString:@"…"];
-    os_unfair_lock_lock(&dhRPLock);
-    if (!*ring) *ring = [NSMutableArray array];
-    [*ring addObject:line];
-    while ((*ring).count > cap) [*ring removeObjectAtIndex:0];
-    os_unfair_lock_unlock(&dhRPLock);
-}
-static void DHRPEvent(NSString *line) { DHRPAppendTo(&dhRPRing, DHRP_RING_MAX, [NSString stringWithFormat:@"%@ %@", DHRPStamp(), line]); }
-
-static void DHRPCountPath(NSString *path) {
-    os_unfair_lock_lock(&dhRPLock);
-    if (!dhRPPathCounts) dhRPPathCounts = [NSMutableDictionary dictionary];
-    dhRPPathCounts[path] = @([dhRPPathCounts[path] longValue] + 1);
-    os_unfair_lock_unlock(&dhRPLock);
-}
-
-static NSString *DHRPTrim(NSString *s, NSUInteger n) {
-    if (![s isKindOfClass:[NSString class]]) return @"";
-    return s.length > n ? [[s substringToIndex:n] stringByAppendingString:@"…"] : s;
-}
-
-// Strip method type qualifiers (r n N o O R V) and return the first real char.
-static char DHRPTypeChar(const char *t) {
-    if (!t) return 0;
-    while (*t && strchr("rnNoORV", *t)) t++;
-    return *t;
-}
-
-static BOOL DHRPKeyLike(const char *name) {
-    if (!name) return NO;
-    NSString *l = [[NSString stringWithUTF8String:name] lowercaseString];
-    for (NSString *k in @[@"conv", @"index", @"read", @"badge", @"unread", @"type", @"task", @"count", @"seq", @"cursor", @"id", @"server", @"status", @"msg", @"message"]) {
-        if ([l containsString:k]) return YES;
-    }
-    return NO;
-}
-
-// Scalar ivar value by type, or nil when the type is not a plain scalar.
-static NSString *DHRPScalarIvar(id obj, Ivar iv) {
-    const char *t = ivar_getTypeEncoding(iv);
-    if (!t || !obj) return nil;
-    uint8_t *base = (uint8_t *)(__bridge void *)obj + ivar_getOffset(iv);
-    switch (t[0]) {
-        case 'c': return [NSString stringWithFormat:@"%d", (int)*(signed char *)base];
-        case 'C': return [NSString stringWithFormat:@"%u", (unsigned)*(unsigned char *)base];
-        case 'B': return *(bool *)base ? @"YES" : @"NO";
-        case 's': return [NSString stringWithFormat:@"%d", (int)*(short *)base];
-        case 'S': return [NSString stringWithFormat:@"%u", (unsigned)*(unsigned short *)base];
-        case 'i': return [NSString stringWithFormat:@"%d", *(int *)base];
-        case 'I': return [NSString stringWithFormat:@"%u", *(unsigned int *)base];
-        case 'l': case 'q': return [NSString stringWithFormat:@"%lld", *(long long *)base];
-        case 'L': case 'Q': return [NSString stringWithFormat:@"%llu", *(unsigned long long *)base];
-        case 'f': return [NSString stringWithFormat:@"%g", (double)*(float *)base];
-        case 'd': return [NSString stringWithFormat:@"%g", *(double *)base];
-        default: return nil;
-    }
-}
-
-static NSString *DHRPConvID(id obj);
-
-// Short, side-effect free description: never calls -description on
-// arbitrary objects (only on strings / numbers).
-static NSString *DHRPShort(id o) {
-    if (!o) return @"nil";
-    @try {
-        if ([o isKindOfClass:[NSString class]]) return [NSString stringWithFormat:@"\"%@\"", DHRPTrim(o, 48)];
-        if ([o isKindOfClass:[NSNumber class]]) return [(NSNumber *)o stringValue];
-        if ([o isKindOfClass:[NSArray class]] || [o isKindOfClass:[NSDictionary class]] || [o isKindOfClass:[NSSet class]] || [o isKindOfClass:[NSOrderedSet class]])
-            return [NSString stringWithFormat:@"%s(%lu)", class_getName(object_getClass(o)), (unsigned long)[(NSArray *)o count]];
-        NSString *cid = DHRPConvID(o);
-        if (cid.length) return [NSString stringWithFormat:@"%s{conv=%@}", class_getName(object_getClass(o)), cid];
-        return [NSString stringWithUTF8String:class_getName(object_getClass(o))];
-    } @catch (__unused NSException *e) { return @"(异常)"; }
-}
-
-// Conversation id: backing ivars first (no getter side effects), then
-// a few plain id getters.
-static NSString *DHRPConvID(id obj) {
-    if (!obj) return nil;
-    @try {
-        Class c = object_getClass(obj);
-        const char *ivars[] = {"_conversationID", "_conversationId", "_conversationIdentifier", "_bizConversationID", "_bizConversationId",
-            "_conversationShortID", "_conversationShortId", "_conID", "_conversationIDString"};
-        for (size_t i = 0; i < sizeof(ivars) / sizeof(ivars[0]); i++) {
-            Ivar iv = class_getInstanceVariable(c, ivars[i]);
-            if (!iv) continue;
-            const char *t = ivar_getTypeEncoding(iv);
-            if (t && t[0] == '@') {
-                id v = object_getIvar(obj, iv);
-                if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return DHRPTrim(v, 48);
-                if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
-            } else {
-                NSString *s = DHRPScalarIvar(obj, iv);
-                if (s.length && ![s isEqualToString:@"0"]) return s;
-            }
-        }
-        const char *getters[] = {"conversationID", "conversationId", "bizConversationID", "conversationShortID"};
-        for (size_t i = 0; i < sizeof(getters) / sizeof(getters[0]); i++) {
-            SEL s = sel_registerName(getters[i]);
-            Method m = class_getInstanceMethod(c, s);
-            if (!m || method_getNumberOfArguments(m) != 2) continue;
-            char rt[16] = {0}; method_getReturnType(m, rt, sizeof(rt));
-            if (DHRPTypeChar(rt) != '@') continue;
-            id v = ((id (*)(id, SEL))objc_msgSend)(obj, s);
-            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return DHRPTrim(v, 48);
-            if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
-        }
-    } @catch (__unused NSException *e) { }
-    return nil;
-}
-
-// Runtime ivar dump (class chain up to NSObject). onlyKeys keeps the
-// ivars whose names look like ids / indexes / counts / types.
-static NSString *DHRPDump(id obj, BOOL onlyKeys, int depth) {
-    if (!obj) return @"nil";
-    if ([obj isKindOfClass:[NSString class]] || [obj isKindOfClass:[NSNumber class]]) return DHRPShort(obj);
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%s{", class_getName(object_getClass(obj))];
-    @try {
-        int shown = 0;
-        for (Class c = object_getClass(obj); c && c != [NSObject class] && shown < 30; c = class_getSuperclass(c)) {
-            unsigned int n = 0;
-            Ivar *list = class_copyIvarList(c, &n);
-            for (unsigned int i = 0; i < n && shown < 30; i++) {
-                const char *name = ivar_getName(list[i]);
-                const char *t = ivar_getTypeEncoding(list[i]);
-                if (!name || !t) continue;
-                if (onlyKeys && !DHRPKeyLike(name)) continue;
-                NSString *val = nil;
-                if (t[0] == '@') {
-                    id v = object_getIvar(obj, list[i]);
-                    if (depth > 0 && v && DHRPKeyLike(name) && ![v isKindOfClass:[NSString class]] && ![v isKindOfClass:[NSNumber class]]
-                        && ![v isKindOfClass:[NSArray class]] && ![v isKindOfClass:[NSDictionary class]] && ![v isKindOfClass:[NSSet class]])
-                        val = DHRPDump(v, YES, depth - 1);
-                    else val = DHRPShort(v);
-                } else {
-                    val = DHRPScalarIvar(obj, list[i]);
-                }
-                if (!val) continue;
-                [s appendFormat:@"%@%s=%@", shown ? @", " : @"", name, val];
-                shown++;
-                if (s.length > 520) break;
-            }
-            if (list) free(list);
-            if (s.length > 520) break;
-        }
-    } @catch (__unused NSException *e) { [s appendString:@" (异常)"]; }
-    [s appendString:@"}"];
-    return s;
-}
-
-static BOOL DHRPObjHoldsValue(id obj, id value) {
-    if (!obj || !value) return NO;
-    @try {
-        for (Class c = object_getClass(obj); c && c != [NSObject class]; c = class_getSuperclass(c)) {
-            unsigned int n = 0;
-            Ivar *list = class_copyIvarList(c, &n);
-            BOOL hit = NO;
-            for (unsigned int i = 0; i < n && !hit; i++) {
-                const char *t = ivar_getTypeEncoding(list[i]);
-                if (t && t[0] == '@') { id v = object_getIvar(obj, list[i]); if (v && [v isEqual:value]) hit = YES; }
-            }
-            if (list) free(list);
-            if (hit) return YES;
-        }
-    } @catch (__unused NSException *e) { }
-    return NO;
-}
-
-// Find the pending task object the manager keeps for taskId.
-static id DHRPFindTask(id manager, id taskId, NSString **where) {
-    if (!manager || !taskId) return nil;
-    @try {
-        for (Class c = object_getClass(manager); c && c != [NSObject class]; c = class_getSuperclass(c)) {
-            unsigned int n = 0;
-            Ivar *list = class_copyIvarList(c, &n);
-            id found = nil;
-            for (unsigned int i = 0; i < n && !found; i++) {
-                const char *t = ivar_getTypeEncoding(list[i]);
-                if (!t || t[0] != '@') continue;
-                id v = object_getIvar(manager, list[i]);
-                if (!v) continue;
-                if ([v isKindOfClass:[NSDictionary class]]) found = [(NSDictionary *)v objectForKey:taskId];
-                else if ([v isKindOfClass:[NSMapTable class]]) found = [(NSMapTable *)v objectForKey:taskId];
-                else if ([v isKindOfClass:[NSArray class]] || [v isKindOfClass:[NSOrderedSet class]] || [v isKindOfClass:[NSSet class]]) {
-                    NSUInteger k = 0;
-                    for (id el in [(NSArray *)v copy]) { if (++k > 50) break; if (DHRPObjHoldsValue(el, taskId)) { found = el; break; } }
-                }
-                if (found && where) *where = [NSString stringWithUTF8String:ivar_getName(list[i]) ?: "?"];
-            }
-            if (list) free(list);
-            if (found) return found;
-        }
-    } @catch (__unused NSException *e) { }
-    return nil;
-}
-
-static NSString *DHRPContext(BOOL *syncish) {
-    NSMutableArray *names = [NSMutableArray array];
-    BOOL sync = NO;
-    int d = dhRPDepth < 8 ? dhRPDepth : 8;
-    for (int i = 0; i < d; i++) {
-        int idx = dhRPStackIdx[i];
-        if (idx < 0 || idx >= DHRP_MAX_HOOKS) continue;
-        [names addObject:[NSString stringWithFormat:@"%s %s", dhRPHooks[idx].cls, sel_getName(dhRPHooks[idx].sel)]];
-        if (dhRPHooks[idx].kind == 3) sync = YES;
-    }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    NSString *recent = @"";
-    if (dhRPLastSyncName && now - dhRPLastSyncTime < 3.0) {
-        sync = YES;
-        recent = [NSString stringWithFormat:@" 近%.1fs同步类调用:%s", now - dhRPLastSyncTime, dhRPLastSyncName];
-    }
-    if (syncish) *syncish = sync;
-    NSString *fg = dhRPActiveTime > 0 ? [NSString stringWithFormat:@" 回前台+%.0fs", now - dhRPActiveTime] : @"";
-    return [NSString stringWithFormat:@"外层=%@%@%@", names.count ? [names componentsJoinedByString:@">"] : @"无", recent, fg];
-}
-
-static NSString *DHRPFrames(void) {
-    NSArray *syms = [NSThread callStackSymbols];
-    NSMutableArray *out = [NSMutableArray array];
-    NSRegularExpression *ws = [NSRegularExpression regularExpressionWithPattern:@"\\s+" options:0 error:nil];
-    for (NSUInteger i = 2; i < syms.count && out.count < 6; i++) {
-        NSString *f = syms[i];
-        f = [ws stringByReplacingMatchesInString:f options:0 range:NSMakeRange(0, f.length) withTemplate:@" "];
-        NSRange r = [f rangeOfString:@" "];   // drop the frame number
-        if (r.location != NSNotFound) f = [f substringFromIndex:r.location + 1];
-        [out addObject:DHRPTrim(f, 90)];
-    }
-    return [out componentsJoinedByString:@" | "];
-}
-
-// Unread / badge value change. Compared per object (associated value)
-// and, when the conversation id is readable, per conversation, so a
-// fresh model object built by a server re-pull is compared with the
-// value the previous object had.
-static NSMutableDictionary<NSString *, NSNumber *> *dhRPConvLast = nil;
-static void DHRPNoteCountChange(const char *cls, const char *sel, id obj, const void *key, long long value) {
-    if (!obj || !key) return;
-    @try {
-        NSNumber *objOld = objc_getAssociatedObject(obj, key);
-        if (objOld && objOld.longLongValue == value) return;
-        objc_setAssociatedObject(obj, key, @(value), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        NSString *source = [NSString stringWithFormat:@"%s.%s", cls ?: "?", sel ?: "?"];
-        NSString *cid = DHRPConvID(obj);
-        NSNumber *old = objOld;
-        BOOL newObject = (objOld == nil);
-        if (cid.length) {
-            NSString *ck = [NSString stringWithFormat:@"%@|%@", source, cid];
-            os_unfair_lock_lock(&dhRPLock);
-            if (!dhRPConvLast || dhRPConvLast.count > 400) dhRPConvLast = [NSMutableDictionary dictionary];
-            NSNumber *convOld = dhRPConvLast[ck];
-            dhRPConvLast[ck] = @(value);
-            os_unfair_lock_unlock(&dhRPLock);
-            if (convOld && convOld.longLongValue == value) return;
-            if (convOld) old = convOld;
-        }
-        if (!old && value == 0) return;
-        long long delta = old ? value - old.longLongValue : value;
-        __atomic_fetch_add(&dhRPCountChanges, 1, __ATOMIC_RELAXED);
-        BOOL sync = NO;
-        NSString *ctx = DHRPContext(&sync);
-        NSString *frames = @"";
-        if (delta > 1) {
-            __atomic_fetch_add(&dhRPCountJumps, 1, __ATOMIC_RELAXED);
-            frames = [@" 栈: " stringByAppendingString:DHRPFrames()];
-        }
-        DHRPEvent([NSString stringWithFormat:@"[未读] %@ conv=%@%@ %@→%lld (%+lld) %@ %@%@%@",
-            source, cid ?: @"?", newObject ? @"(新对象)" : @"", old ? old.stringValue : @"?", value, delta,
-            sync ? @"疑似服务器同步" : @"本地/未知", ctx, delta > 1 ? @" ⚠️跳增" : @"", frames]);
-    } @catch (__unused NSException *e) { }
-}
-
-static void DHRPNoteCall(id obj, int idx, const uintptr_t *args) {
-    DHRPHookEntry *e = &dhRPHooks[idx];
-    long n = __atomic_add_fetch(&dhRPHookCalls[idx], 1, __ATOMIC_RELAXED);
-    if (e->kind == 3) { dhRPLastSyncTime = CFAbsoluteTimeGetCurrent(); dhRPLastSyncName = sel_getName(e->sel); }
-    if (n > 5 && n % 50 != 0) return;
-    @try {
-        NSMutableString *s = [NSMutableString stringWithFormat:@"%@ %s %s #%ld", DHRPStamp(), e->cls, sel_getName(e->sel), n];
-        for (int i = 0; i < e->nargs && i < 6; i++) {
-            char t = e->args[i];
-            if (t == '@') [s appendFormat:@" a%d=%@", i, DHRPShort((__bridge id)(void *)args[i])];
-            else if (t == '#' || t == ':' || t == '*' || t == '^') [s appendFormat:@" a%d=ptr", i];
-            else [s appendFormat:@" a%d=%lld", i, (long long)(intptr_t)args[i]];
-        }
-        if (obj && e->kind == 3) [s appendString:@" (同步类)"];
-        DHRPAppendTo(&dhRPCallRing, DHRP_CALL_RING_MAX, s);
-    } @catch (__unused NSException *ex) { }
-}
-
-// Generic trampoline for methods whose args and return are all
-// integer/pointer/object (filtered at install): on arm64 they all
-// travel in x0..x7, so forwarding 6 user args reproduces the call.
-static uintptr_t DHRPTrampoline(__unsafe_unretained id obj, SEL cmd, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
-    int n = __atomic_load_n(&dhRPHookCount, __ATOMIC_ACQUIRE);
-    int idx = -1;
-    for (int i = 0; i < n; i++) { if (dhRPHooks[i].sel == cmd) { idx = i; break; } }
-    if (idx < 0) return 0;
-    DHRPHookEntry *e = &dhRPHooks[idx];
-    uintptr_t args[6] = {a0, a1, a2, a3, a4, a5};
-    if (e->kind == 1) {
-        __atomic_add_fetch(&dhRPHookCalls[idx], 1, __ATOMIC_RELAXED);
-        DHRPNoteCountChange(e->cls, sel_getName(e->sel), obj, (const void *)e->sel, (long long)(intptr_t)a0);
-    } else {
-        DHRPNoteCall(obj, idx, args);
-    }
-    if (dhRPDepth >= 0 && dhRPDepth < 8) dhRPStackIdx[dhRPDepth] = idx;
-    dhRPDepth++;
-    uintptr_t r = ((uintptr_t (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))e->orig)(obj, cmd, a0, a1, a2, a3, a4, a5);
-    dhRPDepth--;
-    return r;
-}
-
-static BOOL DHRPTypeOK(char t, BOOL isReturn) {
-    if (isReturn && t == 'v') return YES;
-    return t && strchr("@#:*^cCiIsSlLqQB", t) != NULL;
-}
-
-static BOOL DHRPNameHas(NSString *lower, NSArray<NSString *> *keys) {
-    for (NSString *k in keys) if ([lower containsString:k]) return YES;
-    return NO;
-}
-
-static BOOL DHRPHookedByLogos(const char *cls, const char *sel) {
-    // Methods %hook'ed elsewhere: never hook them a second time.
-    static const char *pairs[][2] = {
-        {"TIMXMarkReadSendToServerManager", "runTaskWithTaskId:"},
-        {"BDECPigeonConversationManager", "sendReadMesssageInConversation:markedMessage:"},
-        {"BDECPigeonConversationManager", "sendConversationAllReadMesssageWithBizConversationID:conGroupId:pigeonBizType:"},
-        {"AWEIMChatModel", "realUnreadCount"},
-        {"AWEBizTabBarMessageUnreadCountManager", "updateUnreadCount"},
-        {"IESIMOfficialChatDataSource", NULL},
-    };
-    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
-        if (strcmp(cls, pairs[i][0]) != 0) continue;
-        if (!pairs[i][1] || strcmp(sel, pairs[i][1]) == 0) return YES;
-    }
-    return NO;
-}
-
-// kind for one method, 0 = skip. target = one of the two read classes.
-static int DHRPKindFor(Method m, const char *cls, BOOL target) {
-    const char *sname = sel_getName(method_getName(m));
-    if (!sname || sname[0] == '.' || sname[0] == '_') return 0;
-    if (DHRPHookedByLogos(cls, sname)) return 0;
-    NSString *name = [NSString stringWithUTF8String:sname];
-    NSString *l = name.lowercaseString;
-    if ([l hasPrefix:@"init"] || [l hasPrefix:@"dealloc"] || [l hasPrefix:@"setdelegate"] || [l hasPrefix:@"respondsto"] || [l hasPrefix:@"isequal"] || [l hasPrefix:@"copy"]) return 0;
-    unsigned int total = method_getNumberOfArguments(m);
-    if (total < 2 || total > 8) return 0;
-    int nargs = (int)total - 2;
-    char rt[32] = {0}; method_getReturnType(m, rt, sizeof(rt));
-    if (!DHRPTypeOK(DHRPTypeChar(rt), YES)) return 0;
-    for (unsigned int i = 2; i < total; i++) {
-        char at[32] = {0}; method_getArgumentType(m, i, at, sizeof(at));
-        if (!DHRPTypeOK(DHRPTypeChar(at), NO)) return 0;
-    }
-    BOOL syncish = DHRPNameHas(l, @[@"sync", @"pull", @"fetch", @"server", @"remote", @"reconnect", @"refresh", @"upload", @"flush", @"loadconversation", @"inbox"]);
-    // Unread / badge setters: one integral arg.
-    if ([l hasPrefix:@"set"] && nargs == 1 && DHRPNameHas(l, @[@"unread", @"badge", @"readindex", @"readbadge"])) {
-        char at[32] = {0}; method_getArgumentType(m, 2, at, sizeof(at));
-        char ac = DHRPTypeChar(at);
-        if (ac && strchr("cCiIsSlLqQB", ac)) return 1;
-        return 0;
-    }
-    if (target) {
-        BOOL key = DHRPNameHas(l, @[@"read", @"badge", @"index", @"sync", @"upload", @"receipt", @"mark", @"server", @"task", @"send", @"flush", @"report", @"pull", @"fetch"]);
-        if (!key) return 0;
-        if (nargs == 0 && !DHRPNameHas(l, @[@"sync", @"upload", @"send", @"flush", @"run", @"report", @"pull", @"fetch", @"mark"])) return 0;
-        return syncish ? 3 : 2;
-    }
-    if (nargs == 0) return 0;
-    if (DHRPNameHas(l, @[@"markread", @"readindex", @"syncread", @"receipt", @"unread", @"readbadge", @"markallread", @"markasread"])) return syncish ? 3 : 2;
-    if (syncish && DHRPNameHas(l, @[@"conversation", @"read", @"badge"])) return 3;
-    return 0;
-}
-
-static void DHRPHookClass(Class c, BOOL target) {
-    if (!c) return;
-    const char *cls = class_getName(c);
-    unsigned int n = 0;
-    Method *list = class_copyMethodList(c, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        if (dhRPHookCount >= DHRP_MAX_HOOKS) break;
-        int kind = DHRPKindFor(list[i], cls, target);
-        if (!kind) continue;
-        SEL s = method_getName(list[i]);
-        BOOL dup = NO;
-        for (int k = 0; k < dhRPHookCount; k++) { if (dhRPHooks[k].sel == s) { dup = YES; break; } }
-        if (dup) continue;
-        int idx = dhRPHookCount;
-        DHRPHookEntry *e = &dhRPHooks[idx];
-        e->sel = s; e->cls = cls; e->kind = kind;
-        e->nargs = (int)method_getNumberOfArguments(list[i]) - 2;
-        for (int a = 0; a < e->nargs && a < 6; a++) {
-            char at[32] = {0}; method_getArgumentType(list[i], (unsigned int)a + 2, at, sizeof(at));
-            e->args[a] = DHRPTypeChar(at);
-        }
-        e->orig = method_getImplementation(list[i]);
-        __atomic_store_n(&dhRPHookCount, idx + 1, __ATOMIC_RELEASE);
-        method_setImplementation(list[i], (IMP)DHRPTrampoline);
-    }
-    if (list) free(list);
-}
-
-static BOOL DHRPInterestingClassName(const char *name) {
-    if (!name || strchr(name, '.') || strchr(name, '_')) return NO;
-    BOOL prefix = strncmp(name, "TIM", 3) == 0 || strncmp(name, "IESIM", 5) == 0 || strncmp(name, "BDECPigeon", 10) == 0
-        || strncmp(name, "AWEIM", 5) == 0 || strncmp(name, "BDIM", 4) == 0 || strncmp(name, "IMSDK", 5) == 0;
-    BOOL hot = strstr(name, "MarkRead") || strstr(name, "ReadIndex") || strstr(name, "Unread") || strstr(name, "UnRead")
-        || strstr(name, "ReadReceipt") || strstr(name, "ReadBadge");
-    if (!prefix && !hot) return NO;
-    if (!hot && !(strstr(name, "Conversation") || strstr(name, "ChatModel"))) return NO;
-    if (strstr(name, "View") || strstr(name, "Cell") || strstr(name, "Controller") || strstr(name, "Component") || strstr(name, "Layout")
-        || strstr(name, "Presenter") || strstr(name, "Animation") || strstr(name, "Swift")) return NO;
-    return YES;
-}
-
-static void DHRPNoteLifecycle(NSNotification *note) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if ([note.name isEqualToString:UIApplicationDidEnterBackgroundNotification]) {
-        dhRPBackgroundTime = now;
-        DHRPEvent(@"[前后台] 进入后台");
-    } else if ([note.name isEqualToString:UIApplicationDidBecomeActiveNotification]) {
-        NSString *bg = dhRPBackgroundTime > 0 ? [NSString stringWithFormat:@"（后台约 %.0f 秒）", now - dhRPBackgroundTime] : @"（启动）";
-        dhRPActiveTime = now;
-        DHRPEvent([@"[前后台] 回到前台" stringByAppendingString:bg]);
-    }
-}
-
-static void DHRPInstall(void) {
-    dhRPLaunchTime = CFAbsoluteTimeGetCurrent();
-    for (NSString *n in @[UIApplicationDidEnterBackgroundNotification, UIApplicationDidBecomeActiveNotification]) {
-        [[NSNotificationCenter defaultCenter] addObserverForName:n object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { DHRPNoteLifecycle(note); }];
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-            DHRPHookClass(NSClassFromString(@"TIMXMarkReadSendToServerManager"), YES);
-            DHRPHookClass(NSClassFromString(@"BDECPigeonConversationManager"), YES);
-            NSString *bundle = [[NSBundle mainBundle] bundlePath];
-            NSMutableArray *found = [NSMutableArray array];
-            uint32_t images = _dyld_image_count();
-            for (uint32_t i = 0; i < images && found.count < DHRP_MAX_CLASSES; i++) {
-                const char *path = _dyld_get_image_name(i);
-                if (!path || !bundle || strncmp(path, bundle.UTF8String, strlen(bundle.UTF8String)) != 0) continue;
-                if (strstr(path, "DYGlow")) continue;
-                unsigned int cn = 0;
-                const char **names = objc_copyClassNamesForImage(path, &cn);
-                for (unsigned int k = 0; k < cn && found.count < DHRP_MAX_CLASSES; k++) {
-                    if (!DHRPInterestingClassName(names[k])) continue;
-                    if (strcmp(names[k], "TIMXMarkReadSendToServerManager") == 0 || strcmp(names[k], "BDECPigeonConversationManager") == 0) continue;
-                    [found addObject:[NSString stringWithUTF8String:names[k]]];
-                }
-                if (names) free(names);
-            }
-            for (NSString *cn in found) DHRPHookClass(NSClassFromString(cn), NO);
-            dhRPScannedClasses = found;
-            dhRPInstallState = [NSString stringWithFormat:@"已装 %d 个方法，扫描到 %lu 个相关类，用时 %.0f ms",
-                dhRPHookCount, (unsigned long)found.count, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0];
-        } @catch (NSException *e) {
-            dhRPInstallState = [NSString stringWithFormat:@"安装异常 %@（已装 %d 个）", e.name, dhRPHookCount];
-        }
-    });
-}
-
-static NSString *DHRPClassMethodList(NSString *clsName) {
-    Class c = NSClassFromString(clsName);
-    if (!c) return [NSString stringWithFormat:@"%@: 类未找到\n", clsName];
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%@（父类 %s）\n", clsName, class_getName(class_getSuperclass(c)) ?: "无"];
-    unsigned int n = 0;
-    Ivar *iv = class_copyIvarList(c, &n);
-    NSMutableArray *a = [NSMutableArray array];
-    for (unsigned int i = 0; i < n; i++) [a addObject:[NSString stringWithFormat:@"%s:%s", ivar_getName(iv[i]) ?: "?", ivar_getTypeEncoding(iv[i]) ?: "?"]];
-    if (iv) free(iv);
-    [s appendFormat:@"  ivar(%u): %@\n", n, [a componentsJoinedByString:@" "]];
-    for (int meta = 0; meta < 2; meta++) {
-        Class k = meta ? object_getClass(c) : c;
-        unsigned int mn = 0;
-        Method *ml = class_copyMethodList(k, &mn);
-        NSMutableArray *names = [NSMutableArray array];
-        for (unsigned int i = 0; i < mn; i++) [names addObject:[NSString stringWithUTF8String:sel_getName(method_getName(ml[i])) ?: "?"]];
-        if (ml) free(ml);
-        [names sortUsingSelector:@selector(compare:)];
-        [s appendFormat:@"  %@(%u): %@\n", meta ? @"类方法" : @"实例方法", mn, [names componentsJoinedByString:@" "]];
-    }
-    return s;
-}
-
-static NSString *DHReadProbeReport(void) {
-    NSMutableString *r = [NSMutableString string];
-    [r appendString:@"\n【已读诊断】（诊断构建 read-probe，版本号不变）\n"];
-    [r appendFormat:@"屏蔽聊天已读: %@　已读实验·放行自己同步: %@\n",
-        DHBlockChatReadReceiptEnabled() ? @"开" : @"关", DHReadProbeAllowSelfSyncEnabled() ? @"开（TIMX 放行，pigeon 仍拦）" : @"关"];
-    [r appendFormat:@"动态探针: %@\n", dhRPInstallState ?: @"（尚未安装）"];
-    os_unfair_lock_lock(&dhRPLock);
-    NSDictionary *paths = [dhRPPathCounts copy];
-    NSArray *ring = [dhRPRing copy];
-    NSArray *calls = [dhRPCallRing copy];
-    os_unfair_lock_unlock(&dhRPLock);
-    NSMutableArray *pl = [NSMutableArray array];
-    for (NSString *k in [paths.allKeys sortedArrayUsingSelector:@selector(compare:)]) [pl addObject:[NSString stringWithFormat:@"%@ %@", k, paths[k]]];
-    [r appendFormat:@"各路径次数: %@\n", pl.count ? [pl componentsJoinedByString:@"，"] : @"（无）"];
-    [r appendFormat:@"未读变化 %ld 次，其中跳增(>1) %ld 次；TIMX 任务转储 %ld 次；tab 角标最近=%@\n",
-        dhRPCountChanges, dhRPCountJumps, dhRPTIMXDumps, dhRPLastTabValue ? DHRPShort(dhRPLastTabValue) : @"（未触发）"];
-    [r appendFormat:@"— 事件（最近 %d 条）:\n", DHRP_RING_MAX];
-    if (ring.count) for (NSString *l in ring) [r appendFormat:@"%@\n", l]; else [r appendString:@"（无）\n"];
-    NSMutableArray *top = [NSMutableArray array];
-    int hc = __atomic_load_n(&dhRPHookCount, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < hc; i++) {
-        long c = __atomic_load_n(&dhRPHookCalls[i], __ATOMIC_RELAXED);
-        if (c > 0) [top addObject:@[@(c), [NSString stringWithFormat:@"%s %s%@", dhRPHooks[i].cls, sel_getName(dhRPHooks[i].sel), dhRPHooks[i].kind == 1 ? @"[计数]" : (dhRPHooks[i].kind == 3 ? @"[同步类]" : @"")]]];
-    }
-    [top sortUsingComparator:^NSComparisonResult(NSArray *x, NSArray *y) { return [y[0] compare:x[0]]; }];
-    [r appendString:@"— 动态方法调用次数（前 40）:\n"];
-    if (!top.count) [r appendString:@"（无）\n"];
-    for (NSUInteger i = 0; i < top.count && i < 40; i++) [r appendFormat:@"%@ ×%@\n", top[i][1], top[i][0]];
-    [r appendFormat:@"— 动态调用记录（最近 %d 条，每方法前 5 次及每 50 次）:\n", DHRP_CALL_RING_MAX];
-    if (calls.count) for (NSString *l in calls) [r appendFormat:@"%@\n", l]; else [r appendString:@"（无）\n"];
-    NSMutableArray *hooked = [NSMutableArray array];
-    for (int i = 0; i < hc; i++) [hooked addObject:[NSString stringWithFormat:@"%s %s", dhRPHooks[i].cls, sel_getName(dhRPHooks[i].sel)]];
-    [r appendFormat:@"— 已挂探针的方法（%d）: %@\n", hc, hooked.count ? [hooked componentsJoinedByString:@"；"] : @"（无）"];
-    [r appendFormat:@"— 扫描到的相关类（%lu）: %@\n", (unsigned long)dhRPScannedClasses.count, dhRPScannedClasses.count ? [dhRPScannedClasses componentsJoinedByString:@" "] : @"（无）"];
-    if (!dhRPMethodListCache) {
-        @try {
-            dhRPMethodListCache = [[DHRPClassMethodList(@"TIMXMarkReadSendToServerManager") stringByAppendingString:DHRPClassMethodList(@"BDECPigeonConversationManager")] copy];
-        } @catch (__unused NSException *e) { dhRPMethodListCache = @"（方法清单读取异常）\n"; }
-    }
-    [r appendString:@"— 类方法清单（一次性）:\n"];
-    [r appendString:dhRPMethodListCache];
-    return r;
-}
-
-static void DHRPNoteTIMX(id manager, id taskId, BOOL blocked) {
-    NSString *mode = blocked ? @"拦截" : (DHBlockChatReadReceiptEnabled() ? @"放行·实验" : @"放行·开关关");
-    DHRPCountPath([@"TIMX.runTask " stringByAppendingString:mode]);
-    @try {
-        long n = __atomic_add_fetch(&dhRPTIMXDumps, 1, __ATOMIC_RELAXED);
-        NSString *where = nil;
-        id task = DHRPFindTask(manager, taskId, &where);
-        BOOL sync = NO;
-        NSString *ctx = DHRPContext(&sync);
-        DHRPEvent([NSString stringWithFormat:@"[TIMX %@] taskId=%@ 任务(%@)=%@ %@", mode,
-            DHRPDump(taskId, NO, 0), where ?: @"未在管理器里找到", task ? DHRPDump(task, NO, 2) : @"nil", ctx]);
-        if (n <= 3) DHRPEvent([NSString stringWithFormat:@"[TIMX 管理器] %@", DHRPDump(manager, NO, 0)]);
-    } @catch (__unused NSException *e) { }
-}
-
-static void DHRPNotePigeon(NSString *path, NSArray *args, BOOL blocked) {
-    DHRPCountPath([path stringByAppendingString:blocked ? @" 拦截" : @" 放行(开关关)"]);
-    @try {
-        NSMutableArray *parts = [NSMutableArray array];
-        for (id a in args) [parts addObject:(a == (id)[NSNull null]) ? @"nil" : DHRPDump(a, YES, 1)];
-        BOOL sync = NO;
-        DHRPEvent([NSString stringWithFormat:@"[pigeon %@] %@ %@ %@", blocked ? @"拦截" : @"放行", path, [parts componentsJoinedByString:@" | "], DHRPContext(&sync)]);
-    } @catch (__unused NSException *e) { }
-}
-
-static void DHRPNoteTab(id value) {
-    @try {
-        BOOL changed = !(dhRPLastTabValue == value || [dhRPLastTabValue isEqual:value]);
-        if (!changed) return;
-        id old = dhRPLastTabValue;
-        dhRPLastTabValue = value;
-        BOOL sync = NO;
-        DHRPEvent([NSString stringWithFormat:@"[tab角标] %@→%@ %@", old ? DHRPShort(old) : @"?", DHRPShort(value), DHRPContext(&sync)]);
-    } @catch (__unused NSException *e) { }
-}
-
-static void DHRPWatchGetter(id model, long long value) {
-    DHRPNoteCountChange("AWEIMChatModel", "realUnreadCount", model, &kDHRPGetterKey, value);
-}
-// ===== end 已读诊断 probe =====
-
 // v1.33 (badge): only the receipt SEND is blocked. The mark*
 // methods run normally (no hook) so local read-index
 // recording and unread clearing work the way Douyin does
@@ -23779,15 +23145,11 @@ static void DHRPWatchGetter(id model, long long value) {
 // UI/list update depends on it).
 %hook BDECPigeonConversationManager
 - (void)sendReadMesssageInConversation:(id)conversation markedMessage:(id)message {
-    BOOL block = DHBlockChatReadReceiptEnabled();
-    DHRPNotePigeon(@"sendReadMesssageInConversation", @[conversation ?: [NSNull null], message ?: [NSNull null]], block);
-    if (block) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendReadMesssageInConversation"); return; }
     %orig;
 }
 - (void)sendConversationAllReadMesssageWithBizConversationID:(id)bizConversationID conGroupId:(id)conGroupId pigeonBizType:(id)pigeonBizType {
-    BOOL block = DHBlockChatReadReceiptEnabled();
-    DHRPNotePigeon(@"sendConversationAllReadMesssage", @[bizConversationID ?: [NSNull null], conGroupId ?: [NSNull null], pigeonBizType ?: [NSNull null]], block);
-    if (block) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"sendConversationAllReadMesssage"); return; }
     %orig;
 }
 %end
@@ -23798,36 +23160,525 @@ static void DHRPWatchGetter(id model, long long value) {
 %group DHG32
 %hook TIMXMarkReadSendToServerManager
 - (void)runTaskWithTaskId:(id)taskId {
-    // read-probe: dump the task before deciding; the experiment switch
-    // lets this own-account read sync through (pigeon sends stay blocked).
-    BOOL block = DHBlockChatReadReceiptEnabled() && !DHReadProbeAllowSelfSyncEnabled();
-    DHRPNoteTIMX(self, taskId, block);
-    if (block) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
+    if (DHBlockChatReadReceiptEnabled()) { DHPrivacyNoteReadBlocked(@"TIMX.runTaskWithTaskId:"); return; }
     %orig;
 }
 %end
 %end
 
-// read-probe: unread count as the chat list sees it (record-only) and
-// the message tab total (record-only). Installed only when the class
-// and method exist.
-%group DHG34
-%hook AWEIMChatModel
-- (NSInteger)realUnreadCount {
-    NSInteger n = %orig;
-    DHRPWatchGetter(self, (long long)n);
-    return n;
+// ============================================================
+// v2.3-9: 屏蔽聊天已读 — keep blocking TIMX, correct unread locally.
+// Device evidence (read-probe, 2026-12-21): the only read report is
+// TIMXMarkReadSendToServerManager addTask:withId: → runTaskWithTaskId:,
+// each right after IESIMPushConvReadIndexRecorder
+// recordReadIndex:ofConvID:. Peer receipt and our own server read sync
+// are that one request, so it stays blocked; the server therefore keeps
+// a stale read index and a conversation re-pull (relaunch, long
+// background, reconnect) writes the stale unread back into the model.
+// Fix: remember the highest local read index per conversation
+// (DYGlowReadPointMap, only while the switch is on) and, wherever the
+// model reports an unread count while its own read index is below our
+// read point, lower it to the messages after the read point.
+// Read side: TIMXOConversation -unreadCount (Douyin's live IM model;
+// TIMXOConversation/unreadCount/lastMessage confirmed in public
+// Douyin 39.x tweak headers), AWEIMChatModel -unreadCount (guarded
+// candidate), tab total via AWEIMGeneralTotalUnreadCountObserver
+// unreadCountForUser:changeTo:cidToUnreadCountDict:(boxType:) (guarded
+// candidate). All installed with method_setImplementation after a type
+// encoding check, once each; nothing here sends anything.
+// ============================================================
+#define DHUR_MAX_CONVS 500
+#define DHUR_DEFAULT_STEP 10000LL
+#define DHUR_SEEN_MAX 200
+enum { DHURSrcConv = 0, DHURSrcChat = 1, DHURSrcTotal = 2, DHURSrcCount = 3 };
+static os_unfair_lock dhURLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *dhURPoints = nil;   // cid → @[readIndex, unixTime]
+static NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *> *dhURSeen = nil;  // cid → incoming last-message indexes after the read point (memory only)
+static NSMutableDictionary<NSString *, NSString *> *dhURLastState = nil;            // "cid#src" → last "orig>target" applied
+static NSMapTable<NSString *, id> *dhURConvs = nil;                                  // cid → live TIMXOConversation (weak)
+static long long dhURStep = 0;            // smallest positive read-index step seen (0 = default)
+static volatile BOOL dhURSwitchOn = NO;
+static BOOL dhURLoaded = NO;
+static BOOL dhURSaveScheduled = NO;       // main thread only
+static BOOL dhURRepostScheduled = NO;     // main thread only
+static long dhURRecordCalls = 0;
+static long dhURFixCount = 0;
+static long dhURCalls[DHURSrcCount];
+static long dhURFixes[DHURSrcCount];
+static NSString *dhURLastFix = nil;
+static NSString *dhURIndexSource = nil;
+static NSString *dhURModelDump = nil;
+static NSString *dhURRecorderState = @"未装";
+static NSString *dhURReadState = @"未装";
+static __thread int dhURDepth = 0;
+// tab total re-post (so the tab follows a later list correction)
+static __weak id dhURTotalObserver = nil;
+static long long dhURTotalUser = 0;
+static int dhURTotalRaw = 0;
+static NSDictionary *dhURTotalRawDict = nil;
+static int dhURTotalBox = 0;
+static BOOL dhURTotalHasBox = NO;
+static BOOL dhURTotalValid = NO;
+
+static char DHURTypeChar(const char *t) {
+    if (!t) return 0;
+    while (*t && strchr("rnNoORV", *t)) t++;
+    return *t;
 }
-%end
-%end
-%group DHG35
-%hook AWEBizTabBarMessageUnreadCountManager
-- (void)updateUnreadCount {
-    %orig;
-    @try { DHRPNoteTab([(id)self valueForKey:@"messageBadgeNumberValue"]); } @catch (__unused NSException *e) { }
+static char DHURRetType(Method m) {
+    char buf[32] = {0};
+    method_getReturnType(m, buf, sizeof(buf));
+    return DHURTypeChar(buf);
 }
-%end
-%end
+static char DHURArgType(Method m, unsigned int i) {
+    char buf[32] = {0};
+    method_getArgumentType(m, i, buf, sizeof(buf));
+    return DHURTypeChar(buf);
+}
+static Method DHURGetter(id obj, const char *name) {
+    if (!obj || !name) return NULL;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel_registerName(name));
+    return (m && method_getNumberOfArguments(m) == 2) ? m : NULL;
+}
+static BOOL DHURInt(id obj, const char *name, long long *out) {
+    Method m = DHURGetter(obj, name);
+    if (!m) return NO;
+    SEL s = method_getName(m);
+    switch (DHURRetType(m)) {
+        case 'q': case 'Q': *out = ((long long (*)(id, SEL))objc_msgSend)(obj, s); return YES;
+        case 'i': case 'I': case 'l': case 'L': *out = ((int (*)(id, SEL))objc_msgSend)(obj, s); return YES;
+        case '@': {
+            id v = ((id (*)(id, SEL))objc_msgSend)(obj, s);
+            if ([v isKindOfClass:[NSNumber class]]) { *out = [(NSNumber *)v longLongValue]; return YES; }
+            return NO;
+        }
+        default: return NO;
+    }
+}
+static id DHURObj(id obj, const char *name) {
+    Method m = DHURGetter(obj, name);
+    if (!m || DHURRetType(m) != '@') return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(obj, method_getName(m));
+}
+static BOOL DHURBool(id obj, const char *name, BOOL *out) {
+    Method m = DHURGetter(obj, name);
+    if (!m) return NO;
+    char t = DHURRetType(m);
+    if (t != 'B' && t != 'c') return NO;
+    *out = ((BOOL (*)(id, SEL))objc_msgSend)(obj, method_getName(m));
+    return YES;
+}
+static NSString *DHURConvID(id obj) {
+    static const char *names[] = {"identifier", "conversationID", "conversationId", "conversationIdentifier", "convID", "sessionID"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        id v = DHURObj(obj, names[i]);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return v;
+    }
+    return nil;
+}
+static NSString *DHURShortID(NSString *cid) {
+    return cid.length > 6 ? [@"…" stringByAppendingString:[cid substringFromIndex:cid.length - 6]] : (cid ?: @"?");
+}
+static BOOL DHURSameScale(long long v, long long ref) {
+    return v > 0 && ref > 0 && v >= ref / 4 && v / 4 <= ref;
+}
+
+static void DHURLoadLocked(void) {
+    if (dhURLoaded) return;
+    dhURLoaded = YES;
+    dhURPoints = [NSMutableDictionary dictionary];
+    dhURSeen = [NSMutableDictionary dictionary];
+    dhURLastState = [NSMutableDictionary dictionary];
+    dhURConvs = [NSMapTable strongToWeakObjectsMapTable];
+    NSDictionary *saved = [DHDefaults() dictionaryForKey:@"DYGlowReadPointMap"];
+    for (id k in saved) {
+        NSArray *e = saved[k];
+        if (![k isKindOfClass:[NSString class]] || ![e isKindOfClass:[NSArray class]] || e.count < 2) continue;
+        if (![e[0] isKindOfClass:[NSNumber class]] || ![e[1] isKindOfClass:[NSNumber class]]) continue;
+        dhURPoints[k] = e;
+    }
+}
+static void DHURScheduleSave(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (dhURSaveScheduled) return;
+        dhURSaveScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dhURSaveScheduled = NO;
+            if (!dhURSwitchOn) return;
+            os_unfair_lock_lock(&dhURLock);
+            NSDictionary *copy = [dhURPoints copy];
+            os_unfair_lock_unlock(&dhURLock);
+            [DHDefaults() setObject:copy ?: @{} forKey:@"DYGlowReadPointMap"];
+        });
+    });
+}
+static void DHURClearAll(void) {
+    os_unfair_lock_lock(&dhURLock);
+    [dhURPoints removeAllObjects];
+    [dhURSeen removeAllObjects];
+    [dhURLastState removeAllObjects];
+    [dhURConvs removeAllObjects];
+    dhURTotalValid = NO;
+    dhURTotalRawDict = nil;
+    os_unfair_lock_unlock(&dhURLock);
+    [DHDefaults() removeObjectForKey:@"DYGlowReadPointMap"];
+}
+static void DHURSyncSwitch(void) {
+    BOOL on = [DHDefaults() boolForKey:@"DYGlowBlockChatReadReceipt"];
+    if (dhURSwitchOn && !on) DHURClearAll();
+    dhURSwitchOn = on;
+}
+
+// Local read point from recordReadIndex:ofConvID: (max only — the
+// later re-sync call with the same or an older index changes nothing).
+static void DHURRecord(long long idx, id cidObj) {
+    if (!dhURSwitchOn || idx <= 0 || ![cidObj isKindOfClass:[NSString class]] || ![(NSString *)cidObj length]) return;
+    NSString *cid = [(NSString *)cidObj copy];
+    BOOL changed = NO;
+    os_unfair_lock_lock(&dhURLock);
+    DHURLoadLocked();
+    dhURRecordCalls++;
+    long long prev = [dhURPoints[cid].firstObject longLongValue];
+    if (idx > prev) {
+        if (prev > 0 && DHURSameScale(idx, prev)) {
+            long long step = idx - prev;
+            if (dhURStep == 0 || step < dhURStep) dhURStep = step;
+        }
+        dhURPoints[cid] = @[@(idx), @((long long)time(NULL))];
+        NSMutableSet *seen = dhURSeen[cid];
+        for (NSNumber *n in [seen allObjects]) if (n.longLongValue <= idx) [seen removeObject:n];
+        for (int k = 0; k < DHURSrcCount; k++) [dhURLastState removeObjectForKey:[NSString stringWithFormat:@"%@#%d", cid, k]];
+        if (dhURPoints.count > DHUR_MAX_CONVS) {
+            NSArray *keys = [dhURPoints keysSortedByValueUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) { return [a[1] compare:b[1]]; }];
+            for (NSUInteger i = 0; i + DHUR_MAX_CONVS < keys.count; i++) {
+                [dhURPoints removeObjectForKey:keys[i]];
+                [dhURSeen removeObjectForKey:keys[i]];
+                for (int k = 0; k < DHURSrcCount; k++) [dhURLastState removeObjectForKey:[NSString stringWithFormat:@"%@#%d", keys[i], k]];
+            }
+        }
+        changed = YES;
+    }
+    os_unfair_lock_unlock(&dhURLock);
+    if (changed) DHURScheduleSave();
+}
+
+static void DHURScheduleRepost(void);
+
+// The model's unread `orig` for conversation `conv` (TIMXOConversation
+// when known) → unread counted from our read point. Never raises a value.
+static long long DHURCorrectInner(id conv, NSString *cid, long long orig, int src) {
+    {
+        if (!cid) cid = DHURConvID(conv);
+        if (!cid) { return orig; }
+        os_unfair_lock_lock(&dhURLock);
+        DHURLoadLocked();
+        long long point = [dhURPoints[cid].firstObject longLongValue];
+        if (point > 0 && conv && src == DHURSrcConv) [dhURConvs setObject:conv forKey:cid];
+        if (point > 0 && !conv) conv = [dhURConvs objectForKey:cid];
+        long long step = dhURStep > 0 ? dhURStep : DHUR_DEFAULT_STEP;
+        os_unfair_lock_unlock(&dhURLock);
+        if (point <= 0 || !conv) { return orig; }
+        // Model already at/after our read point → it agrees with us.
+        static const char *readNames[] = {"readIndex", "readIndexV2", "localReadIndex"};
+        for (size_t i = 0; i < sizeof(readNames) / sizeof(readNames[0]); i++) {
+            long long r = 0;
+            if (DHURInt(conv, readNames[i], &r) && DHURSameScale(r, point)) {
+                if (r >= point) { return orig; }
+                break;
+            }
+        }
+        // Index of the newest message.
+        long long last = 0;
+        NSString *lastSrc = nil;
+        static const char *convNames[] = {"lastMessageIndex", "maxIndex"};
+        for (size_t i = 0; i < sizeof(convNames) / sizeof(convNames[0]) && !lastSrc; i++) {
+            long long v = 0;
+            if (DHURInt(conv, convNames[i], &v) && DHURSameScale(v, point)) { last = v; lastSrc = [NSString stringWithUTF8String:convNames[i]]; }
+        }
+        id msg = DHURObj(conv, "lastMessage");
+        if (!lastSrc && msg) {
+            static const char *msgNames[] = {"index", "indexInConversation", "serverIndex", "orderIndex", "orderInConversation"};
+            for (size_t i = 0; i < sizeof(msgNames) / sizeof(msgNames[0]) && !lastSrc; i++) {
+                long long v = 0;
+                if (DHURInt(msg, msgNames[i], &v) && DHURSameScale(v, point)) { last = v; lastSrc = [@"lastMessage." stringByAppendingString:[NSString stringWithUTF8String:msgNames[i]]]; }
+            }
+        }
+        os_unfair_lock_lock(&dhURLock);
+        if (lastSrc && ![dhURIndexSource isEqualToString:lastSrc]) dhURIndexSource = lastSrc;
+        else if (!lastSrc && !dhURIndexSource) dhURIndexSource = @"未找到（不修正）";
+        os_unfair_lock_unlock(&dhURLock);
+        if (!lastSrc) return orig;
+        long long target;
+        if (last <= point) {
+            target = 0;
+        } else {
+            BOOL mine = NO;
+            static const char *mineNames[] = {"isSelfSend", "isSentByCurrentUser", "isFromMe", "isSelf", "isOutgoing"};
+            for (size_t i = 0; i < sizeof(mineNames) / sizeof(mineNames[0]); i++) if (DHURBool(msg, mineNames[i], &mine)) break;
+            if (mine) {
+                target = 0;   // our own newer message: everything before it was seen
+            } else {
+                os_unfair_lock_lock(&dhURLock);
+                NSMutableSet *seen = dhURSeen[cid];
+                if (!seen) { seen = [NSMutableSet set]; dhURSeen[cid] = seen; }
+                if (seen.count < DHUR_SEEN_MAX) [seen addObject:@(last)];
+                long long seenCount = (long long)seen.count;
+                os_unfair_lock_unlock(&dhURLock);
+                long long est = (last - point + step - 1) / step;
+                // est > orig means the index gap is not one message per
+                // step — fall back to the messages we saw arrive.
+                target = est <= orig ? MAX(MAX(est, seenCount), 1LL) : MAX(seenCount, 1LL);
+            }
+        }
+        if (target < orig) {
+            NSString *state = [NSString stringWithFormat:@"%lld>%lld", orig, target];
+            BOOL fresh = NO;
+            os_unfair_lock_lock(&dhURLock);
+            NSString *stateKey = [NSString stringWithFormat:@"%@#%d", cid, src];
+            if (![dhURLastState[stateKey] isEqualToString:state]) {
+                dhURLastState[stateKey] = state;
+                dhURFixCount++;
+                dhURFixes[src]++;
+                static NSString *const srcNames[] = {@"会话", @"聊天模型", @"tab总数"};
+                dhURLastFix = [NSString stringWithFormat:@"%@ %lld→%lld（%@）", DHURShortID(cid), orig, target, srcNames[src]];
+                fresh = YES;
+            }
+            os_unfair_lock_unlock(&dhURLock);
+            if (fresh && src != DHURSrcTotal) DHURScheduleRepost();
+        }
+        return target < orig ? target : orig;
+    }
+}
+static long long DHURCorrect(id conv, NSString *cid, long long orig, int src) {
+    if (!dhURSwitchOn || orig <= 0 || dhURDepth > 0) return orig;
+    dhURDepth++;
+    long long result = orig;
+    @try { result = DHURCorrectInner(conv, cid, orig, src); } @catch (__unused NSException *e) { result = orig; }
+    dhURDepth--;
+    return result;
+}
+
+// ---- read side ----
+static unsigned long long (*dhURConvUnreadOrig)(id, SEL) = NULL;
+static unsigned long long DHURConvUnreadHook(id self, SEL _cmd) {
+    unsigned long long n = dhURConvUnreadOrig(self, _cmd);
+    if (!dhURSwitchOn || n == 0) return n;
+    __atomic_add_fetch(&dhURCalls[DHURSrcConv], 1, __ATOMIC_RELAXED);
+    long long c = DHURCorrect(self, nil, (long long)MIN(n, (unsigned long long)LLONG_MAX), DHURSrcConv);
+    return c < (long long)n ? (unsigned long long)c : n;
+}
+static long long (*dhURChatUnreadOrig)(id, SEL) = NULL;
+static long long DHURChatUnreadHook(id self, SEL _cmd) {
+    long long n = dhURChatUnreadOrig(self, _cmd);
+    if (!dhURSwitchOn || n <= 0) return n;
+    __atomic_add_fetch(&dhURCalls[DHURSrcChat], 1, __ATOMIC_RELAXED);
+    id conv = DHURObj(self, "conversation");
+    return DHURCorrect(conv, DHURConvID(self) ?: DHURConvID(conv), n, DHURSrcChat);
+}
+
+// Tab total: correct each cid in the map and subtract the difference.
+static int DHURCorrectTotal(int total, id dict, id *outDict) {
+    *outDict = dict;
+    if (!dhURSwitchOn || ![dict isKindOfClass:[NSDictionary class]]) return total;
+    __atomic_add_fetch(&dhURCalls[DHURSrcTotal], 1, __ATOMIC_RELAXED);
+    NSMutableDictionary *fixed = nil;
+    long long minus = 0;
+    for (id k in (NSDictionary *)dict) {
+        id v = ((NSDictionary *)dict)[k];
+        if (![k isKindOfClass:[NSString class]] || ![v respondsToSelector:@selector(longLongValue)]) continue;
+        long long raw = [v longLongValue];
+        if (raw <= 0) continue;
+        long long c = DHURCorrect(nil, k, raw, DHURSrcTotal);
+        if (c >= raw) continue;
+        if (!fixed) fixed = [(NSDictionary *)dict mutableCopy];
+        fixed[k] = [v isKindOfClass:[NSNumber class]] && strcmp([(NSNumber *)v objCType], @encode(int)) == 0 ? @((int)c) : @(c);
+        minus += raw - c;
+    }
+    if (!fixed) return total;
+    *outDict = fixed;
+    long long t = (long long)total - minus;
+    return (int)MAX(0LL, t);
+}
+static void (*dhURTotalOrig)(id, SEL, long long, int, id) = NULL;
+static void (*dhURTotalBoxOrig)(id, SEL, long long, int, id, int) = NULL;
+static void DHURRememberTotal(id self, long long user, int total, id dict, BOOL hasBox, int box) {
+    if (!dhURSwitchOn) return;
+    os_unfair_lock_lock(&dhURLock);
+    dhURTotalObserver = self;
+    dhURTotalUser = user;
+    dhURTotalRaw = total;
+    dhURTotalRawDict = [dict isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)dict copy] : nil;
+    dhURTotalHasBox = hasBox;
+    dhURTotalBox = box;
+    dhURTotalValid = dhURTotalRawDict != nil;
+    os_unfair_lock_unlock(&dhURLock);
+}
+static void DHURTotalHook(id self, SEL _cmd, long long user, int total, id dict) {
+    id d = dict;
+    int t = total;
+    @try { DHURRememberTotal(self, user, total, dict, NO, 0); t = DHURCorrectTotal(total, dict, &d); } @catch (__unused NSException *e) { t = total; d = dict; }
+    dhURTotalOrig(self, _cmd, user, t, d);
+}
+static void DHURTotalBoxHook(id self, SEL _cmd, long long user, int total, id dict, int box) {
+    id d = dict;
+    int t = total;
+    @try { DHURRememberTotal(self, user, total, dict, YES, box); t = DHURCorrectTotal(total, dict, &d); } @catch (__unused NSException *e) { t = total; d = dict; }
+    dhURTotalBoxOrig(self, _cmd, user, t, d, box);
+}
+// A list correction that the last tab total did not include: replay the
+// last raw total once through the hook (main queue, throttled 0.3 s).
+static void DHURScheduleRepost(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (dhURRepostScheduled || !dhURTotalValid) return;
+        dhURRepostScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dhURRepostScheduled = NO;
+            os_unfair_lock_lock(&dhURLock);
+            id obs = dhURTotalObserver;
+            long long user = dhURTotalUser;
+            int raw = dhURTotalRaw;
+            NSDictionary *dict = dhURTotalRawDict;
+            BOOL hasBox = dhURTotalHasBox;
+            int box = dhURTotalBox;
+            BOOL valid = dhURTotalValid;
+            os_unfair_lock_unlock(&dhURLock);
+            if (!valid || !obs || !dict || !dhURSwitchOn) return;
+            @try {
+                if (hasBox && dhURTotalBoxOrig) DHURTotalBoxHook(obs, sel_registerName("unreadCountForUser:changeTo:cidToUnreadCountDict:boxType:"), user, raw, dict, box);
+                else if (!hasBox && dhURTotalOrig) DHURTotalHook(obs, sel_registerName("unreadCountForUser:changeTo:cidToUnreadCountDict:"), user, raw, dict);
+            } @catch (__unused NSException *e) { }
+        });
+    });
+}
+
+// ---- record side ----
+static void (*dhURRecInstOrig)(id, SEL, long long, id) = NULL;
+static void (*dhURRecClsOrig)(id, SEL, long long, id) = NULL;
+static void DHURRecInstHook(id self, SEL _cmd, long long idx, id cid) {
+    dhURRecInstOrig(self, _cmd, idx, cid);
+    @try { DHURRecord(idx, cid); } @catch (__unused NSException *e) { }
+}
+static void DHURRecClsHook(id self, SEL _cmd, long long idx, id cid) {
+    dhURRecClsOrig(self, _cmd, idx, cid);
+    @try { DHURRecord(idx, cid); } @catch (__unused NSException *e) { }
+}
+
+// Replace cls's method (instance side; pass the metaclass for class
+// methods) after checking its encoding: ret = allowed return type chars,
+// args = expected user-arg type chars ("q@"). Inherited methods are
+// added on cls so a superclass is never changed. Returns the old IMP.
+static IMP DHURSwap(Class cls, const char *name, IMP imp, const char *ret, const char *args) {
+    if (!cls) return NULL;
+    SEL sel = sel_registerName(name);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    size_t n = strlen(args);
+    if (method_getNumberOfArguments(m) != n + 2) return NULL;
+    char r = DHURRetType(m);
+    if (!r || !strchr(ret, r)) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        char a = DHURArgType(m, (unsigned int)(i + 2));
+        if (args[i] == 'q' ? (a != 'q' && a != 'Q') : (args[i] == 'i' ? (a != 'i' && a != 'I') : a != args[i])) return NULL;
+    }
+    BOOL own = NO;
+    unsigned int cnt = 0;
+    Method *list = class_copyMethodList(cls, &cnt);
+    for (unsigned int i = 0; i < cnt; i++) if (method_getName(list[i]) == sel) { own = YES; break; }
+    if (list) free(list);
+    if (own) return method_setImplementation(m, imp);
+    IMP old = method_getImplementation(m);
+    return class_addMethod(cls, sel, imp, method_getTypeEncoding(m)) ? old : NULL;
+}
+
+static void DHURInstall(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHURInstall(); }); return; }
+    DHURSyncSwitch();
+    @try {
+        if (!dhURRecInstOrig && !dhURRecClsOrig) {
+            Class rec = NSClassFromString(@"IESIMPushConvReadIndexRecorder");
+            dhURRecInstOrig = (void (*)(id, SEL, long long, id))DHURSwap(rec, "recordReadIndex:ofConvID:", (IMP)DHURRecInstHook, "v", "q@");
+            dhURRecClsOrig = (void (*)(id, SEL, long long, id))DHURSwap(rec ? object_getClass(rec) : Nil, "recordReadIndex:ofConvID:", (IMP)DHURRecClsHook, "v", "q@");
+            dhURRecorderState = (dhURRecInstOrig || dhURRecClsOrig)
+                ? [NSString stringWithFormat:@"记录器%@%@", dhURRecInstOrig ? @"·实例" : @"", dhURRecClsOrig ? @"·类" : @""]
+                : (rec ? @"记录器方法不符" : @"记录器类未加载");
+        }
+        if (!dhURConvUnreadOrig)
+            dhURConvUnreadOrig = (unsigned long long (*)(id, SEL))DHURSwap(NSClassFromString(@"TIMXOConversation"), "unreadCount", (IMP)DHURConvUnreadHook, "qQ", "");
+        if (!dhURChatUnreadOrig)
+            dhURChatUnreadOrig = (long long (*)(id, SEL))DHURSwap(NSClassFromString(@"AWEIMChatModel"), "unreadCount", (IMP)DHURChatUnreadHook, "qQ", "");
+        Class tot = NSClassFromString(@"AWEIMGeneralTotalUnreadCountObserver");
+        if (!dhURTotalOrig)
+            dhURTotalOrig = (void (*)(id, SEL, long long, int, id))DHURSwap(tot, "unreadCountForUser:changeTo:cidToUnreadCountDict:", (IMP)DHURTotalHook, "v", "qi@");
+        if (!dhURTotalBoxOrig)
+            dhURTotalBoxOrig = (void (*)(id, SEL, long long, int, id, int))DHURSwap(tot, "unreadCountForUser:changeTo:cidToUnreadCountDict:boxType:", (IMP)DHURTotalBoxHook, "v", "qi@i");
+        dhURReadState = [NSString stringWithFormat:@"会话%@ 聊天模型%@ 总数%@%@",
+            dhURConvUnreadOrig ? @"✓" : @"✗", dhURChatUnreadOrig ? @"✓" : @"✗",
+            dhURTotalOrig ? @"✓" : @"✗", dhURTotalBoxOrig ? @"✓(box✓)" : @"(box✗)"];
+    } @catch (NSException *e) {
+        dhURReadState = [NSString stringWithFormat:@"安装异常 %@", e.name];
+    }
+}
+static void DHURStart(void) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { DHURSyncSwitch(); }];
+    // The IM frameworks can load after %ctor: retry the missing pieces.
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { DHURInstall(); }];
+    [nc addObserverForName:NSBundleDidLoadNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification *note) { DHURInstall(); }];
+    DHURInstall();
+}
+
+// One-time: the chat-list cell's holder → chat model → conversation,
+// with their unread / index / conversation members, so a diag names the
+// real classes if the candidates above miss.
+static NSString *DHURMembers(id obj) {
+    if (!obj) return @"nil";
+    NSMutableString *s = [NSMutableString stringWithString:NSStringFromClass(object_getClass(obj))];
+    NSMutableArray *names = [NSMutableArray array];
+    int depth = 0;
+    for (Class c = object_getClass(obj); c && c != [NSObject class] && depth < 3; c = class_getSuperclass(c), depth++) {
+        unsigned int n = 0;
+        Method *ml = class_copyMethodList(c, &n);
+        for (unsigned int i = 0; i < n && names.count < 24; i++) {
+            const char *nm = sel_getName(method_getName(ml[i]));
+            if (!nm || strchr(nm, ':')) continue;
+            if (strcasestr(nm, "unread") || strcasestr(nm, "index") || strcasestr(nm, "badge") || strcmp(nm, "lastMessage") == 0 || strcmp(nm, "conversation") == 0)
+                [names addObject:[NSString stringWithFormat:@"%s:%c", nm, DHURRetType(ml[i])]];
+        }
+        if (ml) free(ml);
+    }
+    [s appendFormat:@"{%@}", [names componentsJoinedByString:@" "]];
+    return s;
+}
+static void DHURDumpHolderOnce(id holder) {
+    if (dhURModelDump || !holder) return;
+    @try {
+        id chat = DHURObj(holder, "chatModel") ?: DHURObj(holder, "model");
+        id conv = DHURObj(chat, "conversation");
+        id msg = DHURObj(conv, "lastMessage");
+        NSString *d = [NSString stringWithFormat:@"holder=%@ chat=%@ conv=%@ msg=%@",
+            NSStringFromClass(object_getClass(holder)), DHURMembers(chat), DHURMembers(conv), DHURMembers(msg)];
+        dhURModelDump = d.length > 1200 ? [[d substringToIndex:1200] stringByAppendingString:@"…"] : d;
+    } @catch (NSException *e) { dhURModelDump = [NSString stringWithFormat:@"异常 %@", e.name]; }
+}
+
+static NSString *DHURReport(void) {
+    os_unfair_lock_lock(&dhURLock);
+    DHURLoadLocked();
+    NSUInteger points = dhURPoints.count;
+    long rec = dhURRecordCalls, fixes = dhURFixCount;
+    NSString *last = dhURLastFix;
+    long long step = dhURStep;
+    NSString *idxSrc = dhURIndexSource;
+    os_unfair_lock_unlock(&dhURLock);
+    return [NSString stringWithFormat:@"未读修正: %@ · 已读点 %lu 个（记录 %ld 次，步长 %lld）· 修正 %ld 次%@\n"
+        "命中: %@ · %@ · 调用/修正 会话 %ld/%ld 聊天模型 %ld/%ld 总数 %ld/%ld · 索引 %@\n模型: %@\n",
+        dhURSwitchOn ? @"开" : @"关", (unsigned long)points, rec, step > 0 ? step : DHUR_DEFAULT_STEP, fixes,
+        last ? [@"，最近 " stringByAppendingString:last] : @"",
+        dhURRecorderState, dhURReadState,
+        dhURCalls[DHURSrcConv], dhURFixes[DHURSrcConv], dhURCalls[DHURSrcChat], dhURFixes[DHURSrcChat],
+        dhURCalls[DHURSrcTotal], dhURFixes[DHURSrcTotal],
+        idxSrc ?: @"（未用到）", dhURModelDump ?: @"（未进过消息列表）"];
+}
 // v1.33 (badge): DHG26 deleted — enter/leave read-point
 // recording is gone with the read-point dictionary. Local
 // clearing is Douyin's own now.
@@ -25694,14 +25545,7 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     // v1.33 (badge): DHG26/DHG29/DHG30/DHG31 deleted — no
     // read-point / getter / presenter / tab-probe init any more.
     @try { %init(DHG32); } @catch (NSException *e) { }   // read-receipt send block
-    // read-probe build: record-only unread / tab watchers + dynamic probes.
-    @try {
-        Class chatCls = NSClassFromString(@"AWEIMChatModel");
-        if (chatCls && class_getInstanceMethod(chatCls, @selector(realUnreadCount))) %init(DHG34);
-        Class tabMgrCls = NSClassFromString(@"AWEBizTabBarMessageUnreadCountManager");
-        if (tabMgrCls && class_getInstanceMethod(tabMgrCls, @selector(updateUnreadCount))) %init(DHG35);
-    } @catch (NSException *e) { }
-    DHRPInstall();
+    @try { DHURStart(); } @catch (NSException *e) { }    // v2.3-9: local read point + unread correction
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
