@@ -289,6 +289,10 @@ struct ClipboardView: View {
     @State private var itemDragBase: CGFloat = 0
     @State private var suppressCategoryTapUntil = Date.distantPast
     @State private var cardHeights: [UUID: CGFloat] = [:]
+    @State private var dragStartIndex = 0
+    @State private var dragTargetIndex = 0
+    @State private var catStartIndex = 0
+    @State private var catTargetIndex = 0
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -494,7 +498,9 @@ struct ClipboardView: View {
                         .shadow(color: .black.opacity(
                             draggingCategory == name ? 0.25 : 0),
                                 radius: 10, y: 5)
-                        .offset(y: draggingCategory == name ? categoryDragOffset : 0)
+                        .offset(y: categoryNeighborOffset(name))
+                        .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                                   value: catTargetIndex)
                         .zIndex(draggingCategory == name ? 1 : 0)
                         .simultaneousGesture(
                             LongPressGesture(minimumDuration: 0.35)
@@ -504,39 +510,34 @@ struct ClipboardView: View {
                                     case .second(true, let drag):
                                         if draggingCategory == nil {
                                             draggingCategory = name
+                                            let list = store.orderedCategories()
+                                            catStartIndex = list.firstIndex(of: name) ?? 0
+                                            catTargetIndex = catStartIndex
                                             UIImpactFeedbackGenerator(style: .medium)
                                                 .impactOccurred()
                                         }
                                         guard let drag else { return }
-                                        categoryDragOffset = drag.translation.height - categoryDragBase
-                                        let steps = Int((drag.translation.height / 56)
-                                            .rounded())
-                                        if steps != categoryDragSteps {
-                                            let delta = steps - categoryDragSteps
-                                            categoryDragSteps = steps
+                                        categoryDragOffset = drag.translation.height
+                                        let count = store.orderedCategories().count
+                                        let target = min(max(catStartIndex + Int(
+                                            (drag.translation.height / 56).rounded()),
+                                            0), count - 1)
+                                        if target != catTargetIndex {
+                                            catTargetIndex = target
                                             UIImpactFeedbackGenerator(style: .light)
                                                 .impactOccurred()
-                                            categoryDragBase += CGFloat(delta) * 56
-                                            categoryDragOffset = drag.translation.height
-                                                - categoryDragBase
-                                            moveCategorySteps(name, delta)
                                         }
                                     default:
                                         break
                                     }
                                 }
                                 .onEnded { _ in
-                                    let steps = categoryDragSteps
-                                    withAnimation(.spring(response: 0.35,
-                                                          dampingFraction: 0.85)) {
-                                        categoryDragOffset = 0
-                                    }
+                                    let steps = catTargetIndex - catStartIndex
                                     draggingCategory = nil
-                                    categoryDragSteps = 0
-                                    categoryDragBase = 0
+                                    categoryDragOffset = 0
                                     suppressCategoryTapUntil = Date()
                                         .addingTimeInterval(0.4)
-                                    _ = steps
+                                    if steps != 0 { moveCategorySteps(name, steps) }
                                 }
                         )
                         .modifier(CategoryDeleteMenu(
@@ -569,6 +570,20 @@ struct ClipboardView: View {
         }
         .scrollContentBackground(.hidden)
         .frame(width: 98)
+    }
+
+    private func categoryNeighborOffset(_ name: String) -> CGFloat {
+        guard let dragging = draggingCategory else { return 0 }
+        if dragging == name { return categoryDragOffset }
+        let list = store.orderedCategories()
+        guard let idx = list.firstIndex(of: name) else { return 0 }
+        if catTargetIndex > catStartIndex, idx > catStartIndex, idx <= catTargetIndex {
+            return -56
+        }
+        if catTargetIndex < catStartIndex, idx < catStartIndex, idx >= catTargetIndex {
+            return 56
+        }
+        return 0
     }
 
     private func moveCategorySteps(_ name: String, _ steps: Int) {
@@ -653,7 +668,9 @@ struct ClipboardView: View {
                             .shadow(color: .black.opacity(
                                 draggingItemID == item.id ? 0.25 : 0),
                                     radius: 12, y: 6)
-                            .offset(y: draggingItemID == item.id ? itemDragOffset : 0)
+                            .offset(y: itemNeighborOffset(item))
+                            .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                                       value: dragTargetIndex)
                             .zIndex(draggingItemID == item.id ? 1 : 0)
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.35)
@@ -663,65 +680,32 @@ struct ClipboardView: View {
                                         case .second(true, let drag):
                                             if draggingItemID == nil {
                                                 draggingItemID = item.id
+                                                dragStartIndex = filtered.firstIndex(
+                                                    where: { $0.id == item.id }) ?? 0
+                                                dragTargetIndex = dragStartIndex
                                                 UIImpactFeedbackGenerator(style: .medium)
                                                     .impactOccurred()
                                             }
                                             guard let drag else { return }
-                                            itemDragOffset = drag.translation.height - itemDragBase
-                                            // 按相邻卡真实高度+间距换位，首尾不吞偏移
-                                            var guardCount = 0
-                                            while guardCount < 20 {
-                                                guardCount += 1
-                                                let list = filtered
-                                                guard let idx = list.firstIndex(
-                                                    where: { $0.id == item.id })
-                                                else { break }
-                                                if itemDragOffset > 0, idx + 1 < list.count {
-                                                    let neighbor = list[idx + 1]
-                                                    let step = (cardHeights[neighbor.id] ?? 66) + 10
-                                                    if itemDragOffset > step / 2 {
-                                                        itemDragBase += step
-                                                        itemDragOffset -= step
-                                                        UIImpactFeedbackGenerator(style: .light)
-                                                            .impactOccurred()
-                                                        moveItemSteps(item, 1)
-                                                        continue
-                                                    }
-                                                } else if itemDragOffset < 0, idx > 0 {
-                                                    let neighbor = list[idx - 1]
-                                                    let step = (cardHeights[neighbor.id] ?? 66) + 10
-                                                    if itemDragOffset < -step / 2 {
-                                                        itemDragBase -= step
-                                                        itemDragOffset += step
-                                                        UIImpactFeedbackGenerator(style: .light)
-                                                            .impactOccurred()
-                                                        moveItemSteps(item, -1)
-                                                        continue
-                                                    }
-                                                }
-                                                break
+                                            itemDragOffset = drag.translation.height
+                                            let target = itemTargetIndex(
+                                                translation: drag.translation.height)
+                                            if target != dragTargetIndex {
+                                                dragTargetIndex = target
+                                                UIImpactFeedbackGenerator(style: .light)
+                                                    .impactOccurred()
                                             }
                                         default:
                                             break
                                         }
                                     }
                                     .onEnded { _ in
-                                        let steps = itemDragSteps
-                                        withAnimation(.spring(response: 0.35,
-                                                              dampingFraction: 0.85)) {
-                                            itemDragOffset = 0
-                                        }
+                                        let steps = dragTargetIndex - dragStartIndex
                                         draggingItemID = nil
-                                        itemDragSteps = 0
-                                        itemDragBase = 0
-                                        _ = steps
+                                        itemDragOffset = 0
+                                        if steps != 0 { moveItemSteps(item, steps) }
                                     }
                             )
-                            .transition(.asymmetric(
-                                insertion: .move(edge: .top)
-                                    .combined(with: .opacity),
-                                removal: .move(edge: .leading)
-                                    .combined(with: .opacity)))
                     }
                 }
                 .padding(.bottom, 24)
@@ -793,6 +777,35 @@ struct ClipboardView: View {
             Spacer()
         }
         .padding(.horizontal, 16)
+    }
+
+    private func itemNeighborOffset(_ item: ClipboardItem) -> CGFloat {
+        guard let dragging = draggingItemID else { return 0 }
+        if dragging == item.id { return itemDragOffset }
+        guard let idx = filtered.firstIndex(where: { $0.id == item.id }) else { return 0 }
+        let draggedH = (cardHeights[dragging] ?? 66) + 10
+        if dragTargetIndex > dragStartIndex, idx > dragStartIndex, idx <= dragTargetIndex {
+            return -draggedH
+        }
+        if dragTargetIndex < dragStartIndex, idx < dragStartIndex, idx >= dragTargetIndex {
+            return draggedH
+        }
+        return 0
+    }
+
+    private func itemTargetIndex(translation: CGFloat) -> Int {
+        let list = filtered
+        var target = dragStartIndex
+        var remaining = translation
+        while target + 1 < list.count {
+            let step = (cardHeights[list[target + 1].id] ?? 66) + 10
+            if remaining > step / 2 { remaining -= step; target += 1 } else { break }
+        }
+        while target > 0 {
+            let step = (cardHeights[list[target - 1].id] ?? 66) + 10
+            if remaining < -step / 2 { remaining += step; target -= 1 } else { break }
+        }
+        return target
     }
 
     private func moveItemSteps(_ item: ClipboardItem, _ steps: Int) {
