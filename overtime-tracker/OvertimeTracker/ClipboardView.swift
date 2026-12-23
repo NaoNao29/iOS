@@ -293,6 +293,7 @@ struct ClipboardView: View {
     @State private var dragTargetIndex = 0
     @State private var catStartIndex = 0
     @State private var catTargetIndex = 0
+    @State private var swipeResetToken = 0
     @State private var newCategoryName = ""
     @Environment(\.scenePhase) private var scenePhase
 
@@ -704,6 +705,8 @@ struct ClipboardView: View {
                                         let steps = dragTargetIndex - dragStartIndex
                                         draggingItemID = nil
                                         itemDragOffset = 0
+                                        openCardID = nil
+                                        swipeResetToken += 1
                                         if steps != 0 { moveItemSteps(item, steps) }
                                     }
                             )
@@ -834,6 +837,7 @@ struct ClipboardView: View {
             timeText: timeText(item.createdAt),
             customCategories: store.customCategories,
             isOpen: openCardID == item.id,
+            swipeResetToken: swipeResetToken,
             onOpenChange: { open in
                 openCardID = open ? item.id : nil
             },
@@ -898,6 +902,7 @@ private struct ClipboardCard: View {
     let timeText: String
     let customCategories: [String]
     let isOpen: Bool
+    let swipeResetToken: Int
     let onOpenChange: (Bool) -> Void
     let onTap: () -> Void
     let onCopy: () -> Void
@@ -946,6 +951,10 @@ private struct ClipboardCard: View {
                 }
             }
             .opacity(offsetX < -4 ? 1 : 0)
+            .onChange(of: swipeResetToken) { _, _ in
+                offsetX = 0
+                dragStart = 0
+            }
             .onChange(of: isOpen) { _, open in
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                     offsetX = open ? -revealWidth : 0
