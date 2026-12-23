@@ -961,7 +961,10 @@ private struct ClipboardCard: View {
                             guard !selecting else { return }
                             let dx = value.translation.width
                             let dy = value.translation.height
-                            guard abs(dx) > abs(dy) * 0.6 else { return }
+                            guard abs(dx) > abs(dy) else {
+                                if offsetX != dragStart { offsetX = dragStart }
+                                return
+                            }
                             var raw = dragStart + dx
                             // 橡皮筋：拖过展开宽度/拖回原位右边都变钝
                             if raw < -revealWidth {
@@ -973,6 +976,14 @@ private struct ClipboardCard: View {
                         }
                         .onEnded { value in
                             guard !selecting else { return }
+                            guard abs(value.translation.width)
+                                > abs(value.translation.height) else {
+                                withAnimation(.spring(response: 0.32,
+                                                      dampingFraction: 0.86)) {
+                                    offsetX = dragStart
+                                }
+                                return
+                            }
                             let predicted = dragStart
                                 + value.predictedEndTranslation.width
                             let target: CGFloat = predicted < -revealWidth / 2
