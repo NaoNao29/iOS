@@ -569,6 +569,7 @@ struct ClipboardView: View {
             .padding(.bottom, 24)
         }
         .scrollContentBackground(.hidden)
+        .scrollDisabled(draggingCategory != nil)
         .frame(width: 98)
     }
 
@@ -711,6 +712,7 @@ struct ClipboardView: View {
                 .padding(.bottom, 24)
             }
             .scrollContentBackground(.hidden)
+            .scrollDisabled(draggingItemID != nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
