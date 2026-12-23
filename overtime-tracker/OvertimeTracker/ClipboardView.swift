@@ -662,9 +662,6 @@ struct ClipboardView: View {
                             .background(GeometryReader { geo in
                                 Color.clear
                                     .onAppear { cardHeights[item.id] = geo.size.height }
-                                    .onChange(of: geo.size.height) { _, h in
-                                        cardHeights[item.id] = h
-                                    }
                             })
                             .scaleEffect(1.0)
                             .shadow(color: .black.opacity(
@@ -970,7 +967,7 @@ private struct ClipboardCard: View {
                             guard !selecting else { return }
                             let dx = value.translation.width
                             let dy = value.translation.height
-                            guard abs(dx) > abs(dy) else {
+                            guard abs(dx) > abs(dy) * 0.5 else {
                                 if offsetX != dragStart { offsetX = dragStart }
                                 return
                             }
@@ -985,14 +982,6 @@ private struct ClipboardCard: View {
                         }
                         .onEnded { value in
                             guard !selecting else { return }
-                            guard abs(value.translation.width)
-                                > abs(value.translation.height) else {
-                                withAnimation(.spring(response: 0.32,
-                                                      dampingFraction: 0.86)) {
-                                    offsetX = dragStart
-                                }
-                                return
-                            }
                             let predicted = dragStart
                                 + value.predictedEndTranslation.width
                             let target: CGFloat = predicted < -revealWidth / 2
