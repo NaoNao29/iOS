@@ -982,6 +982,11 @@ private struct ClipboardCard: View {
                             }
                             dragStart = target
                             onOpenChange(target != 0)
+                            if target == 0 {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    if dragStart == 0 { offsetX = 0 }
+                                }
+                            }
                         }
                 )
         }
@@ -1006,8 +1011,7 @@ private struct ClipboardCard: View {
                         .font(.title3)
                         .foregroundColor(item.isNumber ? .green : .blue)
                         .frame(width: 34, height: 34)
-                        .background(Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 12))
+                        .liquidGlass(cornerRadius: 12)
                 }
                 if let custom = item.customCategory {
                     Text(custom)
@@ -1064,7 +1068,7 @@ private struct ClipboardCard: View {
                     .padding(.bottom, 10)
             }
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .modifier(CardGlass(isSwiping: offsetX < -1))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
