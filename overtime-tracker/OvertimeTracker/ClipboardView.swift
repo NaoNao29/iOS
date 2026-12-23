@@ -494,7 +494,7 @@ struct ClipboardView: View {
             VStack(spacing: 8) {
                 ForEach(store.orderedCategories(), id: \.self) { name in
                     categoryButton(name, name, categoryIcon(name), categoryCount(name))
-                        .scaleEffect(draggingCategory == name ? 1.04 : 1.0)
+                        .scaleEffect(1.0)
                         .shadow(color: .black.opacity(
                             draggingCategory == name ? 0.25 : 0),
                                 radius: 10, y: 5)
@@ -665,7 +665,7 @@ struct ClipboardView: View {
                                         cardHeights[item.id] = h
                                     }
                             })
-                            .scaleEffect(draggingItemID == item.id ? 1.02 : 1.0)
+                            .scaleEffect(1.0)
                             .shadow(color: .black.opacity(
                                 draggingItemID == item.id ? 0.25 : 0),
                                     radius: 12, y: 6)
@@ -945,11 +945,9 @@ private struct ClipboardCard: View {
                     .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
-            .opacity(min(1, max(0, -offsetX / 60)))
-            .scaleEffect(0.92 + 0.08 * min(1, max(0, -offsetX / revealWidth)),
-                         anchor: .trailing)
+            .opacity(offsetX < -4 ? 1 : 0)
             .onChange(of: isOpen) { _, open in
-                withAnimation(.interpolatingSpring(stiffness: 180, damping: 24)) {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                     offsetX = open ? -revealWidth : 0
                 }
                 dragStart = open ? -revealWidth : 0
@@ -958,7 +956,7 @@ private struct ClipboardCard: View {
             cardBody
                 .offset(x: offsetX)
                 .gesture(
-                    DragGesture(minimumDistance: 6)
+                    DragGesture(minimumDistance: 10)
                         .onChanged { value in
                             guard !selecting else { return }
                             let dx = value.translation.width
@@ -979,11 +977,7 @@ private struct ClipboardCard: View {
                                 + value.predictedEndTranslation.width
                             let target: CGFloat = predicted < -revealWidth / 2
                                 ? -revealWidth : 0
-                            let velocity = (value.predictedEndTranslation.width
-                                - value.translation.width) / 120
-                            withAnimation(.interpolatingSpring(
-                                stiffness: 180, damping: 24,
-                                initialVelocity: Double(velocity))) {
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                 offsetX = target
                             }
                             dragStart = target
@@ -1012,7 +1006,8 @@ private struct ClipboardCard: View {
                         .font(.title3)
                         .foregroundColor(item.isNumber ? .green : .blue)
                         .frame(width: 34, height: 34)
-                        .liquidGlass(cornerRadius: 12)
+                        .background(Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 12))
                 }
                 if let custom = item.customCategory {
                     Text(custom)
@@ -1069,7 +1064,7 @@ private struct ClipboardCard: View {
                     .padding(.bottom, 10)
             }
         }
-        .modifier(CardGlass(isSwiping: offsetX != 0))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
