@@ -517,7 +517,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-16"
+#define DH_PLUGIN_VERSION @"2.3-17"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -16018,7 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；评论输入框里剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；评论输入框里剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图；私信输入框支持文字和图片（图片交给抖音自己的粘贴，和长按菜单「粘贴」一样，不存相册）。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -25727,6 +25727,9 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 //          没文字有图片走「粘贴图片」（系统 paste: → 没接住存相册 + 点「+」找相册/照片），全空提示「剪贴板是空的」。评论逻辑不变。
 // v2.3-16：私信点按完全回到 v2.3-11：只用 insertText: 插剪贴板文字（v2.3-11 的第一响应者处理），没文字提示「剪贴板没有文字」；
 //          私信不粘贴图片、不存相册、不点「+」、不走系统 paste:（删私信「+」记录、DHPasteFindTitled、兜底里的私信分支）。私信按钮位置/图标与评论逻辑不变。
+// v2.3-17：私信剪贴板是图片时，像抖音长按菜单「粘贴」一样走响应链：先让输入框成为第一响应者（不行就激活输入区等 0.45 秒），
+//          找窗口里真正的第一响应者，sendAction:paste: to:nil（系统编辑菜单同一路径）；返回 NO 再直接 [fr paste:]，再沿 nextResponder 找能 paste: 的。
+//          不存相册、不点「+」。0.6 秒后文字长度/附件数没变、也没弹出新页面就提示「抖音没有接受粘贴」。有文字（无图片）仍按 v2.3-16 插文字。
 @interface DHPasteBox : NSObject
 @property (nonatomic, weak) UIView *view;
 @end
@@ -26315,7 +26318,7 @@ static void DHPasteApplyIM(UIView *container, id component) {
     CGSize vg = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);
     CGSize glyph = CGSizeMake(vg.width * 0.85, vg.height * 0.85);
     NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil, NO);
-    DHPasteSetTarget(b, input, input, 2);   // v2.3-16：私信点按完全按 v2.3-11（只插文字，不粘贴图片、不存相册、不点 +）
+    DHPasteSetTarget(b, input, input, 2);   // v2.3-16：私信文字按 v2.3-11 插入；v2.3-17：图片走响应链 paste:（不存相册、不点 +）
     DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
     DHPasteShrinkLabels(container, pr);
     DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 语音图 %.0f×%.0f · %@",
@@ -26739,6 +26742,92 @@ static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
         DHPasteImageFallback(s, site, [NSString stringWithFormat:@"系统粘贴: %@ 0.5秒无变化", DHPasteCls(in)]);
     });
 }
+// ---------- v2.3-17：私信粘贴图片走响应链（同抖音长按菜单「粘贴」）----------
+static NSString *DHPasteTypesStr(UIPasteboard *pb) {
+    NSArray *t = pb.pasteboardTypes ?: @[];
+    if (t.count > 4) t = [t subarrayWithRange:NSMakeRange(0, 4)];
+    return t.count ? [t componentsJoinedByString:@","] : @"无";
+}
+static NSString *DHPasteChainStr(UIResponder *r) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSInteger i = 0; r && i < 6; r = r.nextResponder, i++) [a addObject:DHPasteCls(r)];
+    return a.count ? [a componentsJoinedByString:@">"] : @"无";
+}
+static BOOL DHPasteCanPaste(UIResponder *r, id sender) {
+    BOOL can = NO;
+    @try { can = [r canPerformAction:@selector(paste:) withSender:sender]; } @catch (NSException *e) { can = NO; }
+    return can;
+}
+static void DHPasteIMRoute(UIButton *sender, NSInteger site, UIView *input, NSString *path, NSString *types) {
+    UIWindow *win = sender.window ?: input.window ?: DHKeyWindow();
+    UIView *fr = DHPasteFindFirstResponder(win);
+    if (!fr && win != DHKeyWindow()) fr = DHPasteFindFirstResponder(DHKeyWindow());
+    UIView *probe = fr ?: input;
+    NSUInteger len0 = DHPasteTextOf(probe).length;
+    NSUInteger att0 = DHPasteAttachmentCount(probe);
+    UIViewController *top0 = DHTopViewController();
+    BOOL sent = NO;
+    @try { sent = [[UIApplication sharedApplication] sendAction:@selector(paste:) to:nil from:sender forEvent:nil]; }
+    @catch (NSException *e) { sent = NO; }
+    NSMutableArray *tried = [NSMutableArray array];
+    if (!sent && fr) {
+        for (UIResponder *r = fr; r; r = r.nextResponder) {
+            BOOL can = DHPasteCanPaste(r, sender);
+            [tried addObject:[NSString stringWithFormat:@"%@=%@", DHPasteCls(r), can ? @"能" : @"否"]];
+            if (can) {
+                @try { [r paste:sender]; sent = YES; } @catch (NSException *e) { [tried addObject:@"异常"]; }
+                break;
+            }
+            if (tried.count >= 8) break;
+        }
+    }
+    NSString *base = [NSString stringWithFormat:@"位置 %ld 私信图片：%@；输入 %@；第一响应者 %@（链 %@）；sendAction=%@；canPerform %@；类型 %@",
+        (long)site, path, DHPasteCls(input), DHPasteCls(fr), fr ? DHPasteChainStr(fr) : @"无", sent ? @"YES" : @"NO",
+        tried.count ? [tried componentsJoinedByString:@","] : (fr ? [NSString stringWithFormat:@"%@=%@", DHPasteCls(fr), DHPasteCanPaste(fr, sender) ? @"能" : @"否"] : @"无"), types];
+    dhPasteTapProbe = [base stringByAppendingString:@"；0.6秒判定中"];
+    __weak UIView *wprobe = probe;
+    __weak UIViewController *wtop0 = top0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *v = wprobe;
+        NSUInteger len1 = v ? DHPasteTextOf(v).length : 0;
+        NSUInteger att1 = v ? DHPasteAttachmentCount(v) : 0;
+        UIViewController *top1 = DHTopViewController();
+        NSString *why = nil;
+        if (att1 != att0) why = [NSString stringWithFormat:@"附件 %lu→%lu", (unsigned long)att0, (unsigned long)att1];
+        else if (len1 != len0) why = [NSString stringWithFormat:@"文字 %lu→%lu", (unsigned long)len0, (unsigned long)len1];
+        else if (top1 && top1 != wtop0) why = [NSString stringWithFormat:@"弹出 %@", DHPasteCls(top1)];
+        NSString *res = why ? [NSString stringWithFormat:@"已接住（%@）", why]
+            : [NSString stringWithFormat:@"无变化（文字 %lu 附件 %lu）", (unsigned long)len1, (unsigned long)att1];
+        dhPasteTapProbe = [NSString stringWithFormat:@"%@；0.6秒：%@；顶层 %@", base, res, DHPasteCls(top1)];
+        DHPasteNoteImage(@"私信响应链粘贴", site, res);
+        if (why) DHNoteLastAction(@"粘贴按钮私信粘贴图片");
+        else DHPasteToast(@"抖音没有接受粘贴");
+    });
+}
+static void DHPasteIMImageTapped(UIButton *sender, NSInteger site, UIPasteboard *pb) {
+    NSString *types = DHPasteTypesStr(pb);
+    DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
+    UIView *input = box.view;
+    if (input.window && !input.isFirstResponder) [input becomeFirstResponder];
+    if (input.window && DHPasteFindFirstResponder(sender.window ?: input.window)) {
+        DHPasteIMRoute(sender, site, input, @"输入框成为第一响应者", types);
+        return;
+    }
+    // 和文字兜底一样：点一下输入区（UIControl），0.45 秒后再找第一响应者
+    DHPasteBox *fb = objc_getAssociatedObject(sender, &kDHPasteFieldKey);
+    UIView *field = fb.view;
+    NSInteger depth = 0;
+    for (UIView *x = field; x && depth < 4; x = x.superview, depth++) {
+        if ([x isKindOfClass:[UIControl class]]) { [(UIControl *)x sendActionsForControlEvents:UIControlEventTouchUpInside]; break; }
+    }
+    __weak UIButton *ws = sender;
+    __weak UIView *winput = input;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIButton *s = ws;
+        if (!s) return;
+        DHPasteIMRoute(s, site, winput, @"先激活输入区 0.45 秒", types);
+    });
+}
 @implementation DHPasteHelper
 + (instancetype)shared {
     static DHPasteHelper *h = nil;
@@ -26753,13 +26842,20 @@ static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
     } @catch (NSException *e) { }
     NSInteger site = [objc_getAssociatedObject(sender, &kDHPasteSiteKey) integerValue];
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    // v2.3-17：私信剪贴板有图片 → 走响应链系统粘贴（只看类型，不先读文字）
+    if (site == 2 && DHPastePasteboardHasImage(pb)) {
+        DHPasteIMImageTapped(sender, site, pb);
+        return;
+    }
     NSString *text = pb.hasStrings ? pb.string : nil;
     // v2.3-16：私信（位置 2）点按完全按 v2.3-11：只插剪贴板文字（insertText:，先 becomeFirstResponder，
     // 不行就激活输入区 0.45 秒后插到第一响应者）；没文字提示「剪贴板没有文字」。不粘贴图片、不存相册、不点 +、不走系统 paste:。
     // 下面有文字的插入流程本身就是 v2.3-11 原样，这里只把「没文字」分支拦下。
     if (site == 2 && !text.length) {
-        DHPasteToast(@"剪贴板没有文字");
-        dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：剪贴板没有文字", (long)site];
+        // v2.3-17：完全空 →「剪贴板是空的」，有非文字非图片内容 →「剪贴板没有文字」
+        BOOL empty = pb.numberOfItems == 0 || pb.pasteboardTypes.count == 0;
+        DHPasteToast(empty ? @"剪贴板是空的" : @"剪贴板没有文字");
+        dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：%@；类型 %@", (long)site, empty ? @"剪贴板是空的" : @"剪贴板没有文字", DHPasteTypesStr(pb)];
         return;
     }
     if (!text.length) {
