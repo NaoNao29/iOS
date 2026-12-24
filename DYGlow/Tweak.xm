@@ -517,7 +517,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-13"
+#define DH_PLUGIN_VERSION @"2.3-14"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -16018,7 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；评论里剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图；私信直接用系统粘贴，文字和图片都由抖音自己处理。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -25721,6 +25721,8 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 // （走键盘同一路径，抖音的 @/表情解析、发送按钮可用状态照常触发）；剪贴板没文字提示「剪贴板没有文字」。
 // v2.3-12：剪贴板是图片时先系统 paste:，没接住就存相册再打开抖音选图（见下方「粘贴图片」块）；收起态图标颜色改 alpha 加权取样 + 兜底，私信图标缩到语音的 85%。
 // v2.3-13：私信回到只插文字（去掉私信图片路径）；评论存相册的临时图记 id，发出/关面板/下次启动时删；图标改固定颜色原色位图，颜色按取样或抖音主题，不再看底色。
+// v2.3-14：私信改成系统粘贴（先成为第一响应者再 [input paste:nil]，文字/图片都交给抖音自己处理），剪贴板全空才提示「剪贴板是空的」；
+//          评论收起态按钮在「图片」按钮父视图坐标里重算（尺寸=图片按钮，间距=@ 与图片的间距，纵向对齐图片），父视图放不下就往上一层，不再被收进父视图压到图片上。
 @interface DHPasteBox : NSObject
 @property (nonatomic, weak) UIView *view;
 @end
@@ -26079,6 +26081,29 @@ static NSString *DHPastePlace(UIButton *b, UIView *host, CGRect frameInHost, CGS
         b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height, clamp];
     return detail ? [look stringByAppendingFormat:@" · %@", DHPasteCoverReport(b)] : look;
 }
+// v2.3-14：诊断用矩形文字。
+static NSString *DHPasteRectStr(CGRect r) {
+    return [NSString stringWithFormat:@"(%.1f,%.1f %.1f×%.1f)", r.origin.x, r.origin.y, r.size.width, r.size.height];
+}
+// v2.3-14：收起态输入区（UITextView 以外、frame 布局的输入框/占位 label）右端伸到按钮下面就截短到按钮左边 4pt。
+// UITextView 走 textContainerInset（DHPasteSetRightLimit）；自动布局的不动（改了下次布局会被还原，避免来回布局）。返回诊断。
+static NSString *DHPasteShrinkField(UIView *field, UIView *root, CGRect pasteInRoot) {
+    if (!field) return @"无";
+    CGRect r = [field convertRect:field.bounds toView:root];
+    NSString *now = [NSString stringWithFormat:@"%@%@", DHPasteCls(field), DHPasteRectStr(r)];
+    if ([field isKindOfClass:[UITextView class]]) return [now stringByAppendingString:@" 用 inset 让位"];
+    CGFloat limit = CGRectGetMinX(pasteInRoot) - 4;
+    if (CGRectGetMaxX(r) <= limit + 0.5) return [now stringByAppendingString:@" 不用让"];
+    if (!field.translatesAutoresizingMaskIntoConstraints) return [now stringByAppendingString:@" 自动布局未改"];
+    CGFloat w = CGRectGetWidth(field.frame) - (CGRectGetMaxX(r) - limit);
+    if (w < 40) return [now stringByAppendingString:@" 太窄未改"];
+    CGRect f = field.frame;
+    f.size.width = w;
+    field.frame = f;
+    if ([field isKindOfClass:[UILabel class]] && ((UILabel *)field).lineBreakMode != NSLineBreakByTruncatingTail)
+        ((UILabel *)field).lineBreakMode = NSLineBreakByTruncatingTail;
+    return [now stringByAppendingFormat:@" 截到宽 %.1f", w];
+}
 static void DHPasteSetTarget(UIButton *b, UIView *input, UIView *field, NSInteger site) {
     DHPasteBox *box = objc_getAssociatedObject(b, &kDHPasteTargetKey);
     if (box.view && box.view != input) DHPasteRestoreInset(box.view);
@@ -26146,35 +26171,59 @@ static void DHPasteApplyComment(UIView *container) {
     [toolbar sortUsingComparator:byX];
     b = DHPasteButtonFor(container);
     if (row.count && CGRectGetHeight(fr) < 70) {
-        // 位置 0：收起态，「图片」= 输入行右侧最左的图标
+        // 位置 0：收起态，「图片」= 输入行右侧最左的图标，「@」= 它右边那个
+        // v2.3-14：全部在「图片」按钮的父视图坐标里算（v2.3-13 用容器坐标算再收进父视图，父视图窄时被推回压在图片上）：
+        //  尺寸 = 图片按钮尺寸；间距 = @.minX − 图片.maxX（同一父视图坐标，量不到/不合理用 12）；x = 图片.minX − 间距 − 宽；centerY = 图片.centerY。
+        //  父视图 bounds 放不下就逐层往上换宿主（坐标跟着换算，最多到容器），这样既不被裁也点得到。
         UIView *anchor = row[0];
-        UIView *host = anchor.superview;
-        CGRect ar = [anchor convertRect:anchor.bounds toView:container];
-        CGFloat gap = 8;
-        if (row.count >= 2) {
-            CGRect nr = [row[1] convertRect:((UIView *)row[1]).bounds toView:container];
-            gap = MIN(MAX(CGRectGetMinX(nr) - CGRectGetMaxX(ar), 0), 24);
+        UIView *atView = row.count >= 2 ? row[1] : nil;
+        UIView *ahost = anchor.superview;
+        CGRect ia = [anchor convertRect:anchor.bounds toView:ahost];
+        CGRect iat = atView ? [atView convertRect:atView.bounds toView:ahost] : CGRectNull;
+        CGFloat spacing = 12;
+        NSString *spSrc = @"默认12";
+        if (atView) {
+            CGFloat sp = CGRectGetMinX(iat) - CGRectGetMaxX(ia);
+            if (sp > 0.5 && sp <= 40) { spacing = sp; spSrc = @"量@"; }
+            else spSrc = [NSString stringWithFormat:@"@间距%.1f不合理→12", sp];
         }
-        CGRect pr = CGRectMake(CGRectGetMinX(ar) - gap - CGRectGetWidth(ar), CGRectGetMinY(ar), CGRectGetWidth(ar), CGRectGetHeight(ar));
+        CGRect pInA = CGRectMake(CGRectGetMinX(ia) - spacing - CGRectGetWidth(ia), CGRectGetMidY(ia) - CGRectGetHeight(ia) / 2,
+            CGRectGetWidth(ia), CGRectGetHeight(ia));
+        UIView *host = ahost;
+        CGRect pInHost = pInA;
+        NSInteger lift = 0;
+        while (host && host != container && host.superview && [host isDescendantOfView:container]
+               && !CGRectContainsRect(CGRectInset(host.bounds, -0.5, -0.5), pInHost)) {
+            pInHost = [host convertRect:pInHost toView:host.superview];
+            host = host.superview;
+            lift++;
+        }
+        CGRect pr = [host convertRect:pInHost toView:container];
         if (CGRectGetMinX(pr) < CGRectGetMinX(fr) + 40) {
             b.hidden = YES;
             dhPasteSiteProbe[0] = [NSString stringWithFormat:@"容器 %@ 收起态空间不够（输入区 %.0f）", DHPasteCls(container), CGRectGetWidth(fr)];
             return;
         }
         UIImageView *aiv = DHPasteIconImageView(anchor);
-        CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ar) * 0.6;
+        CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ia) * 0.6;
         CGSize glyph = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);   // v2.3-12：和图片图标的图同尺寸
-        NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil, YES);   // v2.3-13：host = 「图片」按钮的父视图
+        NSString *look = DHPastePlace(b, host, pInHost, glyph, aiv ? DHPasteInkOfImageView(aiv) : nil, YES);
         DHPasteSetTarget(b, input, field, 0);
         DHPasteSetExtras(b, container, anchor);   // v2.3-12：收起态 anchor 就是「图片」图标
         DHPasteBox *lb = objc_getAssociatedObject(container, &kDHPasteLastImgKey);
         if (!lb) { lb = [DHPasteBox new]; objc_setAssociatedObject(container, &kDHPasteLastImgKey, lb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
         lb.view = anchor;
-        if (input) DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
-        DHPasteShrinkLabels(container, pr);
-        DHPasteNoteSite(0, [NSString stringWithFormat:@"容器 %@ · 输入 %@ · 图片图标 %@ %.0f×%.0f · 图标图 %@ %.0f×%.0f%@ · %@",
-            DHPasteCls(container), DHPasteCls(field), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar),
-            DHPasteCls(aiv), glyph.width, glyph.height, aiv.image.renderingMode == UIImageRenderingModeAlwaysTemplate ? @" 模板" : @"", look]);
+        // v2.3-14：按钮实际位置（摆放后，含可能的收进父视图）换算到容器/输入框坐标，输入区让到按钮左边
+        CGRect pc = [b convertRect:b.bounds toView:container];
+        if (input) DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pc) - 4, CGRectGetMidY(pc)) toView:input].x);
+        NSString *fieldNote = DHPasteShrinkField(field, container, pc);
+        DHPasteShrinkLabels(container, pc);
+        CGRect pa = [b convertRect:b.bounds toView:ahost];   // 诊断：都用图片父视图坐标
+        DHPasteNoteSite(0, [NSString stringWithFormat:@"容器 %@ · 输入 %@ · 图片图标 %@ · 图标图 %@ %.0f×%.0f%@ · 图片父视图 %@ 坐标：粘贴 %@ 图片 %@ @ %@ · 间距 %.1f（%@）· 宿主上移 %ld 层 · 输入区 %@ · %@",
+            DHPasteCls(container), DHPasteCls(field), DHPasteCls(anchor),
+            DHPasteCls(aiv), glyph.width, glyph.height, aiv.image.renderingMode == UIImageRenderingModeAlwaysTemplate ? @" 模板" : @"",
+            DHPasteCls(ahost), DHPasteRectStr(pa), DHPasteRectStr(ia), atView ? DHPasteRectStr(iat) : @"无",
+            spacing, spSrc, (long)lift, fieldNote, look]);
         return;
     }
     if (!input) {
@@ -26262,7 +26311,7 @@ static void DHPasteApplyIM(UIView *container, id component) {
     CGSize vg = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);
     CGSize glyph = CGSizeMake(vg.width * 0.85, vg.height * 0.85);
     NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil, NO);
-    DHPasteSetTarget(b, input, input, 2);   // v2.3-13：私信回到 v2.3-11 只插文字，不再记「+」按钮
+    DHPasteSetTarget(b, input, input, 2);   // v2.3-14：私信点按走系统粘贴（DHPasteIMTapped），不记「+」按钮
     DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
     DHPasteShrinkLabels(container, pr);
     DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 语音图 %.0f×%.0f · %@",
@@ -26685,6 +26734,69 @@ static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
         DHPasteImageFallback(s, site, [NSString stringWithFormat:@"系统粘贴: %@ 0.5秒无变化", DHPasteCls(in)]);
     });
 }
+// ---------- v2.3-14：私信粘贴按钮 = 系统粘贴 ----------
+// 和 v2.3-12 私信「第一步 系统粘贴」同一路径（真机可用）：输入框先成为第一响应者，再 [input paste:nil]
+// （UIResponderStandardEditActions），文字、图片都走抖音自己的粘贴处理。不存相册、不开「+」面板。
+// 只用 hasStrings/hasImages/hasURLs/pasteboardTypes 看类型（不读内容），三样都没有才提示「剪贴板是空的」，不调 paste:。
+static NSString *DHPasteBoardSummary(UIPasteboard *pb) {
+    NSArray *types = nil;
+    @try { types = pb.pasteboardTypes; } @catch (NSException *e) { types = nil; }
+    NSMutableArray *shortTypes = [NSMutableArray array];
+    for (NSString *t in types) {
+        if (shortTypes.count >= 4) { [shortTypes addObject:@"…"]; break; }
+        [shortTypes addObject:t];
+    }
+    return [NSString stringWithFormat:@"剪贴板 %ld 项 · 文字%@ 图片%@ 链接%@ · 类型 %@", (long)pb.numberOfItems,
+        pb.hasStrings ? @"有" : @"无", pb.hasImages ? @"有" : @"无", pb.hasURLs ? @"有" : @"无",
+        shortTypes.count ? [shortTypes componentsJoinedByString:@","] : @"无"];
+}
+static void DHPasteIMTapped(UIButton *sender) {
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    NSString *sum = DHPasteBoardSummary(pb);
+    if (!pb.hasStrings && !pb.hasImages && !pb.hasURLs) {
+        DHPasteToast(@"剪贴板是空的");
+        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：剪贴板是空的，没调用 paste: · %@", sum];
+        return;
+    }
+    DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
+    UIView *input = box.view;
+    if (!input.window) {
+        DHPasteToast(@"请先点一下输入框");
+        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：输入框 %@ 不在界面 · %@", DHPasteCls(input), sum];
+        return;
+    }
+    NSString *fr = @"原本就是第一响应者";
+    if (!input.isFirstResponder) {
+        BOOL ok = [input becomeFirstResponder];
+        fr = (ok && input.isFirstResponder) ? @"已激活为第一响应者" : @"激活第一响应者失败";
+    }
+    if (![input respondsToSelector:@selector(paste:)]) {
+        DHPasteToast(@"这个输入框不支持粘贴");
+        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：%@ 没有 paste: · %@ · %@", DHPasteCls(input), fr, sum];
+        return;
+    }
+    BOOL can = NO;
+    @try { can = [input canPerformAction:@selector(paste:) withSender:nil]; } @catch (NSException *e) { can = NO; }
+    NSString *text0 = [DHPasteTextOf(input) copy];
+    NSUInteger att0 = DHPasteAttachmentCount(input);
+    @try { [(UIResponder *)input paste:nil]; }
+    @catch (NSException *e) {
+        DHPasteToast(@"粘贴失败");
+        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：异常 %@ · 输入 %@ · %@ · %@", e.reason ?: @"?", DHPasteCls(input), fr, sum];
+        return;
+    }
+    NSString *base = [NSString stringWithFormat:@"私信 系统粘贴 · 输入 %@ · %@ · canPerform paste: %@ · %@",
+        DHPasteCls(input), fr, can ? @"YES" : @"NO", sum];
+    dhPasteTapProbe = base;
+    DHNoteLastAction(@"粘贴按钮私信系统粘贴");
+    __weak UIView *winput = input;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *in = winput;
+        if (!in || dhPasteTapProbe != base) return;   // 期间又点过别的就不覆盖
+        dhPasteTapProbe = [base stringByAppendingFormat:@" · 0.5秒后 文字 %lu→%lu 字 附件 %lu→%lu", (unsigned long)text0.length,
+            (unsigned long)DHPasteTextOf(in).length, (unsigned long)att0, (unsigned long)DHPasteAttachmentCount(in)];
+    });
+}
 @implementation DHPasteHelper
 + (instancetype)shared {
     static DHPasteHelper *h = nil;
@@ -26698,15 +26810,14 @@ static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
         [gen impactOccurred];
     } @catch (NSException *e) { }
     NSInteger site = [objc_getAssociatedObject(sender, &kDHPasteSiteKey) integerValue];
+    // v2.3-14：私信一律系统粘贴（在读剪贴板内容之前分流）
+    if (site == 2) {
+        DHPasteIMTapped(sender);
+        return;
+    }
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     NSString *text = pb.hasStrings ? pb.string : nil;
     if (!text.length) {
-        // v2.3-13：私信回到 v2.3-11：只插文字，没文字就提示「剪贴板没有文字」
-        if (site == 2) {
-            DHPasteToast(@"剪贴板没有文字");
-            dhPasteTapProbe = @"位置 2：剪贴板没有文字";
-            return;
-        }
         // v2.3-12：没文字 → 有图片走粘贴图片；完全空 → 「剪贴板是空的」；有别的内容 → 仍是「剪贴板没有文字」
         if (DHPastePasteboardHasImage(pb)) {
             dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：剪贴板是图片，走粘贴图片", (long)site];
