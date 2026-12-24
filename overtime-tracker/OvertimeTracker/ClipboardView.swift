@@ -595,9 +595,6 @@ struct ClipboardView: View {
         guard targetIdx != idx else { return }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             store.moveCategory(name, before: list[targetIdx])
-            if steps > 0, targetIdx + 1 < list.count {
-                store.moveCategory(name, before: list[targetIdx + 1])
-            }
         }
     }
 
@@ -818,10 +815,6 @@ struct ClipboardView: View {
         guard targetIdx != idx else { return }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             store.moveItem(item.id, before: list[targetIdx].id)
-            // 往下移时 moveItem 把它插到目标前面，补一位到目标后面
-            if steps > 0, targetIdx + 1 < list.count {
-                store.moveItem(item.id, before: list[targetIdx + 1].id)
-            }
         }
     }
 
