@@ -517,7 +517,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-11"
+#define DH_PLUGIN_VERSION @"2.3-12"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -16018,7 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -25719,6 +25719,7 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 // ivar _inputBarElementContainer / _rightButtons）。类和方法都存在才 %init；布局后异步合并成一次摆放，
 // 按钮 tag 防重复；开关关掉立即移除按钮并还原文字区 inset。点按：轻震，把剪贴板文字用 insertText: 插到光标处
 // （走键盘同一路径，抖音的 @/表情解析、发送按钮可用状态照常触发）；剪贴板没文字提示「剪贴板没有文字」。
+// v2.3-12：剪贴板是图片时先系统 paste:，没接住就存相册再打开抖音选图（见下方「粘贴图片」块）；收起态图标颜色改 alpha 加权取样 + 兜底，私信图标缩到语音的 85%。
 @interface DHPasteBox : NSObject
 @property (nonatomic, weak) UIView *view;
 @end
@@ -25737,6 +25738,10 @@ static char kDHPasteSiteKey;       // 按钮 → 位置 0/1/2
 static char kDHPasteInsetKey;      // 输入框 → @[抖音原值, 我们写的值]
 static char kDHPastePendingKey;    // 容器 → 已排队
 static char kDHPasteInkKey;        // 图片 → 取样颜色
+static char kDHPastePickerKey;     // v2.3-12：按钮 → DHPasteBox(抖音「图片」按钮 / 私信「+」按钮，粘贴图片兜底时去点它)
+static char kDHPasteHostKey;       // v2.3-12：按钮 → DHPasteBox(所在容器，系统粘贴后找新出现的图片预览)
+static char kDHPasteLastImgKey;    // v2.3-12：容器 → DHPasteBox(收起态认到的「图片」图标，展开态找不到时借用)
+static NSString *dhPasteImageProbe = nil;   // v2.3-12：诊断「最近粘贴图片」
 static NSHashTable *dhPasteContainers = nil;
 static NSString *dhPasteHookProbe = nil;
 static NSString *dhPasteSiteProbe[3] = {nil, nil, nil};
@@ -25841,30 +25846,84 @@ static UIColor *DHPasteInkOfImageView(UIImageView *iv) {
     if (!ctx) { free(buf); return nil; }
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
     CGContextRelease(ctx);
+    // v2.3-12：只算 alpha>0.5 的像素，按 alpha 加权（缓冲区是预乘的：Σ预乘值 / ΣA 即加权后的原色）
     double r = 0, g = 0, b = 0, a = 0;
     size_t n = 0;
     for (size_t i = 0; i < w * h; i++) {
         uint8_t A = buf[i * 4 + 3];
-        if (A < 160) continue;
-        r += buf[i * 4] * 255.0 / A; g += buf[i * 4 + 1] * 255.0 / A; b += buf[i * 4 + 2] * 255.0 / A;
+        if (A <= 128) continue;
+        r += buf[i * 4]; g += buf[i * 4 + 1]; b += buf[i * 4 + 2];
         a += A; n++;
     }
     free(buf);
-    if (!n) return nil;
-    UIColor *c = [UIColor colorWithRed:MIN(r / n, 255) / 255.0 green:MIN(g / n, 255) / 255.0 blue:MIN(b / n, 255) / 255.0 alpha:(a / n) / 255.0];
+    if (!n || a <= 0) return nil;
+    UIColor *c = [UIColor colorWithRed:MIN(r / a, 1.0) green:MIN(g / a, 1.0) blue:MIN(b / a, 1.0) alpha:(a / n) / 255.0];
     objc_setAssociatedObject(img, &kDHPasteInkKey, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return c;
 }
-// 抖音配色兜底：浅色 #161823、深色白，都 0.9。
+// 抖音配色兜底：浅色 #161823、深色白。v2.3-12：alpha 固定 1（v2.3-11 收起态图标看不见）。
 static UIColor *DHPasteFallbackInk(void) {
-    return DHDouyinIsDark() ? [UIColor colorWithWhite:1 alpha:0.9] : [UIColor colorWithRed:22 / 255.0 green:24 / 255.0 blue:35 / 255.0 alpha:0.9];
+    return DHDouyinIsDark() ? [UIColor whiteColor] : [UIColor colorWithRed:22 / 255.0 green:24 / 255.0 blue:35 / 255.0 alpha:1];
 }
-static UIImage *DHPasteSymbol(CGFloat iconH) {
-    if (iconH < 12) iconH = 12;
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:iconH * 0.8 weight:UIImageSymbolWeightRegular];
+// v2.3-12：颜色亮度 / 十六进制，给判定和诊断用。
+static BOOL DHPasteRGBA(UIColor *c, CGFloat *r, CGFloat *g, CGFloat *b, CGFloat *a) {
+    if (!c) return NO;
+    if ([c getRed:r green:g blue:b alpha:a]) return YES;
+    CGFloat wv = 0;
+    if ([c getWhite:&wv alpha:a]) { *r = *g = *b = wv; return YES; }
+    return NO;
+}
+static CGFloat DHPasteLuma(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (!DHPasteRGBA(c, &r, &g, &b, &a)) return -1;
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+static NSString *DHPasteHex(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (!DHPasteRGBA(c, &r, &g, &b, &a)) return @"无";
+    return [NSString stringWithFormat:@"#%02X%02X%02X α%.2f", (int)lround(r * 255), (int)lround(g * 255), (int)lround(b * 255), a];
+}
+// v2.3-12：按钮背后的底色 = 往上找第一个有不透明背景色的视图。
+static UIColor *DHPasteBackdrop(UIView *v) {
+    for (NSInteger i = 0; v && i < 12; v = v.superview, i++) {
+        UIColor *bg = v.backgroundColor;
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if (bg && DHPasteRGBA(bg, &r, &g, &b, &a) && a > 0.3) return bg;
+    }
+    return nil;
+}
+// v2.3-12：取样色不可靠（alpha<0.5 或与底色亮度太接近）就用抖音配色；最终 alpha 一律 1。why 给诊断。
+static UIColor *DHPasteResolveInk(UIColor *raw, UIView *host, NSString **why) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    UIColor *bg = DHPasteBackdrop(host);
+    CGFloat bl = DHPasteLuma(bg);
+    NSString *w = nil;
+    if (!raw || !DHPasteRGBA(raw, &r, &g, &b, &a)) w = @"没取到色→兜底";
+    else if (a < 0.5) w = [NSString stringWithFormat:@"取样 %@ 太透明→兜底", DHPasteHex(raw)];
+    else if (bl >= 0 && fabs(DHPasteLuma(raw) - bl) < 0.2) w = [NSString stringWithFormat:@"取样 %@ 与底色 %@ 太近→兜底", DHPasteHex(raw), DHPasteHex(bg)];
+    if (w) { if (why) *why = w; return DHPasteFallbackInk(); }
+    if (why) *why = [NSString stringWithFormat:@"取样 %@（底色 %@）", DHPasteHex(raw), DHPasteHex(bg)];
+    return [UIColor colorWithRed:r green:g blue:b alpha:1];
+}
+// v2.3-12：图标图片实际显示尺寸（center 模式按图片原尺寸，其余按视图尺寸里等比放下）。
+static CGSize DHPasteGlyphSizeOf(UIImageView *iv) {
+    if (!iv) return CGSizeZero;
+    CGSize bs = iv.bounds.size, is = iv.image.size;
+    if (is.width < 1 || is.height < 1) return bs;
+    if (iv.contentMode == UIViewContentModeCenter) return CGSizeMake(MIN(is.width, bs.width), MIN(is.height, bs.height));
+    if (iv.contentMode == UIViewContentModeScaleToFill) return bs;
+    CGFloat k = MIN(bs.width / is.width, bs.height / is.height);
+    return CGSizeMake(is.width * k, is.height * k);
+}
+// v2.3-12：剪贴板符号等比放进 box（宽高都不超），模板渲染，颜色走 tintColor。
+static UIImage *DHPasteSymbol(CGSize box) {
+    if (box.width < 12) box.width = 12;
+    if (box.height < 12) box.height = 12;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightRegular];
     UIImage *img = [UIImage systemImageNamed:@"doc.on.clipboard" withConfiguration:cfg];
-    if (img.size.height > 1 && fabs(img.size.height - iconH) > 1) {
-        cfg = [UIImageSymbolConfiguration configurationWithPointSize:iconH * 0.8 * iconH / img.size.height weight:UIImageSymbolWeightRegular];
+    if (img.size.width > 1 && img.size.height > 1) {
+        CGFloat k = MIN(box.width / img.size.width, box.height / img.size.height);
+        cfg = [UIImageSymbolConfiguration configurationWithPointSize:20 * k weight:UIImageSymbolWeightRegular];
         img = [UIImage systemImageNamed:@"doc.on.clipboard" withConfiguration:cfg] ?: img;
     }
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
@@ -25927,7 +25986,7 @@ static UIButton *DHPasteButtonFor(UIView *container) {
     objc_setAssociatedObject(container, &kDHPasteButtonKey, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return b;
 }
-static void DHPastePlace(UIButton *b, UIView *host, CGRect frameInHost, CGFloat iconH, UIColor *ink) {
+static NSString *DHPastePlace(UIButton *b, UIView *host, CGRect frameInHost, CGSize glyph, UIColor *ink) {
     if (b.superview != host) {
         [b removeFromSuperview];
         // 同一宿主里旧版本残留的按钮（容器换了）先清掉
@@ -25936,15 +25995,24 @@ static void DHPastePlace(UIButton *b, UIView *host, CGRect frameInHost, CGFloat 
         [host addSubview:b];
     }
     if (!CGRectEqualToRect(b.frame, frameInHost)) b.frame = frameInHost;
-    NSNumber *h = objc_getAssociatedObject(b, &kDHPasteInkKey);
-    if (!h || fabs(h.doubleValue - iconH) > 0.5) {
-        [b setImage:DHPasteSymbol(iconH) forState:UIControlStateNormal];
-        objc_setAssociatedObject(b, &kDHPasteInkKey, @(iconH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSValue *h = objc_getAssociatedObject(b, &kDHPasteInkKey);
+    if (![h isKindOfClass:[NSValue class]] || fabs(h.CGSizeValue.width - glyph.width) > 0.5 || fabs(h.CGSizeValue.height - glyph.height) > 0.5) {
+        [b setImage:DHPasteSymbol(glyph) forState:UIControlStateNormal];
+        objc_setAssociatedObject(b, &kDHPasteInkKey, [NSValue valueWithCGSize:glyph], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    UIColor *c = ink ?: DHPasteFallbackInk();
+    NSString *why = nil;
+    UIColor *c = DHPasteResolveInk(ink, host, &why);   // v2.3-12：不可靠就兜底，alpha=1
     if (![b.tintColor isEqual:c]) b.tintColor = c;
+    // v2.3-12：强制可见（抖音的外观代理/父视图动画可能改 alpha/hidden）
     if (b.hidden) b.hidden = NO;
+    if (b.alpha < 1) b.alpha = 1;
+    b.imageView.hidden = NO;
+    b.imageView.alpha = 1;
+    b.imageView.contentMode = UIViewContentModeCenter;
     [host bringSubviewToFront:b];
+    UIImage *gi = [b imageForState:UIControlStateNormal];
+    return [NSString stringWithFormat:@"图标色 %@ · 图标 %.0f×%.0f（目标 %.0f×%.0f）· 按钮 α%.2f%@ · 宿主 %@", why ?: @"?",
+        gi.size.width, gi.size.height, glyph.width, glyph.height, b.alpha, b.hidden ? @" 隐藏" : @"", NSStringFromClass([host class])];
 }
 static void DHPasteSetTarget(UIButton *b, UIView *input, UIView *field, NSInteger site) {
     DHPasteBox *box = objc_getAssociatedObject(b, &kDHPasteTargetKey);
@@ -25955,6 +26023,24 @@ static void DHPasteSetTarget(UIButton *b, UIView *input, UIView *field, NSIntege
     if (!fb) { fb = [DHPasteBox new]; objc_setAssociatedObject(b, &kDHPasteFieldKey, fb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     fb.view = field;
     objc_setAssociatedObject(b, &kDHPasteSiteKey, @(site), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+// v2.3-12：记下容器和「去哪里选图」的按钮（评论=图片按钮，私信=+ 按钮），粘贴图片走兜底时用。
+static void DHPasteSetExtras(UIButton *b, UIView *container, UIView *picker) {
+    DHPasteBox *hb = objc_getAssociatedObject(b, &kDHPasteHostKey);
+    if (!hb) { hb = [DHPasteBox new]; objc_setAssociatedObject(b, &kDHPasteHostKey, hb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    hb.view = container;
+    DHPasteBox *pb = objc_getAssociatedObject(b, &kDHPastePickerKey);
+    if (!pb) { pb = [DHPasteBox new]; objc_setAssociatedObject(b, &kDHPastePickerKey, pb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    pb.view = picker;
+}
+// v2.3-12：图标看起来是不是「图片/相册」入口（无障碍标签/标识里带图片、相册、照片等字样）。
+static BOOL DHPasteLooksLikeImageIcon(UIView *v) {
+    NSArray *keys = @[@"图片", @"相册", @"照片", @"image", @"Image", @"photo", @"Photo", @"album", @"Album", @"picture", @"Picture"];
+    for (UIView *x = v; x && x != v.superview.superview; x = x.superview) {
+        NSString *a = [NSString stringWithFormat:@"%@ %@", x.accessibilityLabel ?: @"", x.accessibilityIdentifier ?: @""];
+        for (NSString *k in keys) if ([a rangeOfString:k].location != NSNotFound) return YES;
+    }
+    return NO;
 }
 static void DHPasteNoteSite(NSInteger site, NSString *probe) {
     if (site < 0 || site > 2) return;
@@ -26013,12 +26099,18 @@ static void DHPasteApplyComment(UIView *container) {
         }
         UIImageView *aiv = DHPasteIconImageView(anchor);
         CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ar) * 0.6;
-        DHPastePlace(b, host, [container convertRect:pr toView:host], iconH, aiv ? DHPasteInkOfImageView(aiv) : nil);
+        CGSize glyph = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);   // v2.3-12：和图片图标的图同尺寸
+        NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil);
         DHPasteSetTarget(b, input, field, 0);
+        DHPasteSetExtras(b, container, anchor);   // v2.3-12：收起态 anchor 就是「图片」图标
+        DHPasteBox *lb = objc_getAssociatedObject(container, &kDHPasteLastImgKey);
+        if (!lb) { lb = [DHPasteBox new]; objc_setAssociatedObject(container, &kDHPasteLastImgKey, lb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        lb.view = anchor;
         if (input) DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
         DHPasteShrinkLabels(container, pr);
-        DHPasteNoteSite(0, [NSString stringWithFormat:@"容器 %@ · 输入 %@ · 图片图标 %@ %.0f×%.0f · 图标高 %.0f",
-            DHPasteCls(container), DHPasteCls(field), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar), iconH]);
+        DHPasteNoteSite(0, [NSString stringWithFormat:@"容器 %@ · 输入 %@ · 图片图标 %@ %.0f×%.0f · 图标图 %@ %.0f×%.0f%@ · %@",
+            DHPasteCls(container), DHPasteCls(field), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar),
+            DHPasteCls(aiv), glyph.width, glyph.height, aiv.image.renderingMode == UIImageRenderingModeAlwaysTemplate ? @" 模板" : @"", look]);
         return;
     }
     if (!input) {
@@ -26035,12 +26127,22 @@ static void DHPasteApplyComment(UIView *container) {
     CGRect ir = input.frame;
     CGFloat cy = CGRectGetMinY(ir) + MIN(CGRectGetHeight(ir), 72) / 2;
     CGRect pr = CGRectMake(CGRectGetMaxX(ir) - side - 2, cy - side / 2, side, side);
-    DHPastePlace(b, host, pr, iconH, tiv ? DHPasteInkOfImageView(tiv) : nil);
+    NSString *look = DHPastePlace(b, host, pr, tiv ? DHPasteGlyphSizeOf(tiv) : CGSizeMake(iconH, iconH), tiv ? DHPasteInkOfImageView(tiv) : nil);
     DHPasteSetTarget(b, input, input, 1);
+    {   // v2.3-12：展开态的「图片」入口：工具栏/输入行里标签像图片的图标，没有就借收起态认到的（还显示着才用）
+        UIView *pick = nil;
+        for (UIView *v in toolbar) if (DHPasteLooksLikeImageIcon(v)) { pick = v; break; }
+        if (!pick) for (UIView *v in row) if (DHPasteLooksLikeImageIcon(v)) { pick = v; break; }
+        if (!pick) {
+            DHPasteBox *lb = objc_getAssociatedObject(container, &kDHPasteLastImgKey);
+            if (lb.view.window && DHPasteShown(lb.view, container)) pick = lb.view;
+        }
+        DHPasteSetExtras(b, container, pick);
+    }
     DHPasteSetRightLimit(input, [host convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
     DHPasteShrinkLabels(container, [host convertRect:pr toView:container]);
-    DHPasteNoteSite(1, [NSString stringWithFormat:@"容器 %@ · 输入 %@ %.0f×%.0f · 工具栏图标 %@ · 图标高 %.0f",
-        DHPasteCls(container), DHPasteCls(input), CGRectGetWidth(ir), CGRectGetHeight(ir), DHPasteCls(tb), iconH]);
+    DHPasteNoteSite(1, [NSString stringWithFormat:@"容器 %@ · 输入 %@ %.0f×%.0f · 工具栏图标 %@ · 图标高 %.0f · %@",
+        DHPasteCls(container), DHPasteCls(input), CGRectGetWidth(ir), CGRectGetHeight(ir), DHPasteCls(tb), iconH, look]);
 }
 // 私信输入栏：语音按钮 = 右侧按钮里最左的那个。
 static void DHPasteApplyIM(UIView *container, id component) {
@@ -26080,6 +26182,7 @@ static void DHPasteApplyIM(UIView *container, id component) {
         CGRect nr = [rights[1] convertRect:((UIView *)rights[1]).bounds toView:container];
         gap = MIN(MAX(CGRectGetMinX(nr) - CGRectGetMaxX(ar), 0), 24);
     }
+    gap += 4;   // v2.3-12：和语音按钮再留点距离（真机上贴太近）
     CGRect pr = CGRectMake(CGRectGetMinX(ar) - gap - CGRectGetWidth(ar), CGRectGetMinY(ar), CGRectGetWidth(ar), CGRectGetHeight(ar));
     CGRect ir = [input convertRect:input.bounds toView:container];
     b = DHPasteButtonFor(container);
@@ -26091,12 +26194,26 @@ static void DHPasteApplyIM(UIView *container, id component) {
     UIImageView *aiv = DHPasteIconImageView(anchor);
     CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ar) * 0.6;
     UIView *host = anchor.superview;
-    DHPastePlace(b, host, [container convertRect:pr toView:host], iconH, aiv ? DHPasteInkOfImageView(aiv) : nil);
+    // v2.3-12：图标缩到语音图标的 85%（点按区域不变）
+    CGSize vg = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);
+    CGSize glyph = CGSizeMake(vg.width * 0.85, vg.height * 0.85);
+    NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil);
     DHPasteSetTarget(b, input, input, 2);
+    {   // v2.3-12：私信「+」按钮：标签带 更多/加号/+ 的，否则右侧按钮里最右的（最左的是语音）
+        UIView *plus = nil;
+        for (UIView *v in rights) {
+            NSString *a = [NSString stringWithFormat:@"%@ %@", v.accessibilityLabel ?: @"", v.accessibilityIdentifier ?: @""];
+            if ([a rangeOfString:@"更多"].location != NSNotFound || [a rangeOfString:@"加号"].location != NSNotFound
+                || [a rangeOfString:@"+"].location != NSNotFound || [a rangeOfString:@"more" options:NSCaseInsensitiveSearch].location != NSNotFound
+                || [a rangeOfString:@"plus" options:NSCaseInsensitiveSearch].location != NSNotFound) { plus = v; break; }
+        }
+        if (!plus && rights.count >= 2) plus = rights.lastObject;
+        DHPasteSetExtras(b, container, plus);
+    }
     DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
     DHPasteShrinkLabels(container, pr);
-    DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 图标高 %.0f",
-        DHPasteCls(component), DHPasteCls(container), DHPasteCls(input), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar), src, iconH]);
+    DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 语音图 %.0f×%.0f · %@",
+        DHPasteCls(component), DHPasteCls(container), DHPasteCls(input), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar), src, vg.width, vg.height, look]);
 }
 // 布局回调里调用：同一容器一轮 runloop 只摆一次。kind 0 评论，1 私信。
 static void DHPasteScheduleApply(UIView *container, NSInteger kind, id component) {
@@ -26154,6 +26271,211 @@ static BOOL DHPasteInsert(UIView *v, NSString *text) {
     [(id<UIKeyInput>)v insertText:text];   // 和键盘输入同一路径，抖音代理照常收到
     return YES;
 }
+// ---------- v2.3-12：粘贴按钮也能粘贴图片 ----------
+// 剪贴板没有文字但有图片（UIImage，或 GIF/PNG/JPEG/HEIC 数据）时：
+//  第一步：目标输入框 canPerformAction:paste: 为 YES 就让系统/抖音自己 paste:，0.5 秒后看有没有接住
+//          （文字没变但顶层页面换了 / 输入框富文本多了 NSTextAttachment / 容器里多了带图的图片视图）；
+//  第二步（没接住时兜底）：存进相册（只申请「仅添加」权限；GIF 用 PHAssetCreationRequest 原数据保存保留动画），
+//          再打开抖音自己的选图：评论 = 点「图片」按钮；私信 = 点「+」再找面板里的「相册/照片」。
+// 没文字也没图：剪贴板完全空提示「剪贴板是空的」，有别的内容（链接/文件等）仍提示「剪贴板没有文字」。
+static NSArray *DHPasteImageTypes(void) {
+    return @[@"com.compuserve.gif", @"public.gif", @"public.heic", @"public.heif", @"public.png", @"public.jpeg", @"public.jpg"];
+}
+// 只看类型，不读内容（读内容会触发 iOS 的「允许粘贴」提示）。
+static BOOL DHPastePasteboardHasImage(UIPasteboard *pb) {
+    if (pb.hasImages) return YES;
+    return [pb containsPasteboardTypes:DHPasteImageTypes()];
+}
+// 读出图片原数据：GIF 优先（保留动画），然后 HEIC/PNG/JPEG 原数据，最后 UIImage 转 JPEG。
+static NSData *DHPastePasteboardImageData(UIPasteboard *pb, BOOL *isGif, NSString **uti) {
+    for (NSString *t in DHPasteImageTypes()) {
+        NSData *d = nil;
+        @try { d = [pb dataForPasteboardType:t]; } @catch (NSException *e) { d = nil; }
+        if (d.length) {
+            BOOL gif = [t rangeOfString:@"gif"].location != NSNotFound;
+            if (isGif) *isGif = gif;
+            if (uti) *uti = gif ? @"com.compuserve.gif" : t;
+            return d;
+        }
+    }
+    UIImage *img = pb.image;
+    if (!img) return nil;
+    if (isGif) *isGif = NO;
+    if (uti) *uti = @"public.jpeg";
+    return UIImageJPEGRepresentation(img, 0.95);
+}
+static NSUInteger DHPasteAttachmentCount(UIView *input) {
+    NSAttributedString *at = nil;
+    if ([input respondsToSelector:@selector(attributedText)]) {
+        @try { at = [(id)input attributedText]; } @catch (NSException *e) { at = nil; }
+    }
+    if (![at isKindOfClass:[NSAttributedString class]] || !at.length) return 0;
+    __block NSUInteger n = 0;
+    [at enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0, at.length) options:0 usingBlock:^(id v, NSRange r, BOOL *stop) {
+        if (v) n++;
+    }];
+    return n;
+}
+static NSString *DHPasteTextOf(UIView *input) {
+    if ([input respondsToSelector:@selector(text)]) {
+        @try { id t = [(id)input text]; if ([t isKindOfClass:[NSString class]]) return t; } @catch (NSException *e) { }
+    }
+    return @"";
+}
+static NSUInteger DHPasteImageViewCount(UIView *v, NSInteger depth) {
+    if (!v || depth > 16 || v.hidden || v.alpha < 0.01 || v.tag == kDHPasteButtonTag) return 0;
+    NSUInteger n = ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image
+        && CGRectGetWidth(v.bounds) >= 30 && CGRectGetHeight(v.bounds) >= 30) ? 1 : 0;   // 小图标不算，预览图一般较大
+    for (UIView *s in v.subviews) n += DHPasteImageViewCount(s, depth + 1);
+    return n;
+}
+// 面板里按文字找「相册/照片」入口。
+static UIView *DHPasteFindTitled(UIView *v, NSArray *titles, NSInteger depth) {
+    if (!v || depth > 22 || v.hidden || v.alpha < 0.01 || !v.window) return nil;
+    NSString *t = nil;
+    if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+    else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+    NSString *ax = v.accessibilityLabel;
+    for (NSString *k in titles) {
+        if ((t && [t isEqualToString:k]) || (ax && [ax isEqualToString:k])) return v;
+    }
+    for (UIView *s in v.subviews.reverseObjectEnumerator) {
+        UIView *f = DHPasteFindTitled(s, titles, depth + 1);
+        if (f) return f;
+    }
+    return nil;
+}
+static NSString *dhPasteImageSites[3] = {@"评论收起", @"评论展开", @"私信"};
+static NSString *DHPasteSiteName(NSInteger site) { return (site >= 0 && site <= 2) ? dhPasteImageSites[site] : @"?"; }
+static void DHPasteNoteImage(NSString *how, NSInteger site, NSString *detail) {
+    dhPasteImageProbe = [NSString stringWithFormat:@"方式=%@ 位置=%@ %@", how, DHPasteSiteName(site), detail ?: @""];
+}
+// 存相册：iOS 14+ 申请「仅添加」权限。done(成功, 错误说明) 在主线程回调。
+static void DHPasteSaveImageData(NSData *data, BOOL isGif, NSString *uti, void (^done)(BOOL ok, BOOL denied, NSString *err)) {
+    void (^write)(void) = ^{
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            PHAssetCreationRequest *req = [PHAssetCreationRequest creationRequestForAsset];
+            PHAssetResourceCreationOptions *opt = [PHAssetResourceCreationOptions new];
+            opt.uniformTypeIdentifier = uti;
+            opt.originalFilename = isGif ? @"DYGlow-paste.gif" : nil;
+            [req addResourceWithType:PHAssetResourceTypePhoto data:data options:opt];
+        } completionHandler:^(BOOL success, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ done(success, NO, error.localizedDescription); });
+        }];
+    };
+    PHAuthorizationStatus st;
+    if (@available(iOS 14, *)) st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
+    else st = [PHPhotoLibrary authorizationStatus];
+    if (st == PHAuthorizationStatusAuthorized || st == PHAuthorizationStatusLimited) { write(); return; }
+    if (st != PHAuthorizationStatusNotDetermined) { done(NO, YES, @"权限被拒"); return; }
+    void (^after)(PHAuthorizationStatus) = ^(PHAuthorizationStatus s) {
+        if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) write();
+        else dispatch_async(dispatch_get_main_queue(), ^{ done(NO, YES, @"用户没给权限"); });
+    };
+    if (@available(iOS 14, *)) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:after];
+    else [PHPhotoLibrary requestAuthorization:after];
+}
+// 第二步：存相册后打开抖音选图。
+static void DHPasteImageFallback(UIButton *sender, NSInteger site, NSString *step1) {
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    BOOL isGif = NO;
+    NSString *uti = nil;
+    NSData *data = DHPastePasteboardImageData(pb, &isGif, &uti);
+    if (!data.length) {
+        DHPasteToast(@"剪贴板里的图片读不出来");
+        DHPasteNoteImage(@"失败", site, [NSString stringWithFormat:@"%@；读不到图片数据", step1]);
+        return;
+    }
+    DHPasteBox *pkb = objc_getAssociatedObject(sender, &kDHPastePickerKey);
+    __weak UIView *wpicker = pkb.view;
+    NSString *meta = [NSString stringWithFormat:@"%@ %luKB", uti, (unsigned long)(data.length / 1024)];
+    DHPasteSaveImageData(data, isGif, uti, ^(BOOL ok, BOOL denied, NSString *err) {
+        if (!ok) {
+            DHPasteToast(denied ? @"没有相册权限" : @"图片存入相册失败");
+            DHPasteNoteImage(@"失败", site, [NSString stringWithFormat:@"%@；%@；存相册失败 %@", step1, meta, err ?: @"?"]);
+            return;
+        }
+        UIView *picker = wpicker;
+        if (site == 2) {
+            // 私信：点「+」，再找面板里的「相册/照片」
+            if (!picker.window || !DHFavFireTap(picker)) {
+                DHPasteToast(@"图片已存入相册，从相册选择即可");
+                DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；没找到 + 按钮（%@）", step1, meta, DHPasteCls(picker)]);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *album = DHPasteFindTitled(DHKeyWindow(), @[@"相册", @"照片"], 0);
+                if (album && DHFavFireTap(album)) {
+                    DHPasteToast(@"图片已存入相册");
+                    DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点 + → %@「%@」", step1, meta,
+                        DHPasteCls(album), [album isKindOfClass:[UILabel class]] ? ((UILabel *)album).text : (album.accessibilityLabel ?: @"")]);
+                } else {
+                    DHPasteToast(@"图片已存入相册，从相册选择即可");
+                    DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点 + %@，面板里没找到相册/照片", step1, meta, DHPasteCls(picker)]);
+                }
+            });
+            return;
+        }
+        // 评论：点「图片」按钮
+        if (picker.window && DHFavFireTap(picker)) {
+            DHPasteToast(@"图片已存入相册");
+            DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点图片按钮 %@", step1, meta, DHPasteCls(picker)]);
+        } else {
+            DHPasteToast(@"图片已存入相册，从相册选择即可");
+            DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；没找到/点不动图片按钮（%@）", step1, meta, DHPasteCls(picker)]);
+        }
+    });
+}
+// 入口：剪贴板有图片。先试系统粘贴，0.5 秒后判定，没接住走兜底。
+static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
+    DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
+    UIView *input = box.view;
+    DHPasteBox *hb = objc_getAssociatedObject(sender, &kDHPasteHostKey);
+    UIView *container = hb.view;
+    if (!input.window) {
+        DHPasteImageFallback(sender, site, @"系统粘贴: 输入框不在界面");
+        return;
+    }
+    if (!input.isFirstResponder) [input becomeFirstResponder];
+    BOOL can = NO;
+    @try { can = [input canPerformAction:@selector(paste:) withSender:nil]; } @catch (NSException *e) { can = NO; }
+    if (!can) {
+        DHPasteImageFallback(sender, site, [NSString stringWithFormat:@"系统粘贴: %@ 不接受 paste:", DHPasteCls(input)]);
+        return;
+    }
+    NSString *text0 = [DHPasteTextOf(input) copy];
+    NSUInteger att0 = DHPasteAttachmentCount(input);
+    UIViewController *top0 = DHTopViewController();
+    NSUInteger img0 = DHPasteImageViewCount(container ?: input.superview, 0);
+    @try { [(id)input paste:nil]; }
+    @catch (NSException *e) {
+        DHPasteImageFallback(sender, site, [NSString stringWithFormat:@"系统粘贴异常 %@", e.reason ?: @"?"]);
+        return;
+    }
+    __weak UIButton *ws = sender;
+    __weak UIView *winput = input, *wcont = container;
+    __weak UIViewController *wtop0 = top0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *in = winput;
+        NSString *text1 = in ? DHPasteTextOf(in) : @"";
+        NSUInteger att1 = in ? DHPasteAttachmentCount(in) : 0;
+        UIViewController *top1 = DHTopViewController();
+        NSUInteger img1 = DHPasteImageViewCount(wcont ?: in.superview, 0);
+        NSString *why = nil;
+        if (att1 > att0) why = [NSString stringWithFormat:@"富文本附件 %lu→%lu", (unsigned long)att0, (unsigned long)att1];
+        else if (top1 && top1 != wtop0) why = [NSString stringWithFormat:@"弹出 %@", DHPasteCls(top1)];
+        else if (img1 > img0) why = [NSString stringWithFormat:@"容器图片视图 %lu→%lu", (unsigned long)img0, (unsigned long)img1];
+        else if (![text1 isEqualToString:text0 ?: @""]) why = [NSString stringWithFormat:@"文字变了 %lu→%lu 字", (unsigned long)text0.length, (unsigned long)text1.length];
+        if (why) {
+            DHPasteNoteImage(@"系统粘贴", site, [NSString stringWithFormat:@"输入 %@；%@", DHPasteCls(in), why]);
+            DHNoteLastAction(@"粘贴按钮系统粘贴图片");
+            return;
+        }
+        UIButton *s = ws;
+        if (!s) { DHPasteNoteImage(@"失败", site, @"系统粘贴没反应，按钮已不在"); return; }
+        DHPasteImageFallback(s, site, [NSString stringWithFormat:@"系统粘贴: %@ 0.5秒无变化", DHPasteCls(in)]);
+    });
+}
 @implementation DHPasteHelper
 + (instancetype)shared {
     static DHPasteHelper *h = nil;
@@ -26170,8 +26492,15 @@ static BOOL DHPasteInsert(UIView *v, NSString *text) {
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     NSString *text = pb.hasStrings ? pb.string : nil;
     if (!text.length) {
-        DHPasteToast(@"剪贴板没有文字");
-        dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：剪贴板没有文字", (long)site];
+        // v2.3-12：没文字 → 有图片走粘贴图片；完全空 → 「剪贴板是空的」；有别的内容 → 仍是「剪贴板没有文字」
+        if (DHPastePasteboardHasImage(pb)) {
+            dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：剪贴板是图片，走粘贴图片", (long)site];
+            DHPasteImageTapped(sender, site);
+            return;
+        }
+        BOOL empty = pb.numberOfItems == 0 || pb.pasteboardTypes.count == 0;
+        DHPasteToast(empty ? @"剪贴板是空的" : @"剪贴板没有文字");
+        dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：%@", (long)site, empty ? @"剪贴板是空的" : @"剪贴板没有文字（有非文字非图片内容）"];
         return;
     }
     DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
@@ -26211,6 +26540,7 @@ static NSString *DHPasteReport(void) {
         [r appendFormat:@"  %@: 摆放 %ld 次 · %@\n", names[i], (long)dhPasteSiteCount[i], dhPasteSiteProbe[i] ?: @"（还没匹配到）"];
     }
     [r appendFormat:@"  最近点按: %@\n", dhPasteTapProbe ?: @"（没点过）"];
+    [r appendFormat:@"  最近粘贴图片: %@\n", dhPasteImageProbe ?: @"（还没粘贴过图片）"];   // v2.3-12
     return r;
 }
 
