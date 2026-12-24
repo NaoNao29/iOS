@@ -235,6 +235,13 @@ static void DHPrivacyNoteReadBlocked(NSString *source);
 static NSString *DHURReport(void);
 static void DHURSyncSwitch(void);
 static void DHURStart(void);
+// v2.3-11：输入框粘贴按钮（tag 309 键 DYGlowInputPasteButton）与右下角音乐图标（键 DYGlowHideMusicDisc 0/1/2）。
+static void DHPasteRefreshAll(void);
+static NSString *DHPasteReport(void);
+static NSInteger DHMusicDiscMode(void);
+static NSString *DHMusicDiscModeName(NSInteger mode);
+static void DHMusicDiscRefreshAll(void);
+static NSString *DHMusicDiscReport(void);
 static BOOL DHPrivacyIsBlockObject(id object);
 // v1.18 (item 13): global scale.
 static void DHGlobalScaleRefreshAll(void);
@@ -510,7 +517,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-10"
+#define DH_PLUGIN_VERSION @"2.3-11"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -1937,6 +1944,9 @@ DHShowPublishTimeEnabled()? @"开": @"关", DHShowPublishRegionEnabled()? @"开"
     [r appendString:DHURReport()];
     [r appendFormat:@"回消息列表 tab角标: %@\n", dhBadgeTabProbe ?: @"（未回过消息列表）"];
     [r appendFormat:@"保存去重: 2秒内重复已拦截 %ld 次\n探查: %@\n", (long)dhSaveDedupedCount, dhSaveDedupProbe ?: @"（未拦截过重复保存）"];
+    [r appendString:@"\n【输入框与右侧栏】\n"];   // v2.3-11
+    [r appendString:DHPasteReport()];
+    [r appendString:DHMusicDiscReport()];
     [r appendString:@"\n【个人主页精简】\n"];
     [r appendFormat:@"%@\n", DHProfileCleanStatusReport()];
     if (dhMediaSaveEntries.count) {
@@ -6916,6 +6926,7 @@ static void DHApplyCurrentSort(void) {
         case 300: key = @"DYGlowSmoothCursorEnabled"; break;
         case 305: key = @"DYGlowCaptionGapEnabled"; break;   // v2.3-2
         case 308: key = @"DYGlowUnreadFix"; break;           // v2.3-10: 未读修正
+        case 309: key = @"DYGlowInputPasteButton"; break;    // v2.3-11：输入框粘贴按钮
         // v1.23: tab-bar extras clear kill-switch.
         default: return;
     }
@@ -6946,6 +6957,7 @@ static void DHApplyCurrentSort(void) {
     }
     else if (sender.tag == 279 || sender.tag == 280 || sender.tag == 286) { DHBarRestoreIfNeeded(); DHBarSweepRun(); }
     else if (sender.tag == 305) DHGapPrefChanged();
+    else if (sender.tag == 309) DHPasteRefreshAll();   // v2.3-11：开=立即挂按钮，关=立即移除并还原文字区
     else if (sender.tag == 274 || sender.tag == 308) DHURSyncSwitch();   // v2.3-10: 274 off clears the read points; 308 off stops correcting now, on = next launch
     else if (sender.tag == 281 && sender.isOn) DHTwoFingerInstallIfNeeded();
     else if (sender.tag >= 291 && sender.tag <= 299) {
@@ -7065,11 +7077,11 @@ static NSString *DHDisplayModeName(NSInteger mode) {
     if (mode == 2) return @"移除";
     return @"显示";
 }
-static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger current, void (^setter)(NSInteger mode), void (^onChange)(void)) {
-    if (!vc) return;
+// v2.3-11：同一个三选一弹窗，选项名可自定（音乐图标用 不处理/隐藏/移除）。
+static void DHShowModePickerNamed(UIViewController *vc, NSString *title, NSArray<NSString *> *names, NSInteger current, void (^setter)(NSInteger mode), void (^onChange)(void)) {
+    if (!vc || names.count == 0) return;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *names = @[@"显示", @"隐藏", @"移除"];
-    for (NSInteger i = 0; i < 3; i++) {
+    for (NSInteger i = 0; i < (NSInteger)names.count; i++) {
         NSString *label = names[i];
         if (i == current) label = [@"✓ " stringByAppendingString:label];
         [ac addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
@@ -7079,6 +7091,9 @@ static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger cu
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
+}
+static void DHShowModePicker(UIViewController *vc, NSString *title, NSInteger current, void (^setter)(NSInteger mode), void (^onChange)(void)) {
+    DHShowModePickerNamed(vc, title, @[@"显示", @"隐藏", @"移除"], current, setter, onChange);
 }
 
 // ---------- v1.18 (item 4/5): Fig-4 glass option panel ----------
@@ -15311,6 +15326,8 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             return DHSettingsSwitchCell(tableView, @"丝滑光标", @"评论、分享、私信、搜索等输入框 · 默认关闭", @"cursorarrow", DHSmoothCursorEnabled(), 300);
         } else if (indexPath.row >= 4 && indexPath.row <= 7) {
             return DHSmoothCursorSliderCell(tableView, indexPath.row);
+        } else if (indexPath.row == 8) {   // v2.3-11：输入框粘贴按钮
+            return DHSettingsSwitchCell(tableView, @"输入框粘贴按钮", @"评论输入框、私信输入框加一个粘贴按钮 · 默认关闭", @"doc.on.clipboard", DHPrefBool(@"DYGlowInputPasteButton"), 309);
         }
     } else if (indexPath.section == 3) {
         // v1.15: DYKiller message list-top slimming.
@@ -15451,6 +15468,11 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
         }
         if (indexPath.row == 6) {
             return DHSettingsModeCell(tableView, @"全屏观看按钮", @"横屏视频中间的「全屏观看」", @"rectangle.landscape.rotate", DHDisplayModeForKey(@"DYGlowFullscreenEntryMode"));
+        }
+        if (indexPath.row == 9) {   // v2.3-11：右下角音乐图标（拍同款唱片），选项 不处理/隐藏/移除
+            UITableViewCell *c = DHSettingsModeCell(tableView, @"右下角音乐图标", @"右侧栏最下面的音乐唱片 / 拍同款", @"music.note", 0);
+            c.detailTextLabel.text = [NSString stringWithFormat:@"右侧栏最下面的音乐唱片 / 拍同款 · %@", DHMusicDiscModeName(DHMusicDiscMode())];
+            return c;
         }
         return DHSettingsNavCell(tableView, @"评论长按菜单", @"逐项开关", @"text.bubble");
     } else if (indexPath.section == 13) {
@@ -15917,6 +15939,13 @@ static void DHFullscreenEntryRefresh(void);   // v1.69
             [self dhPickDisplayModeWithTitle:@"左上角侧栏按钮" key:@"DYGlowHomeLeftSideMode" refresh:^{ DHHomeLeftSideRefresh(); }];
         } else if (indexPath.row == 6) {
             [self dhPickDisplayModeWithTitle:@"全屏观看按钮" key:@"DYGlowFullscreenEntryMode" refresh:^{ DHFullscreenEntryRefresh(); }];
+        } else if (indexPath.row == 9) {   // v2.3-11：音乐图标 不处理/隐藏/移除
+            __weak typeof(self) weakSelf = self;
+            DHShowModePickerNamed(self, @"右下角音乐图标", @[@"不处理", @"隐藏", @"移除"], DHMusicDiscMode(), ^(NSInteger mode) {
+                [DHDefaults() setObject:@(mode) forKey:@"DYGlowHideMusicDisc"];
+                [DHDefaults() synchronize]; DHPrefCacheReset();
+                [weakSelf.tableView reloadData];
+            }, ^{ DHMusicDiscRefreshAll(); });
         }
     }
 }
@@ -15989,7 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。", @"i": DHRows(2, @[@3, @4, @5, @6, @7])},
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -15997,6 +16026,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9: 首页与底栏 + 消息页 + 个人主页 merged into 页面精简
         case 4: return @[
             @{@"t": @"首页 · 顶部", @"f": @"首次打开首页时自动记录全部频道。左上角按钮：隐藏只藏图标、点原位置照样能打开侧栏；移除连按钮一起去掉。", @"i": @[@[@11, @0], @[@11, @5]]},
+            @{@"t": @"首页 · 右侧栏", @"f": @"右下角音乐唱片 / 拍同款：隐藏只是看不见、位置留着；移除后头像、点赞、评论、收藏、分享整列下移补上空位。视频和图文都生效。", @"i": @[@[@11, @9]]},   // v2.3-11
             @{@"t": @"首页 · 底栏", @"f": @"打开隐藏该项，关闭显示。隐藏后剩余按钮自动均分；“我”隐藏后设置入口也随之隐藏。", @"i": DHRowRange(5, 5)},
             @{@"t": @"首页 · 侧栏", @"f": @"", @"i": @[@[@10, @1]]},
             @{@"t": @"消息页 · 列表顶部", @"f": @"隐藏保留占位、只看不见；移除连占位一起去掉。", @"i": DHRowRange(3, 3)},
@@ -16303,6 +16333,11 @@ static BOOL gDHPanelSearchEditing = NO;
     ver.text = [NSString stringWithFormat:@"DYGlow v%@", DH_PLUGIN_VERSION];
     ver.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     ver.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    // v2.3-11：底栏去掉「诊断」后，长按版本号 0.5 秒进诊断页（轻震一下）。
+    ver.userInteractionEnabled = YES;
+    UILongPressGestureRecognizer *verPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(dhVersionLongPress:)];
+    verPress.minimumPressDuration = 0.5;
+    [ver addGestureRecognizer:verPress];
     UILabel *stat = [[UILabel alloc] init];
     NSMutableAttributedString *st = [[NSMutableAttributedString alloc] initWithString:@"● " attributes:@{NSForegroundColorAttributeName: [UIColor systemGreenColor], NSFontAttributeName: [UIFont systemFontOfSize:8]}];
     [st appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%lu 项设置 · 双指长按呼出", (unsigned long)uniq.count] attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.75], NSFontAttributeName: [UIFont systemFontOfSize:11 weight:UIFontWeightMedium]}]];
@@ -16402,7 +16437,8 @@ static BOOL gDHPanelSearchEditing = NO;
     fcard.tag = 0;
     fcard.translatesAutoresizingMaskIntoConstraints = NO;
     [footer addSubview:fcard];
-    NSArray *entries = @[@[@"关于插件", @"info.circle", @-3], @[@"诊断", @"stethoscope", @10], @[@"外观设置", @"paintpalette", @9]];
+    // v2.3-11：底栏只留「关于插件」「外观设置」两项均分；诊断改为长按顶部版本号进入。
+    NSArray *entries = @[@[@"关于插件", @"info.circle", @-3], @[@"外观设置", @"paintpalette", @9]];
     NSMutableArray *btns = [NSMutableArray array];
     for (NSInteger i = 0; i < (NSInteger)entries.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -16509,8 +16545,16 @@ static BOOL gDHPanelSearchEditing = NO;
 - (void)dhQuickEntry:(UIButton *)b {
     NSInteger i = b.tag - 9100;
     if (i == 0) [self dhOpenRow:@[@"关于插件", @"info.circle", @-3]];
-    else if (i == 1) [self dhOpenRow:@[@"诊断", @"stethoscope", @10]];   // v1.9-9: the 诊断 page, not the bare report
-    else [self dhOpenRow:@[@"外观与呼出", @"paintpalette", @9]];
+    else [self dhOpenRow:@[@"外观与呼出", @"paintpalette", @9]];   // v2.3-11：原 i==1 的诊断按钮已去掉
+}
+// v2.3-11：长按版本号 → 诊断页（与原底栏「诊断」按钮同一动作）。
+- (void)dhVersionLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen impactOccurred];
+    } @catch (NSException *e) { }
+    [self dhOpenRow:@[@"诊断", @"stethoscope", @10]];   // v1.9-9: the 诊断 page, not the bare report
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)tf {
     // v2.0-6: the results are already in the panel; return only closes the keyboard
@@ -16742,7 +16786,7 @@ static BOOL gDHPanelSearchEditing = NO;
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 5; }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-	return @"配置备份会导出 DYGlow 偏好设置 plist，可保存到“文件”；恢复只写入 DYGlow 配置。删除配置只清除 DYGlow 偏好设置，不影响抖音自身数据。诊断报告在设置页“诊断”里。";
+	return @"配置备份会导出 DYGlow 偏好设置 plist，可保存到“文件”；恢复只写入 DYGlow 配置。删除配置只清除 DYGlow 偏好设置，不影响抖音自身数据。诊断报告：三击“插件版本”进入。";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DHAboutCell"];
@@ -16897,6 +16941,29 @@ static BOOL gDHPanelSearchEditing = NO;
 	if (indexPath.row == 0) [self confirmDeleteConfig];
 	else if (indexPath.row == 1) [self exportConfigBackup];
 	else if (indexPath.row == 2) [self chooseConfigBackup];
+	else if (indexPath.row == 3) [self dhVersionRowTapped];   // v2.3-11：三击插件版本进诊断页
+}
+// v2.3-11：0.6 秒内连点三次「插件版本」打开诊断页（轻震一下）。
+- (void)dhVersionRowTapped {
+	static CFTimeInterval firstTap = 0;
+	static NSInteger taps = 0;
+	CFTimeInterval now = CACurrentMediaTime();
+	if (taps == 0 || now - firstTap > 0.6) { firstTap = now; taps = 0; }
+	taps++;
+	if (taps < 3) return;
+	taps = 0;
+	@try {
+		UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+		[gen impactOccurred];
+	} @catch (NSException *e) { }
+	DHSettingsListViewController *list = [[DHSettingsListViewController alloc] init];
+	list.groups = DHSettingsPage(10);
+	list.pageTitle = @"诊断";
+	if (self.navigationController) [self.navigationController pushViewController:list animated:YES];
+	else {
+		UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
+		[self presentViewController:nav animated:YES completion:nil];
+	}
 }
 @end
 
@@ -21561,6 +21628,96 @@ static BOOL DHTransformsNear(CGAffineTransform lhs, CGAffineTransform rhs, CGFlo
         && fabs(lhs.c - rhs.c) <= tolerance && fabs(lhs.d - rhs.d) <= tolerance
         && fabs(lhs.tx - rhs.tx) <= tolerance && fabs(lhs.ty - rhs.ty) <= tolerance;
 }
+// ---------- v2.3-11：右下角音乐图标（拍同款唱片）----------
+// 键 DYGlowHideMusicDisc：0 不处理 / 1 隐藏 / 2 移除，默认 0。
+// 音乐行 = 右侧栈里含 AWEMusicCoverButton 的那一个直接子视图（DYYY/DYKiller 同一类名）。
+// 隐藏：行 alpha 0、关交互，位置留着；移除：同样隐藏，再把整列右侧栈的下移量
+// （音乐行底边 − 上一行底边 = 唱片高度 + 间距）并进 DHGlobalScaleComposeStack 的 transform，
+// 跟缩放、时长上移、文案下移间隙一起合成，不改抖音自己的排布。只在音乐行是最底下一行时下移。
+static char kDHMusicDiscAlphaKey;   // 行：被我们隐藏前的 alpha
+static BOOL dhMusicDiscEverApplied = NO;
+static NSInteger dhMusicDiscHideCount = 0;
+static NSInteger dhMusicDiscShiftCount = 0;
+static NSString *dhMusicDiscProbe = nil;
+static NSInteger DHMusicDiscMode(void) {
+    NSInteger m = DHDisplayModeForKey(@"DYGlowHideMusicDisc");
+    return (m == 1 || m == 2) ? m : 0;
+}
+static NSString *DHMusicDiscModeName(NSInteger mode) {
+    if (mode == 1) return @"隐藏";
+    if (mode == 2) return @"移除";
+    return @"不处理";
+}
+static void DHMusicDiscRestoreRow(UIView *row) {
+    NSNumber *a = objc_getAssociatedObject(row, &kDHMusicDiscAlphaKey);
+    if (!a) return;
+    row.alpha = a.doubleValue;
+    row.userInteractionEnabled = YES;
+    objc_setAssociatedObject(row, &kDHMusicDiscAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static UIView *DHMusicDiscRowInStack(UIView *stack, UIView **outCover) {
+    static Class coverCls = Nil;
+    if (!coverCls) coverCls = NSClassFromString(@"AWEMusicCoverButton");
+    if (!coverCls) return nil;
+    NSMutableArray *found = [NSMutableArray array];
+    DHFindViewsOfClass(stack, coverCls, found);
+    for (UIView *cover in found) {
+        UIView *row = cover;
+        while (row.superview && row.superview != stack) row = row.superview;
+        if (row.superview == stack) { if (outCover) *outCover = cover; return row; }
+    }
+    return nil;
+}
+// 右侧栈布局时调用：隐藏/还原音乐行，返回「移除」要下移的量（栈坐标，未乘缩放）。
+static CGFloat DHMusicDiscApplyStack(UIView *stack) {
+    NSInteger mode = DHMusicDiscMode();
+    if (mode == 0 && !dhMusicDiscEverApplied) return 0;
+    UIView *cover = nil;
+    UIView *row = DHMusicDiscRowInStack(stack, &cover);
+    for (UIView *sub in stack.subviews) {
+        if (sub != row || mode == 0) DHMusicDiscRestoreRow(sub);
+    }
+    if (mode == 0 || !row) return 0;
+    dhMusicDiscEverApplied = YES;
+    if (!objc_getAssociatedObject(row, &kDHMusicDiscAlphaKey)) {
+        objc_setAssociatedObject(row, &kDHMusicDiscAlphaKey, @(row.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dhMusicDiscHideCount++;
+    }
+    if (row.alpha != 0) row.alpha = 0;
+    if (row.userInteractionEnabled) row.userInteractionEnabled = NO;
+    CGFloat shift = 0;
+    NSString *why = @"";
+    if (mode == 2 && !row.hidden) {
+        CGFloat prevBottom = -CGFLOAT_MAX;
+        BOOL lowest = YES;
+        for (UIView *sub in stack.subviews) {
+            if (sub == row || sub.hidden || CGRectIsEmpty(sub.frame)) continue;
+            if (CGRectGetMinY(sub.frame) > CGRectGetMinY(row.frame) + 1) { lowest = NO; break; }
+            if (CGRectGetMaxY(sub.frame) <= CGRectGetMinY(row.frame) + 1) prevBottom = MAX(prevBottom, CGRectGetMaxY(sub.frame));
+        }
+        if (!lowest) why = @"·不是最底一行，未下移";
+        else if (prevBottom == -CGFLOAT_MAX) why = @"·上面没有行，未下移";
+        else shift = MAX(0, CGRectGetMaxY(row.frame) - prevBottom);
+    }
+    static __weak UIView *lastRow = nil;
+    static CGFloat lastShift = -1;
+    if (row == lastRow && fabs(shift - lastShift) < 0.5 && dhMusicDiscProbe) return shift;   // 探查串只在变化时重写
+    lastRow = row;
+    lastShift = shift;
+    dhMusicDiscProbe = [NSString stringWithFormat:@"按钮 %@ · 行 %@ 高 %.0f · 栈 %@%@%@",
+        NSStringFromClass([cover class]) ?: @"?", NSStringFromClass([row class]), CGRectGetHeight(row.frame),
+        NSStringFromClass([stack class]), shift > 0 ? [NSString stringWithFormat:@" · 下移 %.0fpt", shift] : @"", why];
+    return shift;
+}
+static void DHMusicDiscRefreshAll(void) {
+    DHGlobalScaleRefreshAll();   // 右侧栈重新布局并重算 transform
+}
+static NSString *DHMusicDiscReport(void) {
+    return [NSString stringWithFormat:@"音乐图标: %@（隐藏过 %ld 行，下移写入 %ld 次）%@\n", DHMusicDiscModeName(DHMusicDiscMode()),
+        (long)dhMusicDiscHideCount, (long)dhMusicDiscShiftCount,
+        dhMusicDiscProbe ? [@" 最近: " stringByAppendingString:dhMusicDiscProbe] : (NSClassFromString(@"AWEMusicCoverButton") ? @" 未见过音乐行" : @" AWEMusicCoverButton 类不存在")];
+}
+
 static BOOL DHGlobalScaleComposeStack(UIView *stack) {
     CGAffineTransform base;
     BOOL isRight = NO;
@@ -21569,8 +21726,12 @@ static BOOL DHGlobalScaleComposeStack(UIView *stack) {
     CGFloat gap = [objc_getAssociatedObject(stack, &kDHBarGapTyKey) doubleValue];
     CGAffineTransform target = base;
     target.ty += gap;   // v2.0-7: gap is composed with scale and duration lift
+    // v2.3-11：音乐图标「移除」时整列下移（栈内高度 × 纵向缩放 = 父视图里的下移量）。
+    CGFloat musicShift = isRight ? DHMusicDiscApplyStack(stack) : 0;
+    if (musicShift > 0) target.ty += musicShift * base.d;
     if (!DHTransformsNear(stack.transform, target, 0.01)) {
         stack.transform = target;
+        if (musicShift > 0) dhMusicDiscShiftCount++;   // v2.3-11
         dhGlobalScaleAppliedCount++;
         if (gap != 0) {
             dhGlobalScaleGapComposeWrites++;
@@ -25548,6 +25709,551 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 }
 @end
 
+// ---------- v2.3-11：输入框粘贴按钮 ----------
+// 开关「输入框粘贴按钮」tag 309 键 DYGlowInputPasteButton，默认关。三处：
+//  位置 0 评论输入框收起态（键盘没弹）：放在「图片」图标左边，尺寸/颜色抄图片按钮，输入区文字让开；
+//  位置 1 评论输入框展开态（键盘弹出）：放在输入框里面右端，textContainerInset.right 让文字在按钮前换行；
+//  位置 2 私信聊天页输入栏：放在语音按钮左边，文字区让开。
+// 类名按 41.x 参考 DYKiller 猜的：评论 AWECommentInputViewSwiftImpl.CommentInputContainerView（layoutSubviews / didMoveToWindow），
+// 私信 IESIMInputLayoutComponent（p_layoutInputViewsAfterAdjustButtons、pp_layoutSubviewsWithAnimated:context:，
+// ivar _inputBarElementContainer / _rightButtons）。类和方法都存在才 %init；布局后异步合并成一次摆放，
+// 按钮 tag 防重复；开关关掉立即移除按钮并还原文字区 inset。点按：轻震，把剪贴板文字用 insertText: 插到光标处
+// （走键盘同一路径，抖音的 @/表情解析、发送按钮可用状态照常触发）；剪贴板没文字提示「剪贴板没有文字」。
+@interface DHPasteBox : NSObject
+@property (nonatomic, weak) UIView *view;
+@end
+@implementation DHPasteBox
+@end
+@interface DHPasteHelper : NSObject
++ (instancetype)shared;
+- (void)dhPasteTapped:(UIButton *)sender;
+@end
+
+static const NSInteger kDHPasteButtonTag = 0x44475053;   // 'DGPS'
+static char kDHPasteButtonKey;     // 容器 → 按钮
+static char kDHPasteTargetKey;     // 按钮 → DHPasteBox(目标输入框)
+static char kDHPasteFieldKey;      // 按钮 → DHPasteBox(输入区：收起态可能只有占位文字)
+static char kDHPasteSiteKey;       // 按钮 → 位置 0/1/2
+static char kDHPasteInsetKey;      // 输入框 → @[抖音原值, 我们写的值]
+static char kDHPastePendingKey;    // 容器 → 已排队
+static char kDHPasteInkKey;        // 图片 → 取样颜色
+static NSHashTable *dhPasteContainers = nil;
+static NSString *dhPasteHookProbe = nil;
+static NSString *dhPasteSiteProbe[3] = {nil, nil, nil};
+static NSInteger dhPasteSiteCount[3] = {0, 0, 0};
+static NSString *dhPasteTapProbe = nil;
+
+static BOOL DHPasteEnabled(void) { return DHPrefBool(@"DYGlowInputPasteButton"); }
+
+static id DHPasteIvar(id obj, const char *name) {
+    if (!obj) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    const char *t = ivar_getTypeEncoding(iv);
+    if (!t || t[0] != '@') return nil;
+    return object_getIvar(obj, iv);
+}
+// 视图到 root 这一路都没被藏起来。
+static BOOL DHPasteShown(UIView *v, UIView *root) {
+    for (UIView *x = v; x; x = x.superview) {
+        if (x.hidden || x.alpha < 0.01) return NO;
+        if (x == root) return YES;
+    }
+    return NO;
+}
+static void DHPasteCollectInputs(UIView *v, UIView *root, NSMutableArray *out, NSInteger depth) {
+    if (!v || depth > 14 || v.hidden || v.alpha < 0.01 || v.tag == kDHPasteButtonTag) return;
+    if ([v isKindOfClass:[UITextView class]] || [v isKindOfClass:[UITextField class]]) {
+        if ([v isKindOfClass:[UITextView class]] && !((UITextView *)v).editable) return;
+        [out addObject:v];
+        return;
+    }
+    for (UIView *s in v.subviews) DHPasteCollectInputs(s, root, out, depth + 1);
+}
+// 容器里面积最大、看得见、可编辑的输入框。
+static UIView *DHPasteMainInput(UIView *root) {
+    NSMutableArray *all = [NSMutableArray array];
+    DHPasteCollectInputs(root, root, all, 0);
+    UIView *best = nil;
+    CGFloat area = 0;
+    for (UIView *v in all) {
+        CGFloat a = CGRectGetWidth(v.bounds) * CGRectGetHeight(v.bounds);
+        if (a > area) { area = a; best = v; }
+    }
+    return best;
+}
+// 收起态没有真输入框时，用最宽的那行占位文字当输入区。
+static UILabel *DHPastePlaceholderLabel(UIView *root) {
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UILabel class], labels);
+    UILabel *best = nil;
+    for (UILabel *l in labels) {
+        if (!l.text.length || !DHPasteShown(l, root)) continue;
+        if (CGRectGetWidth(l.bounds) < 80 || CGRectGetHeight(l.bounds) > 60) continue;
+        if (!best || CGRectGetWidth(l.bounds) > CGRectGetWidth(best.bounds)) best = l;
+    }
+    return best;
+}
+// 小图标候选：看得见、14-56pt 见方、可点（UIControl / 有手势 / 有图的 UIImageView），只取最外层。
+static void DHPasteCollectIcons(UIView *v, UIView *root, UIView *skip, NSMutableArray *out, NSInteger depth) {
+    if (!v || depth > 14 || v.hidden || v.alpha < 0.01 || v.tag == kDHPasteButtonTag) return;
+    if (skip && (v == skip || [v isDescendantOfView:skip])) return;
+    if (v != root) {
+        CGFloat w = CGRectGetWidth(v.bounds), h = CGRectGetHeight(v.bounds);
+        BOOL sized = w >= 14 && w <= 56 && h >= 14 && h <= 56 && w / h > 0.5 && w / h < 2.0;
+        BOOL tappable = [v isKindOfClass:[UIControl class]] || v.gestureRecognizers.count > 0
+            || ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image);
+        if (sized && tappable && ![v isKindOfClass:[UITextView class]] && ![v isKindOfClass:[UITextField class]]) {
+            [out addObject:v];
+            return;
+        }
+    }
+    for (UIView *s in v.subviews) DHPasteCollectIcons(s, root, skip, out, depth + 1);
+}
+static UIImageView *DHPasteIconImageView(UIView *icon) {
+    if ([icon isKindOfClass:[UIImageView class]] && ((UIImageView *)icon).image) return (UIImageView *)icon;
+    if ([icon isKindOfClass:[UIButton class]] && ((UIButton *)icon).imageView.image) return ((UIButton *)icon).imageView;
+    NSMutableArray *ivs = [NSMutableArray array];
+    DHFindViewsOfClass(icon, [UIImageView class], ivs);
+    UIImageView *best = nil;
+    for (UIImageView *iv in ivs) {
+        if (!iv.image || iv.hidden) continue;
+        if (!best || CGRectGetWidth(iv.bounds) > CGRectGetWidth(best.bounds)) best = iv;
+    }
+    return best;
+}
+// 图标的颜色：模板图取 tintColor；彩色图取不透明像素的平均色（缓存在图片上）。
+static UIColor *DHPasteInkOfImageView(UIImageView *iv) {
+    UIImage *img = iv.image;
+    if (!img) return nil;
+    if (img.renderingMode == UIImageRenderingModeAlwaysTemplate) return iv.tintColor;
+    UIColor *cached = objc_getAssociatedObject(img, &kDHPasteInkKey);
+    if (cached) return cached;
+    CGImageRef cg = img.CGImage;
+    if (!cg) return nil;
+    size_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+    if (w == 0 || h == 0 || w > 256 || h > 256) return nil;
+    uint8_t *buf = (uint8_t *)calloc(w * h * 4, 1);
+    if (!buf) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(buf); return nil; }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    double r = 0, g = 0, b = 0, a = 0;
+    size_t n = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        uint8_t A = buf[i * 4 + 3];
+        if (A < 160) continue;
+        r += buf[i * 4] * 255.0 / A; g += buf[i * 4 + 1] * 255.0 / A; b += buf[i * 4 + 2] * 255.0 / A;
+        a += A; n++;
+    }
+    free(buf);
+    if (!n) return nil;
+    UIColor *c = [UIColor colorWithRed:MIN(r / n, 255) / 255.0 green:MIN(g / n, 255) / 255.0 blue:MIN(b / n, 255) / 255.0 alpha:(a / n) / 255.0];
+    objc_setAssociatedObject(img, &kDHPasteInkKey, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return c;
+}
+// 抖音配色兜底：浅色 #161823、深色白，都 0.9。
+static UIColor *DHPasteFallbackInk(void) {
+    return DHDouyinIsDark() ? [UIColor colorWithWhite:1 alpha:0.9] : [UIColor colorWithRed:22 / 255.0 green:24 / 255.0 blue:35 / 255.0 alpha:0.9];
+}
+static UIImage *DHPasteSymbol(CGFloat iconH) {
+    if (iconH < 12) iconH = 12;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:iconH * 0.8 weight:UIImageSymbolWeightRegular];
+    UIImage *img = [UIImage systemImageNamed:@"doc.on.clipboard" withConfiguration:cfg];
+    if (img.size.height > 1 && fabs(img.size.height - iconH) > 1) {
+        cfg = [UIImageSymbolConfiguration configurationWithPointSize:iconH * 0.8 * iconH / img.size.height weight:UIImageSymbolWeightRegular];
+        img = [UIImage systemImageNamed:@"doc.on.clipboard" withConfiguration:cfg] ?: img;
+    }
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+static void DHPasteRestoreInset(UIView *v) {
+    if (![v isKindOfClass:[UITextView class]]) return;
+    UITextView *tv = (UITextView *)v;
+    NSArray *st = objc_getAssociatedObject(tv, &kDHPasteInsetKey);
+    if (!st) return;
+    UIEdgeInsets in = tv.textContainerInset;
+    if (fabs(in.right - [st[1] doubleValue]) < 0.5) { in.right = [st[0] doubleValue]; tv.textContainerInset = in; }
+    objc_setAssociatedObject(tv, &kDHPasteInsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+// 让文字在 x = limitX（输入框自身坐标）前结束；抖音改过 inset 就以抖音的新值为底。
+static void DHPasteSetRightLimit(UIView *v, CGFloat limitX) {
+    if (![v isKindOfClass:[UITextView class]]) return;
+    UITextView *tv = (UITextView *)v;
+    UIEdgeInsets in = tv.textContainerInset;
+    NSArray *st = objc_getAssociatedObject(tv, &kDHPasteInsetKey);
+    CGFloat base = in.right;
+    if (st && fabs(in.right - [st[1] doubleValue]) < 0.5) base = [st[0] doubleValue];
+    CGFloat want = MAX(base, CGRectGetWidth(tv.bounds) - limitX);
+    if (fabs(in.right - want) > 0.5) { in.right = want; tv.textContainerInset = in; }
+    objc_setAssociatedObject(tv, &kDHPasteInsetKey, @[@(base), @(want)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+// 和按钮同一行、伸到按钮下面的占位/文字 label 截短（只动 frame 布局的 label）。
+static void DHPasteShrinkLabels(UIView *root, CGRect pasteInRoot) {
+    NSMutableArray *labels = [NSMutableArray array];
+    DHFindViewsOfClass(root, [UILabel class], labels);
+    CGFloat limit = CGRectGetMinX(pasteInRoot) - 4;
+    for (UILabel *l in labels) {
+        if (!l.text.length || !l.translatesAutoresizingMaskIntoConstraints || !DHPasteShown(l, root)) continue;
+        CGRect r = [l convertRect:l.bounds toView:root];
+        if (CGRectGetMinX(r) >= limit || CGRectGetMaxX(r) <= limit) continue;
+        if (CGRectGetMaxY(r) < CGRectGetMinY(pasteInRoot) || CGRectGetMinY(r) > CGRectGetMaxY(pasteInRoot)) continue;
+        CGFloat w = CGRectGetWidth(l.frame) - (CGRectGetMaxX(r) - limit);
+        if (w < 20) continue;
+        CGRect f = l.frame;
+        f.size.width = w;
+        l.frame = f;
+        if (l.lineBreakMode != NSLineBreakByTruncatingTail) l.lineBreakMode = NSLineBreakByTruncatingTail;
+    }
+}
+static void DHPasteRemoveFrom(UIView *container) {
+    UIButton *b = objc_getAssociatedObject(container, &kDHPasteButtonKey);
+    if (!b) return;
+    DHPasteBox *box = objc_getAssociatedObject(b, &kDHPasteTargetKey);
+    DHPasteRestoreInset(box.view);
+    [b removeFromSuperview];
+    objc_setAssociatedObject(container, &kDHPasteButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static UIButton *DHPasteButtonFor(UIView *container) {
+    UIButton *b = objc_getAssociatedObject(container, &kDHPasteButtonKey);
+    if (b) return b;
+    b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.tag = kDHPasteButtonTag;
+    b.accessibilityLabel = @"粘贴";
+    b.imageView.contentMode = UIViewContentModeCenter;
+    [b addTarget:[DHPasteHelper shared] action:@selector(dhPasteTapped:) forControlEvents:UIControlEventTouchUpInside];
+    objc_setAssociatedObject(container, &kDHPasteButtonKey, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return b;
+}
+static void DHPastePlace(UIButton *b, UIView *host, CGRect frameInHost, CGFloat iconH, UIColor *ink) {
+    if (b.superview != host) {
+        [b removeFromSuperview];
+        // 同一宿主里旧版本残留的按钮（容器换了）先清掉
+        UIView *old = [host viewWithTag:kDHPasteButtonTag];
+        if (old && old != b && old.superview == host) [old removeFromSuperview];
+        [host addSubview:b];
+    }
+    if (!CGRectEqualToRect(b.frame, frameInHost)) b.frame = frameInHost;
+    NSNumber *h = objc_getAssociatedObject(b, &kDHPasteInkKey);
+    if (!h || fabs(h.doubleValue - iconH) > 0.5) {
+        [b setImage:DHPasteSymbol(iconH) forState:UIControlStateNormal];
+        objc_setAssociatedObject(b, &kDHPasteInkKey, @(iconH), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIColor *c = ink ?: DHPasteFallbackInk();
+    if (![b.tintColor isEqual:c]) b.tintColor = c;
+    if (b.hidden) b.hidden = NO;
+    [host bringSubviewToFront:b];
+}
+static void DHPasteSetTarget(UIButton *b, UIView *input, UIView *field, NSInteger site) {
+    DHPasteBox *box = objc_getAssociatedObject(b, &kDHPasteTargetKey);
+    if (box.view && box.view != input) DHPasteRestoreInset(box.view);
+    if (!box) { box = [DHPasteBox new]; objc_setAssociatedObject(b, &kDHPasteTargetKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    box.view = input;
+    DHPasteBox *fb = objc_getAssociatedObject(b, &kDHPasteFieldKey);
+    if (!fb) { fb = [DHPasteBox new]; objc_setAssociatedObject(b, &kDHPasteFieldKey, fb, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    fb.view = field;
+    objc_setAssociatedObject(b, &kDHPasteSiteKey, @(site), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void DHPasteNoteSite(NSInteger site, NSString *probe) {
+    if (site < 0 || site > 2) return;
+    dhPasteSiteCount[site]++;
+    dhPasteSiteProbe[site] = probe;
+}
+static NSString *DHPasteCls(id o) { return o ? NSStringFromClass([o class]) : @"无"; }
+
+// 评论输入区：判定收起/展开，摆按钮。
+static void DHPasteApplyComment(UIView *container) {
+    UIView *input = DHPasteMainInput(container);
+    UIView *field = input ?: DHPastePlaceholderLabel(container);
+    UIButton *b = objc_getAssociatedObject(container, &kDHPasteButtonKey);
+    if (!field || !DHPasteShown(field, container)) {
+        if (b) b.hidden = YES;
+        dhPasteSiteProbe[0] = [NSString stringWithFormat:@"容器 %@ 里没找到输入框/占位文字", DHPasteCls(container)];
+        return;
+    }
+    CGRect fr = [field convertRect:field.bounds toView:container];
+    NSMutableArray *icons = [NSMutableArray array];
+    DHPasteCollectIcons(container, container, field, icons, 0);
+    NSMutableArray *row = [NSMutableArray array], *below = [NSMutableArray array];
+    for (UIView *v in icons) {
+        CGRect r = [v convertRect:v.bounds toView:container];
+        if (CGRectGetMidY(r) >= CGRectGetMinY(fr) - 6 && CGRectGetMidY(r) <= CGRectGetMaxY(fr) + 6
+            && CGRectGetMinX(r) > CGRectGetMinX(fr) + CGRectGetWidth(fr) * 0.35) [row addObject:v];
+        else if (CGRectGetMinY(r) >= CGRectGetMaxY(fr) - 2) [below addObject:v];
+    }
+    NSComparator byX = ^NSComparisonResult(UIView *a, UIView *c) {
+        CGFloat ax = [a convertRect:a.bounds toView:nil].origin.x, cx = [c convertRect:c.bounds toView:nil].origin.x;
+        return ax < cx ? NSOrderedAscending : (ax > cx ? NSOrderedDescending : NSOrderedSame);
+    };
+    [row sortUsingComparator:byX];
+    // 展开态工具栏 = 输入框下方最近的一行图标（下面还可能有表情条），取这一行最左的
+    CGFloat nearY = CGFLOAT_MAX;
+    for (UIView *v in below) nearY = MIN(nearY, CGRectGetMidY([v convertRect:v.bounds toView:container]));
+    NSMutableArray *toolbar = [NSMutableArray array];
+    for (UIView *v in below) if (CGRectGetMidY([v convertRect:v.bounds toView:container]) <= nearY + 8) [toolbar addObject:v];
+    [toolbar sortUsingComparator:byX];
+    b = DHPasteButtonFor(container);
+    if (row.count && CGRectGetHeight(fr) < 70) {
+        // 位置 0：收起态，「图片」= 输入行右侧最左的图标
+        UIView *anchor = row[0];
+        UIView *host = anchor.superview;
+        CGRect ar = [anchor convertRect:anchor.bounds toView:container];
+        CGFloat gap = 8;
+        if (row.count >= 2) {
+            CGRect nr = [row[1] convertRect:((UIView *)row[1]).bounds toView:container];
+            gap = MIN(MAX(CGRectGetMinX(nr) - CGRectGetMaxX(ar), 0), 24);
+        }
+        CGRect pr = CGRectMake(CGRectGetMinX(ar) - gap - CGRectGetWidth(ar), CGRectGetMinY(ar), CGRectGetWidth(ar), CGRectGetHeight(ar));
+        if (CGRectGetMinX(pr) < CGRectGetMinX(fr) + 40) {
+            b.hidden = YES;
+            dhPasteSiteProbe[0] = [NSString stringWithFormat:@"容器 %@ 收起态空间不够（输入区 %.0f）", DHPasteCls(container), CGRectGetWidth(fr)];
+            return;
+        }
+        UIImageView *aiv = DHPasteIconImageView(anchor);
+        CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ar) * 0.6;
+        DHPastePlace(b, host, [container convertRect:pr toView:host], iconH, aiv ? DHPasteInkOfImageView(aiv) : nil);
+        DHPasteSetTarget(b, input, field, 0);
+        if (input) DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
+        DHPasteShrinkLabels(container, pr);
+        DHPasteNoteSite(0, [NSString stringWithFormat:@"容器 %@ · 输入 %@ · 图片图标 %@ %.0f×%.0f · 图标高 %.0f",
+            DHPasteCls(container), DHPasteCls(field), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar), iconH]);
+        return;
+    }
+    if (!input) {
+        b.hidden = YES;
+        dhPasteSiteProbe[1] = [NSString stringWithFormat:@"容器 %@ 展开态没找到输入框", DHPasteCls(container)];
+        return;
+    }
+    // 位置 1：展开态，按钮在输入框里右端，纵向居中（输入框很高时按前两行居中）
+    UIView *tb = toolbar.count ? toolbar[0] : nil;
+    UIImageView *tiv = tb ? DHPasteIconImageView(tb) : nil;
+    CGFloat iconH = tiv ? CGRectGetHeight(tiv.bounds) : 22;
+    CGFloat side = MAX(iconH + 10, 30);
+    UIView *host = input.superview;
+    CGRect ir = input.frame;
+    CGFloat cy = CGRectGetMinY(ir) + MIN(CGRectGetHeight(ir), 72) / 2;
+    CGRect pr = CGRectMake(CGRectGetMaxX(ir) - side - 2, cy - side / 2, side, side);
+    DHPastePlace(b, host, pr, iconH, tiv ? DHPasteInkOfImageView(tiv) : nil);
+    DHPasteSetTarget(b, input, input, 1);
+    DHPasteSetRightLimit(input, [host convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
+    DHPasteShrinkLabels(container, [host convertRect:pr toView:container]);
+    DHPasteNoteSite(1, [NSString stringWithFormat:@"容器 %@ · 输入 %@ %.0f×%.0f · 工具栏图标 %@ · 图标高 %.0f",
+        DHPasteCls(container), DHPasteCls(input), CGRectGetWidth(ir), CGRectGetHeight(ir), DHPasteCls(tb), iconH]);
+}
+// 私信输入栏：语音按钮 = 右侧按钮里最左的那个。
+static void DHPasteApplyIM(UIView *container, id component) {
+    UIButton *b = objc_getAssociatedObject(container, &kDHPasteButtonKey);
+    UIView *input = DHPasteMainInput(container);
+    NSMutableArray *rights = [NSMutableArray array];
+    id raw = DHPasteIvar(component, "_rightButtons");
+    if ([raw isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)raw) {
+            if ([v isKindOfClass:[UIView class]] && [(UIView *)v isDescendantOfView:container] && DHPasteShown(v, container)) [rights addObject:v];
+        }
+    }
+    NSString *src = @"_rightButtons";
+    if (!rights.count && input) {   // 兜底：输入框右边同一行的小图标
+        src = @"结构查找";
+        CGRect fr = [input convertRect:input.bounds toView:container];
+        NSMutableArray *icons = [NSMutableArray array];
+        DHPasteCollectIcons(container, container, input, icons, 0);
+        for (UIView *v in icons) {
+            CGRect r = [v convertRect:v.bounds toView:container];
+            if (CGRectGetMinX(r) >= CGRectGetMaxX(fr) - 2 && CGRectGetMaxY(r) >= CGRectGetMaxY(fr) - 30) [rights addObject:v];
+        }
+    }
+    if (!input || !rights.count || !DHPasteShown(input, container)) {
+        if (b) b.hidden = YES;   // 按住说话态等：输入框不在
+        dhPasteSiteProbe[2] = [NSString stringWithFormat:@"容器 %@ 输入 %@ 右侧按钮 %lu（%@）", DHPasteCls(container), DHPasteCls(input), (unsigned long)rights.count, raw ? @"有 ivar" : @"无 ivar"];
+        return;
+    }
+    [rights sortUsingComparator:^NSComparisonResult(UIView *a, UIView *c) {
+        CGFloat ax = [a convertRect:a.bounds toView:nil].origin.x, cx = [c convertRect:c.bounds toView:nil].origin.x;
+        return ax < cx ? NSOrderedAscending : (ax > cx ? NSOrderedDescending : NSOrderedSame);
+    }];
+    UIView *anchor = rights[0];
+    CGRect ar = [anchor convertRect:anchor.bounds toView:container];
+    CGFloat gap = 8;
+    if (rights.count >= 2) {
+        CGRect nr = [rights[1] convertRect:((UIView *)rights[1]).bounds toView:container];
+        gap = MIN(MAX(CGRectGetMinX(nr) - CGRectGetMaxX(ar), 0), 24);
+    }
+    CGRect pr = CGRectMake(CGRectGetMinX(ar) - gap - CGRectGetWidth(ar), CGRectGetMinY(ar), CGRectGetWidth(ar), CGRectGetHeight(ar));
+    CGRect ir = [input convertRect:input.bounds toView:container];
+    b = DHPasteButtonFor(container);
+    if (CGRectGetMinX(pr) < CGRectGetMinX(ir) + 40) {
+        b.hidden = YES;
+        dhPasteSiteProbe[2] = [NSString stringWithFormat:@"容器 %@ 空间不够（输入框 %.0f）", DHPasteCls(container), CGRectGetWidth(ir)];
+        return;
+    }
+    UIImageView *aiv = DHPasteIconImageView(anchor);
+    CGFloat iconH = aiv ? CGRectGetHeight(aiv.bounds) : CGRectGetHeight(ar) * 0.6;
+    UIView *host = anchor.superview;
+    DHPastePlace(b, host, [container convertRect:pr toView:host], iconH, aiv ? DHPasteInkOfImageView(aiv) : nil);
+    DHPasteSetTarget(b, input, input, 2);
+    DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
+    DHPasteShrinkLabels(container, pr);
+    DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 图标高 %.0f",
+        DHPasteCls(component), DHPasteCls(container), DHPasteCls(input), DHPasteCls(anchor), CGRectGetWidth(ar), CGRectGetHeight(ar), src, iconH]);
+}
+// 布局回调里调用：同一容器一轮 runloop 只摆一次。kind 0 评论，1 私信。
+static void DHPasteScheduleApply(UIView *container, NSInteger kind, id component) {
+    if (!container) return;
+    if (!DHPasteEnabled()) {
+        if (objc_getAssociatedObject(container, &kDHPasteButtonKey)) DHPasteRemoveFrom(container);
+        return;
+    }
+    if (objc_getAssociatedObject(container, &kDHPastePendingKey)) return;
+    objc_setAssociatedObject(container, &kDHPastePendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *wc = container;
+    __weak id wcomp = component;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *c = wc;
+        if (!c) return;
+        objc_setAssociatedObject(c, &kDHPastePendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!c.window) return;
+        if (!DHPasteEnabled()) { DHPasteRemoveFrom(c); return; }
+        if (!dhPasteContainers) dhPasteContainers = [NSHashTable weakObjectsHashTable];
+        [dhPasteContainers addObject:c];
+        @try {
+            if (kind == 1) DHPasteApplyIM(c, wcomp);
+            else DHPasteApplyComment(c);
+        } @catch (NSException *e) {
+            dhPasteTapProbe = [NSString stringWithFormat:@"摆放异常 %@", e.reason ?: @"?"];
+        }
+    });
+}
+static void DHPasteRefreshAll(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ DHPasteRefreshAll(); }); return; }
+    for (UIView *c in dhPasteContainers.allObjects) {
+        if (!DHPasteEnabled()) DHPasteRemoveFrom(c);
+        else [c setNeedsLayout];
+    }
+}
+static void DHPasteToast(NSString *text) {
+    Class t = NSClassFromString(@"DUXToast");
+    SEL sel = NSSelectorFromString(@"showText:");
+    if (t && [t respondsToSelector:sel]) {
+        @try { ((void (*)(id, SEL, id))objc_msgSend)(t, sel, text); return; } @catch (NSException *e) { }
+    }
+    DHShowToast(text);
+}
+static UIView *DHPasteFindFirstResponder(UIView *v) {
+    if (!v || v.hidden) return nil;
+    if (v.isFirstResponder && [v conformsToProtocol:@protocol(UIKeyInput)]) return v;
+    for (UIView *s in v.subviews) {
+        UIView *f = DHPasteFindFirstResponder(s);
+        if (f) return f;
+    }
+    return nil;
+}
+static BOOL DHPasteInsert(UIView *v, NSString *text) {
+    if (!v || ![v conformsToProtocol:@protocol(UIKeyInput)]) return NO;
+    [(id<UIKeyInput>)v insertText:text];   // 和键盘输入同一路径，抖音代理照常收到
+    return YES;
+}
+@implementation DHPasteHelper
++ (instancetype)shared {
+    static DHPasteHelper *h = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = [DHPasteHelper new]; });
+    return h;
+}
+- (void)dhPasteTapped:(UIButton *)sender {
+    @try {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen impactOccurred];
+    } @catch (NSException *e) { }
+    NSInteger site = [objc_getAssociatedObject(sender, &kDHPasteSiteKey) integerValue];
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    NSString *text = pb.hasStrings ? pb.string : nil;
+    if (!text.length) {
+        DHPasteToast(@"剪贴板没有文字");
+        dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：剪贴板没有文字", (long)site];
+        return;
+    }
+    DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
+    UIView *input = box.view;
+    if (input.window) {
+        if (!input.isFirstResponder) [input becomeFirstResponder];
+        if (input.isFirstResponder && DHPasteInsert(input, text)) {
+            dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：已插入 %lu 字到 %@", (long)site, (unsigned long)text.length, DHPasteCls(input)];
+            DHNoteLastAction(@"粘贴按钮插入文字");
+            return;
+        }
+    }
+    // 收起态点输入区可能是弹出另一个输入页：先点一下输入区（UIControl），稍后插到当时的第一响应者。
+    DHPasteBox *fb = objc_getAssociatedObject(sender, &kDHPasteFieldKey);
+    UIView *field = fb.view;
+    NSInteger depth = 0;
+    for (UIView *x = field; x && depth < 4; x = x.superview, depth++) {
+        if ([x isKindOfClass:[UIControl class]]) { [(UIControl *)x sendActionsForControlEvents:UIControlEventTouchUpInside]; break; }
+    }
+    __weak UIView *wsender = sender;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *fr = DHPasteFindFirstResponder(wsender.window ?: DHKeyWindow());
+        if (!fr) fr = DHPasteFindFirstResponder(DHKeyWindow());
+        if (fr && DHPasteInsert(fr, text)) {
+            dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：输入区先激活，已插入 %lu 字到 %@", (long)site, (unsigned long)text.length, DHPasteCls(fr)];
+        } else {
+            DHPasteToast(@"请先点一下输入框");
+            dhPasteTapProbe = [NSString stringWithFormat:@"位置 %ld：没拿到可输入的输入框（目标 %@）", (long)site, DHPasteCls(input ?: field)];
+        }
+    });
+}
+@end
+static NSString *DHPasteReport(void) {
+    NSArray *names = @[@"评论收起", @"评论展开", @"私信"];
+    NSMutableString *r = [NSMutableString stringWithFormat:@"粘贴按钮: %@（钩子 %@）\n", DHPasteEnabled() ? @"开" : @"关", dhPasteHookProbe ?: @"未安装"];
+    for (NSInteger i = 0; i < 3; i++) {
+        [r appendFormat:@"  %@: 摆放 %ld 次 · %@\n", names[i], (long)dhPasteSiteCount[i], dhPasteSiteProbe[i] ?: @"（还没匹配到）"];
+    }
+    [r appendFormat:@"  最近点按: %@\n", dhPasteTapProbe ?: @"（没点过）"];
+    return r;
+}
+
+@interface DHPasteCommentContainer : UIView
+@end
+%group DHPasteComment
+%hook DHPasteCommentContainer
+- (void)layoutSubviews {
+    %orig;
+    DHPasteScheduleApply((UIView *)self, 0, nil);
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (((UIView *)self).window) DHPasteScheduleApply((UIView *)self, 0, nil);
+}
+%end
+%end
+
+static void DHPasteIMLayoutEvent(id component) {
+    id container = DHPasteIvar(component, "_inputBarElementContainer");
+    if ([container isKindOfClass:[UIView class]]) DHPasteScheduleApply((UIView *)container, 1, component);
+}
+@interface DHPasteIMLayout : NSObject
+- (void)p_layoutInputViewsAfterAdjustButtons;
+- (void)pp_layoutSubviewsWithAnimated:(BOOL)animated context:(id)context;
+@end
+%group DHPasteIMA
+%hook DHPasteIMLayout
+- (void)p_layoutInputViewsAfterAdjustButtons {
+    %orig;
+    DHPasteIMLayoutEvent(self);
+}
+%end
+%end
+%group DHPasteIMB
+%hook DHPasteIMLayout
+- (void)pp_layoutSubviewsWithAnimated:(BOOL)animated context:(id)context {
+    %orig;
+    DHPasteIMLayoutEvent(self);
+}
+%end
+%end
+
 %ctor {
     %init;
     // v1.64: plugin pages get Douyin's card colour on every cell (Douyin's
@@ -25600,6 +26306,28 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
     // read-point / getter / presenter / tab-probe init any more.
     @try { %init(DHG32); } @catch (NSException *e) { }   // read-receipt send block
     @try { DHURStart(); } @catch (NSException *e) { }    // v2.3-10: reads DYGlowUnreadFix only; off → returns, on → installs 3 s after first becomeActive
+    // v2.3-11：输入框粘贴按钮。类/方法存在才装；开关在摆放时读，关着只做一次 BOOL 判断。
+    @try {
+        NSMutableArray *hp = [NSMutableArray array];
+        Class cmtCls = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputContainerView");
+        if (cmtCls) { %init(DHPasteComment, DHPasteCommentContainer = cmtCls); [hp addObject:@"评论容器 已装"]; }
+        else [hp addObject:@"评论容器 类未找到"];
+        Class imCls = NSClassFromString(@"IESIMInputLayoutComponent");
+        Method ma = imCls ? class_getInstanceMethod(imCls, @selector(p_layoutInputViewsAfterAdjustButtons)) : NULL;
+        Method mb = imCls ? class_getInstanceMethod(imCls, @selector(pp_layoutSubviewsWithAnimated:context:)) : NULL;
+        if (ma && method_getNumberOfArguments(ma) == 2) { %init(DHPasteIMA, DHPasteIMLayout = imCls); [hp addObject:@"私信布局A 已装"]; }
+        else [hp addObject:imCls ? @"私信布局A 方法未找到" : @"私信 IESIMInputLayoutComponent 类未找到"];
+        BOOL mbOK = NO;
+        if (mb && method_getNumberOfArguments(mb) == 4) {
+            char *t2 = method_copyArgumentType(mb, 2), *t3 = method_copyArgumentType(mb, 3);
+            mbOK = t2 && t3 && (t2[0] == 'B' || t2[0] == 'c') && t3[0] == '@';
+            if (t2) free(t2);
+            if (t3) free(t3);
+        }
+        if (mbOK) { %init(DHPasteIMB, DHPasteIMLayout = imCls); [hp addObject:@"私信布局B 已装"]; }
+        else if (imCls) [hp addObject:@"私信布局B 方法/签名不符"];
+        dhPasteHookProbe = [hp componentsJoinedByString:@"，"];
+    } @catch (NSException *e) { dhPasteHookProbe = @"安装异常"; }
     // v1.28 (item 7): comment long-press share panel (user plan §2).
     // v1.30 (item b): record whether the classes were found and
     // %init actually ran — the v1.28 report's "layout 0" must be
