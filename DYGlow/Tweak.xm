@@ -517,7 +517,7 @@ static NSString *const kDHSortModeDefault = @"default";
 // v1.27: single version source — the diagnosis header used to
 // hardcode an old version, so a newer build still printed it.
 // v1.67 (user): shown as vX.Y-Z (1.67 -> v1.6-7); control keeps 1.67.0.
-#define DH_PLUGIN_VERSION @"2.3-14"
+#define DH_PLUGIN_VERSION @"2.3-15"
 static NSString *const kDHSortModeLikes = @"likes";
 static NSString *const kDHSortModeImage = @"image";
 static NSString *const kDHSortModeEmoji = @"emoji";
@@ -16018,7 +16018,7 @@ static NSArray<NSDictionary *> *DHSettingsPage(NSInteger page) {
         // v1.8-9 (user, 2026-12-09): 分享 + 长按菜单 + 评论 merged into
         // 互动与菜单, 评论设置 last
         case 3: return @[
-            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；评论里剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图；私信直接用系统粘贴，文字和图片都由抖音自己处理。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
+            @{ @"t": @"输入体验", @"f": @"默认关闭；支持输入框的光标将平滑跟随，选中文字时保留系统选区与控制柄。粘贴按钮：评论输入框（收起时在图片图标左边，弹出键盘时在输入框右端）和私信输入框（语音按钮左边）各加一个粘贴按钮，点一下把剪贴板文字插到光标处；剪贴板是图片时直接粘贴图片，抖音不接收就先存入相册再打开选图。", @"i": DHRows(2, @[@3, @4, @5, @6, @7, @8])},
             @{@"t": @"分享", @"f": @"多选联系人时，底部只留“分别发送”并拉宽到整行；可自定义头像顺序。", @"i": DHRowRange(2, 3)},
             @{@"t": @"长按菜单", @"f": @"首次打开对应菜单时自动记录全部项目，再逐项开关。", @"i": DHRows(11, @[@1, @2])},
             @{@"t": @"评论", @"f": @"", @"i": @[@[@0, @0]]},
@@ -25723,6 +25723,8 @@ static NSURLRequest *DHShareLiveRewriteRequest(NSURLRequest *req) {
 // v2.3-13：私信回到只插文字（去掉私信图片路径）；评论存相册的临时图记 id，发出/关面板/下次启动时删；图标改固定颜色原色位图，颜色按取样或抖音主题，不再看底色。
 // v2.3-14：私信改成系统粘贴（先成为第一响应者再 [input paste:nil]，文字/图片都交给抖音自己处理），剪贴板全空才提示「剪贴板是空的」；
 //          评论收起态按钮在「图片」按钮父视图坐标里重算（尺寸=图片按钮，间距=@ 与图片的间距，纵向对齐图片），父视图放不下就往上一层，不再被收进父视图压到图片上。
+// v2.3-15：私信撤回 v2.3-14 的系统粘贴（抖音私信输入框不理 paste:，真机点了没反应），恢复 v2.3-12：有文字 becomeFirstResponder + insertText:，
+//          没文字有图片走「粘贴图片」（系统 paste: → 没接住存相册 + 点「+」找相册/照片），全空提示「剪贴板是空的」。评论逻辑不变。
 @interface DHPasteBox : NSObject
 @property (nonatomic, weak) UIView *view;
 @end
@@ -26311,7 +26313,18 @@ static void DHPasteApplyIM(UIView *container, id component) {
     CGSize vg = aiv ? DHPasteGlyphSizeOf(aiv) : CGSizeMake(iconH, iconH);
     CGSize glyph = CGSizeMake(vg.width * 0.85, vg.height * 0.85);
     NSString *look = DHPastePlace(b, host, [container convertRect:pr toView:host], glyph, aiv ? DHPasteInkOfImageView(aiv) : nil, NO);
-    DHPasteSetTarget(b, input, input, 2);   // v2.3-14：私信点按走系统粘贴（DHPasteIMTapped），不记「+」按钮
+    DHPasteSetTarget(b, input, input, 2);   // v2.3-15：私信点按恢复 v2.3-12 行为（文字直接插入，图片系统粘贴→存相册+「+」）
+    {   // v2.3-12：私信「+」按钮：标签带 更多/加号/+ 的，否则右侧按钮里最右的（最左的是语音）
+        UIView *plus = nil;
+        for (UIView *v in rights) {
+            NSString *a = [NSString stringWithFormat:@"%@ %@", v.accessibilityLabel ?: @"", v.accessibilityIdentifier ?: @""];
+            if ([a rangeOfString:@"更多"].location != NSNotFound || [a rangeOfString:@"加号"].location != NSNotFound
+                || [a rangeOfString:@"+"].location != NSNotFound || [a rangeOfString:@"more" options:NSCaseInsensitiveSearch].location != NSNotFound
+                || [a rangeOfString:@"plus" options:NSCaseInsensitiveSearch].location != NSNotFound) { plus = v; break; }
+        }
+        if (!plus && rights.count >= 2) plus = rights.lastObject;
+        DHPasteSetExtras(b, container, plus);
+    }
     DHPasteSetRightLimit(input, [container convertPoint:CGPointMake(CGRectGetMinX(pr) - 4, 0) toView:input].x);
     DHPasteShrinkLabels(container, pr);
     DHPasteNoteSite(2, [NSString stringWithFormat:@"组件 %@ · 容器 %@ · 输入 %@ · 语音按钮 %@ %.0f×%.0f（%@）· 语音图 %.0f×%.0f · %@",
@@ -26648,6 +26661,22 @@ static NSString *DHPasteTempReport(void) {
         dhPasteSendSignalProbe ?: @"（没有）"];
 }
 // 第二步：存相册后打开抖音选图（v2.3-13：只有评论；私信不再走图片）。
+// v2.3-15（恢复 v2.3-12）：私信「+」面板里按文字找「相册/照片」入口。
+static UIView *DHPasteFindTitled(UIView *v, NSArray *titles, NSInteger depth) {
+    if (!v || depth > 22 || v.hidden || v.alpha < 0.01 || !v.window) return nil;
+    NSString *t = nil;
+    if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
+    else if ([v isKindOfClass:[UIButton class]]) t = [(UIButton *)v titleForState:UIControlStateNormal];
+    NSString *ax = v.accessibilityLabel;
+    for (NSString *k in titles) {
+        if ((t && [t isEqualToString:k]) || (ax && [ax isEqualToString:k])) return v;
+    }
+    for (UIView *s in v.subviews.reverseObjectEnumerator) {
+        UIView *f = DHPasteFindTitled(s, titles, depth + 1);
+        if (f) return f;
+    }
+    return nil;
+}
 static void DHPasteImageFallback(UIButton *sender, NSInteger site, NSString *step1) {
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     BOOL isGif = NO;
@@ -26669,12 +26698,33 @@ static void DHPasteImageFallback(UIButton *sender, NSInteger site, NSString *ste
             DHPasteNoteImage(@"失败", site, [NSString stringWithFormat:@"%@；%@；存相册失败 %@", step1, meta, err ?: @"?"]);
             return;
         }
+        UIView *picker = wpicker;
+        if (site == 2) {
+            // v2.3-15（恢复 v2.3-12）：私信：点「+」，再找面板里的「相册/照片」；私信不记临时图
+            if (!picker.window || !DHFavFireTap(picker)) {
+                DHPasteToast(@"图片已存入相册，从相册选择即可");
+                DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；没找到 + 按钮（%@）", step1, meta, DHPasteCls(picker)]);
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                UIView *album = DHPasteFindTitled(DHKeyWindow(), @[@"相册", @"照片"], 0);
+                if (album && DHFavFireTap(album)) {
+                    DHPasteToast(@"图片已存入相册");
+                    DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点 + → %@「%@」", step1, meta,
+                        DHPasteCls(album), [album isKindOfClass:[UILabel class]] ? ((UILabel *)album).text : (album.accessibilityLabel ?: @"")]);
+                } else {
+                    DHPasteToast(@"图片已存入相册，从相册选择即可");
+                    DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点 + %@，面板里没找到相册/照片", step1, meta, DHPasteCls(picker)]);
+                }
+            });
+            return;
+        }
+        // 评论：点「图片」按钮
         // v2.3-13：记下临时图，开始监视评论发出/面板关闭（在点选图之前记存图前的图片视图数）
         DHPasteAddPending(lid);
         UIView *cont = wcont;
         if (lid.length && cont) DHPasteWatchStart(cont);
         NSString *tmp = lid.length ? (cont ? @"；已记临时图" : @"；已记临时图（没容器，留给启动清理）") : @"；没拿到 localIdentifier";
-        UIView *picker = wpicker;
         if (picker.window && DHFavFireTap(picker)) {
             DHPasteToast(@"图片已存入相册");
             DHPasteNoteImage(@"存相册+选择器", site, [NSString stringWithFormat:@"%@；%@；已点图片按钮 %@%@", step1, meta, DHPasteCls(picker), tmp]);
@@ -26734,69 +26784,6 @@ static void DHPasteImageTapped(UIButton *sender, NSInteger site) {
         DHPasteImageFallback(s, site, [NSString stringWithFormat:@"系统粘贴: %@ 0.5秒无变化", DHPasteCls(in)]);
     });
 }
-// ---------- v2.3-14：私信粘贴按钮 = 系统粘贴 ----------
-// 和 v2.3-12 私信「第一步 系统粘贴」同一路径（真机可用）：输入框先成为第一响应者，再 [input paste:nil]
-// （UIResponderStandardEditActions），文字、图片都走抖音自己的粘贴处理。不存相册、不开「+」面板。
-// 只用 hasStrings/hasImages/hasURLs/pasteboardTypes 看类型（不读内容），三样都没有才提示「剪贴板是空的」，不调 paste:。
-static NSString *DHPasteBoardSummary(UIPasteboard *pb) {
-    NSArray *types = nil;
-    @try { types = pb.pasteboardTypes; } @catch (NSException *e) { types = nil; }
-    NSMutableArray *shortTypes = [NSMutableArray array];
-    for (NSString *t in types) {
-        if (shortTypes.count >= 4) { [shortTypes addObject:@"…"]; break; }
-        [shortTypes addObject:t];
-    }
-    return [NSString stringWithFormat:@"剪贴板 %ld 项 · 文字%@ 图片%@ 链接%@ · 类型 %@", (long)pb.numberOfItems,
-        pb.hasStrings ? @"有" : @"无", pb.hasImages ? @"有" : @"无", pb.hasURLs ? @"有" : @"无",
-        shortTypes.count ? [shortTypes componentsJoinedByString:@","] : @"无"];
-}
-static void DHPasteIMTapped(UIButton *sender) {
-    UIPasteboard *pb = [UIPasteboard generalPasteboard];
-    NSString *sum = DHPasteBoardSummary(pb);
-    if (!pb.hasStrings && !pb.hasImages && !pb.hasURLs) {
-        DHPasteToast(@"剪贴板是空的");
-        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：剪贴板是空的，没调用 paste: · %@", sum];
-        return;
-    }
-    DHPasteBox *box = objc_getAssociatedObject(sender, &kDHPasteTargetKey);
-    UIView *input = box.view;
-    if (!input.window) {
-        DHPasteToast(@"请先点一下输入框");
-        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：输入框 %@ 不在界面 · %@", DHPasteCls(input), sum];
-        return;
-    }
-    NSString *fr = @"原本就是第一响应者";
-    if (!input.isFirstResponder) {
-        BOOL ok = [input becomeFirstResponder];
-        fr = (ok && input.isFirstResponder) ? @"已激活为第一响应者" : @"激活第一响应者失败";
-    }
-    if (![input respondsToSelector:@selector(paste:)]) {
-        DHPasteToast(@"这个输入框不支持粘贴");
-        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：%@ 没有 paste: · %@ · %@", DHPasteCls(input), fr, sum];
-        return;
-    }
-    BOOL can = NO;
-    @try { can = [input canPerformAction:@selector(paste:) withSender:nil]; } @catch (NSException *e) { can = NO; }
-    NSString *text0 = [DHPasteTextOf(input) copy];
-    NSUInteger att0 = DHPasteAttachmentCount(input);
-    @try { [(UIResponder *)input paste:nil]; }
-    @catch (NSException *e) {
-        DHPasteToast(@"粘贴失败");
-        dhPasteTapProbe = [NSString stringWithFormat:@"私信 系统粘贴：异常 %@ · 输入 %@ · %@ · %@", e.reason ?: @"?", DHPasteCls(input), fr, sum];
-        return;
-    }
-    NSString *base = [NSString stringWithFormat:@"私信 系统粘贴 · 输入 %@ · %@ · canPerform paste: %@ · %@",
-        DHPasteCls(input), fr, can ? @"YES" : @"NO", sum];
-    dhPasteTapProbe = base;
-    DHNoteLastAction(@"粘贴按钮私信系统粘贴");
-    __weak UIView *winput = input;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIView *in = winput;
-        if (!in || dhPasteTapProbe != base) return;   // 期间又点过别的就不覆盖
-        dhPasteTapProbe = [base stringByAppendingFormat:@" · 0.5秒后 文字 %lu→%lu 字 附件 %lu→%lu", (unsigned long)text0.length,
-            (unsigned long)DHPasteTextOf(in).length, (unsigned long)att0, (unsigned long)DHPasteAttachmentCount(in)];
-    });
-}
 @implementation DHPasteHelper
 + (instancetype)shared {
     static DHPasteHelper *h = nil;
@@ -26810,11 +26797,7 @@ static void DHPasteIMTapped(UIButton *sender) {
         [gen impactOccurred];
     } @catch (NSException *e) { }
     NSInteger site = [objc_getAssociatedObject(sender, &kDHPasteSiteKey) integerValue];
-    // v2.3-14：私信一律系统粘贴（在读剪贴板内容之前分流）
-    if (site == 2) {
-        DHPasteIMTapped(sender);
-        return;
-    }
+    // v2.3-15：私信不再单独走系统粘贴（v2.3-14 的 paste: 抖音私信输入框不理），和 v2.3-12 一样：有文字直接插入，没文字有图片走粘贴图片
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     NSString *text = pb.hasStrings ? pb.string : nil;
     if (!text.length) {
