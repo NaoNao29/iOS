@@ -195,7 +195,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 // 不用 ReplayKit（会弹录屏授权，点允许还闪退）。
 // 优先用渲染服务器把整块屏幕画进一块 IOSurface 直接扫像素
 // （CARenderServerRenderDisplay，游戏画布/WebView/Metal 都在里面，无弹窗）；
-// 拿不到时降级为窗口快照（snapshotViewAfterScreenUpdates:YES）缩小扫描。
+// 拿不到时降级为窗口快照缩小扫描。
 #import <dlfcn.h>
 typedef void (*DGRenderDisplayFn)(CFStringRef displayName, CALayer *layer, int x, int y);
 typedef CFTypeID (*DGIOSurfaceGetTypeIDFn)(void);
@@ -215,6 +215,8 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
 
 @implementation DGDetector {
     CADisplayLink *_link;
+    dispatch_queue_t _scanQueue;
+    BOOL _scanBusy;
     CALayer *_renderLayer;
     DGRenderDisplayFn _renderDisplay;
     DGIOSurfaceGetTypeIDFn _surfaceTypeID;
@@ -244,6 +246,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (self) {
         _armed = YES;
         _source = @"未启动";
+        _scanQueue = dispatch_queue_create("com.naonao.dygame.scan", DISPATCH_QUEUE_SERIAL);
         _renderDisplay = (DGRenderDisplayFn)dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
         _surfaceTypeID = (DGIOSurfaceGetTypeIDFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
         _surfaceLock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
@@ -318,9 +321,11 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
         if (_armed && !self.panelVisible) {
             _armed = NO;
             _triggerCount++;
-            DGSimulateTap(point);
-            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-            [h impactOccurred];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DGSimulateTap(point);
+                UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+                [h impactOccurred];
+            });
         }
     } else if (ratio < kDGRearmRatio) {
         if (_greenGoneSince == 0) _greenGoneSince = now;
@@ -384,7 +389,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (!window) return;
     CGSize full = window.bounds.size;
     CGSize small = CGSizeMake(full.width / 4, full.height / 4);
-    UIView *snap = [window snapshotViewAfterScreenUpdates:YES];
+    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
     UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
     fmt.scale = 1;
     fmt.opaque = YES;
@@ -392,7 +397,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
         if (snap) [snap.layer renderInContext:ctx.CGContext];
-        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
+        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
     }];
     CGImageRef cg = img.CGImage;
     if (!cg) return;
@@ -433,11 +438,23 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (self.panelVisible) return; // 面板开着不检测（面板自己的绿色开关会误判）
     _frameTick++;
     if (_renderFails < 3) {
-        if ([self scanRenderServer]) { _renderFails = 0; return; }
-        _renderFails++;
-        if (_renderFails < 3) return;
-        // 渲染服务器连续拿不到，降级快照（每 3 帧一次，约 40 次/秒）
+        // 整屏渲染+扫描放后台队列，绝不占主线程（上一版在主线程每帧做，
+        // 抖音直接卡死打不开）。上一帧还没扫完就跳过，自然限速。
+        if (_frameTick % 2 != 0) return; // 约 60 次/秒
+        @synchronized (self) {
+            if (_scanBusy) return;
+            _scanBusy = YES;
+        }
+        dispatch_async(_scanQueue, ^{
+            BOOL ok = [self scanRenderServer];
+            @synchronized (self) {
+                _scanBusy = NO;
+                _renderFails = ok ? 0 : _renderFails + 1;
+            }
+        });
+        return;
     }
+    // 渲染服务器连续拿不到，降级快照（主线程，每 3 帧一次约 40 次/秒）
     if (_frameTick % 3 != 0) return;
     [self scanSnapshot];
 }

@@ -3,7 +3,7 @@
 - 版本源 `DG_PLUGIN_VERSION`（0.0-1）→ Tweak.xm 顶部；control Version 0.0.1
 - 开关偏好键 `DYGameGreenTapEnabled`（默认关），面板/设置页共用，改动发 `DYGameSettingsChanged`
 - 绿色判定 `DGIsVividGreen`（G>150 且 G>R+60 且 G>B+35，按截图取样，排除内圈青色）；触发阈值占比 0.35%，重新待命 0.15% 以下持续 0.4 秒
-- 检测器 `DGDetector`：目标是小程序/兴趣卡小游戏画面，检测整块屏幕。优先 `CARenderServerRenderDisplay` 整屏画进 IOSurface 直接扫像素（dlsym 查找，`scanRenderServer`/`scanBGRA:`，无弹窗）；连续 3 次拿不到降级窗口快照 `snapshotViewAfterScreenUpdates:YES` 缩小扫描（约 40 次/秒，面板开着不扫）
+- 检测器 `DGDetector`：目标是小程序/兴趣卡小游戏画面，检测整块屏幕。优先 `CARenderServerRenderDisplay` 整屏画进 IOSurface 直接扫像素（dlsym 查找，`scanRenderServer`/`scanBGRA:`，无弹窗）；整屏渲染+扫描在后台队列约 60 次/秒、忙时跳帧（主线程每帧做会把抖音卡死，2026-12-26 真机反馈）；连续 3 次拿不到降级窗口快照缩小扫描（约 40 次/秒，面板开着不扫）
 - 边沿触发/防重复点：`handleRatio:centroidInWindow:source:`，点过置 `_armed=NO`，绿消失才重新待命；面板/设置页开着时不触发
 - 模拟点击 `DGSimulateTap`：私有 UITouch 合成（began 立刻发，20ms 后 ended），不在时退回触发命中视图点按手势 target/action（抄 DYGlow DHFavFireTap）
 - 面板 `DGPanelViewController`：悬浮玻璃卡（UIGlassEffect 运行时查找，老系统深色材质），开关行+状态行；双指双击手势装在每个正常窗口上（`DGInstallGestureOnWindow`），再双指双击关闭
