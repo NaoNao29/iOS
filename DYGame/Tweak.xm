@@ -238,6 +238,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 @implementation DGDetector {
     CADisplayLink *_link;
     NSTimeInterval _nextScanAt;
+    NSTimeInterval _startedAt;
     BOOL _armed;
     NSTimeInterval _greenGoneSince;
     NSInteger _frameTick;
@@ -270,6 +271,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     if (_link) return;
     _armed = YES;
     _greenGoneSince = 0;
+    _startedAt = CACurrentMediaTime();
+    DGMarkStage(@"启动检测");
     _source = @"快照扫描";
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) {
@@ -332,7 +335,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 }
 
 // 窗口快照缩小到 1/4 扫描。渲染服务器整屏读画面在签名抖音里一开开关就闪退，已删。
-- (void)scanSnapshot {
+- (void)scanSnapshotDrawOnly:(BOOL)drawOnly {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     CGSize full = window.bounds.size;
@@ -346,7 +349,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
         [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
     }];
-    DGMarkStage(@"正常");
+    if (drawOnly) { DGMarkStage(@"截图"); return; }
+    DGMarkStage(@"扫描");
     CGImageRef cg = img.CGImage;
     if (!cg) return;
     CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
@@ -380,6 +384,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     [self handleRatio:ratio
      centroidInWindow:CGPointMake(c.x * full.width, c.y * full.height)
                source:@"快照扫描"];
+    DGMarkStage(@"正常");
 }
 
 - (void)tick:(CADisplayLink *)link {
@@ -388,9 +393,16 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSTimeInterval now = CACurrentMediaTime();
     if (now < _nextScanAt) return;
     NSTimeInterval t0 = now;
-    // 按实测耗时自适应限速：扫一次多久，下一次至少隔两倍时间，
-    // 主线程占用不超过一半，不卡抖音。
-    [self scanSnapshot];
+    // 分阶段启动定位闪退：前 3 秒只计数，3-6 秒只截图不扫描，6 秒后正式扫描。
+    // 哪一步闪退，阶段标记就停在哪一步（清除配置保留标记）。
+    NSTimeInterval elapsed = now - _startedAt;
+    if (elapsed < 3) {
+        DGMarkStage(@"计数");
+    } else if (elapsed < 6) {
+        [self scanSnapshotDrawOnly:YES];
+    } else {
+        [self scanSnapshotDrawOnly:NO];
+    }
     NSTimeInterval cost = CACurrentMediaTime() - t0;
     _nextScanAt = t0 + MAX(1.0 / 60.0, cost * 2);
 }
