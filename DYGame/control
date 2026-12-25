@@ -1,6 +1,6 @@
 Package: com.naonao.dygame
 Name: DYGame
-Version: 0.0.2
+Version: 0.0.1
 Architecture: iphoneos-arm64
 Description: 抖音反应力挑战助手：双指双击呼出面板，绿圈一出现立刻自动点击
 Maintainer: Carolina

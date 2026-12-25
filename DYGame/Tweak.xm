@@ -1,16 +1,15 @@
-// DYGame 0.0-2 — 抖音反应力挑战助手
+// DYGame 0.0-1 — 抖音反应力挑战助手
 // 双指双击呼出悬浮玻璃面板（样式抄 DYGlow 双指面板）；抖音设置页顶部也有入口。
 // 功能只有一个开关：绿圈自动点击。目标是抖音小程序/兴趣卡里的小游戏画面，
 // 开启后逐帧检测整块屏幕，一出现图里那种亮绿色圆圈，立刻在圆圈中心模拟一次点击。
 //
-// 检测路径：优先 ReplayKit 逐帧拿屏幕画面扫描（游戏画布都在里面，帧到即扫）；
-// ReplayKit 不可用时降级为窗口快照缩小扫描。
+// 检测路径：渲染服务器整屏画面直接扫像素（无录屏弹窗），拿不到时降级窗口快照扫描。
+// 不用 ReplayKit：会弹录屏授权，点允许闪退（2026-12-25 真机反馈）。
 // 触发是边沿触发：绿圈出现点一次，绿圈不消失绝不重复点，
 // 绿圈消失 0.4 秒后重新待命，下一轮再来。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <ReplayKit/ReplayKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
@@ -18,7 +17,7 @@
 #import <objc/message.h>
 #import <math.h>
 
-#define DG_PLUGIN_VERSION @"0.0-2"
+#define DG_PLUGIN_VERSION @"0.0-1"
 static NSString *const kDGGreenTapKey = @"DYGameGreenTapEnabled";
 static NSString *const kDGChangedNote = @"DYGameSettingsChanged";
 
@@ -192,10 +191,21 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 }
 
 // ---------- green detector ----------
-// 目标是抖音小程序/兴趣卡里的小游戏画面，不是视频，所以检测的是整块屏幕：
-// 优先用 ReplayKit 逐帧拿屏幕画面（游戏画布/WebView/Metal 都在里面，
-// 帧一到就扫，不截图、不等下一帧）；ReplayKit 不可用时降级为
-// 窗口快照缩小扫描（约 40 次/秒）。
+// 目标是抖音小程序/兴趣卡里的小游戏画面，不是视频，所以检测整块屏幕。
+// 不用 ReplayKit（会弹录屏授权，点允许还闪退）。
+// 优先用渲染服务器把整块屏幕画进一块 IOSurface 直接扫像素
+// （CARenderServerRenderDisplay，游戏画布/WebView/Metal 都在里面，无弹窗）；
+// 拿不到时降级为窗口快照（snapshotViewAfterScreenUpdates:YES）缩小扫描。
+#import <dlfcn.h>
+typedef void (*DGRenderDisplayFn)(CFStringRef displayName, CALayer *layer, int x, int y);
+typedef CFTypeID (*DGIOSurfaceGetTypeIDFn)(void);
+typedef int (*DGIOSurfaceLockFn)(CFTypeRef surface, uint32_t options, uint32_t *seed);
+typedef void *(*DGIOSurfaceGetBaseAddressFn)(CFTypeRef surface);
+typedef size_t (*DGIOSurfaceGetBytesPerRowFn)(CFTypeRef surface);
+typedef size_t (*DGIOSurfaceGetWidthFn)(CFTypeRef surface);
+typedef size_t (*DGIOSurfaceGetHeightFn)(CFTypeRef surface);
+typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
+
 @interface DGDetector : NSObject
 + (instancetype)shared;
 - (void)syncEnabled;
@@ -205,7 +215,17 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 
 @implementation DGDetector {
     CADisplayLink *_link;
-    BOOL _capturing;
+    CALayer *_renderLayer;
+    DGRenderDisplayFn _renderDisplay;
+    DGIOSurfaceGetTypeIDFn _surfaceTypeID;
+    DGIOSurfaceLockFn _surfaceLock;
+    DGIOSurfaceLockFn _surfaceUnlock;
+    DGIOSurfaceGetBaseAddressFn _surfaceBase;
+    DGIOSurfaceGetBytesPerRowFn _surfaceBPR;
+    DGIOSurfaceGetWidthFn _surfaceW;
+    DGIOSurfaceGetHeightFn _surfaceH;
+    DGIOSurfaceGetPixelFormatFn _surfaceFmt;
+    NSInteger _renderFails;
     BOOL _armed;
     NSTimeInterval _greenGoneSince;
     NSInteger _frameTick;
@@ -224,6 +244,15 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     if (self) {
         _armed = YES;
         _source = @"未启动";
+        _renderDisplay = (DGRenderDisplayFn)dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
+        _surfaceTypeID = (DGIOSurfaceGetTypeIDFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
+        _surfaceLock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+        _surfaceUnlock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+        _surfaceBase = (DGIOSurfaceGetBaseAddressFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+        _surfaceBPR = (DGIOSurfaceGetBytesPerRowFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+        _surfaceW = (DGIOSurfaceGetWidthFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+        _surfaceH = (DGIOSurfaceGetHeightFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+        _surfaceFmt = (DGIOSurfaceGetPixelFormatFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncEnabled) name:kDGChangedNote object:nil];
     }
     return self;
@@ -235,51 +264,12 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     });
 }
 - (void)start {
-    if (_capturing || _link) return;
+    if (_link) return;
     _armed = YES;
     _greenGoneSince = 0;
-    RPScreenRecorder *recorder = [RPScreenRecorder sharedRecorder];
-    if (!recorder.isAvailable || recorder.isRecording) {
-        _source = recorder.isRecording ? @"系统正在录屏，画面扫描" : @"录屏不可用，画面扫描";
-        [self startSnapshot];
-        return;
-    }
-    _capturing = YES;
-    _source = @"屏幕帧";
-    __weak DGDetector *ws = self;
-    [recorder startCaptureWithHandler:^(CMSampleBufferRef sampleBuffer, RPSampleBufferType bufferType, NSError *error) {
-        if (bufferType != RPSampleBufferTypeVideo || error) return;
-        CVPixelBufferRef buf = CMSampleBufferGetImageBuffer(sampleBuffer);
-        if (!buf) return;
-        DGDetector *self_ = ws;
-        if (!self_) return;
-        CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-        NSInteger w = (NSInteger)CVPixelBufferGetWidth(buf);
-        NSInteger h = (NSInteger)CVPixelBufferGetHeight(buf);
-        NSInteger bpr = (NSInteger)CVPixelBufferGetBytesPerRow(buf);
-        const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(buf);
-        CGPoint c = CGPointMake(0.5, 0.5);
-        double ratio = base ? [self_ scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c] : 0;
-        CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-        CGSize screen = [UIScreen mainScreen].bounds.size;
-        [self_ handleRatio:ratio
-         centroidInWindow:CGPointMake(c.x * screen.width, c.y * screen.height)
-                   source:@"屏幕帧"];
-    } completionHandler:^(NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            DGDetector *self_ = ws;
-            if (!self_ || !error) return;
-            self_->_capturing = NO;
-            if (DGGreenTapEnabled()) {
-                self_->_source = @"录屏启动失败，画面扫描";
-                [self_ startSnapshot];
-            }
-        });
-    }];
-}
-- (void)startSnapshot {
-    if (_link) return;
-    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(snapshotTick:)];
+    _renderFails = 0;
+    _source = @"屏幕画面";
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) {
         _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
     } else {
@@ -290,10 +280,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 - (void)stop {
     [_link invalidate];
     _link = nil;
-    if (_capturing) {
-        _capturing = NO;
-        [[RPScreenRecorder sharedRecorder] stopCaptureWithHandler:nil];
-    }
+    _renderLayer = nil;
     _source = @"已关闭";
 }
 
@@ -322,43 +309,82 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 }
 
 // 边沿触发：绿圈出现点一次；不消失绝不重复点；消失 0.4 秒后重新待命。
-// 可从录屏队列或主线程调用，状态用锁保护，点击回主线程发。
 - (void)handleRatio:(double)ratio centroidInWindow:(CGPoint)point source:(NSString *)source {
-    BOOL shouldTap = NO;
-    @synchronized (self) {
-        _lastRatio = ratio;
-        _source = source;
-        NSTimeInterval now = CACurrentMediaTime();
-        if (ratio >= kDGTriggerRatio) {
-            _greenGoneSince = 0;
-            if (_armed && !self.panelVisible) {
-                _armed = NO;
-                _triggerCount++;
-                shouldTap = YES;
-            }
-        } else if (ratio < kDGRearmRatio) {
-            if (_greenGoneSince == 0) _greenGoneSince = now;
-            else if (now - _greenGoneSince > 0.4) _armed = YES;
-        }
-    }
-    if (shouldTap) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+    _lastRatio = ratio;
+    _source = source;
+    NSTimeInterval now = CACurrentMediaTime();
+    if (ratio >= kDGTriggerRatio) {
+        _greenGoneSince = 0;
+        if (_armed && !self.panelVisible) {
+            _armed = NO;
+            _triggerCount++;
             DGSimulateTap(point);
             UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [h impactOccurred];
-        });
+        }
+    } else if (ratio < kDGRearmRatio) {
+        if (_greenGoneSince == 0) _greenGoneSince = now;
+        else if (now - _greenGoneSince > 0.4) _armed = YES;
     }
 }
 
-// 降级路径：窗口快照缩小到 1/4 扫描。面板开着时不扫（面板自己的绿色开关会误判）。
-- (void)snapshotTick:(CADisplayLink *)link {
-    if (self.panelVisible) return;
-    if (++_frameTick % 3 != 0) return; // 约 40 次/秒
+// 渲染服务器整屏画面 -> IOSurface 直接扫。成功返回 YES。
+- (BOOL)scanRenderServer {
+    if (!_renderDisplay || !_surfaceTypeID || !_surfaceLock || !_surfaceBase) return NO;
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    if (!_renderLayer) {
+        _renderLayer = [CALayer layer];
+        _renderLayer.bounds = CGRectMake(0, 0, screen.width, screen.height);
+    }
+    _renderLayer.contents = nil;
+    _renderDisplay(CFSTR("LCD"), _renderLayer, 0, 0);
+    id contents = _renderLayer.contents;
+    if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != _surfaceTypeID()) return NO;
+    CFTypeRef surface = (__bridge CFTypeRef)contents;
+    if (_surfaceLock(surface, 1 /*kIOSurfaceLockReadOnly*/, NULL) != 0) return NO;
+    NSInteger w = (NSInteger)_surfaceW(surface);
+    NSInteger h = (NSInteger)_surfaceH(surface);
+    NSInteger bpr = (NSInteger)_surfaceBPR(surface);
+    const uint8_t *base = (const uint8_t *)_surfaceBase(surface);
+    uint32_t fmt = _surfaceFmt ? _surfaceFmt(surface) : 0;
+    CGPoint c = CGPointMake(0.5, 0.5);
+    double ratio = 0;
+    BOOL ok = base && w > 0 && h > 0;
+    if (ok) {
+        if (fmt == 'RGBA' || fmt == 'rgbx') {
+            // RGBA 顺序：逐像素交换红蓝判定
+            NSInteger step = MAX(2, w / 360);
+            long sampled = 0, green = 0;
+            double sx = 0, sy = 0;
+            for (NSInteger y = 0; y < h; y += step) {
+                const uint8_t *row = base + y * bpr;
+                for (NSInteger x = 0; x < w; x += step) {
+                    const uint8_t *p = row + x * 4;
+                    sampled++;
+                    if (DGIsVividGreen(p[0], p[1], p[2])) { green++; sx += x; sy += y; }
+                }
+            }
+            if (green > 0) c = CGPointMake((sx / green) / w, (sy / green) / h);
+            ratio = sampled > 0 ? (double)green / (double)sampled : 0;
+        } else {
+            ratio = [self scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c];
+        }
+    }
+    _surfaceUnlock(surface, 1, NULL);
+    if (!ok) return NO;
+    [self handleRatio:ratio
+     centroidInWindow:CGPointMake(c.x * screen.width, c.y * screen.height)
+               source:@"屏幕画面"];
+    return YES;
+}
+
+// 降级：窗口快照（等画面更新完再截，游戏画布才在里面）缩小到 1/4 扫描。
+- (void)scanSnapshot {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     CGSize full = window.bounds.size;
     CGSize small = CGSizeMake(full.width / 4, full.height / 4);
-    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
+    UIView *snap = [window snapshotViewAfterScreenUpdates:YES];
     UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
     fmt.scale = 1;
     fmt.opaque = YES;
@@ -366,7 +392,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
         if (snap) [snap.layer renderInContext:ctx.CGContext];
-        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
     }];
     CGImageRef cg = img.CGImage;
     if (!cg) return;
@@ -400,18 +426,29 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     CFRelease(data);
     [self handleRatio:ratio
      centroidInWindow:CGPointMake(c.x * full.width, c.y * full.height)
-               source:@"画面扫描"];
+               source:@"快照扫描"];
+}
+
+- (void)tick:(CADisplayLink *)link {
+    if (self.panelVisible) return; // 面板开着不检测（面板自己的绿色开关会误判）
+    _frameTick++;
+    if (_renderFails < 3) {
+        if ([self scanRenderServer]) { _renderFails = 0; return; }
+        _renderFails++;
+        if (_renderFails < 3) return;
+        // 渲染服务器连续拿不到，降级快照（每 3 帧一次，约 40 次/秒）
+    }
+    if (_frameTick % 3 != 0) return;
+    [self scanSnapshot];
 }
 
 - (NSString *)statusText {
     if (!DGGreenTapEnabled()) return @"已关闭";
-    @synchronized (self) {
-        return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@",
-                _source ?: @"检测中", _lastRatio * 100,
-                _armed ? @"待命" : @"本轮已点",
-                (long)_triggerCount,
-                dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @""];
-    }
+    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@",
+            _source ?: @"检测中", _lastRatio * 100,
+            _armed ? @"待命" : @"本轮已点",
+            (long)_triggerCount,
+            dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @""];
 }
 @end
 
