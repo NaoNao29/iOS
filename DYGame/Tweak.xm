@@ -19,6 +19,7 @@
 
 #define DG_PLUGIN_VERSION @"0.0-1"
 static NSString *const kDGGreenTapKey = @"DYGameGreenTapEnabled";
+static NSString *const kDGClearKey = @"DYGameClearOnLaunch";
 static NSString *const kDGChangedNote = @"DYGameSettingsChanged";
 
 // 亮绿色判定（按用户截图取样：绿圈约 RGB 56,234,150，角标 58,255,139；
@@ -48,6 +49,23 @@ static void DGMarkStage(NSString *stage) {
 }
 static NSString *DGLastStage(void) {
     return [[NSUserDefaults standardUserDefaults] stringForKey:@"DYGameStage"] ?: @"无";
+}
+// 启动抖音清除此插件配置（默认开）：清掉 DYGame 全部偏好，唯独保留这个开关
+// 本身，不然关掉它下次启动又被清回默认开。残留配置（开关开着）曾让旧版
+// 启动即卡死/闪退、装回旧版也闪退，清掉后每次启动都是干净状态。
+static BOOL DGClearOnLaunchEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kDGClearKey];
+    return v ? [v boolValue] : YES;
+}
+static void DGSetClearOnLaunchEnabled(BOOL on) {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDGClearKey];
+}
+static void DGClearAllConfig(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in [d dictionaryRepresentation].allKeys)
+        if ([key hasPrefix:@"DYGame"] && ![key isEqualToString:kDGClearKey])
+            [d removeObjectForKey:key];
+    [d synchronize];
 }
 static void DGSetGreenTapEnabled(BOOL on) {
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDGGreenTapKey];
@@ -484,6 +502,7 @@ static __weak DGPanelViewController *dgPanel = nil;
 
 @implementation DGPanelViewController {
     UISwitch *_switch;
+    UISwitch *_clearSwitch;
     UILabel *_status;
     NSTimer *_timer;
 }
@@ -556,6 +575,35 @@ static __weak DGPanelViewController *dgPanel = nil;
     [row addSubview:_switch];
     _switch.tag = 108;
 
+    UIView *row2 = [[UIView alloc] init];
+    row2.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    row2.layer.cornerRadius = 16;
+    if (@available(iOS 13.0, *)) row2.layer.cornerCurve = kCACornerCurveContinuous;
+    [host addSubview:row2];
+    row2.tag = 111;
+    UIImageView *icon2 = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:@"trash.circle.fill"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    icon2.tintColor = [UIColor colorWithRed:0.35 green:0.65 blue:1 alpha:1];
+    icon2.contentMode = UIViewContentModeScaleAspectFit;
+    [row2 addSubview:icon2];
+    icon2.tag = 112;
+    UILabel *row2Title = [[UILabel alloc] init];
+    row2Title.text = @"启动抖音清除此插件配置";
+    row2Title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    row2Title.textColor = [UIColor whiteColor];
+    [row2 addSubview:row2Title];
+    row2Title.tag = 113;
+    UILabel *row2Sub = [[UILabel alloc] init];
+    row2Sub.text = @"每次打开抖音恢复默认，防残留配置闪退";
+    row2Sub.font = [UIFont systemFontOfSize:12];
+    row2Sub.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+    [row2 addSubview:row2Sub];
+    row2Sub.tag = 114;
+    _clearSwitch = [[UISwitch alloc] init];
+    _clearSwitch.onTintColor = [UIColor colorWithRed:0.16 green:0.85 blue:0.45 alpha:1];
+    [_clearSwitch addTarget:self action:@selector(dgClearSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [row2 addSubview:_clearSwitch];
+    _clearSwitch.tag = 115;
+
     _status = [[UILabel alloc] init];
     _status.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.55];
@@ -576,7 +624,7 @@ static __weak DGPanelViewController *dgPanel = nil;
     [super viewWillLayoutSubviews];
     CGSize s = self.view.bounds.size;
     CGFloat w = MIN(340, s.width - 32);
-    CGFloat h = 238;
+    CGFloat h = 322;
     UIView *card = [self.view viewWithTag:1001];
     card.frame = CGRectMake((s.width - w) / 2, (s.height - h) / 2, w, h);
     UIView *host = [card isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)card).contentView : card;
@@ -590,7 +638,14 @@ static __weak DGPanelViewController *dgPanel = nil;
     [row viewWithTag:107].frame = CGRectMake(54, 38, w - 32 - 54 - 66, 18);
     UISwitch *sw = (UISwitch *)[row viewWithTag:108];
     sw.frame = CGRectMake(w - 32 - 14 - 51, (72 - 31) / 2, 51, 31);
-    [host viewWithTag:109].frame = CGRectMake(20, 160, w - 40, 32);
+    UIView *row2 = [host viewWithTag:111];
+    row2.frame = CGRectMake(16, 162, w - 32, 72);
+    [row2 viewWithTag:112].frame = CGRectMake(14, 22, 28, 28);
+    [row2 viewWithTag:113].frame = CGRectMake(54, 14, w - 32 - 54 - 66, 22);
+    [row2 viewWithTag:114].frame = CGRectMake(54, 38, w - 32 - 54 - 66, 18);
+    UISwitch *csw = (UISwitch *)[row2 viewWithTag:115];
+    csw.frame = CGRectMake(w - 32 - 14 - 51, (72 - 31) / 2, 51, 31);
+    [host viewWithTag:109].frame = CGRectMake(20, 244, w - 40, 32);
     [host viewWithTag:110].frame = CGRectMake(16, h - 34, w - 32, 18);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
@@ -600,6 +655,7 @@ static __weak DGPanelViewController *dgPanel = nil;
     [super viewWillAppear:animated];
     [DGDetector shared].panelVisible = YES;
     _switch.on = DGGreenTapEnabled();
+    _clearSwitch.on = DGClearOnLaunchEnabled();
     [self dgRefreshStatus];
     [_timer invalidate];
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(dgRefreshStatus) userInfo:nil repeats:YES];
@@ -617,6 +673,9 @@ static __weak DGPanelViewController *dgPanel = nil;
 - (void)dgSwitchChanged:(UISwitch *)sw {
     DGSetGreenTapEnabled(sw.on);
     [self dgRefreshStatus];
+}
+- (void)dgClearSwitchChanged:(UISwitch *)sw {
+    DGSetClearOnLaunchEnabled(sw.on);
 }
 - (void)dgClose {
     [self dismissViewControllerAnimated:YES completion:nil];
@@ -672,7 +731,7 @@ static void DGTogglePanel(void) {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 2;
+    return 2;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) return @"开启后逐帧检测屏幕画面，绿圈一出现立刻点击圆圈中心；绿圈不消失不会重复点，消失后自动重新待命。双指双击任意画面也能呼出面板。";
@@ -684,12 +743,15 @@ static void DGTogglePanel(void) {
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (indexPath.section == 0) {
-        cell.textLabel.text = @"绿圈自动点击";
-        cell.detailTextLabel.text = @"绿圈一出现，立刻点击圆圈中心";
-        cell.imageView.image = [[UIImage systemImageNamed:@"bolt.circle.fill"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        cell.imageView.tintColor = [UIColor colorWithRed:0.16 green:0.85 blue:0.45 alpha:1];
+        BOOL clearRow = indexPath.row == 1;
+        cell.textLabel.text = clearRow ? @"启动抖音清除此插件配置" : @"绿圈自动点击";
+        cell.detailTextLabel.text = clearRow ? @"每次打开抖音恢复默认，防残留配置闪退" : @"绿圈一出现，立刻点击圆圈中心";
+        cell.imageView.image = [[UIImage systemImageNamed:clearRow ? @"trash.circle.fill" : @"bolt.circle.fill"] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        cell.imageView.tintColor = clearRow ? [UIColor colorWithRed:0.35 green:0.65 blue:1 alpha:1]
+                                            : [UIColor colorWithRed:0.16 green:0.85 blue:0.45 alpha:1];
         UISwitch *sw = [[UISwitch alloc] init];
-        sw.on = DGGreenTapEnabled();
+        sw.tag = clearRow ? 2 : 1;
+        sw.on = clearRow ? DGClearOnLaunchEnabled() : DGGreenTapEnabled();
         sw.onTintColor = [UIColor colorWithRed:0.16 green:0.85 blue:0.45 alpha:1];
         [sw addTarget:self action:@selector(dgSwitchChanged:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
@@ -706,7 +768,8 @@ static void DGTogglePanel(void) {
     return cell;
 }
 - (void)dgSwitchChanged:(UISwitch *)sw {
-    DGSetGreenTapEnabled(sw.on);
+    if (sw.tag == 2) DGSetClearOnLaunchEnabled(sw.on);
+    else DGSetGreenTapEnabled(sw.on);
     [self.tableView reloadData];
 }
 @end
@@ -936,9 +999,9 @@ static void DGInstallGestureOnWindow(UIWindow *window) {
 }
 
 %ctor {
-    // 启动先关开关：上一版开关开着启动就卡死/闪退，抖音打不开。
-    // 这一版每次打开抖音后在面板里重新打开开关，稳定后再恢复记住状态。
-    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kDGGreenTapKey];
+    // 启动抖音清除此插件配置（默认开，面板/设置里可关）：清掉残留配置，
+    // 避免开关开着的状态让抖音启动即卡死/闪退。
+    if (DGClearOnLaunchEnabled()) DGClearAllConfig();
     dgGestureHelper = [[DGGestureHelper alloc] init];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         if ([n.object isKindOfClass:[UIWindow class]]) DGInstallGestureOnWindow((UIWindow *)n.object);
