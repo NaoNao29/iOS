@@ -37,6 +37,18 @@ static const double kDGRearmRatio = 0.0015;
 static BOOL DGGreenTapEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kDGGreenTapKey];
 }
+// 阶段标记：每一步危险调用前先写进偏好，闪退后下次打开面板能看到卡在哪一步
+static void DGMarkStage(NSString *stage) {
+    static NSString *last = nil;
+    if ([last isEqualToString:stage]) return;
+    last = [stage copy];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:stage forKey:@"DYGameStage"];
+    [d synchronize]; // 只在阶段变化时写，闪退后标记还在
+}
+static NSString *DGLastStage(void) {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:@"DYGameStage"] ?: @"无";
+}
 static void DGSetGreenTapEnabled(BOOL on) {
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDGGreenTapKey];
     [[NSNotificationCenter defaultCenter] postNotificationName:kDGChangedNote object:nil];
@@ -215,8 +227,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
 
 @implementation DGDetector {
     CADisplayLink *_link;
-    dispatch_queue_t _scanQueue;
-    BOOL _scanBusy;
+    NSTimeInterval _nextScanAt;
     CALayer *_renderLayer;
     DGRenderDisplayFn _renderDisplay;
     DGIOSurfaceGetTypeIDFn _surfaceTypeID;
@@ -246,7 +257,6 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (self) {
         _armed = YES;
         _source = @"未启动";
-        _scanQueue = dispatch_queue_create("com.naonao.dygame.scan", DISPATCH_QUEUE_SERIAL);
         _renderDisplay = (DGRenderDisplayFn)dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
         _surfaceTypeID = (DGIOSurfaceGetTypeIDFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
         _surfaceLock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
@@ -342,7 +352,9 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
         _renderLayer.bounds = CGRectMake(0, 0, screen.width, screen.height);
     }
     _renderLayer.contents = nil;
+    DGMarkStage(@"读屏幕画面");
     _renderDisplay(CFSTR("LCD"), _renderLayer, 0, 0);
+    DGMarkStage(@"正常");
     id contents = _renderLayer.contents;
     if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != _surfaceTypeID()) return NO;
     CFTypeRef surface = (__bridge CFTypeRef)contents;
@@ -389,6 +401,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (!window) return;
     CGSize full = window.bounds.size;
     CGSize small = CGSizeMake(full.width / 4, full.height / 4);
+    DGMarkStage(@"窗口快照");
     UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
     UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
     fmt.scale = 1;
@@ -437,35 +450,30 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
 - (void)tick:(CADisplayLink *)link {
     if (self.panelVisible) return; // 面板开着不检测（面板自己的绿色开关会误判）
     _frameTick++;
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now < _nextScanAt) return;
+    NSTimeInterval t0 = now;
     if (_renderFails < 3) {
-        // 整屏渲染+扫描放后台队列，绝不占主线程（上一版在主线程每帧做，
-        // 抖音直接卡死打不开）。上一帧还没扫完就跳过，自然限速。
-        if (_frameTick % 2 != 0) return; // 约 60 次/秒
-        @synchronized (self) {
-            if (_scanBusy) return;
-            _scanBusy = YES;
-        }
-        dispatch_async(_scanQueue, ^{
-            BOOL ok = [self scanRenderServer];
-            @synchronized (self) {
-                _scanBusy = NO;
-                _renderFails = ok ? 0 : _renderFails + 1;
-            }
-        });
-        return;
+        // 渲染服务器只能在主线程调（后台调闪退）；按实测耗时自适应限速：
+        // 扫一次多久，下一次至少隔两倍时间，主线程占用不超过一半，不卡抖音。
+        BOOL ok = [self scanRenderServer];
+        _renderFails = ok ? 0 : _renderFails + 1;
+    } else {
+        [self scanSnapshot];
     }
-    // 渲染服务器连续拿不到，降级快照（主线程，每 3 帧一次约 40 次/秒）
-    if (_frameTick % 3 != 0) return;
-    [self scanSnapshot];
+    NSTimeInterval cost = CACurrentMediaTime() - t0;
+    _nextScanAt = t0 + MAX(1.0 / 60.0, cost * 2);
 }
 
 - (NSString *)statusText {
-    if (!DGGreenTapEnabled()) return @"已关闭";
-    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@",
+    if (!DGGreenTapEnabled())
+        return [NSString stringWithFormat:@"已关闭 · 上次阶段 %@", DGLastStage()];
+    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@ · 阶段 %@",
             _source ?: @"检测中", _lastRatio * 100,
             _armed ? @"待命" : @"本轮已点",
             (long)_triggerCount,
-            dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @""];
+            dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @"",
+            DGLastStage()];
 }
 @end
 
@@ -928,6 +936,9 @@ static void DGInstallGestureOnWindow(UIWindow *window) {
 }
 
 %ctor {
+    // 启动先关开关：上一版开关开着启动就卡死/闪退，抖音打不开。
+    // 这一版每次打开抖音后在面板里重新打开开关，稳定后再恢复记住状态。
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kDGGreenTapKey];
     dgGestureHelper = [[DGGestureHelper alloc] init];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         if ([n.object isKindOfClass:[UIWindow class]]) DGInstallGestureOnWindow((UIWindow *)n.object);
