@@ -63,7 +63,8 @@ static void DGSetClearOnLaunchEnabled(BOOL on) {
 static void DGClearAllConfig(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     for (NSString *key in [d dictionaryRepresentation].allKeys)
-        if ([key hasPrefix:@"DYGame"] && ![key isEqualToString:kDGClearKey])
+        if ([key hasPrefix:@"DYGame"] && ![key isEqualToString:kDGClearKey]
+            && ![key isEqualToString:@"DYGameStage"])
             [d removeObjectForKey:key];
     [d synchronize];
 }
@@ -227,15 +228,6 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 // （CARenderServerRenderDisplay，游戏画布/WebView/Metal 都在里面，无弹窗）；
 // 拿不到时降级为窗口快照缩小扫描。
 #import <dlfcn.h>
-typedef void (*DGRenderDisplayFn)(CFStringRef displayName, CALayer *layer, int x, int y);
-typedef CFTypeID (*DGIOSurfaceGetTypeIDFn)(void);
-typedef int (*DGIOSurfaceLockFn)(CFTypeRef surface, uint32_t options, uint32_t *seed);
-typedef void *(*DGIOSurfaceGetBaseAddressFn)(CFTypeRef surface);
-typedef size_t (*DGIOSurfaceGetBytesPerRowFn)(CFTypeRef surface);
-typedef size_t (*DGIOSurfaceGetWidthFn)(CFTypeRef surface);
-typedef size_t (*DGIOSurfaceGetHeightFn)(CFTypeRef surface);
-typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
-
 @interface DGDetector : NSObject
 + (instancetype)shared;
 - (void)syncEnabled;
@@ -246,17 +238,6 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
 @implementation DGDetector {
     CADisplayLink *_link;
     NSTimeInterval _nextScanAt;
-    CALayer *_renderLayer;
-    DGRenderDisplayFn _renderDisplay;
-    DGIOSurfaceGetTypeIDFn _surfaceTypeID;
-    DGIOSurfaceLockFn _surfaceLock;
-    DGIOSurfaceLockFn _surfaceUnlock;
-    DGIOSurfaceGetBaseAddressFn _surfaceBase;
-    DGIOSurfaceGetBytesPerRowFn _surfaceBPR;
-    DGIOSurfaceGetWidthFn _surfaceW;
-    DGIOSurfaceGetHeightFn _surfaceH;
-    DGIOSurfaceGetPixelFormatFn _surfaceFmt;
-    NSInteger _renderFails;
     BOOL _armed;
     NSTimeInterval _greenGoneSince;
     NSInteger _frameTick;
@@ -275,15 +256,6 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (self) {
         _armed = YES;
         _source = @"未启动";
-        _renderDisplay = (DGRenderDisplayFn)dlsym(RTLD_DEFAULT, "CARenderServerRenderDisplay");
-        _surfaceTypeID = (DGIOSurfaceGetTypeIDFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
-        _surfaceLock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
-        _surfaceUnlock = (DGIOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
-        _surfaceBase = (DGIOSurfaceGetBaseAddressFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
-        _surfaceBPR = (DGIOSurfaceGetBytesPerRowFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
-        _surfaceW = (DGIOSurfaceGetWidthFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
-        _surfaceH = (DGIOSurfaceGetHeightFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
-        _surfaceFmt = (DGIOSurfaceGetPixelFormatFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncEnabled) name:kDGChangedNote object:nil];
     }
     return self;
@@ -298,8 +270,7 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     if (_link) return;
     _armed = YES;
     _greenGoneSince = 0;
-    _renderFails = 0;
-    _source = @"屏幕画面";
+    _source = @"快照扫描";
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) {
         _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
@@ -311,7 +282,6 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
 - (void)stop {
     [_link invalidate];
     _link = nil;
-    _renderLayer = nil;
     _source = @"已关闭";
 }
 
@@ -361,75 +331,22 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     }
 }
 
-// 渲染服务器整屏画面 -> IOSurface 直接扫。成功返回 YES。
-- (BOOL)scanRenderServer {
-    if (!_renderDisplay || !_surfaceTypeID || !_surfaceLock || !_surfaceBase) return NO;
-    CGSize screen = [UIScreen mainScreen].bounds.size;
-    if (!_renderLayer) {
-        _renderLayer = [CALayer layer];
-        _renderLayer.bounds = CGRectMake(0, 0, screen.width, screen.height);
-    }
-    _renderLayer.contents = nil;
-    DGMarkStage(@"读屏幕画面");
-    _renderDisplay(CFSTR("LCD"), _renderLayer, 0, 0);
-    DGMarkStage(@"正常");
-    id contents = _renderLayer.contents;
-    if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != _surfaceTypeID()) return NO;
-    CFTypeRef surface = (__bridge CFTypeRef)contents;
-    if (_surfaceLock(surface, 1 /*kIOSurfaceLockReadOnly*/, NULL) != 0) return NO;
-    NSInteger w = (NSInteger)_surfaceW(surface);
-    NSInteger h = (NSInteger)_surfaceH(surface);
-    NSInteger bpr = (NSInteger)_surfaceBPR(surface);
-    const uint8_t *base = (const uint8_t *)_surfaceBase(surface);
-    uint32_t fmt = _surfaceFmt ? _surfaceFmt(surface) : 0;
-    CGPoint c = CGPointMake(0.5, 0.5);
-    double ratio = 0;
-    BOOL ok = base && w > 0 && h > 0;
-    if (ok) {
-        if (fmt == 'RGBA' || fmt == 'rgbx') {
-            // RGBA 顺序：逐像素交换红蓝判定
-            NSInteger step = MAX(2, w / 360);
-            long sampled = 0, green = 0;
-            double sx = 0, sy = 0;
-            for (NSInteger y = 0; y < h; y += step) {
-                const uint8_t *row = base + y * bpr;
-                for (NSInteger x = 0; x < w; x += step) {
-                    const uint8_t *p = row + x * 4;
-                    sampled++;
-                    if (DGIsVividGreen(p[0], p[1], p[2])) { green++; sx += x; sy += y; }
-                }
-            }
-            if (green > 0) c = CGPointMake((sx / green) / w, (sy / green) / h);
-            ratio = sampled > 0 ? (double)green / (double)sampled : 0;
-        } else {
-            ratio = [self scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c];
-        }
-    }
-    _surfaceUnlock(surface, 1, NULL);
-    if (!ok) return NO;
-    [self handleRatio:ratio
-     centroidInWindow:CGPointMake(c.x * screen.width, c.y * screen.height)
-               source:@"屏幕画面"];
-    return YES;
-}
-
-// 降级：窗口快照（等画面更新完再截，游戏画布才在里面）缩小到 1/4 扫描。
+// 窗口快照缩小到 1/4 扫描。渲染服务器整屏读画面在签名抖音里一开开关就闪退，已删。
 - (void)scanSnapshot {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     CGSize full = window.bounds.size;
     CGSize small = CGSizeMake(full.width / 4, full.height / 4);
     DGMarkStage(@"窗口快照");
-    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
     UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
     fmt.scale = 1;
     fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:small format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
-        if (snap) [snap.layer renderInContext:ctx.CGContext];
-        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
     }];
+    DGMarkStage(@"正常");
     CGImageRef cg = img.CGImage;
     if (!cg) return;
     CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
@@ -471,14 +388,9 @@ typedef uint32_t (*DGIOSurfaceGetPixelFormatFn)(CFTypeRef surface);
     NSTimeInterval now = CACurrentMediaTime();
     if (now < _nextScanAt) return;
     NSTimeInterval t0 = now;
-    if (_renderFails < 3) {
-        // 渲染服务器只能在主线程调（后台调闪退）；按实测耗时自适应限速：
-        // 扫一次多久，下一次至少隔两倍时间，主线程占用不超过一半，不卡抖音。
-        BOOL ok = [self scanRenderServer];
-        _renderFails = ok ? 0 : _renderFails + 1;
-    } else {
-        [self scanSnapshot];
-    }
+    // 按实测耗时自适应限速：扫一次多久，下一次至少隔两倍时间，
+    // 主线程占用不超过一半，不卡抖音。
+    [self scanSnapshot];
     NSTimeInterval cost = CACurrentMediaTime() - t0;
     _nextScanAt = t0 + MAX(1.0 / 60.0, cost * 2);
 }
