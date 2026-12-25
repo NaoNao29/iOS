@@ -1,19 +1,16 @@
-// DYGame 0.0-1 — 抖音反应力挑战助手
+// DYGame 0.0-2 — 抖音反应力挑战助手
 // 双指双击呼出悬浮玻璃面板（样式抄 DYGlow 双指面板）；抖音设置页顶部也有入口。
-// 功能只有一个开关：绿圈自动点击。开启后逐帧检测当前视频画面，
-// 一出现图里那种亮绿色圆圈，立刻在圆圈中心模拟一次点击。
+// 功能只有一个开关：绿圈自动点击。目标是抖音小程序/兴趣卡里的小游戏画面，
+// 开启后逐帧检测整块屏幕，一出现图里那种亮绿色圆圈，立刻在圆圈中心模拟一次点击。
 //
-// 检测路径（按优先级，零截图优先）：
-//  1. 找到画面里的 AVPlayerLayer，给当前 AVPlayerItem 挂 AVPlayerItemVideoOutput，
-//     CADisplayLink 每帧直接读视频帧像素扫描绿色——不截图、不等下一帧。
-//  2. 拿不到视频帧（播放器不是 AVPlayerLayer / 帧一直不来）时，降级为
-//     每秒约 30 次把窗口画面缩小渲染扫描（仅当画面里有大面积视频层时才触发）。
-// 触发是边沿触发：绿圈出现点一次，绿圈不消失绝不重复点（重复点会把暂停的视频又播起来），
-// 绿圈消失 0.4 秒后重新待命，下一轮/下一个视频再来。
+// 检测路径：优先 ReplayKit 逐帧拿屏幕画面扫描（游戏画布都在里面，帧到即扫）；
+// ReplayKit 不可用时降级为窗口快照缩小扫描。
+// 触发是边沿触发：绿圈出现点一次，绿圈不消失绝不重复点，
+// 绿圈消失 0.4 秒后重新待命，下一轮再来。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
-#import <AVFoundation/AVFoundation.h>
+#import <ReplayKit/ReplayKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
@@ -21,7 +18,7 @@
 #import <objc/message.h>
 #import <math.h>
 
-#define DG_PLUGIN_VERSION @"0.0-1"
+#define DG_PLUGIN_VERSION @"0.0-2"
 static NSString *const kDGGreenTapKey = @"DYGameGreenTapEnabled";
 static NSString *const kDGChangedNote = @"DYGameSettingsChanged";
 
@@ -195,27 +192,26 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 }
 
 // ---------- green detector ----------
+// 目标是抖音小程序/兴趣卡里的小游戏画面，不是视频，所以检测的是整块屏幕：
+// 优先用 ReplayKit 逐帧拿屏幕画面（游戏画布/WebView/Metal 都在里面，
+// 帧一到就扫，不截图、不等下一帧）；ReplayKit 不可用时降级为
+// 窗口快照缩小扫描（约 40 次/秒）。
 @interface DGDetector : NSObject
 + (instancetype)shared;
 - (void)syncEnabled;
-@property (nonatomic, assign) BOOL panelVisible;
+@property (atomic, assign) BOOL panelVisible;
 @property (nonatomic, readonly) NSString *statusText;
 @end
 
 @implementation DGDetector {
     CADisplayLink *_link;
-    __weak AVPlayerLayer *_playerLayer;
-    __weak AVPlayerItem *_outputItem;
-    AVPlayerItemVideoOutput *_output;
+    BOOL _capturing;
     BOOL _armed;
     NSTimeInterval _greenGoneSince;
-    NSTimeInterval _lastFrameAt;
-    NSTimeInterval _lastSearchAt;
     NSInteger _frameTick;
     NSInteger _triggerCount;
     double _lastRatio;
     NSString *_source;
-    BOOL _hasBigVideoLayer;
 }
 + (instancetype)shared {
     static DGDetector *s = nil;
@@ -239,11 +235,51 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     });
 }
 - (void)start {
-    if (_link) return;
+    if (_capturing || _link) return;
     _armed = YES;
     _greenGoneSince = 0;
-    _lastFrameAt = 0;
-    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    RPScreenRecorder *recorder = [RPScreenRecorder sharedRecorder];
+    if (!recorder.isAvailable || recorder.isRecording) {
+        _source = recorder.isRecording ? @"系统正在录屏，画面扫描" : @"录屏不可用，画面扫描";
+        [self startSnapshot];
+        return;
+    }
+    _capturing = YES;
+    _source = @"屏幕帧";
+    __weak DGDetector *ws = self;
+    [recorder startCaptureWithHandler:^(CMSampleBufferRef sampleBuffer, RPSampleBufferType bufferType, NSError *error) {
+        if (bufferType != RPSampleBufferTypeVideo || error) return;
+        CVPixelBufferRef buf = CMSampleBufferGetImageBuffer(sampleBuffer);
+        if (!buf) return;
+        DGDetector *self_ = ws;
+        if (!self_) return;
+        CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+        NSInteger w = (NSInteger)CVPixelBufferGetWidth(buf);
+        NSInteger h = (NSInteger)CVPixelBufferGetHeight(buf);
+        NSInteger bpr = (NSInteger)CVPixelBufferGetBytesPerRow(buf);
+        const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(buf);
+        CGPoint c = CGPointMake(0.5, 0.5);
+        double ratio = base ? [self_ scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c] : 0;
+        CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+        CGSize screen = [UIScreen mainScreen].bounds.size;
+        [self_ handleRatio:ratio
+         centroidInWindow:CGPointMake(c.x * screen.width, c.y * screen.height)
+                   source:@"屏幕帧"];
+    } completionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DGDetector *self_ = ws;
+            if (!self_ || !error) return;
+            self_->_capturing = NO;
+            if (DGGreenTapEnabled()) {
+                self_->_source = @"录屏启动失败，画面扫描";
+                [self_ startSnapshot];
+            }
+        });
+    }];
+}
+- (void)startSnapshot {
+    if (_link) return;
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(snapshotTick:)];
     if (@available(iOS 15.0, *)) {
         _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
     } else {
@@ -254,66 +290,11 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 - (void)stop {
     [_link invalidate];
     _link = nil;
+    if (_capturing) {
+        _capturing = NO;
+        [[RPScreenRecorder sharedRecorder] stopCaptureWithHandler:nil];
+    }
     _source = @"已关闭";
-    [self detachOutput];
-}
-- (void)detachOutput {
-    if (_output && _outputItem) [_outputItem removeOutput:_output];
-    _output = nil;
-    _outputItem = nil;
-}
-
-// 在所有正常窗口的图层树里找最大的 AVPlayerLayer（当前视频），
-// 顺带记下有没有大面积视频层（Metal/样本缓冲）给截图降级路径当门。
-- (void)searchPlayerLayer {
-    _lastSearchAt = CACurrentMediaTime();
-    AVPlayerLayer *best = nil;
-    CGFloat bestArea = 0;
-    BOOL bigVideo = NO;
-    CGSize screen = [UIScreen mainScreen].bounds.size;
-    CGFloat screenArea = screen.width * screen.height;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.hidden || w.windowLevel != UIWindowLevelNormal) continue;
-            NSMutableArray<CALayer *> *stack = [NSMutableArray arrayWithObject:w.layer];
-            NSInteger guard = 0;
-            while (stack.count && guard++ < 4000) {
-                CALayer *layer = stack.lastObject;
-                [stack removeLastObject];
-                if (layer.hidden || layer.opacity < 0.05) continue;
-                CGFloat area = layer.bounds.size.width * layer.bounds.size.height;
-                if ([layer isKindOfClass:[AVPlayerLayer class]]) {
-                    AVPlayerLayer *pl = (AVPlayerLayer *)layer;
-                    if (pl.player.currentItem && area > bestArea) { best = pl; bestArea = area; }
-                    if (area > screenArea * 0.4) bigVideo = YES;
-                } else if (area > screenArea * 0.4 &&
-                           ([layer isKindOfClass:[AVSampleBufferDisplayLayer class]] ||
-                            [NSStringFromClass([layer class]) containsString:@"Metal"])) {
-                    bigVideo = YES;
-                }
-                for (CALayer *sub in layer.sublayers) [stack addObject:sub];
-            }
-        }
-    }
-    _hasBigVideoLayer = bigVideo;
-    if (best != _playerLayer) {
-        _playerLayer = best;
-        [self detachOutput];
-    }
-}
-
-- (BOOL)ensureOutput {
-    AVPlayerItem *item = _playerLayer.player.currentItem;
-    if (!item) return NO;
-    if (_output && _outputItem == item) return YES;
-    [self detachOutput];
-    NSDictionary *attrs = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
-    _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:attrs];
-    _output.suppressesPlayerRendering = NO;
-    [item addOutput:_output];
-    _outputItem = item;
-    return YES;
 }
 
 // 扫描一块 BGRA 像素，返回绿色占比，centroid 输出绿色重心（0~1 归一化）
@@ -340,96 +321,61 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     return sampled > 0 ? (double)green / (double)sampled : 0;
 }
 
+// 边沿触发：绿圈出现点一次；不消失绝不重复点；消失 0.4 秒后重新待命。
+// 可从录屏队列或主线程调用，状态用锁保护，点击回主线程发。
 - (void)handleRatio:(double)ratio centroidInWindow:(CGPoint)point source:(NSString *)source {
-    _lastRatio = ratio;
-    _source = source;
-    NSTimeInterval now = CACurrentMediaTime();
-    if (ratio >= kDGTriggerRatio) {
-        _greenGoneSince = 0;
-        if (_armed && !self.panelVisible) {
-            _armed = NO;
-            _triggerCount++;
+    BOOL shouldTap = NO;
+    @synchronized (self) {
+        _lastRatio = ratio;
+        _source = source;
+        NSTimeInterval now = CACurrentMediaTime();
+        if (ratio >= kDGTriggerRatio) {
+            _greenGoneSince = 0;
+            if (_armed && !self.panelVisible) {
+                _armed = NO;
+                _triggerCount++;
+                shouldTap = YES;
+            }
+        } else if (ratio < kDGRearmRatio) {
+            if (_greenGoneSince == 0) _greenGoneSince = now;
+            else if (now - _greenGoneSince > 0.4) _armed = YES;
+        }
+    }
+    if (shouldTap) {
+        dispatch_async(dispatch_get_main_queue(), ^{
             DGSimulateTap(point);
             UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [h impactOccurred];
-        }
-    } else if (ratio < kDGRearmRatio) {
-        if (_greenGoneSince == 0) _greenGoneSince = now;
-        else if (now - _greenGoneSince > 0.4) _armed = YES;
+        });
     }
 }
 
-- (void)tick:(CADisplayLink *)link {
-    _frameTick++;
-    NSTimeInterval now = CACurrentMediaTime();
-    // 播放器层失效/换视频时重新找；平时 2 秒校验一次就够
-    if (!_playerLayer || !_playerLayer.superlayer || now - _lastSearchAt > 2.0) {
-        [self searchPlayerLayer];
-    }
-    AVPlayer *player = _playerLayer.player;
-    BOOL playing = player && player.rate > 0.01;
-    BOOL gotFrame = NO;
-    if (player && [self ensureOutput]) {
-        CMTime t = [_output itemTimeForHostTime:now];
-        if (CMTIME_IS_VALID(t) && [_output hasNewPixelBufferForItemTime:t]) {
-            CVPixelBufferRef buf = [_output copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
-            if (buf) {
-                gotFrame = YES;
-                _lastFrameAt = now;
-                if (playing || self.panelVisible) {
-                    CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-                    NSInteger w = (NSInteger)CVPixelBufferGetWidth(buf);
-                    NSInteger h = (NSInteger)CVPixelBufferGetHeight(buf);
-                    NSInteger bpr = (NSInteger)CVPixelBufferGetBytesPerRow(buf);
-                    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(buf);
-                    CGPoint c = CGPointMake(0.5, 0.5);
-                    double ratio = base ? [self scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c] : 0;
-                    CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-                    // 视频帧重心 -> 窗口坐标（videoRect 已含填充方式；横竖方向不一致时转置）
-                    CGRect vr = _playerLayer.videoRect;
-                    CGFloat nx = c.x, ny = c.y;
-                    if ((w > h) != (vr.size.width > vr.size.height)) { nx = c.y; ny = c.x; }
-                    CGPoint inLayer = CGPointMake(CGRectGetMinX(vr) + nx * vr.size.width,
-                                                  CGRectGetMinY(vr) + ny * vr.size.height);
-                    UIWindow *window = DGKeyWindow();
-                    CGPoint inWindow = window ? [_playerLayer convertPoint:inLayer toLayer:window.layer]
-                                              : CGPointMake([UIScreen mainScreen].bounds.size.width / 2,
-                                                            [UIScreen mainScreen].bounds.size.height / 2);
-                    if (playing) [self handleRatio:ratio centroidInWindow:inWindow source:@"视频帧"];
-                    else { _lastRatio = ratio; _source = @"视频帧（已暂停）"; }
-                }
-                CVPixelBufferRelease(buf);
-            }
-        }
-    }
-    if (gotFrame) return;
-    // 降级：没有视频帧可读时截图扫描。面板开着时不截（面板自己的绿色开关会误判），
-    // 没有大面积视频层时不截（不在视频页，别乱点）。
-    if (self.panelVisible) { _source = player ? @"视频帧" : @"未找到播放器"; return; }
-    if (_lastFrameAt > 0 && now - _lastFrameAt < 1.5) return; // 帧只是还没来
-    if (!_hasBigVideoLayer) { _source = @"未找到视频画面"; return; }
-    if (_frameTick % 4 != 0) return; // 约 30 次/秒
+// 降级路径：窗口快照缩小到 1/4 扫描。面板开着时不扫（面板自己的绿色开关会误判）。
+- (void)snapshotTick:(CADisplayLink *)link {
+    if (self.panelVisible) return;
+    if (++_frameTick % 3 != 0) return; // 约 40 次/秒
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     CGSize full = window.bounds.size;
     CGSize small = CGSizeMake(full.width / 4, full.height / 4);
+    UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
     UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
     fmt.scale = 1;
     fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:small format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [window drawViewHierarchyInRect:CGRectMake(0, 0, small.width, small.height) afterScreenUpdates:NO];
+        CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
+        if (snap) [snap.layer renderInContext:ctx.CGContext];
+        else [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
     }];
     CGImageRef cg = img.CGImage;
     if (!cg) return;
-    CGDataProviderRef provider = CGImageGetDataProvider(cg);
-    CFDataRef data = CGDataProviderCopyData(provider);
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
     if (!data) return;
     const uint8_t *base = CFDataGetBytePtr(data);
     NSInteger w = (NSInteger)CGImageGetWidth(cg);
     NSInteger h = (NSInteger)CGImageGetHeight(cg);
     NSInteger bpr = (NSInteger)CGImageGetBytesPerRow(cg);
-    // UIGraphics 渲染出来是 RGBA/BGRA 取决于格式，按 bitmapInfo 判断红蓝顺序
     CGBitmapInfo info = CGImageGetBitmapInfo(cg);
     BOOL bgra = (info & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
     CGPoint c = CGPointMake(0.5, 0.5);
@@ -437,14 +383,13 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     if (bgra) {
         ratio = [self scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c];
     } else {
-        // RGBA：交换 R/B 后复用同一扫描（逐像素处理，图已缩小，开销可忽略）
         NSInteger step = MAX(1, w / 360);
         long sampled = 0, green = 0;
         double sx = 0, sy = 0;
         for (NSInteger y = 0; y < h; y += step) {
             const uint8_t *row = base + y * bpr;
             for (NSInteger x = 0; x < w; x += step) {
-                const uint8_t *p = row + x * 4;
+                const uint8_t *p = row + x * 4; // RGBA
                 sampled++;
                 if (DGIsVividGreen(p[0], p[1], p[2])) { green++; sx += x; sy += y; }
             }
@@ -453,17 +398,20 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         ratio = sampled > 0 ? (double)green / (double)sampled : 0;
     }
     CFRelease(data);
-    CGPoint inWindow = CGPointMake(c.x * full.width, c.y * full.height);
-    [self handleRatio:ratio centroidInWindow:inWindow source:@"画面扫描"];
+    [self handleRatio:ratio
+     centroidInWindow:CGPointMake(c.x * full.width, c.y * full.height)
+               source:@"画面扫描"];
 }
 
 - (NSString *)statusText {
     if (!DGGreenTapEnabled()) return @"已关闭";
-    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@",
-            _source ?: @"检测中", _lastRatio * 100,
-            _armed ? @"待命" : @"本轮已点",
-            (long)_triggerCount,
-            dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @""];
+    @synchronized (self) {
+        return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@",
+                _source ?: @"检测中", _lastRatio * 100,
+                _armed ? @"待命" : @"本轮已点",
+                (long)_triggerCount,
+                dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @""];
+    }
 }
 @end
 
@@ -665,7 +613,7 @@ static void DGTogglePanel(void) {
     return section == 0 ? 1 : 2;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) return @"开启后逐帧检测当前视频，绿圈一出现立刻点击圆圈中心；绿圈不消失不会重复点，消失后自动重新待命。双指双击任意画面也能呼出面板。";
+    if (section == 0) return @"开启后逐帧检测屏幕画面，绿圈一出现立刻点击圆圈中心；绿圈不消失不会重复点，消失后自动重新待命。双指双击任意画面也能呼出面板。";
     return [NSString stringWithFormat:@"DYGame v%@", DG_PLUGIN_VERSION];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
