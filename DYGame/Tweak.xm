@@ -199,7 +199,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 + (instancetype)shared;
 - (void)syncEnabled;
 @property (nonatomic, assign) BOOL panelVisible;
-@property (nonatomic, copy) NSString *statusText;
+@property (nonatomic, readonly) NSString *statusText;
 @end
 
 @implementation DGDetector {
