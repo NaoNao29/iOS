@@ -69,6 +69,7 @@ static void DGClearAllConfig(void) {
     [d synchronize];
 }
 static void DGSetGreenTapEnabled(BOOL on) {
+    if (on) DGMarkStage(@"开关打开");
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:kDGGreenTapKey];
     [[NSNotificationCenter defaultCenter] postNotificationName:kDGChangedNote object:nil];
 }
@@ -271,7 +272,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     if (_link) return;
     _armed = YES;
     _greenGoneSince = 0;
-    _startedAt = CACurrentMediaTime();
+    _startedAt = 0; // 关掉面板后第一帧才开始分阶段计时
     DGMarkStage(@"启动检测");
     _source = @"快照扫描";
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
@@ -395,6 +396,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSTimeInterval t0 = now;
     // 分阶段启动定位闪退：前 3 秒只计数，3-6 秒只截图不扫描，6 秒后正式扫描。
     // 哪一步闪退，阶段标记就停在哪一步（清除配置保留标记）。
+    if (_startedAt == 0) _startedAt = now;
     NSTimeInterval elapsed = now - _startedAt;
     if (elapsed < 3) {
         DGMarkStage(@"计数");
