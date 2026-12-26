@@ -306,6 +306,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     long sampled = 0, green = 0, goSampled = 0, goBright = 0;
     double sx = 0, sy = 0, gx = 0, gy = 0;
     NSInteger minX = w, maxX = 0, minY = h, maxY = 0;
+    NSInteger topGX = w / 2, topGY = h; // 最靠上的绿色像素（绿环顶部）
     for (NSInteger y = 0; y < h; y += step) {
         const uint8_t *row = base + y * bpr;
         double fy = h > 0 ? (double)y / h : 0;
@@ -317,7 +318,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             sampled++;
             if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++; sx += x; sy += y;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
-                if (y < minY) minY = y; if (y > maxY) maxY = y; }
+                if (y < minY) minY = y; if (y > maxY) maxY = y;
+                if (y < topGY || (y == topGY && llabs(x - w / 2) < llabs(topGX - w / 2))) { topGX = x; topGY = y; } }
             double fx = w > 0 ? (double)x / w : 0;
             if (fx > 0.30 && fx < 0.70 && fy > 0.48 && fy < 0.58) {
                 goSampled++;
@@ -327,9 +329,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         }
     }
     if (greenRatio) *greenRatio = sampled > 0 ? (double)green / sampled : 0;
-    // 点击点用绿色包围盒中心（绿环+四角角标对称，包围盒中心就是圆心，
-    // 比重心更准，不受辉光强弱影响）
-    if (centroid) *centroid = green > 0 ? CGPointMake(((minX + maxX) / 2.0) / MAX(w, 1), ((minY + maxY) / 2.0) / MAX(h, 1))
+    // 点击点就是绿色本身：最靠上的绿色像素（绿环顶部），用户 2026-12-26 定
+    if (centroid) *centroid = green > 0 ? CGPointMake((double)topGX / MAX(w, 1), (double)topGY / MAX(h, 1))
                                         : CGPointMake(0.5, 0.5);
     if (goRatio) *goRatio = goSampled > 0 ? (double)goBright / goSampled : 0;
     if (goCentroid) *goCentroid = goBright > 0 ? CGPointMake((gx / goBright) / MAX(w, 1), (gy / goBright) / MAX(h, 1))
@@ -481,7 +482,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     [self handleRatio:ratio
      centroidInWindow:CGPointMake(c.x * full.width, c.y * full.height)
               goRatio:goRatio
-      goPointInWindow:CGPointMake(full.width / 2, (gc.y - 0.17) * full.height)
+      goPointInWindow:CGPointMake(gc.x * full.width, gc.y * full.height)
                source:@"快照扫描"];
     DGMarkStage(@"正常");
 }
