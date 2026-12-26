@@ -613,7 +613,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
 }
 
