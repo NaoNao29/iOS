@@ -349,6 +349,7 @@ static NSString *dgLastHitClass = nil;
 
 // 系统级触摸注入（IOHID digitizer），和真手指走同一条系统路径
 #include <dlfcn.h>
+static NSString *dgHIDStatus = @"还没试过HID";
 static BOOL DGHIDTap(CGPoint pointInWindow, CGSize windowSize) {
     typedef void *(*CreateClientFn)(void *);
     typedef void *(*CreateTouchFn)(void *, uint64_t, uint32_t, uint32_t, uint32_t,
@@ -362,13 +363,16 @@ static BOOL DGHIDTap(CGPoint pointInWindow, CGSize windowSize) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-        if (!io) return;
+        if (!io) { dgHIDStatus = @"IOKit打不开"; return; }
         createClient = (CreateClientFn)dlsym(io, "IOHIDEventSystemClientCreate");
         createTouch = (CreateTouchFn)dlsym(io, "IOHIDEventCreateDigitizerTouchEvent");
         dispatchEvent = (DispatchFn)dlsym(io, "IOHIDEventSystemClientDispatchEvent");
         if (createClient) client = createClient(NULL);
+        dgHIDStatus = [NSString stringWithFormat:@"client:%p createTouch:%p dispatch:%p",
+                       client, (void *)createTouch, (void *)dispatchEvent];
     });
     if (!client || !createTouch || !dispatchEvent) return NO;
+    dgHIDStatus = @"HID已派发";
     double x = pointInWindow.x / MAX(windowSize.width, 1);
     double y = pointInWindow.y / MAX(windowSize.height, 1);
     uint64_t ts = (uint64_t)(CACurrentMediaTime() * 1e9);
@@ -736,6 +740,7 @@ static void DGInstallRecordProbe(void) {
         }
     }
     [out appendFormat:@"扫描耗时 %.1fms 扫描间隔 %.1fms\n", dgScanCostMs, dgScanIntervalMs];
+    [out appendFormat:@"HID状态: %@\n", dgHIDStatus];
     DGReadDOMProbe(window);
     [out appendFormat:@"游戏页面特征:\n%@\n", dgDOMProbeResult];
     [out appendFormat:@"%@\n", dgLastJSResult];
@@ -1041,23 +1046,27 @@ static __weak DGPanelViewController *dgPanel = nil;
 }
 - (void)dgCopyDiagnosticImage:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
-    // 诊断保存成 txt 文件（抖音 Documents 里），再走系统分享存到「文件」
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.dateFormat = @"yyyyMMdd-HHmmss";
-    NSString *name = [NSString stringWithFormat:@"DYGame诊断-%@.txt",
-                      [fmt stringFromDate:[NSDate date]]];
-    NSString *dir = NSSearchPathForDirectoriesInDomains(
-        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *txtPath = [dir stringByAppendingPathComponent:name];
-    BOOL ok = [[DGDetector shared].diagnosticText writeToFile:txtPath atomically:YES
-                                                     encoding:NSUTF8StringEncoding error:nil];
-    _status.text = ok ? [NSString stringWithFormat:@"诊断已保存为 %@", name]
-                      : @"诊断保存失败";
-    UIActivityViewController *share = [[UIActivityViewController alloc]
-        initWithActivityItems:@[[NSURL fileURLWithPath:txtPath]] applicationActivities:nil];
-    share.popoverPresentationController.sourceView = _status;
-    share.popoverPresentationController.sourceRect = _status.bounds;
-    [self presentViewController:share animated:YES completion:nil];
+    DGReadDOMProbe(DGKeyWindow());
+    _status.text = @"正在保存诊断…";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"yyyyMMdd-HHmmss";
+        NSString *name = [NSString stringWithFormat:@"DYGame诊断-%@.txt",
+                          [fmt stringFromDate:[NSDate date]]];
+        NSString *dir = NSSearchPathForDirectoriesInDomains(
+            NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *txtPath = [dir stringByAppendingPathComponent:name];
+        BOOL ok = [[DGDetector shared].diagnosticText writeToFile:txtPath atomically:YES
+                                                         encoding:NSUTF8StringEncoding error:nil];
+        _status.text = ok ? [NSString stringWithFormat:@"诊断已保存为 %@", name]
+                          : @"诊断保存失败";
+        UIActivityViewController *share = [[UIActivityViewController alloc]
+            initWithActivityItems:@[[NSURL fileURLWithPath:txtPath]] applicationActivities:nil];
+        share.popoverPresentationController.sourceView = _status;
+        share.popoverPresentationController.sourceRect = _status.bounds;
+        [self presentViewController:share animated:YES completion:nil];
+    });
 }
 - (void)dgClearSwitchChanged:(UISwitch *)sw {
     DGSetClearOnLaunchEnabled(sw.on);
