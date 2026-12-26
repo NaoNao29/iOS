@@ -247,6 +247,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSInteger _frameTick;
     NSInteger _triggerCount;
     double _lastRatio;
+    double _lastGoRatio;
     NSString *_source;
 }
 + (instancetype)shared {
@@ -291,39 +292,52 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     _source = @"已关闭";
 }
 
-// 扫描一块 BGRA 像素，返回绿色占比，centroid 输出绿色重心（0~1 归一化）
-- (double)scanBGRA:(const uint8_t *)base width:(NSInteger)w height:(NSInteger)h bytesPerRow:(NSInteger)bpr centroid:(CGPoint *)centroid {
-    NSInteger step = MAX(2, w / 360);
-    long sampled = 0, green = 0;
-    double sx = 0, sy = 0;
+// 扫描像素：亮绿占比/重心 + 「GO！点它！」文字带（x 30-70%、y 48-58%）
+// 亮青白像素占比。bgra=内存顺序。alpha 预乘先还原。
+- (void)scanPixels:(const uint8_t *)base width:(NSInteger)w height:(NSInteger)h
+       bytesPerRow:(NSInteger)bpr bgra:(BOOL)bgra
+       greenRatio:(double *)greenRatio centroid:(CGPoint *)centroid
+       goRatio:(double *)goRatio goCentroid:(CGPoint *)goCentroid {
+    NSInteger step = MAX(1, w / 220);
+    long sampled = 0, green = 0, goSampled = 0, goBright = 0;
+    double sx = 0, sy = 0, gx = 0, gy = 0;
     for (NSInteger y = 0; y < h; y += step) {
         const uint8_t *row = base + y * bpr;
+        double fy = h > 0 ? (double)y / h : 0;
         for (NSInteger x = 0; x < w; x += step) {
-            const uint8_t *p = row + x * 4; // BGRA
-            sampled++;
+            const uint8_t *p = row + x * 4;
             int a = p[3];
-            int r = p[2], g = p[1], b = p[0];
+            int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
-            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) {
-                green++;
-                sx += x;
-                sy += y;
+            sampled++;
+            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++; sx += x; sy += y; }
+            double fx = w > 0 ? (double)x / w : 0;
+            if (fx > 0.30 && fx < 0.70 && fy > 0.48 && fy < 0.58) {
+                goSampled++;
+                if (r > 160 && g > 200 && b > 200) { goBright++; gx += x; gy += y; }
             }
         }
     }
-    if (centroid) {
-        *centroid = green > 0 ? CGPointMake((sx / green) / MAX(w, 1), (sy / green) / MAX(h, 1))
-                              : CGPointMake(0.5, 0.5);
-    }
-    return sampled > 0 ? (double)green / (double)sampled : 0;
+    if (greenRatio) *greenRatio = sampled > 0 ? (double)green / sampled : 0;
+    if (centroid) *centroid = green > 0 ? CGPointMake((sx / green) / MAX(w, 1), (sy / green) / MAX(h, 1))
+                                        : CGPointMake(0.5, 0.5);
+    if (goRatio) *goRatio = goSampled > 0 ? (double)goBright / goSampled : 0;
+    if (goCentroid) *goCentroid = goBright > 0 ? CGPointMake((gx / goBright) / MAX(w, 1), (gy / goBright) / MAX(h, 1))
+                                               : CGPointMake(0.5, 0.53);
 }
 
 // 边沿触发：绿圈出现点一次；不消失绝不重复点；消失 0.4 秒后重新待命。
-- (void)handleRatio:(double)ratio centroidInWindow:(CGPoint)point source:(NSString *)source {
+- (void)handleRatio:(double)ratio centroidInWindow:(CGPoint)point
+            goRatio:(double)goRatio goPointInWindow:(CGPoint)goPoint
+             source:(NSString *)source {
     _lastRatio = ratio;
+    _lastGoRatio = goRatio;
     _source = source;
     NSTimeInterval now = CACurrentMediaTime();
-    if (ratio >= kDGTriggerRatio) {
+    BOOL greenHit = ratio >= kDGTriggerRatio;
+    BOOL goHit = goRatio >= 0.008; // GO 文字带亮像素占比
+    if (greenHit || goHit) {
+        if (!greenHit) point = goPoint; // 只有 GO 命中时点文字上方圆心
         _greenGoneSince = 0;
         if (_armed && !self.panelVisible) {
             _armed = NO;
@@ -334,7 +348,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
                 [h impactOccurred];
             });
         }
-    } else if (ratio < kDGRearmRatio) {
+    } else if (ratio < kDGRearmRatio && goRatio < 0.003) {
         if (_greenGoneSince == 0) _greenGoneSince = now;
         else if (now - _greenGoneSince > 0.4) _armed = YES;
     }
@@ -445,30 +459,16 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSInteger w = (NSInteger)CGImageGetWidth(cg);
     NSInteger h = (NSInteger)CGImageGetHeight(cg);
     NSInteger bpr = (NSInteger)CGImageGetBytesPerRow(cg);
-    CGBitmapInfo info = CGImageGetBitmapInfo(cg);
-    BOOL bgra = (info & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
-    CGPoint c = CGPointMake(0.5, 0.5);
-    double ratio;
-    if (bgra) {
-        ratio = [self scanBGRA:base width:w height:h bytesPerRow:bpr centroid:&c];
-    } else {
-        NSInteger step = MAX(1, w / 360);
-        long sampled = 0, green = 0;
-        double sx = 0, sy = 0;
-        for (NSInteger y = 0; y < h; y += step) {
-            const uint8_t *row = base + y * bpr;
-            for (NSInteger x = 0; x < w; x += step) {
-                const uint8_t *p = row + x * 4; // RGBA
-                sampled++;
-                if (DGIsVividGreen(p[0], p[1], p[2])) { green++; sx += x; sy += y; }
-            }
-        }
-        if (green > 0) c = CGPointMake((sx / green) / MAX(w, 1), (sy / green) / MAX(h, 1));
-        ratio = sampled > 0 ? (double)green / (double)sampled : 0;
-    }
+    BOOL bgra = (CGImageGetBitmapInfo(cg) & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
+    double ratio = 0, goRatio = 0;
+    CGPoint c = CGPointMake(0.5, 0.5), gc = CGPointMake(0.5, 0.53);
+    [self scanPixels:base width:w height:h bytesPerRow:bpr bgra:bgra
+          greenRatio:&ratio centroid:&c goRatio:&goRatio goCentroid:&gc];
     CFRelease(data);
     [self handleRatio:ratio
      centroidInWindow:CGPointMake(c.x * full.width, c.y * full.height)
+              goRatio:goRatio
+      goPointInWindow:CGPointMake(full.width / 2, (gc.y - 0.17) * full.height)
                source:@"快照扫描"];
     DGMarkStage(@"正常");
 }
@@ -487,8 +487,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 - (NSString *)statusText {
     if (!DGGreenTapEnabled())
         return [NSString stringWithFormat:@"已关闭 · 上次阶段 %@", DGLastStage()];
-    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · %@ · 已点击 %ld 次%@ · 阶段 %@",
-            _source ?: @"检测中", _lastRatio * 100,
+    return [NSString stringWithFormat:@"%@ · 绿色 %.2f%% · GO %.2f%% · %@ · 已点击 %ld 次%@ · 阶段 %@",
+            _source ?: @"检测中", _lastRatio * 100, _lastGoRatio * 100,
             _armed ? @"待命" : @"本轮已点",
             (long)_triggerCount,
             dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @"",
