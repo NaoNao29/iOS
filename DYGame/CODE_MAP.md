@@ -33,3 +33,4 @@
 - 2026-12-26 用户质问一直猜：承认点击投递未证实。探针版：JS 点击捕获返回/报错（元素/canvas数/视口/scrollY/url），swizzle 记录真手指触摸经过 WKContentView/PlatformCanvasView/BDPKryptonCanvasDrawableView/BDPWebViewPage。
 - 2026-12-26 用户要求开开关后全程记录：绿圈/GO 出现消失时刻、真手指按下抬起时刻/坐标/当时绿GO占比/点中图层链、插件自动点击时刻，全部进诊断 txt。
 - 2026-12-26 全程记录证据：JS 返回 el=DIV.tt-_-view canvas=0 scrollY=184（小程序视图层，DOM 合成事件无效）；真手指触摸全走 WKContentView；绿圈持续 4% 不消失。点击改窗口 sendEvent 送 WKContentView（真手指同路径），JS 点击移除优先。
+- 2026-12-26 记录证据：插件点击 (236,180) 图层是 UIView<UITransitionView<AWEMaskWindow（遮罩），真手指点游戏区图层是 WKContentView 链。改 GO 命中优先点 GO 文字处。

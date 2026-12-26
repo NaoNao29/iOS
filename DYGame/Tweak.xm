@@ -541,7 +541,7 @@ static void DGInstallRecordProbe(void) {
     }
     // 绿圈与 GO 文字双重保障：任意一个识别到就触发（用户 2026-12-26 定）
     if (greenHit || goHit) {
-        if (!greenHit) point = goPoint; // 只有 GO 命中时点文字上方圆心
+        if (goHit) point = goPoint; // 记录证据：绿环顶部(236,180)点中遮罩层，GO文字处才是游戏层
         _greenGoneSince = 0;
         if (_armed && !self.panelVisible) {
             _armed = NO;
