@@ -246,6 +246,7 @@ static UIView *DGFindWebView(UIView *v, NSInteger depth) {
     }
     return nil;
 }
+static NSString *dgLastJSResult = @"还没执行过JS点击";
 static BOOL DGClickInWebView(UIWindow *window, CGPoint pointInWindow) {
     UIView *web = DGFindWebView(window, 0);
     if (!web || ![web respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) return NO;
@@ -284,7 +285,6 @@ static UIView *DGFindContentView(UIView *v, NSInteger depth) {
 }
 
 static NSString *dgLastClickHow = nil;
-static NSString *dgLastJSResult = @"还没执行过JS点击";
 static NSMutableString *dgRealTouchLog = nil;
 static void DGLogRealTouch(NSString *cls, NSString *phase, NSSet *touches) {
     if (!dgRealTouchLog) dgRealTouchLog = [NSMutableString string];
