@@ -304,7 +304,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
        goRatio:(double *)goRatio goCentroid:(CGPoint *)goCentroid {
     NSInteger step = MAX(1, w / 220);
     long sampled = 0, green = 0, goSampled = 0, goBright = 0;
-    double sx = 0, sy = 0, gx = 0, gy = 0;
+    double gx = 0, gy = 0;
     NSInteger minX = w, maxX = 0, minY = h, maxY = 0;
     NSInteger topGX = w / 2, topGY = h; // 最靠上的绿色像素（绿环顶部）
     for (NSInteger y = 0; y < h; y += step) {
@@ -316,7 +316,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
-            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++; sx += x; sy += y;
+            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
                 if (y < minY) minY = y; if (y > maxY) maxY = y;
                 if (y < topGY || (y == topGY && llabs(x - w / 2) < llabs(topGX - w / 2))) { topGX = x; topGY = y; } }
