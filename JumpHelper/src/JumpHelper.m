@@ -50,6 +50,7 @@ static NSString *const kJHKeyUI = @"DSHJumpHelper.ui";
 static NSString *const kJHKeyCenterX = @"DSHJumpHelper.centerX";
 static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 static NSString *const kJHKeyVer = @"DSHJumpHelper.ver";
+static NSString *const kJHKeyAdaptOn = @"DSHJumpHelper.adaptOn";
 static NSString *const kJHKeyOldCoeff = @"DSHJumpHelper.coeff";
 static NSString *const kJHKeyOldAdapt = @"DSHJumpHelper.adapt";
 static const int kJHStateVersion = 5;
@@ -58,7 +59,9 @@ typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 
 #pragma mark - 按压模型
 
-static inline double JHPressSeconds(double distance, double K, double M) {
+// adapt=NO 时就是 v1.1 的线性公式：距离 × K ÷ 375（逐位一致，不会更差）
+static inline double JHPressSeconds(double distance, double K, BOOL adapt, double M) {
+    if (!adapt) return distance * K / (double)kJHNormWidth;
     double u = distance / (double)kJHNormWidth;
     return distance * (K + M * u) / (double)kJHNormWidth;
 }
@@ -144,6 +147,7 @@ typedef struct {
 @property (nonatomic, strong) UILabel *recentLabel;
 @property (nonatomic, assign) CGFloat K;
 @property (nonatomic, assign) CGFloat M;
+@property (nonatomic, assign) BOOL adaptEnabled;   // 自适应校准开关；默认关 = 与 v1.1 线性模型完全一致
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) kJHUIState uiState;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
@@ -156,6 +160,7 @@ typedef struct {
     JHDiag _diags[kJHDiagCap];
     int _diagCount;
     int _diagHead;
+    int _cleanSamples;
 }
 
 + (instancetype)shared {
@@ -183,6 +188,7 @@ typedef struct {
         _M = [d objectForKey:kJHKeyM] ? (CGFloat)[d doubleForKey:kJHKeyM] : kJHDefaultM;
         _K = MAX(kJHMinK, MIN(kJHMaxK, _K));
         _M = MAX(kJHMinM, MIN(kJHMaxM, _M));
+        _adaptEnabled = [d boolForKey:kJHKeyAdaptOn];
         NSInteger st = [d objectForKey:kJHKeyUI] ? [d integerForKey:kJHKeyUI] : kJHPanel;
         if (st < kJHUIHidden || st > kJHPanel) st = kJHPanel;
         _uiState = (kJHUIState)st;
@@ -345,7 +351,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 130, 26)];
-    title.text = @"跳一跳助手 v1.2.1";
+    title.text = @"跳一跳助手 v1.3.0";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -409,22 +415,28 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.recentLabel = rc;
     [panel addSubview:rc];
 
-    UIButton *run = [self mkButton:@"自动跳" w:108 h:38 fontSize:14
+    UIButton *run = [self mkButton:@"自动跳" w:92 h:38 fontSize:14
                              color:[UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96]];
-    run.frame = CGRectMake(14, 152, 108, 38);
+    run.frame = CGRectMake(14, 152, 92, 38);
     [run addTarget:self action:@selector(onToggleTapped) forControlEvents:UIControlEventTouchUpInside];
     self.toggleButton = run;
     [panel addSubview:run];
 
-    UIButton *diag = [self mkButton:@"诊断" w:72 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
-    diag.frame = CGRectMake(130, 152, 72, 38);
+    UIButton *diag = [self mkButton:@"诊断" w:56 h:38 fontSize:12.5 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    diag.frame = CGRectMake(110, 152, 56, 38);
     [diag addTarget:self action:@selector(onDiagTapped) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:diag];
 
-    UIButton *exp = [self mkButton:@"导出" w:72 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
-    exp.frame = CGRectMake(210, 152, 72, 38);
+    UIButton *exp = [self mkButton:@"导出" w:56 h:38 fontSize:12.5 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    exp.frame = CGRectMake(170, 152, 56, 38);
     [exp addTarget:self action:@selector(onExportTapped) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:exp];
+
+    UIButton *reset = [self mkButton:@"重置" w:56 h:38 fontSize:12.5
+                               color:[UIColor colorWithRed:0.62 green:0.24 blue:0.20 alpha:0.92]];
+    reset.frame = CGRectMake(230, 152, 56, 38);
+    [reset addTarget:self action:@selector(onResetTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:reset];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
     pan.cancelsTouchesInView = NO;
@@ -538,11 +550,19 @@ static const void *kJHGestureKey = &kJHGestureKey;
         return;
     }
     self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.K];
-    self.adaptLabel.text = [NSString stringWithFormat:@"M %.2f\n远跳×%.2f",
-                            self.M, (self.K + self.M)];
+    if (self.adaptEnabled) {
+        self.adaptLabel.text = [NSString stringWithFormat:@"自适应 M%.2f 样本%d\n远跳×%.2f",
+                                self.M, _cleanSamples, (self.K + self.M)];
+        self.adaptLabel.textColor = [UIColor colorWithRed:0.45 green:0.85 blue:0.60 alpha:1];
+    } else {
+        self.adaptLabel.text = @"线性模型（同 v1.1）";
+        self.adaptLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
+    }
 
     UILabel *pt = (UILabel *)[self.pill viewWithTag:1001];
-    pt.text = [NSString stringWithFormat:@"跳 %.2f/%.2f", self.K, self.M];
+    pt.text = self.adaptEnabled
+        ? [NSString stringWithFormat:@"跳 %.2f/%.2f", self.K, self.M]
+        : [NSString stringWithFormat:@"跳 %.2f", self.K];
 
     BOOL run = self.running;
     [self.toggleButton setTitle:(run ? @"停止" : @"自动跳") forState:UIControlStateNormal];
@@ -617,6 +637,9 @@ static const void *kJHGestureKey = &kJHGestureKey;
     }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"重置全部数据" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [self onResetTapped];
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
 }
@@ -762,7 +785,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
         ln.lineWidth = 2; [[UIColor colorWithRed:1 green:0.8 blue:0.1 alpha:1] setStroke]; [ln stroke];
 
         NSString *l1 = [NSString stringWithFormat:@"距离 %.0f  按压 %.3fs  K %.2f M %.2f",
-                        res->distance, JHPressSeconds(res->distance, self.K, self.M), self.K, self.M];
+                        res->distance, JHPressSeconds(res->distance, self.K, self.adaptEnabled, self.M), self.K, self.M];
         NSString *l2 = [NSString stringWithFormat:@"锚点%@ 目标%@ 触摸%@",
                         res->anchorConfident ? @"✓" : @"✗",
                         res->targetConfident ? @"✓" : @"✗",
@@ -812,7 +835,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     if (ok) {
         [m appendFormat:@"棋子(%.0f,%.0f) 目标(%.0f,%.0f)\n距离 %.1f → 按压 %.3fs\nK %.2f  M %.2f",
                         r.pieceX, r.pieceY, r.targetX, r.targetY, r.distance,
-                        JHPressSeconds(r.distance, self.K, self.M), self.K, self.M];
+                        JHPressSeconds(r.distance, self.K, self.adaptEnabled, self.M), self.K, self.M];
         [m appendFormat:@"\n锚点%@ 目标%@", r.anchorConfident ? @"✓" : @"✗", r.targetConfident ? @"✓" : @"✗"];
     } else {
         [m appendString:@"没有识别到棋子和目标。\n请停在跳一跳静止画面再试。"];
@@ -849,12 +872,28 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
         self.K, self.M, _diagCount, [self recentSummary],
         [JHTouch isAvailable] ? @"" : [NSString stringWithFormat:@"\n%@", [JHTouch diagnostics]]];
 
+    NSString *modelLine = self.adaptEnabled
+        ? [NSString stringWithFormat:@"\n\n当前：自适应（M=%.2f，干净样本 %d 跳）", self.M, _cleanSamples]
+        : @"\n\n当前：线性模型（与 v1.1 完全一致）";
+    msg = [msg stringByAppendingString:modelLine];
+
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断" message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
+    NSString *toggleTitle = self.adaptEnabled ? @"关闭自适应（回到线性）" : @"开启自适应校准";
+    [ac addAction:[UIAlertAction actionWithTitle:toggleTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.adaptEnabled = !self.adaptEnabled;
+        if (!self.adaptEnabled) { self.M = 0; _cleanSamples = 0; }
+        NSUserDefaults *dd = NSUserDefaults.standardUserDefaults;
+        [dd setBool:self.adaptEnabled forKey:kJHKeyAdaptOn];
+        [self persist];
+        [self refreshLabels];
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"复位 K/M" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         self.K = kJHDefaultK;
         self.M = kJHDefaultM;
+        _cleanSamples = 0;
         [self persist];
+        [self refreshLabels];
         [self refreshLabels];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
@@ -886,6 +925,71 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
         [self alertTitle:@"已导出" message:[NSString stringWithFormat:
             @"%@\n共 %d 条\n\n位置：微信沙盒 Documents 目录。", name, n]];
     }
+}
+
+#pragma mark 数据重置
+
+// 把持久化数据与运行态全部清回出厂：K/M、自适应开关、标定样本、
+// 诊断记录、面板位置、面板显示状态。
+- (void)onResetTapped {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onResetTapped]; });
+        return;
+    }
+    if (self.running) {
+        [self alertTitle:@"先停止自动跳" message:@"自动跳进行中，停止后再重置数据。"];
+        return;
+    }
+    UIViewController *vc = self.overlayVC;
+    if (!vc || vc.presentedViewController) return;
+
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"重置全部数据？"
+                         message:@"将清空：系数 K、距离修正 M、自适应开关、标定样本、诊断记录、面板位置。\n此操作不可撤销。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"重置" style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *a) {
+        [self performReset];
+    }]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)performReset {
+    self.running = NO;
+
+    // 参数
+    self.K = kJHDefaultK;
+    self.M = kJHDefaultM;
+    self.adaptEnabled = NO;
+
+    // 样本与诊断
+    @synchronized (self) {
+        _diagCount = 0;
+        _diagHead = 0;
+        _cleanSamples = 0;
+        memset(_diags, 0, sizeof(_diags));
+    }
+
+    // 持久化层：整段清掉再写回默认
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d removeObjectForKey:kJHKeyK];
+    [d removeObjectForKey:kJHKeyM];
+    [d removeObjectForKey:kJHKeyAdaptOn];
+    [d removeObjectForKey:kJHKeyCenterX];
+    [d removeObjectForKey:kJHKeyCenterY];
+    [d removeObjectForKey:kJHKeyUI];
+    [d removeObjectForKey:kJHKeyOldCoeff];
+    [d removeObjectForKey:kJHKeyOldAdapt];
+    [d setInteger:kJHStateVersion forKey:kJHKeyVer];
+    [d synchronize];
+
+    // 面板回到默认位置与展开态
+    self.uiState = kJHPanel;
+    [self layoutUI];
+
+    [self refreshLabels];
+    [self alertTitle:@"已重置" message:@"所有数据已恢复默认：\nK = 1.45（线性模型）\nM = 0\n自适应：关闭\n诊断记录：已清空\n面板位置：已复位"];
 }
 
 #pragma mark 自动循环
@@ -934,6 +1038,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 - (void)runLoop {
     int failures = 0;
     int noMoveStreak = 0;
+    int frozenStreak = 0;
     JHDetectResult last;
     memset(&last, 0, sizeof(last));
     BOOL haveLast = NO;
@@ -955,10 +1060,10 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 if (failures == 2) {
                     __block UIImage *s = nil;
                     dispatch_sync(dispatch_get_main_queue(), ^{ s = [self snapshotGameWindow]; });
-                    [self saveDebugImage:s result:NULL extra:@"v1.2 识别失败快照"];
+                    [self saveDebugImage:s result:NULL extra:@"v1.2.2 识别失败快照"];
                 }
                 if (failures >= 5) {
-                    [self stopWithMessage:@"连续识别失败，已停止。\n停在静止画面后长按系数可保存调试图。"];
+                    [self stopWithMessage:@"连续识别失败，已停止。\n可能已经结算或不在跳一跳里。\n停在静止画面后长按系数可保存调试图。"];
                     break;
                 }
                 [NSThread sleepForTimeInterval:0.3];
@@ -970,7 +1075,31 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
             failures = 0;
 
-            // ② 按了却没动 → 系统不接收合成触摸
+            // ② 必须看得见“棋子脚下那块方块”才动手。
+            //    结算页/聊天页上，棋子是识别不到的，anchor 一定失败 ——
+            //    这条就是防止在结算面板上把头像和文字当成棋子方块乱跳。
+            if (!res.anchorConfident) {
+                failures++;
+                if (failures >= 5) {
+                    [self stopWithMessage:@"看不到棋子脚下的方块，已停止。\n可能已经结算，或不在跳一跳画面里。"];
+                    break;
+                }
+                [NSThread sleepForTimeInterval:0.3];
+                continue;
+            }
+
+            // ③ 画面连续多轮完全一样 → 游戏已经结束（结算页是静止的）
+            if (haveLast) {
+                BOOL samePiece = fabs(res.pieceX - last.pieceX) < 2.0 && fabs(res.pieceY - last.pieceY) < 2.0;
+                BOOL sameTarget = fabs(res.targetX - last.targetX) < 2.0 && fabs(res.targetY - last.targetY) < 2.0;
+                frozenStreak = (samePiece && sameTarget) ? frozenStreak + 1 : 0;
+                if (frozenStreak >= 2) {
+                    [self stopWithMessage:@"画面连续没有变化，已停止。\n可能已经结算：点「再玩一局」后重新点「自动跳」。"];
+                    break;
+                }
+            }
+
+            // ④ 按了却没动 → 系统不接收合成触摸
             if (haveLast) {
                 BOOL moved = fabs(res.pieceX - last.pieceX) > 3.0 || fabs(res.pieceY - last.pieceY) > 3.0;
                 noMoveStreak = moved ? 0 : noMoveStreak + 1;
@@ -982,7 +1111,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
             // ③ 计算按压时长（含计时漂移补偿）
             const double dist = res.distance;
-            double pressReq = JHPressSeconds(dist, self.K, self.M);
+            double pressReq = JHPressSeconds(dist, self.K, self.adaptEnabled, self.M);
             if (pressReq < 0.05) pressReq = 0.05;
             if (pressReq > 2.60) pressReq = 2.60;
 
@@ -1040,12 +1169,19 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 if (fabs(after.pieceX - last.pieceX) < 1.0 && fabs(after.pieceY - last.pieceY) < 1.0) d.moved = 0;
                 d.anchorOk = 1;   // 这次落地误差可信
 
-                // ⑤ 只学 M（K 保留用户手动标定）
+                // ⑤ 只学 M（K 保留用户手动标定）。
+                //    只接受“干净样本”：模板匹配到棋子 + 目标闭合 + 脚下方块识别成功
+                //    + 这一跳足够横向（dx 占主导，x 偏差才有代表性）。
+                BOOL clean = (res.pieceSource == 0) && res.targetConfident && res.anchorConfident;
                 double base = fabs(dxNow) > 8.0 ? fabs(dxNow) : dist;
-                double nM = self.M;
-                if (JHLearnM(self.K, &nM, base, d.errX)) {
-                    self.M = (CGFloat)nM;
-                    [self persist];
+                BOOL horizontal = fabs(dxNow) >= 0.6 * dist;
+                if (self.adaptEnabled && clean && horizontal) {
+                    double nM = self.M;
+                    if (JHLearnM(self.K, &nM, base, d.errX)) {
+                        self.M = (CGFloat)nM;
+                        [self persist];
+                    }
+                    _cleanSamples++;
                 }
             }
             [self recordDiag:d];
