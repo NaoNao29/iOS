@@ -727,7 +727,8 @@ static void DGStartPickColor(void) {
        greenRatio:(double *)greenRatio centroid:(CGPoint *)centroid
        goRatio:(double *)goRatio goCentroid:(CGPoint *)goCentroid {
     NSInteger step = MAX(1, w / 220);
-    long sampled = 0, green = 0, goSampled = 0, goBright = 0, target = 0;
+    long sampled = 0, green = 0, goSampled = 0, goBright = 0, target = 0, targetSampled = 0;
+    CGPoint btnC = DGButtonCenter();
     int tr = 0, tg = 0, tb = 0;
     BOOL targetSet = DGTargetColorSet();
     if (targetSet) DGTargetColor(&tr, &tg, &tb);
@@ -743,7 +744,14 @@ static void DGStartPickColor(void) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
-            if (targetSet && abs(r - tr) < 40 && abs(g - tg) < 40 && abs(b - tb) < 40) target++;
+            // 只看按钮位置一小块区域（按钮 64pt 范围）有没有目标颜色
+            if (targetSet) {
+                double px = (double)x / MAX(w, 1) * 440, py = (double)y / MAX(h, 1) * 956;
+                if (fabs(px - btnC.x) < 32 && fabs(py - btnC.y) < 32) {
+                    targetSampled++;
+                    if (abs(r - tr) < 40 && abs(g - tg) < 40 && abs(b - tb) < 40) target++;
+                }
+            }
             BOOL inGameBand = fy > 0.185 && fy < 0.62;
             if (inGameBand && DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
@@ -757,7 +765,7 @@ static void DGStartPickColor(void) {
             }
         }
     }
-    dgTargetRatio = sampled > 0 ? (double)target / sampled : 0;
+    dgTargetRatio = targetSampled > 0 ? (double)target / targetSampled : 0;
     if (greenRatio) *greenRatio = sampled > 0 ? (double)green / sampled : 0;
     // 点击点就是绿色本身：最靠上的绿色像素（绿环顶部），用户 2026-12-26 定
     if (centroid) *centroid = green > 0 ? CGPointMake((double)topGX / MAX(w, 1), (double)topGY / MAX(h, 1))
@@ -784,7 +792,7 @@ static void DGStartPickColor(void) {
     }
     _source = source;
     NSTimeInterval now = CACurrentMediaTime();
-    BOOL greenHit = DGTargetColorSet() ? (dgTargetRatio >= 0.0005)
+    BOOL greenHit = DGTargetColorSet() ? (dgTargetRatio >= 0.05)
                                        : (ratio >= kDGTriggerRatio);
     BOOL goHit = DGTargetColorSet() ? NO : (goRatio >= 0.0012);
     if (greenHit != dgPrevGreenHit) {
@@ -816,7 +824,7 @@ static void DGStartPickColor(void) {
                 [h impactOccurred];
             });
         }
-    } else if ((DGTargetColorSet() ? dgTargetRatio < 0.0002 : ratio < kDGRearmRatio) && goRatio < 0.0005) {
+    } else if ((DGTargetColorSet() ? dgTargetRatio < 0.02 : ratio < kDGRearmRatio) && goRatio < 0.0005) {
         if (_greenGoneSince == 0) _greenGoneSince = now;
         else if (now - _greenGoneSince > 0.4) _armed = YES;
     }
