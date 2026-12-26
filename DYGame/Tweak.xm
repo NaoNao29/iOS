@@ -247,6 +247,56 @@ static UIView *DGFindWebView(UIView *v, NSInteger depth) {
     return nil;
 }
 static NSString *dgLastJSResult = @"还没执行过JS点击";
+
+// 识别游戏特征：注入页面观察 DOM 变化（文字/class/样式），记录游戏状态怎么变
+static NSString *dgDOMProbeResult = @"还没探过页面";
+static void DGInjectDOMProbe(UIWindow *window) {
+    UIView *web = DGFindWebView(window, 0);
+    if (!web) { dgDOMProbeResult = @"注入时没找到游戏页面"; return; }
+    NSString *js =
+        @"(function(){"
+         "if(window.__dgObs)return 'already';"
+         "window.__dgLog=[];var t0=Date.now();"
+         "function log(s){window.__dgLog.push('+'+(Date.now()-t0)+'ms '+s);"
+         "if(window.__dgLog.length>300)window.__dgLog.shift();}"
+         "window.__dgObs=new MutationObserver(function(ms){"
+         "ms.forEach(function(m){"
+         "if(m.type==='characterData'){var t=(m.target.textContent||'').trim();"
+         "if(t)log('文字变: '+t.slice(0,40));}"
+         "else if(m.type==='attributes'){var el=m.target;"
+         "log('属性变 '+m.attributeName+': '+(el.tagName||'')+'.'+((el.className||'')+'').slice(0,60)"
+         "+' style='+((el.getAttribute&&el.getAttribute('style'))||'').slice(0,80));}"
+         "else if(m.addedNodes.length){m.addedNodes.forEach(function(n){"
+         "if(n.nodeType===1)log('新增: '+n.tagName+'.'+((n.className||'')+'').slice(0,60)"
+         "+' '+(n.textContent||'').trim().slice(0,40));});}"
+         "});});"
+         "window.__dgObs.observe(document.body,{subtree:true,childList:true,"
+         "characterData:true,attributes:true,attributeFilter:['class','style']});"
+         "log('观察开始 url='+location.href);"
+         "return 'injected';})()";
+    void (^done)(id, NSError *) = ^(id result, NSError *error) {
+        dgDOMProbeResult = error ? [NSString stringWithFormat:@"注入出错: %@", error.localizedDescription]
+                                 : [NSString stringWithFormat:@"注入结果: %@", result];
+    };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(web,
+        @selector(evaluateJavaScript:completionHandler:), js, done);
+}
+static void DGReadDOMProbe(UIWindow *window) {
+    UIView *web = DGFindWebView(window, 0);
+    if (!web) return;
+    NSString *js =
+        @"(function(){var out=[];"
+         "out.push('页面文字: '+(document.body.innerText||'').replace(/\s+/g,' ').slice(0,300));"
+         "out.push('DOM变化记录:');"
+         "out.push((window.__dgLog||['(无)']).join('\n'));"
+         "return out.join('\n');})()";
+    void (^done)(id, NSError *) = ^(id result, NSError *error) {
+        if (!error && result) dgDOMProbeResult = [NSString stringWithFormat:@"%@", result];
+    };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(web,
+        @selector(evaluateJavaScript:completionHandler:), js, done);
+}
+
 static UIView *DGFindContentView(UIView *v, NSInteger depth) {
     if (!v || depth > 16) return nil;
     if ([NSStringFromClass([v class]) isEqualToString:@"WKContentView"]) return v;
@@ -500,6 +550,7 @@ static void DGInstallRecordProbe(void) {
     dgRecordStart = CACurrentMediaTime();
     dgPrevGreenHit = NO; dgPrevGoHit = NO;
     DGRecord(@"开关打开，开始记录");
+    DGInjectDOMProbe(DGKeyWindow());
     _armed = YES;
     _greenGoneSince = 0;
     _startedAt = 0; // 关掉面板后第一帧才开始分阶段计时
@@ -685,6 +736,8 @@ static void DGInstallRecordProbe(void) {
         }
     }
     [out appendFormat:@"扫描耗时 %.1fms 扫描间隔 %.1fms\n", dgScanCostMs, dgScanIntervalMs];
+    DGReadDOMProbe(window);
+    [out appendFormat:@"游戏页面特征:\n%@\n", dgDOMProbeResult];
     [out appendFormat:@"%@\n", dgLastJSResult];
     [out appendFormat:@"真手指触摸记录:\n%@", dgRealTouchLog.length ? dgRealTouchLog : @"(无)\n"];
     [out appendFormat:@"全程记录(开开关起):\n%@", dgRecordLog.length ? dgRecordLog : @"(无，先打开开关再玩一局)\n"];
