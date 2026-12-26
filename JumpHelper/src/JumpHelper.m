@@ -1,7 +1,16 @@
-// JumpHelper.m — 微信「跳一跳」自动跳跃注入插件
-// 编译为 dylib，经 lcsign 等签名工具注入微信 IPA 后随微信启动。
-// 组成：悬浮控制条 + 截图 + 图像识别 + 进程内长按注入。
-// 不 Hook 微信内部类/方法，不依赖微信版本号。
+// JumpHelper.m — 微信「跳一跳」自动跳跃注入插件  v1.2.0
+//
+// 编译为 dylib，经 lcsign 等工具注入微信 IPA 后随微信启动。
+//
+// 核心：按压秒 = 距离 × (K + M × 距离/375) / 375
+//   K —— 近距离系数（面板 −/+ 调的就是它）
+//   M —— 距离相关修正项（在线学习，解决“远跳偏近、600 分后跳空”）
+// 依据：跳一跳的“按住时长 → 跳跃距离”并非严格线性（距离 ≈ a·t + b·t²），
+//       单系数模型只在标定点附近准，越远越偏。双参数模型 + 落地误差反馈
+//       可以在十几跳内自校准。
+//
+// 其余：双帧稳定性确认、mach 精确计时 + 漂移补偿、双指双击呼出面板、
+//       面板可缩小/关闭、诊断记录与 CSV 导出。不 Hook 微信内部类/方法。
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -9,6 +18,7 @@
 #import <TargetConditionals.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -16,32 +26,82 @@
 #import "JHTouch.h"
 
 static const CGFloat kJHNormWidth = 375.0;
-static const CGFloat kJHDefaultCoeff = 1.45;   // 按压秒 = 距离(375宽归一化) * 系数 / 375
-static const CGFloat kJHMinCoeff = 0.60;
-static const CGFloat kJHMaxCoeff = 3.00;
-static const NSTimeInterval kJHSettleAfterPress = 2.05; // 松手后等落稳+计分（≥2s 吃特殊方块加分）
 
-static NSString *const kJHKeyCoeff   = @"DSHJumpHelper.coeff";
+// 按压模型
+static const CGFloat kJHDefaultK = 1.45;    // 近距离系数默认
+static const CGFloat kJHDefaultM = 0.22;    // 距离修正项默认（先给个正偏，远跳不至于太近）
+static const CGFloat kJHMinK = 0.90, kJHMaxK = 2.40;
+static const CGFloat kJHMinM = -0.20, kJHMaxM = 1.60;
+static const double  kJHLearnStep = 0.70;   // 在线学习步长（tools/adapt_check.cjs 标定）
+static const double  kJHLearnClamp = 0.22;  // 单跳最大相对修正
+static const double  kJHLearnDeadband = 0.008;
+static const double  kJHLearnMinDistance = 8.0;
+
+// 时序
+static const NSTimeInterval kJHSettleBase = 1.10;
+static const NSTimeInterval kJHStableGap = 0.13;
+static const int kJHStableMaxTries = 6;
+
+static NSString *const kJHKeyK = @"DSHJumpHelper.k";
+static NSString *const kJHKeyM = @"DSHJumpHelper.m";
+static NSString *const kJHKeyUI = @"DSHJumpHelper.ui";
 static NSString *const kJHKeyCenterX = @"DSHJumpHelper.centerX";
 static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
-static NSString *const kJHKeyVer     = @"DSHJumpHelper.ver";
+static NSString *const kJHKeyVer = @"DSHJumpHelper.ver";
+static NSString *const kJHKeyOldCoeff = @"DSHJumpHelper.coeff";
+static NSString *const kJHKeyOldAdapt = @"DSHJumpHelper.adapt";
+static const int kJHStateVersion = 4;
 
-// v1.1: 位置的语义变了（默认位置改为避开底部 tab bar），旧坐标一律作废。
-static const int kJHStateVersion = 2;
+typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 
-#pragma mark - Pass-through overlay
+#pragma mark - 按压模型
 
-// 关键修复：空白处的触摸要穿过整个 overlay window，落到下面的微信 window。
-// 只重写 rootView 的 hitTest 不够 —— UIWindow 自己会兜住全屏触摸，
-// 必须在 window 层把“命中自身/根视图”的触摸返回 nil，让 UIApplication
-// 继续向低层级 window 找命中目标。
+static inline double JHPressSeconds(double distance, double K, double M) {
+    double u = distance / (double)kJHNormWidth;
+    return distance * (K + M * u) / (double)kJHNormWidth;
+}
+
+// 归一化 LMS：把本次的相对误差按最小范数分摊到 K、M
+static void JHLearn(double *K, double *M, double base, double errPx) {
+    if (base < kJHLearnMinDistance) return;
+    double u = base / (double)kJHNormWidth;
+    double g = *K + *M * u;
+    double rel = errPx / base;
+    if (rel > kJHLearnClamp) rel = kJHLearnClamp;
+    if (rel < -kJHLearnClamp) rel = -kJHLearnClamp;
+    if (fabs(rel) < kJHLearnDeadband) return;
+    double scale = (-g * kJHLearnStep * rel) / (1.0 + u * u);
+    double nk = *K + scale;
+    double nm = *M + scale * u;
+    if (nk < kJHMinK) nk = kJHMinK;
+    if (nk > kJHMaxK) nk = kJHMaxK;
+    if (nm < kJHMinM) nm = kJHMinM;
+    if (nm > kJHMaxM) nm = kJHMaxM;
+    *K = nk;
+    *M = nm;
+}
+
+#pragma mark - 诊断记录
+
+typedef struct {
+    double dist;        // 识别距离（归一化 px）
+    double pressReq;    // 请求按压秒
+    double pressAct;    // 实测按压秒
+    double driftMs;     // 实测 - 请求
+    double errX;        // 落地水平偏差（+ = 越过中心）
+    double errY;
+    double K, M;        // 本次使用的参数
+    int anchorOk;
+    int moved;
+} JHDiag;
+
+#define kJHDiagCap 32
+
+#pragma mark - 穿透式悬浮层
+
 @interface JHOverlayWindow : UIWindow
 @end
-
 @implementation JHOverlayWindow
-
-// 命中悬浮条/弹窗就返回它，命中窗口自身或根视图就返回 nil。
-// 返回 nil 后 UIApplication 会继续向低层级的微信窗口找命中目标 —— 触摸就穿透了。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
     if (!v) return nil;
@@ -49,18 +109,15 @@ static const int kJHStateVersion = 2;
     if (self.rootViewController && v == self.rootViewController.view) return nil;
     return v;
 }
-
 @end
 
 @interface JHOverlayRootView : UIView
 @end
-
 @implementation JHOverlayRootView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     for (UIView *sub in self.subviews) {
         if (!sub.userInteractionEnabled || sub.hidden || sub.alpha < 0.01) continue;
-        CGPoint p = [sub convertPoint:point fromView:self];
-        UIView *v = [sub hitTest:p withEvent:event];
+        UIView *v = [sub hitTest:[sub convertPoint:point fromView:self] withEvent:event];
         if (v) return v;
     }
     return nil;
@@ -72,97 +129,143 @@ static const int kJHStateVersion = 2;
 @interface JHManager : NSObject
 @property (nonatomic, strong) JHOverlayWindow *overlayWindow;
 @property (nonatomic, strong) UIViewController *overlayVC;
-@property (nonatomic, strong) UIView *bar;
+@property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UIButton *toggleButton;
-@property (nonatomic, strong) UIButton *minusButton;
-@property (nonatomic, strong) UIButton *plusButton;
 @property (nonatomic, strong) UILabel *coeffLabel;
-@property (nonatomic, assign) CGFloat coeff;
+@property (nonatomic, strong) UILabel *adaptLabel;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UILabel *recentLabel;
+@property (nonatomic, assign) CGFloat K;
+@property (nonatomic, assign) CGFloat M;
 @property (atomic, assign) BOOL running;
-@property (atomic, assign) BOOL touchWarned;
+@property (nonatomic, assign) kJHUIState uiState;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 + (instancetype)shared;
 - (void)tryInstall;
+- (void)installOpenGesture;
 @end
 
-@implementation JHManager
+@implementation JHManager {
+    JHDiag _diags[kJHDiagCap];
+    int _diagCount;
+    int _diagHead;
+}
 
 + (instancetype)shared {
-    static JHManager *manager = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        manager = [[JHManager alloc] init];
-    });
-    return manager;
+    static JHManager *m = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ m = [[JHManager alloc] init]; });
+    return m;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _workQueue = dispatch_queue_create("com.dsh.jumphelper.work", DISPATCH_QUEUE_SERIAL);
-        NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
-        if ([defs integerForKey:kJHKeyVer] != kJHStateVersion) {
-            [defs removeObjectForKey:kJHKeyCenterX];
-            [defs removeObjectForKey:kJHKeyCenterY];
-            [defs setInteger:kJHStateVersion forKey:kJHKeyVer];
-            [defs synchronize];
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        if ([d integerForKey:kJHKeyVer] != kJHStateVersion) {
+            // 旧版本把参数存在 coeff/adapt，语义变了（线性 → 双参数），旧值作废
+            [d removeObjectForKey:kJHKeyOldCoeff];
+            [d removeObjectForKey:kJHKeyOldAdapt];
+            [d removeObjectForKey:kJHKeyK];
+            [d removeObjectForKey:kJHKeyM];
+            [d removeObjectForKey:kJHKeyCenterX];
+            [d removeObjectForKey:kJHKeyCenterY];
+            [d setInteger:kJHStateVersion forKey:kJHKeyVer];
+            [d synchronize];
         }
-        if ([defs objectForKey:kJHKeyCoeff]) {
-            _coeff = (CGFloat)[defs doubleForKey:kJHKeyCoeff];
-        } else {
-            _coeff = kJHDefaultCoeff;
-        }
-        _coeff = MAX(kJHMinCoeff, MIN(kJHMaxCoeff, _coeff));
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onAppNotification)
-                                                     name:UIApplicationDidBecomeActiveNotification
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(onAppNotification)
-                                                     name:UIWindowDidBecomeKeyNotification
-                                                   object:nil];
+        _K = [d objectForKey:kJHKeyK] ? (CGFloat)[d doubleForKey:kJHKeyK] : kJHDefaultK;
+        _M = [d objectForKey:kJHKeyM] ? (CGFloat)[d doubleForKey:kJHKeyM] : kJHDefaultM;
+        _K = MAX(kJHMinK, MIN(kJHMaxK, _K));
+        _M = MAX(kJHMinM, MIN(kJHMaxM, _M));
+        NSInteger st = [d objectForKey:kJHKeyUI] ? [d integerForKey:kJHKeyUI] : kJHPanel;
+        if (st < kJHUIHidden || st > kJHPanel) st = kJHPanel;
+        _uiState = (kJHUIState)st;
+        _diagCount = 0;
+        _diagHead = 0;
+
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(bootstrap)
+                                                     name:UIApplicationDidBecomeActiveNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(bootstrap)
+                                                     name:UIWindowDidBecomeKeyNotification object:nil];
     }
     return self;
 }
 
-- (void)onAppNotification {
+- (void)bootstrap {
     if (!self.overlayWindow) [self tryInstall];
+    [self installOpenGesture];
 }
 
-#pragma mark Window / HUD
+#pragma mark 窗口
 
-// 在一组窗口里挑面积最大的普通层级窗口（排除自己的悬浮窗和弹窗层级）。
-- (UIWindow *)pickBestWindowFrom:(NSArray<UIWindow *> *)list {
+- (UIWindow *)pickHost:(NSArray<UIWindow *> *)list {
     UIWindow *best = nil;
-    CGFloat bestArea = 0;
+    CGFloat area = 0;
     for (UIWindow *w in list) {
-        if (w == self.overlayWindow) continue;
+        if (!w || w == self.overlayWindow) continue;
         if (w.hidden || w.alpha <= 0.01) continue;
         if (w.windowLevel >= UIWindowLevelAlert - 1) continue;
-        CGSize s = w.bounds.size;
-        CGFloat area = s.width * s.height;
-        if (area > bestArea) { bestArea = area; best = w; }
+        CGFloat a = w.bounds.size.width * w.bounds.size.height;
+        if (a > area) { area = a; best = w; }
     }
     return best;
 }
 
-// 取当前微信主窗口：先看 UIApplication.windows，再按 scene 遍历，最后看 keyWindow。
 - (UIWindow *)activeGameWindow {
-    UIWindow *best = [self pickBestWindowFrom:UIApplication.sharedApplication.windows];
-    if (best) return best;
+    UIWindow *w = [self pickHost:UIApplication.sharedApplication.windows];
+    if (w) return w;
     if (@available(iOS 13.0, *)) {
         NSMutableArray<UIWindow *> *all = [NSMutableArray array];
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            [all addObjectsFromArray:((UIWindowScene *)scene).windows];
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) [all addObjectsFromArray:((UIWindowScene *)s).windows];
         }
-        best = [self pickBestWindowFrom:all];
-        if (best) return best;
+        w = [self pickHost:all];
+        if (w) return w;
     }
     UIWindow *kw = UIApplication.sharedApplication.keyWindow;
-    if (kw && kw != self.overlayWindow && kw.windowLevel < UIWindowLevelAlert - 1) best = kw;
-    return best;
+    if (kw && kw != self.overlayWindow && kw.windowLevel < UIWindowLevelAlert - 1) return kw;
+    return nil;
 }
+
+static const void *kJHGestureKey = &kJHGestureKey;
+
+- (void)installOpenGesture {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self installOpenGesture]; });
+        return;
+    }
+    NSMutableArray<UIWindow *> *targets = [NSMutableArray array];
+    [targets addObjectsFromArray:UIApplication.sharedApplication.windows];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) [targets addObjectsFromArray:((UIWindowScene *)s).windows];
+        }
+    }
+    if (self.overlayWindow) [targets addObject:self.overlayWindow];
+
+    for (UIWindow *w in targets) {
+        if (!w) continue;
+        if (objc_getAssociatedObject(w, kJHGestureKey)) continue;
+        UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                          action:@selector(onTwoFingerDoubleTap:)];
+        g.numberOfTouchesRequired = 2;
+        g.numberOfTapsRequired = 2;
+        g.cancelsTouchesInView = NO;
+        g.delaysTouchesBegan = NO;
+        g.delaysTouchesEnded = NO;
+        [w addGestureRecognizer:g];
+        objc_setAssociatedObject(w, kJHGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+- (void)onTwoFingerDoubleTap:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    [self setUIState:(self.uiState == kJHPanel ? kJHPill : kJHPanel)];
+}
+
+#pragma mark 安装
 
 - (void)tryInstall {
     if (!NSThread.isMainThread) {
@@ -182,7 +285,6 @@ static const int kJHStateVersion = 2;
     win.windowLevel = UIWindowLevelAlert + 100;
     win.backgroundColor = [UIColor clearColor];
     win.opaque = NO;
-    win.rootViewController = nil;
 
     UIViewController *vc = [[UIViewController alloc] init];
     JHOverlayRootView *root = [[JHOverlayRootView alloc] initWithFrame:win.bounds];
@@ -195,193 +297,336 @@ static const int kJHStateVersion = 2;
     self.overlayWindow = win;
     self.overlayVC = vc;
     [win setHidden:NO];
-    [self buildHUD];
-    [self layoutHUD];
+    [self buildUI];
+    [self layoutUI];
+    [self installOpenGesture];
 }
 
-- (UIButton *)makeButtonWithTitle:(NSString *)title width:(CGFloat)w fontSize:(CGFloat)fs {
+#pragma mark UI
+
+- (UIButton *)mkButton:(NSString *)t w:(CGFloat)w h:(CGFloat)h fontSize:(CGFloat)fs color:(UIColor *)color {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = CGRectMake(0, 0, w, 32);
-    [b setTitle:title forState:UIControlStateNormal];
+    b.frame = CGRectMake(0, 0, w, h);
+    [b setTitle:t forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];
-    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
-    b.layer.cornerRadius = 9;
+    b.backgroundColor = color;
+    b.layer.cornerRadius = MIN(9.0, h / 3.0);
     b.clipsToBounds = YES;
     return b;
 }
 
-- (void)buildHUD {
-    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 208, 40)];
-    bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
-    bar.layer.cornerRadius = 20;
-    bar.clipsToBounds = YES;
-    bar.userInteractionEnabled = YES;
-    self.bar = bar;
+- (UIButton *)mkSmall:(NSString *)t w:(CGFloat)w {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(0, 0, w, 26);
+    [b setTitle:t forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:0.88 alpha:1] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.13];
+    b.layer.cornerRadius = 7;
+    b.clipsToBounds = YES;
+    return b;
+}
 
-    self.toggleButton = [self makeButtonWithTitle:@"自动跳" width:78 fontSize:13];
-    [self.toggleButton addTarget:self action:@selector(onToggleTapped) forControlEvents:UIControlEventTouchUpInside];
+- (void)buildUI {
+    const CGFloat PW = 300, PH = 206;
 
-    self.minusButton = [self makeButtonWithTitle:@"−" width:32 fontSize:20];
-    [self.minusButton addTarget:self action:@selector(onMinusTapped) forControlEvents:UIControlEventTouchUpInside];
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, PW, PH)];
+    panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.90];
+    panel.layer.cornerRadius = 16;
+    panel.layer.borderWidth = 0.5;
+    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    panel.clipsToBounds = YES;
+    panel.userInteractionEnabled = YES;
+    self.panel = panel;
 
-    self.plusButton = [self makeButtonWithTitle:@"+" width:32 fontSize:20];
-    [self.plusButton addTarget:self action:@selector(onPlusTapped) forControlEvents:UIControlEventTouchUpInside];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 130, 26)];
+    title.text = @"跳一跳助手 v1.2";
+    title.textColor = [UIColor whiteColor];
+    title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    [panel addSubview:title];
 
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 42, 32)];
-    label.textAlignment = NSTextAlignmentCenter;
-    label.textColor = [UIColor whiteColor];
-    label.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
-    label.userInteractionEnabled = YES;
-    label.text = [NSString stringWithFormat:@"%.2f", self.coeff];
+    UIButton *minBtn = [self mkSmall:@"缩小" w:44];
+    minBtn.frame = CGRectMake(PW - 44 - 58, 9, 44, 26);
+    [minBtn addTarget:self action:@selector(onMinimizeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:minBtn];
+
+    UIButton *closeBtn = [self mkSmall:@"关闭" w:44];
+    closeBtn.frame = CGRectMake(PW - 44 - 8, 9, 44, 26);
+    [closeBtn addTarget:self action:@selector(onCloseTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:closeBtn];
+
+    UILabel *kLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 44, 34, 30)];
+    kLabel.text = @"系数";
+    kLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
+    kLabel.font = [UIFont systemFontOfSize:12];
+    [panel addSubview:kLabel];
+
+    UIButton *minus = [self mkButton:@"−" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    minus.frame = CGRectMake(50, 44, 34, 30);
+    [minus addTarget:self action:@selector(onMinusTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:minus];
+
+    UILabel *cv = [[UILabel alloc] initWithFrame:CGRectMake(88, 44, 54, 30)];
+    cv.textAlignment = NSTextAlignmentCenter;
+    cv.textColor = [UIColor whiteColor];
+    cv.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
+    cv.userInteractionEnabled = YES;
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                                                     action:@selector(onCoeffLongPress:)];
     lp.minimumPressDuration = 0.5;
-    [label addGestureRecognizer:lp];
-    self.coeffLabel = label;
+    [cv addGestureRecognizer:lp];
+    self.coeffLabel = cv;
+    [panel addSubview:cv];
 
-    [bar addSubview:self.toggleButton];
-    [bar addSubview:self.minusButton];
-    [bar addSubview:self.coeffLabel];
-    [bar addSubview:self.plusButton];
+    UIButton *plus = [self mkButton:@"+" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    plus.frame = CGRectMake(146, 44, 34, 30);
+    [plus addTarget:self action:@selector(onPlusTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:plus];
+
+    UILabel *av = [[UILabel alloc] initWithFrame:CGRectMake(184, 44, 104, 30)];
+    av.textAlignment = NSTextAlignmentRight;
+    av.textColor = [UIColor colorWithRed:0.45 green:0.85 blue:0.60 alpha:1];
+    av.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    av.numberOfLines = 2;
+    self.adaptLabel = av;
+    [panel addSubview:av];
+
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 78, 272, 18)];
+    st.textColor = [UIColor colorWithWhite:0.72 alpha:1];
+    st.font = [UIFont systemFontOfSize:11];
+    self.statusLabel = st;
+    [panel addSubview:st];
+
+    UILabel *rc = [[UILabel alloc] initWithFrame:CGRectMake(14, 98, 272, 44)];
+    rc.numberOfLines = 2;
+    rc.textColor = [UIColor colorWithWhite:0.60 alpha:1];
+    rc.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.recentLabel = rc;
+    [panel addSubview:rc];
+
+    UIButton *run = [self mkButton:@"自动跳" w:108 h:38 fontSize:14
+                             color:[UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96]];
+    run.frame = CGRectMake(14, 152, 108, 38);
+    [run addTarget:self action:@selector(onToggleTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.toggleButton = run;
+    [panel addSubview:run];
+
+    UIButton *diag = [self mkButton:@"诊断" w:72 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    diag.frame = CGRectMake(130, 152, 72, 38);
+    [diag addTarget:self action:@selector(onDiagTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:diag];
+
+    UIButton *exp = [self mkButton:@"导出" w:72 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    exp.frame = CGRectMake(210, 152, 72, 38);
+    [exp addTarget:self action:@selector(onExportTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:exp];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    pan.minimumNumberOfTouches = 1;
-    pan.maximumNumberOfTouches = 1;
-    pan.cancelsTouchesInView = NO;   // 不要让拖动吞掉按钮点击
-    [bar addGestureRecognizer:pan];
+    pan.cancelsTouchesInView = NO;
+    [panel addGestureRecognizer:pan];
 
-    [self.overlayVC.view addSubview:bar];
+    // 缩小后的胶囊
+    UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
+    pill.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.90];
+    pill.layer.cornerRadius = 16;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    pill.clipsToBounds = YES;
+    pill.userInteractionEnabled = YES;
+    self.pill = pill;
+
+    UILabel *pt = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
+    pt.tag = 1001;
+    pt.textAlignment = NSTextAlignmentCenter;
+    pt.textColor = [UIColor whiteColor];
+    pt.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    [pill addSubview:pt];
+
+    [pill addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onPillTapped)]];
+    UIPanGestureRecognizer *pan2 = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    pan2.cancelsTouchesInView = NO;
+    [pill addGestureRecognizer:pan2];
+
+    [self.overlayVC.view addSubview:panel];
+    [self.overlayVC.view addSubview:pill];
 }
 
-- (CGPoint)clampBarCenter:(CGPoint)c {
-    CGSize screen = UIScreen.mainScreen.bounds.size;
-    CGFloat hw = self.bar.bounds.size.width / 2.0;
-    CGFloat hh = self.bar.bounds.size.height / 2.0;
-    CGFloat x = MAX(hw + 6.0, MIN(screen.width - hw - 6.0, c.x));
-    CGFloat y = MAX(hh + 24.0, MIN(screen.height - hh - 24.0, c.y));
+- (CGPoint)clampCenter:(CGPoint)c forView:(UIView *)v {
+    CGSize s = UIScreen.mainScreen.bounds.size;
+    if (!v) return c;
+    CGFloat hw = v.bounds.size.width / 2.0, hh = v.bounds.size.height / 2.0;
+    CGFloat topSafe = 44.0;
+    if (@available(iOS 11.0, *)) {
+        CGFloat t = self.overlayWindow.safeAreaInsets.top;
+        if (t > 0) topSafe = t;
+    }
+    CGFloat x = MAX(hw + 6.0, MIN(s.width - hw - 6.0, c.x));
+    CGFloat y = MAX(topSafe + hh + 2.0, MIN(s.height - hh - 30.0, c.y));
     return CGPointMake(x, y);
 }
 
-- (void)layoutHUD {
-    CGFloat x = 6.0, y = 4.0;
-    self.toggleButton.frame = CGRectMake(x, y, 78, 32); x += 78 + 4;
-    self.minusButton.frame  = CGRectMake(x, y, 32, 32); x += 32 + 4;
-    self.coeffLabel.frame   = CGRectMake(x, y, 42, 32); x += 42 + 4;
-    self.plusButton.frame   = CGRectMake(x, y, 32, 32); x += 32 + 6;
-    self.bar.bounds = CGRectMake(0, 0, x, 40);
-
-    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+- (void)layoutUI {
     CGSize screen = UIScreen.mainScreen.bounds.size;
-    // 默认贴顶：识别扫描区是 0.22H~0.62H，条放顶部既不影响识别也不挡底部 tab。
-    CGFloat topInset = 44.0;
+    CGFloat topSafe = 44.0;
     if (@available(iOS 11.0, *)) {
-        topInset = self.overlayWindow.safeAreaInsets.top;
-        if (topInset <= 0) topInset = 44.0;
+        CGFloat t = self.overlayWindow.safeAreaInsets.top;
+        if (t > 0) topSafe = t;
     }
-    CGPoint c = CGPointMake(screen.width / 2.0, topInset + 26.0);
-    if ([defs objectForKey:kJHKeyCenterX] && [defs objectForKey:kJHKeyCenterY]) {
-        c = CGPointMake((CGFloat)[defs doubleForKey:kJHKeyCenterX],
-                        (CGFloat)[defs doubleForKey:kJHKeyCenterY]);
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    CGPoint c = CGPointMake(screen.width / 2.0, topSafe + 116.0);
+    if ([d objectForKey:kJHKeyCenterX] && [d objectForKey:kJHKeyCenterY]) {
+        c = CGPointMake((CGFloat)[d doubleForKey:kJHKeyCenterX], (CGFloat)[d doubleForKey:kJHKeyCenterY]);
     }
-    self.bar.center = [self clampBarCenter:c];
-    [self updateHUD];
+    self.panel.center = [self clampCenter:c forView:self.panel];
+    self.pill.center = self.panel.center;
+    [self applyUIState];
+    [self refreshLabels];
 }
 
-- (void)updateHUD {
+- (void)applyUIState {
+    self.panel.hidden = (self.uiState != kJHPanel);
+    self.pill.hidden = (self.uiState != kJHPill);
+}
+
+- (void)setUIState:(kJHUIState)s {
     if (!NSThread.isMainThread) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self updateHUD]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setUIState:s]; });
         return;
     }
-    if (!self.bar) return;
-    self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.coeff];
+    self.uiState = s;
+    [self applyUIState];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setInteger:(NSInteger)s forKey:kJHKeyUI];
+    [d synchronize];
+    [self installOpenGesture];
+}
+
+- (void)onMinimizeTapped { [self setUIState:kJHPill]; }
+- (void)onCloseTapped    { [self setUIState:kJHUIHidden]; }
+- (void)onPillTapped     { [self setUIState:kJHPanel]; }
+
+- (void)onPan:(UIPanGestureRecognizer *)gr {
+    UIView *v = gr.view;
+    if ((v == self.panel && self.panel.hidden) || (v == self.pill && self.pill.hidden)) return;
+    CGPoint t = [gr translationInView:self.overlayWindow];
+    if (fabs(t.x) < 3.0 && fabs(t.y) < 3.0) return;
+    v.center = [self clampCenter:CGPointMake(v.center.x + t.x, v.center.y + t.y) forView:v];
+    [gr setTranslation:CGPointZero inView:self.overlayWindow];
+    if (gr.state == UIGestureRecognizerStateEnded ||
+        gr.state == UIGestureRecognizerStateCancelled ||
+        gr.state == UIGestureRecognizerStateFailed) {
+        CGPoint cc = v.center;
+        self.panel.center = cc;
+        self.pill.center = cc;
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        [d setDouble:cc.x forKey:kJHKeyCenterX];
+        [d setDouble:cc.y forKey:kJHKeyCenterY];
+        [d synchronize];
+    }
+}
+
+#pragma mark 刷新
+
+- (void)refreshLabels {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshLabels]; });
+        return;
+    }
+    self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.K];
+    self.adaptLabel.text = [NSString stringWithFormat:@"M %.2f\n远跳×%.2f",
+                            self.M, (self.K + self.M * 1.0)];
+
+    UILabel *pt = (UILabel *)[self.pill viewWithTag:1001];
+    pt.text = [NSString stringWithFormat:@"跳 %.2f/%.2f", self.K, self.M];
+
     BOOL run = self.running;
     [self.toggleButton setTitle:(run ? @"停止" : @"自动跳") forState:UIControlStateNormal];
     self.toggleButton.backgroundColor = run
         ? [UIColor colorWithRed:0.85 green:0.20 blue:0.18 alpha:0.96]
         : [UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96];
-}
 
-#pragma mark HUD actions
+    self.statusLabel.text = run
+        ? @"运行中：双帧确认 → 计算 → 精确长按"
+        : ([JHTouch isAvailable] ? @"就绪（双指双击可呼出/收起）" : @"触摸注入不可用，点自动跳看原因");
 
-- (void)onPan:(UIPanGestureRecognizer *)gr {
-    CGPoint t = [gr translationInView:self.overlayWindow];
-    if (fabs(t.x) < 3.0 && fabs(t.y) < 3.0) return;   // 小位移视为点击，不拖动
-    CGPoint c = CGPointMake(self.bar.center.x + t.x, self.bar.center.y + t.y);
-    self.bar.center = [self clampBarCenter:c];
-    [gr setTranslation:CGPointZero inView:self.overlayWindow];
-    if (gr.state == UIGestureRecognizerStateEnded ||
-        gr.state == UIGestureRecognizerStateCancelled ||
-        gr.state == UIGestureRecognizerStateFailed) {
-        NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
-        [defs setDouble:self.bar.center.x forKey:kJHKeyCenterX];
-        [defs setDouble:self.bar.center.y forKey:kJHKeyCenterY];
-        [defs synchronize];
+    if (_diagCount == 0) {
+        self.recentLabel.text = @"最近一跳：还没跳。\n先停在静止画面，点「自动跳」；跳 5~10 跳会自动校准。";
+    } else {
+        int idx = (_diagHead - 1 + kJHDiagCap) % kJHDiagCap;
+        JHDiag d = _diags[idx];
+        self.recentLabel.text = [NSString stringWithFormat:
+            @"最近：距 %.0f  按 %.3f/%.3fs（漂 %+.0fms）\n落地 x%+.1f y%+.1f  %@",
+            d.dist, d.pressAct, d.pressReq, d.driftMs, d.errX, d.errY,
+            d.anchorOk ? @"已反馈" : @"无反馈"];
     }
 }
 
-- (void)persistCoeff {
-    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
-    [defs setDouble:self.coeff forKey:kJHKeyCoeff];
-    [defs synchronize];
+- (void)recordDiag:(JHDiag)d {
+    @synchronized (self) {
+        _diags[_diagHead] = d;
+        _diagHead = (_diagHead + 1) % kJHDiagCap;
+        if (_diagCount < kJHDiagCap) _diagCount++;
+    }
+    [self refreshLabels];
+}
+
+#pragma mark 参数
+
+- (void)persist {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setDouble:self.K forKey:kJHKeyK];
+    [d setDouble:self.M forKey:kJHKeyM];
+    [d synchronize];
 }
 
 - (void)onMinusTapped {
     if (self.running) return;
-    self.coeff = roundf((self.coeff - 0.05f) * 100.0f) / 100.0f;
-    if (self.coeff < kJHMinCoeff) self.coeff = kJHMinCoeff;
-    [self persistCoeff];
-    [self updateHUD];
+    self.K = roundf((self.K - 0.05f) * 100.0f) / 100.0f;
+    if (self.K < kJHMinK) self.K = kJHMinK;
+    [self persist];
+    [self refreshLabels];
 }
 
 - (void)onPlusTapped {
     if (self.running) return;
-    self.coeff = roundf((self.coeff + 0.05f) * 100.0f) / 100.0f;
-    if (self.coeff > kJHMaxCoeff) self.coeff = kJHMaxCoeff;
-    [self persistCoeff];
-    [self updateHUD];
+    self.K = roundf((self.K + 0.05f) * 100.0f) / 100.0f;
+    if (self.K > kJHMaxK) self.K = kJHMaxK;
+    [self persist];
+    [self refreshLabels];
 }
 
-- (void)onToggleTapped {
-    if (self.running) {
-        [self stopAuto];
-    } else {
-        [self startAuto];
-    }
-}
+#pragma mark 提示
 
-#pragma mark Alerts
-
-- (void)showAlertTitle:(NSString *)title message:(NSString *)message {
+- (void)alertTitle:(NSString *)t message:(NSString *)msg {
     if (!NSThread.isMainThread) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self showAlertTitle:title message:message]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self alertTitle:t message:msg]; });
         return;
     }
     UIViewController *vc = self.overlayVC;
     if (!vc) return;
     if (vc.presentedViewController) {
         [vc.presentedViewController dismissViewControllerAnimated:NO completion:^{
-            [self showAlertTitle:title message:message];
+            [self alertTitle:t message:msg];
         }];
         return;
     }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
-                                                               message:message
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)stopWithMessage:(NSString *)message {
+- (void)stopWithMessage:(NSString *)msg {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL was = self.running;
         self.running = NO;
-        [self updateHUD];
-        if (was && message.length) [self showAlertTitle:@"自动跳已停止" message:message];
+        [self refreshLabels];
+        if (was && msg.length) [self alertTitle:@"自动跳已停止" message:msg];
     });
 }
 
-#pragma mark Capture & detect
+#pragma mark 截图 / 识别
 
 #if !TARGET_OS_SIMULATOR
 typedef CGImageRef (*JHGetScreenImageFn)(void);
@@ -405,37 +650,25 @@ static UIImage *JHLegacyScreenImage(void) {
 - (UIImage *)snapshotGameWindow {
     UIWindow *host = [self activeGameWindow];
     if (!host) return nil;
-
-    // 只渲染微信自己的窗口树：悬浮条在另一个 UIWindow 上，不会进画面。
     UIImage *img = nil;
     UIGraphicsBeginImageContextWithOptions(host.bounds.size, NO, UIScreen.mainScreen.scale);
     BOOL ok = [host drawViewHierarchyInRect:host.bounds afterScreenUpdates:YES];
     img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     if (!ok || !img) img = nil;
-
 #if !TARGET_OS_SIMULATOR
-    // 兜底走整屏抓图时，抓图前把悬浮窗藏起来，否则悬浮条会被当成棋子/方块。
     if (!img) {
-        UIWindow *overlay = self.overlayWindow;
-        BOOL wasHidden = overlay.hidden;
-        BOOL wasAlpha = overlay.alpha;
-        if (overlay) {
-            overlay.hidden = YES;
-            overlay.alpha = 0.0;
-            [overlay layoutIfNeeded];
-        }
+        UIWindow *ov = self.overlayWindow;
+        BOOL wasH = ov.hidden;
+        CGFloat wasA = ov.alpha;
+        if (ov) { ov.hidden = YES; ov.alpha = 0; [ov layoutIfNeeded]; }
         img = JHLegacyScreenImage();
-        if (overlay) {
-            overlay.hidden = wasHidden;
-            overlay.alpha = wasAlpha;
-        }
+        if (ov) { ov.hidden = wasH; ov.alpha = wasA; }
     }
 #endif
     return img;
 }
 
-// 把 UIImage 转成 RGBA8888 后调用 JHDetectRGBA。
 - (BOOL)detectImage:(UIImage *)image result:(JHDetectResult *)out {
     if (!image || !out) return NO;
     memset(out, 0, sizeof(*out));
@@ -454,14 +687,37 @@ static UIImage *JHLegacyScreenImage(void) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
     CGContextRelease(ctx);
     int ok = 0;
-    @synchronized (self) {
-        ok = JHDetectRGBA(bytes, (int)w, (int)h, out);
-    }
+    @synchronized (self) { ok = JHDetectRGBA(bytes, (int)w, (int)h, out); }
     free(bytes);
     return ok == 1;
 }
 
-#pragma mark Debug snapshot
+// 双帧确认：连续两帧棋子/目标/锚点都基本不动，才认为画面已静止。
+// 这一步专治“上一跳动画/相机跟随没结束就截图 → 距离算错 → 有时远有时近”。
+- (BOOL)stableDetect:(JHDetectResult *)out {
+    JHDetectResult a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    for (int i = 0; i < kJHStableMaxTries; i++) {
+        __block UIImage *s1 = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{ s1 = [self snapshotGameWindow]; });
+        BOOL ok1 = [self detectImage:s1 result:&a];
+        [NSThread sleepForTimeInterval:kJHStableGap];
+        __block UIImage *s2 = nil;
+        dispatch_sync(dispatch_get_main_queue(), ^{ s2 = [self snapshotGameWindow]; });
+        BOOL ok2 = [self detectImage:s2 result:&b];
+        if (!ok1 || !ok2) { [NSThread sleepForTimeInterval:0.12]; continue; }
+        BOOL pieceStill = fabs(a.pieceX - b.pieceX) < 1.5 && fabs(a.pieceY - b.pieceY) < 1.5;
+        BOOL targetStill = fabs(a.targetX - b.targetX) < 3.0 && fabs(a.targetY - b.targetY) < 3.0;
+        BOOL anchorStill = fabs(a.anchorX - b.anchorX) < 3.0;
+        if (pieceStill && targetStill && anchorStill) { *out = b; return YES; }
+        [NSThread sleepForTimeInterval:0.10];
+    }
+    *out = b;
+    return NO;
+}
+
+#pragma mark 调试图
 
 static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     UIBezierPath *p = [UIBezierPath bezierPath];
@@ -474,40 +730,50 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     [p stroke];
 }
 
-- (void)saveDebugImageFromShot:(UIImage *)shot result:(const JHDetectResult *)res toAlbum:(BOOL)album {
+- (void)saveDebugImage:(UIImage *)shot result:(const JHDetectResult *)res extra:(NSString *)extra {
     if (!shot) return;
     CGFloat k = shot.size.width / kJHNormWidth;
     UIGraphicsBeginImageContextWithOptions(shot.size, NO, shot.scale);
     [shot drawAtPoint:CGPointZero];
 
-    NSString *info = @"识别失败";
     if (res && res->ok) {
-        NSDictionary *attrs = @{ NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium],
-                                 NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.85 blue:0.1 alpha:1.0] };
-        info = [NSString stringWithFormat:@"棋子(%.0f,%.0f) 目标(%.0f,%.0f) 距离%.1f 按压%.3fs 系数%.2f",
-                                          res->pieceX, res->pieceY, res->targetX, res->targetY,
-                                          res->distance, res->distance * self.coeff / kJHNormWidth, self.coeff];
-
+        NSDictionary *attrs = @{ NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium],
+                                 NSForegroundColorAttributeName: [UIColor colorWithRed:1 green:0.85 blue:0.1 alpha:1] };
         UIBezierPath *pb = [UIBezierPath bezierPathWithRect:CGRectMake(res->pieceBoxX * k, res->pieceBoxY * k,
                                                                        res->pieceBoxW * k, res->pieceBoxH * k)];
-        pb.lineWidth = 2.0; [[UIColor colorWithRed:1.0 green:0.25 blue:0.25 alpha:1.0] setStroke]; [pb stroke];
-        JHDrawCross(CGPointMake(res->pieceX * k, res->pieceY * k), 9.0, [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:1.0]);
+        pb.lineWidth = 2; [[UIColor colorWithRed:1 green:0.25 blue:0.25 alpha:1] setStroke]; [pb stroke];
+        JHDrawCross(CGPointMake(res->pieceX * k, res->pieceY * k), 9, [UIColor colorWithRed:1 green:0.1 blue:0.1 alpha:1]);
 
         UIBezierPath *tb = [UIBezierPath bezierPathWithRect:CGRectMake(res->targetBoxX * k, res->targetBoxY * k,
                                                                        res->targetBoxW * k, res->targetBoxH * k)];
-        tb.lineWidth = 2.0; [[UIColor colorWithRed:0.3 green:0.6 blue:1.0 alpha:1.0] setStroke]; [tb stroke];
-        JHDrawCross(CGPointMake(res->targetX * k, res->targetY * k), 9.0, [UIColor colorWithRed:0.1 green:0.9 blue:0.2 alpha:1.0]);
+        tb.lineWidth = 2; [[UIColor colorWithRed:0.3 green:0.6 blue:1 alpha:1] setStroke]; [tb stroke];
+        JHDrawCross(CGPointMake(res->targetX * k, res->targetY * k), 9, [UIColor colorWithRed:0.1 green:0.9 blue:0.2 alpha:1]);
 
+        if (res->anchorConfident) {
+            JHDrawCross(CGPointMake(res->anchorX * k, res->anchorY * k), 7, [UIColor colorWithRed:1 green:0.2 blue:1 alpha:1]);
+        }
         UIBezierPath *ln = [UIBezierPath bezierPath];
         [ln moveToPoint:CGPointMake(res->pieceX * k, res->pieceY * k)];
         [ln addLineToPoint:CGPointMake(res->targetX * k, res->targetY * k)];
-        ln.lineWidth = 2.0; [[UIColor colorWithRed:1.0 green:0.8 blue:0.1 alpha:1.0] setStroke]; [ln stroke];
+        ln.lineWidth = 2; [[UIColor colorWithRed:1 green:0.8 blue:0.1 alpha:1] setStroke]; [ln stroke];
 
-        [info drawAtPoint:CGPointMake(10, 10) withAttributes:attrs];
+        NSString *l1 = [NSString stringWithFormat:@"距离 %.0f  按压 %.3fs  K %.2f M %.2f",
+                        res->distance, JHPressSeconds(res->distance, self.K, self.M), self.K, self.M];
+        NSString *l2 = [NSString stringWithFormat:@"锚点%@ 目标%@ 触摸%@",
+                        res->anchorConfident ? @"✓" : @"✗",
+                        res->targetConfident ? @"✓" : @"✗",
+                        [JHTouch isAvailable] ? @"✓" : @"✗"];
+        [l1 drawAtPoint:CGPointMake(10, 8) withAttributes:attrs];
+        [l2 drawAtPoint:CGPointMake(10, 26) withAttributes:attrs];
     } else {
         NSDictionary *attrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold],
-                                 NSForegroundColorAttributeName: [UIColor colorWithRed:1.0 green:0.3 blue:0.2 alpha:1.0] };
-        [info drawAtPoint:CGPointMake(10, 10) withAttributes:attrs];
+                                 NSForegroundColorAttributeName: [UIColor colorWithRed:1 green:0.3 blue:0.2 alpha:1] };
+        [@"识别失败" drawAtPoint:CGPointMake(10, 8) withAttributes:attrs];
+    }
+    if (extra.length) {
+        NSDictionary *aa = @{ NSFontAttributeName: [UIFont systemFontOfSize:10],
+                              NSForegroundColorAttributeName: [UIColor colorWithWhite:0.92 alpha:1] };
+        [extra drawAtPoint:CGPointMake(10, shot.size.height - 26) withAttributes:aa];
     }
 
     UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
@@ -516,91 +782,159 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
     NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (dir.length) {
-        NSString *path = [dir stringByAppendingPathComponent:@"JumpHelper_debug.png"];
-        [UIImagePNGRepresentation(out) writeToFile:path atomically:YES];
+        [UIImagePNGRepresentation(out) writeToFile:[dir stringByAppendingPathComponent:@"JumpHelper_debug.png"]
+                                       atomically:YES];
     }
-
-    if (album) {
-        NSBundle *bundle = NSBundle.mainBundle;
-        NSString *usage = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
-        if (!usage) usage = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
-        if (usage.length) UIImageWriteToSavedPhotosAlbum(out, nil, nil, nil);
-    }
+    NSBundle *b = NSBundle.mainBundle;
+    NSString *usage = [b objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
+    if (!usage) usage = [b objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
+    if (usage.length) UIImageWriteToSavedPhotosAlbum(out, nil, nil, nil);
 }
 
 - (void)onCoeffLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
-    if (self.running) {
-        [self showAlertTitle:@"先停止自动跳" message:@"自动跳进行中，停止后再保存调试截图。"];
-        return;
-    }
-    UIWindow *host = [self activeGameWindow];
-    if (!host) {
-        [self showAlertTitle:@"保存失败" message:@"当前没有可用的微信画面。"];
-        return;
-    }
+    if (![self activeGameWindow]) { [self alertTitle:@"保存失败" message:@"没有可用的微信画面。"]; return; }
     UIImage *shot = [self snapshotGameWindow];
-    if (!shot) {
-        [self showAlertTitle:@"保存失败" message:@"截取微信画面失败。"];
-        return;
-    }
-    JHDetectResult res;
-    memset(&res, 0, sizeof(res));
-    BOOL ok = [self detectImage:shot result:&res];
-    NSBundle *bundle = NSBundle.mainBundle;
-    NSString *usage = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
-    if (!usage) usage = [bundle objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
-    BOOL toAlbum = usage.length > 0;
-    [self saveDebugImageFromShot:shot result:(ok ? &res : NULL) toAlbum:toAlbum];
+    if (!shot) { [self alertTitle:@"保存失败" message:@"截取微信画面失败。"]; return; }
+    JHDetectResult r;
+    memset(&r, 0, sizeof(r));
+    BOOL ok = [self detectImage:shot result:&r];
+    NSString *extra = [NSString stringWithFormat:@"v1.2  K %.2f M %.2f  触摸%@  系统 %@",
+                       self.K, self.M, [JHTouch isAvailable] ? @"✓" : @"✗",
+                       UIDevice.currentDevice.systemVersion];
+    [self saveDebugImage:shot result:(ok ? &r : NULL) extra:extra];
 
-    NSMutableString *msg = [NSMutableString string];
+    NSMutableString *m = [NSMutableString string];
     if (ok) {
-        [msg appendFormat:@"棋子(%.1f,%.1f) 目标(%.1f,%.1f)\n距离 %.1f，按压 %.3f 秒\n系数 %.2f",
-                          res.pieceX, res.pieceY, res.targetX, res.targetY, res.distance,
-                          res.distance * self.coeff / kJHNormWidth, self.coeff];
+        [m appendFormat:@"棋子(%.0f,%.0f) 目标(%.0f,%.0f)\n距离 %.1f → 按压 %.3fs\nK %.2f  M %.2f",
+                        r.pieceX, r.pieceY, r.targetX, r.targetY, r.distance,
+                        JHPressSeconds(r.distance, self.K, self.M), self.K, self.M];
+        [m appendFormat:@"\n锚点%@ 目标%@", r.anchorConfident ? @"✓" : @"✗", r.targetConfident ? @"✓" : @"✗"];
     } else {
-        [msg appendString:@"没有识别到棋子和目标。\n请停在跳一跳静止画面再试。"];
+        [m appendString:@"没有识别到棋子和目标。\n请停在跳一跳静止画面再试。"];
     }
-    [msg appendFormat:@"\n%@", toAlbum ? @"截图已存到相册「最近项目」" : @"截图已存到 Documents/JumpHelper_debug.png"];
-    [msg appendFormat:@"\n\n触摸注入：%@", [JHTouch isAvailable] ? @"可用" : @"不可用"];
-    [self showAlertTitle:(ok ? @"调试截图已保存" : @"识别失败") message:msg];
+    [m appendString:@"\n\n截图已存到相册「最近项目」。"];
+    [self alertTitle:(ok ? @"识别正常" : @"识别失败") message:m];
 }
 
-#pragma mark Auto jump
+#pragma mark 诊断 / 导出
+
+- (NSString *)recentSummary {
+    NSMutableString *s = [NSMutableString string];
+    int n = MIN(_diagCount, 8);
+    for (int i = 0; i < n; i++) {
+        int idx = (_diagHead - 1 - i + kJHDiagCap * 2) % kJHDiagCap;
+        JHDiag d = _diags[idx];
+        [s appendFormat:@"#%d 距%.0f 按%.3f/%.3f 漂%+.0fms 落地x%+.1f%@\n",
+                       i + 1, d.dist, d.pressAct, d.pressReq, d.driftMs, d.errX,
+                       d.anchorOk ? @"" : @"(无反馈)"];
+    }
+    return s.length ? s : @"还没有记录，先跳几跳。";
+}
+
+- (void)onDiagTapped {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self onDiagTapped]; });
+        return;
+    }
+    UIViewController *vc = self.overlayVC;
+    if (!vc || vc.presentedViewController) return;
+
+    NSString *msg = [NSString stringWithFormat:
+        @"按压模型：按压秒 = 距离 ×(K + M×距离/375)/375\nK = %.2f（近距离系数）\nM = %.2f（距离修正）\n已记录 %d 跳\n\n%@%@",
+        self.K, self.M, _diagCount, [self recentSummary],
+        [JHTouch isAvailable] ? @"" : [NSString stringWithFormat:@"\n%@", [JHTouch diagnostics]]];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断" message:msg
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"复位 K/M" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.K = kJHDefaultK;
+        self.M = kJHDefaultM;
+        [self persist];
+        [self refreshLabels];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onExportTapped {
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *name = [NSString stringWithFormat:@"JumpHelper_diag_%@.csv", [df stringFromDate:[NSDate date]]];
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!dir.length) { [self alertTitle:@"导出失败" message:@"拿不到 Documents 目录。"]; return; }
+    NSString *path = [dir stringByAppendingPathComponent:name];
+
+    NSMutableString *csv = [NSMutableString stringWithString:
+        @"idx,dist,press_req_s,press_act_s,drift_ms,landing_err_x,landing_err_y,anchor_ok,moved,K,M,system\n"];
+    int n = MIN(_diagCount, kJHDiagCap);
+    for (int i = 0; i < n; i++) {
+        JHDiag d = _diags[i];
+        [csv appendFormat:@"%d,%.2f,%.4f,%.4f,%.1f,%+.2f,%+.2f,%d,%d,%.3f,%.3f,%@\n",
+            i, d.dist, d.pressReq, d.pressAct, d.driftMs, d.errX, d.errY,
+            d.anchorOk, d.moved, d.K, d.M, UIDevice.currentDevice.systemVersion];
+    }
+    NSError *err = nil;
+    [csv writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    if (err) {
+        [self alertTitle:@"导出失败" message:err.localizedDescription];
+    } else {
+        [self alertTitle:@"已导出" message:[NSString stringWithFormat:
+            @"%@\n共 %d 条\n\n位置：微信沙盒 Documents 目录。", name, n]];
+    }
+}
+
+#pragma mark 自动循环
+
+- (void)onToggleTapped {
+    if (self.running) {
+        self.running = NO;
+        [self refreshLabels];
+    } else {
+        [self startAuto];
+    }
+}
 
 - (void)startAuto {
     if (self.running) return;
     if (![JHTouch isAvailable]) {
-        [self showAlertTitle:@"触摸注入不可用"
-                      message:[NSString stringWithFormat:
-                               @"系统里缺少必需的私有接口：\n\n%@\n\n请把这段内容发回给开发者。",
-                               [JHTouch diagnostics]]];
+        [self alertTitle:@"触摸注入不可用"
+                  message:[NSString stringWithFormat:@"必需接口缺失：\n\n%@\n\n把这段发回给开发者。",
+                           [JHTouch diagnostics]]];
         return;
     }
     if (![self activeGameWindow]) {
-        [self showAlertTitle:@"无法开始" message:@"没有找到微信窗口。"];
+        [self alertTitle:@"无法开始" message:@"没有找到微信窗口。"];
         return;
     }
     self.running = YES;
-    [self updateHUD];
+    [self refreshLabels];
     __weak typeof(self) weakSelf = self;
-    dispatch_async(self.workQueue, ^{
-        [weakSelf runLoop];
-    });
+    dispatch_async(self.workQueue, ^{ [weakSelf runLoop]; });
 }
 
-- (void)stopAuto {
-    self.running = NO;
-    [self updateHUD];
+// 最近若干跳的平均计时漂移，用于下一个按压指令的预补偿
+- (double)averageDrift {
+    @synchronized (self) {
+        int n = MIN(_diagCount, 6);
+        if (n <= 0) return 0;
+        double sum = 0;
+        for (int i = 0; i < n; i++) {
+            int idx = (_diagHead - 1 - i + kJHDiagCap * 2) % kJHDiagCap;
+            sum += (_diags[idx].pressAct - _diags[idx].pressReq);
+        }
+        return sum / (double)n;
+    }
 }
 
 - (void)runLoop {
     int failures = 0;
     int noMoveStreak = 0;
-    JHDetectResult lastRes;
-    memset(&lastRes, 0, sizeof(lastRes));
+    JHDetectResult last;
+    memset(&last, 0, sizeof(last));
     BOOL haveLast = NO;
-    [NSThread sleepForTimeInterval:0.35]; // 让用户把手指从悬浮条上移开
+
+    [NSThread sleepForTimeInterval:0.35];
     while (self.running) {
         @autoreleasepool {
             if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
@@ -608,98 +942,131 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 continue;
             }
 
-            __block UIImage *shot = nil;
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                shot = [self snapshotGameWindow];
-            });
-            if (!shot) {
-                failures++;
-                if (failures >= 4) {
-                    [self stopWithMessage:@"截不到微信画面，已停止。"];
-                    break;
-                }
-                [NSThread sleepForTimeInterval:0.25];
-                continue;
-            }
-
+            // ① 双帧稳定性确认
             JHDetectResult res;
             memset(&res, 0, sizeof(res));
-            BOOL ok = [self detectImage:shot result:&res];
-            if (!ok) {
+            BOOL stable = [self stableDetect:&res];
+            if (!res.ok) {
                 failures++;
                 if (failures == 2) {
-                    [self saveDebugImageFromShot:shot result:NULL toAlbum:NO];
+                    __block UIImage *s = nil;
+                    dispatch_sync(dispatch_get_main_queue(), ^{ s = [self snapshotGameWindow]; });
+                    [self saveDebugImage:s result:NULL extra:@"v1.2 识别失败快照"];
                 }
-                if (failures >= 4) {
-                    [self stopWithMessage:@"连续识别失败，已停止。\n停在跳一跳静止画面后，长按系数（如 1.45）可保存调试图到相册检查。"];
+                if (failures >= 5) {
+                    [self stopWithMessage:@"连续识别失败，已停止。\n停在静止画面后长按系数可保存调试图。"];
                     break;
                 }
-                [NSThread sleepForTimeInterval:0.35];
+                [NSThread sleepForTimeInterval:0.3];
+                continue;
+            }
+            if (!stable) {
+                [NSThread sleepForTimeInterval:0.18];
                 continue;
             }
             failures = 0;
 
-            // 上一跳如果按了却没动，说明合成事件没被接收；连续两次就停下来报错，
-            // 免得用户以为在跑其实白发。
+            // ② 按了却没动 → 系统不接收合成触摸
             if (haveLast) {
-                BOOL moved = fabs(res.pieceX - lastRes.pieceX) > 3.0 ||
-                             fabs(res.pieceY - lastRes.pieceY) > 3.0;
-                if (!moved) {
-                    noMoveStreak++;
-                } else {
-                    noMoveStreak = 0;
-                }
+                BOOL moved = fabs(res.pieceX - last.pieceX) > 3.0 || fabs(res.pieceY - last.pieceY) > 3.0;
+                noMoveStreak = moved ? 0 : noMoveStreak + 1;
                 if (noMoveStreak >= 2) {
-                    [self stopWithMessage:@"触摸事件已发送，但棋子没有移动 —— 系统没有接收合成触摸。\n\n请把下面这段发给开发者：\n长按系数可看识别图。"];
+                    [self stopWithMessage:@"触摸已发送但棋子没动。\n系统可能不接收合成触摸，请把「诊断」内容发回。"];
                     break;
                 }
             }
 
+            // ③ 计算按压时长（含计时漂移补偿）
+            const double dist = res.distance;
+            double pressReq = JHPressSeconds(dist, self.K, self.M);
+            if (pressReq < 0.05) pressReq = 0.05;
+            if (pressReq > 2.60) pressReq = 2.60;
+
+            double drift = [self averageDrift];
+            double pressCmd = pressReq - drift;
+            if (pressCmd < 0.05) pressCmd = 0.05;
+            if (pressCmd > 2.65) pressCmd = 2.65;
+
             __block BOOL touched = NO;
-            __block NSTimeInterval press = 0;
-            const CGFloat coeffNow = self.coeff;
+            __block NSTimeInterval pressAct = 0;
+            const CGFloat kCapture = self.K;
+            const CGFloat mCapture = self.M;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 UIWindow *host = [self activeGameWindow];
                 if (!host) return;
                 CGSize sz = host.bounds.size;
                 if (sz.width < 10 || sz.height < 10) return;
                 CGFloat k = sz.width / kJHNormWidth;
-                press = (NSTimeInterval)(res.distance * coeffNow / kJHNormWidth);
-                if (press < 0.05) press = 0.05;
-                if (press > 2.60) press = 2.60;
                 CGPoint pt = CGPointMake(host.bounds.origin.x + res.pieceX * k,
                                          host.bounds.origin.y + res.pieceY * k);
-                touched = [JHTouch longPressAtPoint:pt inWindow:host duration:press];
+                touched = [JHTouch longPressAtPoint:pt inWindow:host duration:pressCmd actualDuration:&pressAct];
             });
             if (!touched) {
-                [self stopWithMessage:[NSString stringWithFormat:
-                                       @"触摸注入失败，已停止。\n\n%@", [JHTouch diagnostics]]];
+                [self stopWithMessage:[NSString stringWithFormat:@"触摸注入失败。\n\n%@", [JHTouch diagnostics]]];
                 break;
             }
-            lastRes = res;
+
+            const double dxNow = res.dx;
+            const BOOL anchorOkNow = res.anchorConfident != 0;
+            last = res;
             haveLast = YES;
-            // 等跳跃动画 + 落稳计分，再抓下一帧
-            [NSThread sleepForTimeInterval:press + kJHSettleAfterPress];
+
+            // ④ 等落稳，再抓落地反馈
+            [NSThread sleepForTimeInterval:kJHSettleBase + pressAct];
+
+            JHDiag d;
+            memset(&d, 0, sizeof(d));
+            d.dist = dist;
+            d.pressReq = pressReq;
+            d.pressAct = pressAct;
+            d.driftMs = (pressAct - pressReq) * 1000.0;
+            d.K = kCapture;
+            d.M = mCapture;
+            d.anchorOk = anchorOkNow;
+            d.moved = 1;
+
+            JHDetectResult after;
+            memset(&after, 0, sizeof(after));
+            __block UIImage *s2 = nil;
+            dispatch_sync(dispatch_get_main_queue(), ^{ s2 = [self snapshotGameWindow]; });
+            BOOL afterOk = [self detectImage:s2 result:&after];
+            if (afterOk && after.anchorConfident) {
+                double sign = (dxNow >= 0) ? 1.0 : -1.0;
+                d.errX = (after.pieceX - after.anchorX) * sign;
+                d.errY = after.pieceY - after.anchorY;
+                if (fabs(after.pieceX - last.pieceX) < 1.0 && fabs(after.pieceY - last.pieceY) < 1.0) d.moved = 0;
+
+                // ⑤ 在线学习 K、M
+                double base = fabs(dxNow) > 8.0 ? fabs(dxNow) : dist;
+                double nK = self.K, nM = self.M;
+                JHLearn(&nK, &nM, base, d.errX);
+                if (nK != self.K || nM != self.M) {
+                    self.K = (CGFloat)nK;
+                    self.M = (CGFloat)nM;
+                    [self persist];
+                }
+            }
+            [self recordDiag:d];
         }
     }
+    [self refreshLabels];
 }
 
 @end
 
-#pragma mark - Entry point
+#pragma mark - 入口
 
 __attribute__((constructor))
 static void JHJumpHelperInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [JHManager shared];
         [[JHManager shared] tryInstall];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [[JHManager shared] tryInstall];
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [[JHManager shared] tryInstall];
-        });
+        for (int i = 1; i <= 3; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((double)i * 1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [[JHManager shared] tryInstall];
+                [[JHManager shared] installOpenGesture];
+            });
+        }
     });
 }

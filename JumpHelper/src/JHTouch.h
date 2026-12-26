@@ -11,8 +11,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 能力探测明细，失败时直接展示给用户，便于定位是哪个符号缺失。
 + (NSString *)diagnostics;
 
-/// 在主线程对 window 的 point 发起一次“按下—保持 duration 秒—抬起”的长按。
-/// 内部用 CFRunLoop 泵主循环，保持游戏继续渲染。非主线程调用会自动切到主线程。
+/// 长按注入。actual 非空时回填真实按压秒数（用于补偿计时误差）。
++ (BOOL)longPressAtPoint:(CGPoint)point
+                inWindow:(UIWindow *)window
+                duration:(NSTimeInterval)duration
+          actualDuration:(nullable NSTimeInterval *)actual;
+
+/// 只要结果、不关心实测时长的便捷入口。
 + (BOOL)longPressAtPoint:(CGPoint)point inWindow:(UIWindow *)window duration:(NSTimeInterval)duration;
 
 @end
