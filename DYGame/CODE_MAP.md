@@ -30,3 +30,4 @@
 - 2026-12-26 视图树：BDPWebViewPage + WKContentView + BDPKryptonCanvasDrawableView，无 WKWebView 类名。改从 BDPWebViewPage 的属性/ivar 里找 webView 对象再 JS 点击；诊断报是否找到。
 - 2026-12-26 用户要求诊断做成 txt 文件保存：长按状态行把诊断存成带时间戳 txt 到 Documents 并分享存「文件」，不再带 png。
 - 2026-12-26 txt 诊断：游戏 WebView 没找到。改查视图自身/父类 ivar；找不到就直送触摸给 WKContentView（网页内容真实触摸目标），补 _responder 等 ivar。
+- 2026-12-26 用户质问一直猜：承认点击投递未证实。探针版：JS 点击捕获返回/报错（元素/canvas数/视口/scrollY/url），swizzle 记录真手指触摸经过 WKContentView/PlatformCanvasView/BDPKryptonCanvasDrawableView/BDPWebViewPage。

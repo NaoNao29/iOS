@@ -261,10 +261,14 @@ static BOOL DGClickInWebView(UIWindow *window, CGPoint pointInWindow) {
          "try{el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,clientX:x,clientY:y,pointerId:1,pointerType:'touch'}));}catch(e){}"
          "try{el.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));}catch(e){}"
          "},60);"
-         "return el.tagName+'.'+(el.className||'');})()",
+         "return 'el='+el.tagName+'.'+(el.className||'')+'#'+(el.id||'')+' canvas='+document.querySelectorAll('canvas').length+' inner='+window.innerWidth+'x'+window.innerHeight+' scrollY='+window.scrollY+' dpr='+window.devicePixelRatio+' url='+location.href;})()",
         p.x, p.y];
+    void (^done)(id, NSError *) = ^(id result, NSError *error) {
+        dgLastJSResult = error ? [NSString stringWithFormat:@"JS出错: %@", error.localizedDescription]
+                               : [NSString stringWithFormat:@"JS返回: %@", result];
+    };
     ((void (*)(id, SEL, id, id))objc_msgSend)(web,
-        @selector(evaluateJavaScript:completionHandler:), js, nil);
+        @selector(evaluateJavaScript:completionHandler:), js, done);
     return YES;
 }
 
@@ -280,6 +284,43 @@ static UIView *DGFindContentView(UIView *v, NSInteger depth) {
 }
 
 static NSString *dgLastClickHow = nil;
+static NSString *dgLastJSResult = @"还没执行过JS点击";
+static NSMutableString *dgRealTouchLog = nil;
+static void DGLogRealTouch(NSString *cls, NSString *phase, NSSet *touches) {
+    if (!dgRealTouchLog) dgRealTouchLog = [NSMutableString string];
+    UITouch *t = touches.anyObject;
+    CGPoint p = t ? [t locationInView:t.window] : CGPointZero;
+    [dgRealTouchLog appendFormat:@"%@ %@ (%.0f,%.0f) type%ld\n",
+        cls, phase, p.x, p.y, (long)(t ? t.type : -1)];
+    if (dgRealTouchLog.length > 2000)
+        [dgRealTouchLog deleteCharactersInRange:NSMakeRange(0, dgRealTouchLog.length - 2000)];
+}
+// 探针：记录真手指触摸经过哪些视图，定位游戏真实触摸路径
+static void DGInstallTouchProbe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSString *name in @[@"WKContentView", @"PlatformCanvasView",
+                                 @"BDPKryptonCanvasDrawableView", @"BDPWebViewPage"]) {
+            Class cls = NSClassFromString(name);
+            if (!cls) continue;
+            for (NSString *selName in @[@"touchesBegan:withEvent:", @"touchesEnded:withEvent:"]) {
+                SEL sel = NSSelectorFromString(selName);
+                Method m = class_getInstanceMethod(cls, sel);
+                if (!m) continue;
+                IMP orig = method_getImplementation(m);
+                NSString *phase = [selName hasPrefix:@"touchesBegan"] ? @"began" : @"ended";
+                IMP probe = imp_implementationWithBlock(^(id self_, NSSet *touches, UIEvent *event) {
+                    DGLogRealTouch(name, phase, touches);
+                    ((void (*)(id, SEL, NSSet *, UIEvent *))orig)(self_, sel, touches, event);
+                });
+                class_addMethod(cls, sel, probe, method_getTypeEncoding(m));
+                Method added = class_getInstanceMethod(cls, sel);
+                if (added && method_getImplementation(added) != probe)
+                    method_setImplementation(m, probe);
+            }
+        }
+    });
+}
 static CGPoint dgLastClickPoint = {0, 0};
 static NSString *dgLastHitClass = nil;
 static void DGSimulateTap(CGPoint pointInWindow) {
@@ -554,6 +595,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
                 [stack addObject:@[sub, @(depth + 1)]];
         }
     }
+    [out appendFormat:@"%@\n", dgLastJSResult];
+    [out appendFormat:@"真手指触摸记录:\n%@", dgRealTouchLog.length ? dgRealTouchLog : @"(无，先在游戏里手动点一下再存诊断)\n"];
     [out appendFormat:@"上次点击 (%.0f,%.0f) 方式%@ 命中%@\n",
         dgLastClickPoint.x, dgLastClickPoint.y, dgLastClickHow ?: @"无", dgLastHitClass ?: @"无"];
     NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
@@ -1202,6 +1245,7 @@ static void DGInstallGestureOnWindow(UIWindow *window) {
 }
 
 %ctor {
+    DGInstallTouchProbe();
     // 启动抖音清除此插件配置（默认开，面板/设置里可关）：清掉残留配置，
     // 避免开关开着的状态让抖音启动即卡死/闪退。
     if (DGClearOnLaunchEnabled()) DGClearAllConfig();
