@@ -247,33 +247,6 @@ static UIView *DGFindWebView(UIView *v, NSInteger depth) {
     return nil;
 }
 static NSString *dgLastJSResult = @"还没执行过JS点击";
-static BOOL DGClickInWebView(UIWindow *window, CGPoint pointInWindow) {
-    UIView *web = DGFindWebView(window, 0);
-    if (!web || ![web respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) return NO;
-    CGPoint p = [web convertPoint:pointInWindow fromView:window];
-    NSString *js = [NSString stringWithFormat:
-        @"(function(){var x=%.1f,y=%.1f;"
-         "var el=document.elementFromPoint(x,y)||document.body;"
-         "function ev(type){try{var t=new Touch({identifier:1,target:el,clientX:x,clientY:y,pageX:x,pageY:y,screenX:x,screenY:y});"
-         "el.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,touches:type=='touchend'?[]:[t],targetTouches:type=='touchend'?[]:[t],changedTouches:[t]}));}catch(e){}}"
-         "ev('touchstart');"
-         "try{el.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,clientX:x,clientY:y,pointerId:1,pointerType:'touch'}));}catch(e){}"
-         "setTimeout(function(){ev('touchend');"
-         "try{el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,clientX:x,clientY:y,pointerId:1,pointerType:'touch'}));}catch(e){}"
-         "try{el.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));}catch(e){}"
-         "},60);"
-         "return 'el='+el.tagName+'.'+(el.className||'')+'#'+(el.id||'')+' canvas='+document.querySelectorAll('canvas').length+' inner='+window.innerWidth+'x'+window.innerHeight+' scrollY='+window.scrollY+' dpr='+window.devicePixelRatio+' url='+location.href;})()",
-        p.x, p.y];
-    void (^done)(id, NSError *) = ^(id result, NSError *error) {
-        dgLastJSResult = error ? [NSString stringWithFormat:@"JS出错: %@", error.localizedDescription]
-                               : [NSString stringWithFormat:@"JS返回: %@", result];
-    };
-    ((void (*)(id, SEL, id, id))objc_msgSend)(web,
-        @selector(evaluateJavaScript:completionHandler:), js, done);
-    return YES;
-}
-
-
 static UIView *DGFindContentView(UIView *v, NSInteger depth) {
     if (!v || depth > 16) return nil;
     if ([NSStringFromClass([v class]) isEqualToString:@"WKContentView"]) return v;
