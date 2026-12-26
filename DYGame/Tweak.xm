@@ -506,6 +506,148 @@ static void DGInstallRecordProbe(void) {
     });
 }
 
+
+// 可拖动点击按钮 + 吸色目标颜色（用户 2026-12-26 定）
+static void DGSimulateTap(CGPoint pointInWindow);
+static BOOL DGTargetColorSet(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYGameTargetSet"];
+}
+static void DGTargetColor(int *r, int *g, int *b) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    *r = (int)[d integerForKey:@"DYGameTargetR"];
+    *g = (int)[d integerForKey:@"DYGameTargetG"];
+    *b = (int)[d integerForKey:@"DYGameTargetB"];
+}
+static NSInteger DGClickCount(void) {
+    NSInteger n = [[NSUserDefaults standardUserDefaults] integerForKey:@"DYGameClickCount"];
+    return n > 0 ? n : 1;
+}
+static double dgTargetRatio = 0;
+static UIWindow *dgButtonWindow = nil;
+static CGPoint DGButtonCenter(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    double x = [d doubleForKey:@"DYGameButtonX"], y = [d doubleForKey:@"DYGameButtonY"];
+    if (x <= 0 || y <= 0) return CGPointMake(220, 478);
+    return CGPointMake(x, y);
+}
+@interface DGButtonView : UIView
+@end
+@implementation DGButtonView
+- (void)dgPan:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.window];
+    CGPoint c = self.center;
+    c.x += t.x; c.y += t.y;
+    self.center = c;
+    [g setTranslation:CGPointZero inView:self.window];
+    if (g.state == UIGestureRecognizerStateEnded) {
+        CGPoint wc = [self.window convertPoint:self.center fromView:self.superview];
+        [[NSUserDefaults standardUserDefaults] setDouble:wc.x forKey:@"DYGameButtonX"];
+        [[NSUserDefaults standardUserDefaults] setDouble:wc.y forKey:@"DYGameButtonY"];
+    }
+}
+- (void)dgTap {
+    CGPoint wc = [self.window convertPoint:self.center fromView:self.superview];
+    DGRecord([NSString stringWithFormat:@"手动点按钮 (%.0f,%.0f)", wc.x, wc.y]);
+    DGSimulateTap(wc);
+}
+@end
+static void DGShowButton(BOOL show) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!show) { dgButtonWindow.hidden = YES; return; }
+        if (!dgButtonWindow) {
+            UIWindowScene *scene = nil;
+            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes)
+                if ([sc isKindOfClass:[UIWindowScene class]]) scene = (UIWindowScene *)sc;
+            dgButtonWindow = [[UIWindow alloc] initWithWindowScene:scene];
+            dgButtonWindow.windowLevel = UIWindowLevelAlert + 100; // 最高级
+            dgButtonWindow.backgroundColor = [UIColor clearColor];
+            DGButtonView *btn = [[DGButtonView alloc] initWithFrame:CGRectMake(0, 0, 64, 64)];
+            btn.backgroundColor = [UIColor colorWithRed:0.16 green:0.85 blue:0.45 alpha:0.85];
+            btn.layer.cornerRadius = 32;
+            btn.layer.borderWidth = 2;
+            btn.layer.borderColor = [UIColor whiteColor].CGColor;
+            UILabel *lab = [[UILabel alloc] initWithFrame:btn.bounds];
+            lab.text = @"点";
+            lab.textAlignment = NSTextAlignmentCenter;
+            lab.textColor = [UIColor whiteColor];
+            lab.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+            [btn addSubview:lab];
+            [btn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:btn action:@selector(dgPan:)]];
+            [btn addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:btn action:@selector(dgTap)]];
+            UIViewController *vc = [[UIViewController alloc] init];
+            vc.view.backgroundColor = [UIColor clearColor];
+            [vc.view addSubview:btn];
+            btn.center = DGButtonCenter();
+            dgButtonWindow.rootViewController = vc;
+        }
+        dgButtonWindow.hidden = NO;
+    });
+}
+// 吸色：全屏覆盖层，点哪吸哪的颜色
+static UIWindow *dgPickWindow = nil;
+@interface DGPickView : UIView
+@end
+@implementation DGPickView
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    CGPoint p = [touches.anyObject locationInView:self];
+    dgPickWindow.hidden = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIWindow *window = DGKeyWindow();
+        CGSize full = window.bounds.size;
+        UIGraphicsBeginImageContextWithOptions(full, NO, 0.25);
+        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        CGImageRef cg = img.CGImage;
+        if (!cg) return;
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+        if (!data) return;
+        NSInteger w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+        NSInteger bpr = CGImageGetBytesPerRow(cg);
+        BOOL bgra = (CGImageGetBitmapInfo(cg) & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
+        NSInteger x = MIN(MAX((NSInteger)(p.x / full.width * w), 0), w - 1);
+        NSInteger y = MIN(MAX((NSInteger)(p.y / full.height * h), 0), h - 1);
+        const uint8_t *px = CFDataGetBytePtr(data) + y * bpr + x * 4;
+        int a = px[3];
+        int r = bgra ? px[2] : px[0], g = px[1], b = bgra ? px[0] : px[2];
+        if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
+        CFRelease(data);
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setInteger:r forKey:@"DYGameTargetR"];
+        [d setInteger:g forKey:@"DYGameTargetG"];
+        [d setInteger:b forKey:@"DYGameTargetB"];
+        [d setBool:YES forKey:@"DYGameTargetSet"];
+        DGRecord([NSString stringWithFormat:@"吸色 (%d,%d,%d) 于 (%.0f,%.0f)", r, g, b, p.x, p.y]);
+    });
+}
+@end
+static void DGStartPickColor(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!dgPickWindow) {
+            UIWindowScene *scene = nil;
+            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes)
+                if ([sc isKindOfClass:[UIWindowScene class]]) scene = (UIWindowScene *)sc;
+            dgPickWindow = [[UIWindow alloc] initWithWindowScene:scene];
+            dgPickWindow.windowLevel = UIWindowLevelAlert + 101; // 最高级
+            dgPickWindow.backgroundColor = [UIColor colorWithWhite:0 alpha:0.15];
+            UIViewController *vc = [[UIViewController alloc] init];
+            DGPickView *v = [[DGPickView alloc] initWithFrame:dgPickWindow.bounds];
+            v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(0, 80, dgPickWindow.bounds.size.width, 30)];
+            tip.text = @"点一下要识别的颜色";
+            tip.textAlignment = NSTextAlignmentCenter;
+            tip.textColor = [UIColor whiteColor];
+            tip.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+            [v addSubview:tip];
+            vc.view = v;
+            dgPickWindow.rootViewController = vc;
+        }
+        dgPickWindow.hidden = NO;
+        [dgPickWindow makeKeyAndVisible];
+    });
+}
+
 @interface DGDetector : NSObject
 + (instancetype)shared;
 - (void)syncEnabled;
@@ -555,6 +697,7 @@ static void DGInstallRecordProbe(void) {
     dgPrevGreenHit = NO; dgPrevGoHit = NO;
     DGRecord(@"开关打开，开始记录");
     DGInjectDOMProbe(DGKeyWindow());
+    DGShowButton(YES);
     _armed = YES;
     _greenGoneSince = 0;
     _startedAt = 0; // 关掉面板后第一帧才开始分阶段计时
@@ -570,6 +713,7 @@ static void DGInstallRecordProbe(void) {
 }
 - (void)stop {
     DGRecord(@"开关关闭，停止记录");
+    DGShowButton(NO);
     dgRecordStart = 0;
     [_link invalidate];
     _link = nil;
@@ -583,7 +727,10 @@ static void DGInstallRecordProbe(void) {
        greenRatio:(double *)greenRatio centroid:(CGPoint *)centroid
        goRatio:(double *)goRatio goCentroid:(CGPoint *)goCentroid {
     NSInteger step = MAX(1, w / 220);
-    long sampled = 0, green = 0, goSampled = 0, goBright = 0;
+    long sampled = 0, green = 0, goSampled = 0, goBright = 0, target = 0;
+    int tr = 0, tg = 0, tb = 0;
+    BOOL targetSet = DGTargetColorSet();
+    if (targetSet) DGTargetColor(&tr, &tg, &tb);
     double gx = 0, gy = 0;
     NSInteger minX = w, maxX = 0, minY = h, maxY = 0;
     NSInteger topGX = w / 2, topGY = h; // 最靠上的绿色像素（绿环顶部）
@@ -596,6 +743,7 @@ static void DGInstallRecordProbe(void) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
+            if (targetSet && abs(r - tr) < 40 && abs(g - tg) < 40 && abs(b - tb) < 40) target++;
             BOOL inGameBand = fy > 0.185 && fy < 0.62;
             if (inGameBand && DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
@@ -609,6 +757,7 @@ static void DGInstallRecordProbe(void) {
             }
         }
     }
+    dgTargetRatio = sampled > 0 ? (double)target / sampled : 0;
     if (greenRatio) *greenRatio = sampled > 0 ? (double)green / sampled : 0;
     // 点击点就是绿色本身：最靠上的绿色像素（绿环顶部），用户 2026-12-26 定
     if (centroid) *centroid = green > 0 ? CGPointMake((double)topGX / MAX(w, 1), (double)topGY / MAX(h, 1))
@@ -635,8 +784,9 @@ static void DGInstallRecordProbe(void) {
     }
     _source = source;
     NSTimeInterval now = CACurrentMediaTime();
-    BOOL greenHit = ratio >= kDGTriggerRatio;
-    BOOL goHit = goRatio >= 0.0012; // GO 文字带亮像素占比
+    BOOL greenHit = DGTargetColorSet() ? (dgTargetRatio >= 0.0005)
+                                       : (ratio >= kDGTriggerRatio);
+    BOOL goHit = DGTargetColorSet() ? NO : (goRatio >= 0.0012);
     if (greenHit != dgPrevGreenHit) {
         dgPrevGreenHit = greenHit;
         DGRecord([NSString stringWithFormat:@"绿圈%@ 绿色%.2f%% GO%.2f%%",
@@ -649,19 +799,24 @@ static void DGInstallRecordProbe(void) {
     }
     // 绿圈与 GO 文字双重保障：任意一个识别到就触发（用户 2026-12-26 定）
     if (greenHit || goHit) {
-        if (goHit) point = goPoint; // 记录证据：绿环顶部(236,180)点中遮罩层，GO文字处才是游戏层
+        if (goHit) point = goPoint;
+        if (DGTargetColorSet()) point = DGButtonCenter(); // 按钮位置点击
         _greenGoneSince = 0;
         if (_armed && !self.panelVisible) {
             _armed = NO;
             _triggerCount++;
-            DGRecord([NSString stringWithFormat:@"插件自动点击 (%.0f,%.0f)", point.x, point.y]);
+            DGRecord([NSString stringWithFormat:@"插件自动点击 (%.0f,%.0f) 目标色%.2f%% 共%ld次",
+                      point.x, point.y, dgTargetRatio * 100, (long)DGClickCount()]);
             dispatch_async(dispatch_get_main_queue(), ^{
-                DGSimulateTap(point);
+                for (NSInteger i = 0; i < DGClickCount(); i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.08 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{ DGSimulateTap(point); });
+                }
                 UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
                 [h impactOccurred];
             });
         }
-    } else if (ratio < kDGRearmRatio && goRatio < 0.0005) {
+    } else if ((DGTargetColorSet() ? dgTargetRatio < 0.0002 : ratio < kDGRearmRatio) && goRatio < 0.0005) {
         if (_greenGoneSince == 0) _greenGoneSince = now;
         else if (now - _greenGoneSince > 0.4) _armed = YES;
     }
@@ -967,6 +1122,47 @@ static __weak DGPanelViewController *dgPanel = nil;
     [row2 addSubview:_clearSwitch];
     _clearSwitch.tag = 115;
 
+    UIView *row3 = [[UIView alloc] init];
+    row3.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    row3.layer.cornerRadius = 16;
+    [host addSubview:row3];
+    row3.tag = 116;
+    UIButton *pick = [UIButton buttonWithType:UIButtonTypeSystem];
+    [pick setTitle:@"吸色" forState:UIControlStateNormal];
+    pick.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [pick setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    pick.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+    pick.layer.cornerRadius = 12;
+    [pick addTarget:self action:@selector(dgPickColor) forControlEvents:UIControlEventTouchUpInside];
+    [row3 addSubview:pick];
+    pick.tag = 117;
+    UIView *swatch = [[UIView alloc] init];
+    swatch.layer.cornerRadius = 8;
+    swatch.layer.borderWidth = 1;
+    swatch.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
+    [row3 addSubview:swatch];
+    swatch.tag = 118;
+    UILabel *countLab = [[UILabel alloc] init];
+    countLab.textColor = [UIColor whiteColor];
+    countLab.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    countLab.textAlignment = NSTextAlignmentCenter;
+    [row3 addSubview:countLab];
+    countLab.tag = 119;
+    UIButton *minus = [UIButton buttonWithType:UIButtonTypeSystem];
+    [minus setTitle:@"−" forState:UIControlStateNormal];
+    minus.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    [minus setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [minus addTarget:self action:@selector(dgCountMinus) forControlEvents:UIControlEventTouchUpInside];
+    [row3 addSubview:minus];
+    minus.tag = 120;
+    UIButton *plus = [UIButton buttonWithType:UIButtonTypeSystem];
+    [plus setTitle:@"+" forState:UIControlStateNormal];
+    plus.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    [plus setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [plus addTarget:self action:@selector(dgCountPlus) forControlEvents:UIControlEventTouchUpInside];
+    [row3 addSubview:plus];
+    plus.tag = 121;
+
     _status = [[UILabel alloc] init];
     _status.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.55];
@@ -990,7 +1186,7 @@ static __weak DGPanelViewController *dgPanel = nil;
     [super viewWillLayoutSubviews];
     CGSize s = self.view.bounds.size;
     CGFloat w = MIN(340, s.width - 32);
-    CGFloat h = 322;
+    CGFloat h = 410;
     UIView *card = [self.view viewWithTag:1001];
     card.frame = CGRectMake((s.width - w) / 2, (s.height - h) / 2, w, h);
     UIView *host = [card isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)card).contentView : card;
@@ -1011,7 +1207,14 @@ static __weak DGPanelViewController *dgPanel = nil;
     [row2 viewWithTag:114].frame = CGRectMake(54, 38, w - 32 - 54 - 66, 18);
     UISwitch *csw = (UISwitch *)[row2 viewWithTag:115];
     csw.frame = CGRectMake(w - 32 - 14 - 51, (72 - 31) / 2, 51, 31);
-    [host viewWithTag:109].frame = CGRectMake(20, 244, w - 40, 32);
+    UIView *row3 = [host viewWithTag:116];
+    row3.frame = CGRectMake(16, 246, w - 32, 72);
+    [row3 viewWithTag:117].frame = CGRectMake(14, 16, 72, 40);
+    [row3 viewWithTag:118].frame = CGRectMake(98, 20, 32, 32);
+    [row3 viewWithTag:120].frame = CGRectMake(w - 32 - 150, 16, 40, 40);
+    [row3 viewWithTag:119].frame = CGRectMake(w - 32 - 110, 16, 70, 40);
+    [row3 viewWithTag:121].frame = CGRectMake(w - 32 - 54, 16, 40, 40);
+    [host viewWithTag:109].frame = CGRectMake(20, 330, w - 40, 32);
     [host viewWithTag:110].frame = CGRectMake(16, h - 34, w - 32, 18);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
@@ -1034,6 +1237,18 @@ static __weak DGPanelViewController *dgPanel = nil;
 }
 - (void)dgRefreshStatus {
     _status.text = [DGDetector shared].statusText;
+    UIView *host = [self.view viewWithTag:1001];
+    UIView *inner = [host isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)host).contentView : host;
+    UIView *row3 = [inner viewWithTag:116];
+    if (row3) {
+        int r = 0, g = 0, b = 0;
+        DGTargetColor(&r, &g, &b);
+        [row3 viewWithTag:118].backgroundColor = DGTargetColorSet()
+            ? [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1]
+            : [UIColor clearColor];
+        ((UILabel *)[row3 viewWithTag:119]).text =
+            [NSString stringWithFormat:@"点 %ld 次", (long)DGClickCount()];
+    }
     if (_switch.on != DGGreenTapEnabled()) _switch.on = DGGreenTapEnabled();
 }
 - (void)dgSwitchChanged:(UISwitch *)sw {
@@ -1067,6 +1282,21 @@ static __weak DGPanelViewController *dgPanel = nil;
         share.popoverPresentationController.sourceRect = _status.bounds;
         [self presentViewController:share animated:YES completion:nil];
     });
+}
+- (void)dgPickColor {
+    [self dgClose];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ DGStartPickColor(); });
+}
+- (void)dgCountMinus {
+    NSInteger n = MAX(1, DGClickCount() - 1);
+    [[NSUserDefaults standardUserDefaults] setInteger:n forKey:@"DYGameClickCount"];
+    [self dgRefreshStatus];
+}
+- (void)dgCountPlus {
+    NSInteger n = MIN(20, DGClickCount() + 1);
+    [[NSUserDefaults standardUserDefaults] setInteger:n forKey:@"DYGameClickCount"];
+    [self dgRefreshStatus];
 }
 - (void)dgClearSwitchChanged:(UISwitch *)sw {
     DGSetClearOnLaunchEnabled(sw.on);
