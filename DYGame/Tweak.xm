@@ -417,6 +417,7 @@ static NSTimeInterval dgRecordStart = 0;
 static double dgCurGreenRatio = 0, dgCurGoRatio = 0;
 static double dgScanCostMs = 0, dgScanIntervalMs = 0;
 static BOOL dgPrevGreenHit = NO, dgPrevGoHit = NO;
+static NSTimeInterval dgLastRatioLogAt = 0;
 static void DGRecord(NSString *line) {
     if (!dgRecordStart) return;
     if (!dgRecordLog) dgRecordLog = [NSMutableString string];
@@ -570,6 +571,13 @@ static void DGInstallRecordProbe(void) {
     _lastGoRatio = goRatio;
     dgCurGreenRatio = ratio;
     dgCurGoRatio = goRatio;
+    // 占比时间线：看绿是渐变出现还是一下跳满（误判定位）
+    if (dgRecordStart && (ratio > 0.0005 || goRatio > 0.0005) &&
+        CACurrentMediaTime() - dgLastRatioLogAt > 0.05) {
+        dgLastRatioLogAt = CACurrentMediaTime();
+        DGRecord([NSString stringWithFormat:@"占比 绿色%.2f%% GO%.2f%%",
+                  ratio * 100, goRatio * 100]);
+    }
     _source = source;
     NSTimeInterval now = CACurrentMediaTime();
     BOOL greenHit = ratio >= kDGTriggerRatio;
