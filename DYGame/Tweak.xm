@@ -286,7 +286,7 @@ static void DGReadDOMProbe(UIWindow *window) {
     if (!web) return;
     NSString *js =
         @"(function(){var out=[];"
-         "out.push('页面文字: '+(document.body.innerText||'').replace(/\s+/g,' ').slice(0,300));"
+         "out.push('页面文字: '+(document.body.innerText||'').replace(/\\s+/g,' ').slice(0,300));"
          "out.push('DOM变化记录:');"
          "out.push((window.__dgLog||['(无)']).join('\n'));"
          "return out.join('\n');})()";
