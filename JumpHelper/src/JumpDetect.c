@@ -335,15 +335,10 @@ static int JHFindAnchor(float pieceCx, float pieceBottomY,
         }
         if (sy < 0 || sy >= H) continue;
 
-        // 与同行左右 9px 处的“背景”比较，太接近说明脚下是空白
-        int lx = sx - 9 < 0 ? 0 : sx - 9;
-        int rx = sx + 9 >= W ? W - 1 : sx + 9;
-        const unsigned char *p = &s_norm[((size_t)sy * W + sx) * 3];
-        const unsigned char *lp = &s_norm[((size_t)sy * W + lx) * 3];
-        const unsigned char *rp = &s_norm[((size_t)sy * W + rx) * 3];
-        int bgR = (lp[0] + rp[0]) / 2, bgG = (lp[1] + rp[1]) / 2, bgB = (lp[2] + rp[2]) / 2;
-        int dbg = abs((int)p[0] - bgR) + abs((int)p[1] - bgG) + abs((int)p[2] - bgB);
-        if (dbg < 45) continue;
+        // 注意：不能用“左右 9px 是不是同色”判断脚下是否空白 ——
+        // 站在大方块顶面中央时左右 9px 仍是方块本身，颜色一致（dbg≈0），
+        // 会把真正有效的种子全部否掉（v1.2.0 的 anchor 大面积失效就是这个原因）。
+        // 改为：直接泛洪，用后面的宽度/高度/面积/中心偏差做校验。
 
         JHRect box;
         if (!JHFlood(sx, sy, JH_TARGET_FACE_DIFF, yMin, yMax,

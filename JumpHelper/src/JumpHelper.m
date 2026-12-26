@@ -28,14 +28,16 @@
 static const CGFloat kJHNormWidth = 375.0;
 
 // 按压模型
-static const CGFloat kJHDefaultK = 1.45;    // 近距离系数默认
-static const CGFloat kJHDefaultM = 0.22;    // 距离修正项默认（先给个正偏，远跳不至于太近）
+static const CGFloat kJHDefaultK = 1.45;    // 近距离系数（用户手动调的就是它）
+static const CGFloat kJHDefaultM = 0.0;     // 距离修正项默认 0 = 与 v1.1 完全等价，先不偏
 static const CGFloat kJHMinK = 0.90, kJHMaxK = 2.40;
-static const CGFloat kJHMinM = -0.20, kJHMaxM = 1.60;
-static const double  kJHLearnStep = 0.70;   // 在线学习步长（tools/adapt_check.cjs 标定）
-static const double  kJHLearnClamp = 0.22;  // 单跳最大相对修正
-static const double  kJHLearnDeadband = 0.008;
-static const double  kJHLearnMinDistance = 8.0;
+static const CGFloat kJHMinM = 0.0, kJHMaxM = 0.80;
+static const double  kJHLearnStepM = 0.80;  // 只学 M 的步长
+static const double  kJHLearnClampRel = 0.15;
+static const double  kJHLearnMaxDM = 0.10;  // 单跳最多改动 M 的量
+static const double  kJHLearnDeadband = 0.02;
+static const double  kJHLearnMinU = 0.28;   // 太近的跳测不出 M，不参与学习
+static const double  kJHLearnMaxErrPx = 45.0;
 
 // 时序
 static const NSTimeInterval kJHSettleBase = 1.10;
@@ -50,7 +52,7 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 static NSString *const kJHKeyVer = @"DSHJumpHelper.ver";
 static NSString *const kJHKeyOldCoeff = @"DSHJumpHelper.coeff";
 static NSString *const kJHKeyOldAdapt = @"DSHJumpHelper.adapt";
-static const int kJHStateVersion = 4;
+static const int kJHStateVersion = 5;
 
 typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 
@@ -61,24 +63,28 @@ static inline double JHPressSeconds(double distance, double K, double M) {
     return distance * (K + M * u) / (double)kJHNormWidth;
 }
 
-// 归一化 LMS：把本次的相对误差按最小范数分摊到 K、M
-static void JHLearn(double *K, double *M, double base, double errPx) {
-    if (base < kJHLearnMinDistance) return;
+// 只学 M（K 完全由用户 −/+ 控制，避免自动学习把用户的手动标定冲掉）。
+// 只在“够远、偏差可信”的跳上学习，返回 YES 表示这次真的更新了参数。
+static BOOL JHLearnM(double K, double *M, double base, double errPx) {
+    if (base < 100.0) return NO;                       // 近跳测不出距离项
     double u = base / (double)kJHNormWidth;
-    double g = *K + *M * u;
+    if (u < kJHLearnMinU) return NO;
+    if (fabs(errPx) > kJHLearnMaxErrPx) return NO;     // 明显是识别/反馈异常，丢弃
     double rel = errPx / base;
-    if (rel > kJHLearnClamp) rel = kJHLearnClamp;
-    if (rel < -kJHLearnClamp) rel = -kJHLearnClamp;
-    if (fabs(rel) < kJHLearnDeadband) return;
-    double scale = (-g * kJHLearnStep * rel) / (1.0 + u * u);
-    double nk = *K + scale;
-    double nm = *M + scale * u;
-    if (nk < kJHMinK) nk = kJHMinK;
-    if (nk > kJHMaxK) nk = kJHMaxK;
+    if (fabs(rel) < kJHLearnDeadband) return NO;       // 死区：不因噪声乱动
+    if (rel > kJHLearnClampRel) rel = kJHLearnClampRel;
+    if (rel < -kJHLearnClampRel) rel = -kJHLearnClampRel;
+
+    double g = K + (*M) * u;
+    double dm = (-g * kJHLearnStepM * rel) / u;
+    if (dm > kJHLearnMaxDM) dm = kJHLearnMaxDM;
+    if (dm < -kJHLearnMaxDM) dm = -kJHLearnMaxDM;
+    double nm = *M + dm;
     if (nm < kJHMinM) nm = kJHMinM;
     if (nm > kJHMaxM) nm = kJHMaxM;
-    *K = nk;
+    if (fabs(nm - *M) < 0.001) return NO;
     *M = nm;
+    return YES;
 }
 
 #pragma mark - 诊断记录
@@ -165,13 +171,11 @@ typedef struct {
         _workQueue = dispatch_queue_create("com.dsh.jumphelper.work", DISPATCH_QUEUE_SERIAL);
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         if ([d integerForKey:kJHKeyVer] != kJHStateVersion) {
-            // 旧版本把参数存在 coeff/adapt，语义变了（线性 → 双参数），旧值作废
+            // v3 -> v5：M 的默认值从 0.22 改回 0（不再预置距离修正，行为回到 v1.1 的线性基线）。
+            // 保留用户手动调好的 K，只把 M 归零。
             [d removeObjectForKey:kJHKeyOldCoeff];
             [d removeObjectForKey:kJHKeyOldAdapt];
-            [d removeObjectForKey:kJHKeyK];
             [d removeObjectForKey:kJHKeyM];
-            [d removeObjectForKey:kJHKeyCenterX];
-            [d removeObjectForKey:kJHKeyCenterY];
             [d setInteger:kJHStateVersion forKey:kJHKeyVer];
             [d synchronize];
         }
@@ -341,7 +345,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 130, 26)];
-    title.text = @"跳一跳助手 v1.2";
+    title.text = @"跳一跳助手 v1.2.1";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -535,7 +539,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     }
     self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.K];
     self.adaptLabel.text = [NSString stringWithFormat:@"M %.2f\n远跳×%.2f",
-                            self.M, (self.K + self.M * 1.0)];
+                            self.M, (self.K + self.M)];
 
     UILabel *pt = (UILabel *)[self.pill viewWithTag:1001];
     pt.text = [NSString stringWithFormat:@"跳 %.2f/%.2f", self.K, self.M];
@@ -558,7 +562,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
         self.recentLabel.text = [NSString stringWithFormat:
             @"最近：距 %.0f  按 %.3f/%.3fs（漂 %+.0fms）\n落地 x%+.1f y%+.1f  %@",
             d.dist, d.pressAct, d.pressReq, d.driftMs, d.errX, d.errY,
-            d.anchorOk ? @"已反馈" : @"无反馈"];
+            d.anchorOk ? @"已校准" : @"未校准"];
     }
 }
 
@@ -970,7 +974,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             if (haveLast) {
                 BOOL moved = fabs(res.pieceX - last.pieceX) > 3.0 || fabs(res.pieceY - last.pieceY) > 3.0;
                 noMoveStreak = moved ? 0 : noMoveStreak + 1;
-                if (noMoveStreak >= 2) {
+                if (noMoveStreak >= 3) {
                     [self stopWithMessage:@"触摸已发送但棋子没动。\n系统可能不接收合成触摸，请把「诊断」内容发回。"];
                     break;
                 }
@@ -1007,7 +1011,6 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
 
             const double dxNow = res.dx;
-            const BOOL anchorOkNow = res.anchorConfident != 0;
             last = res;
             haveLast = YES;
 
@@ -1022,7 +1025,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             d.driftMs = (pressAct - pressReq) * 1000.0;
             d.K = kCapture;
             d.M = mCapture;
-            d.anchorOk = anchorOkNow;
+            d.anchorOk = 0;
             d.moved = 1;
 
             JHDetectResult after;
@@ -1035,13 +1038,12 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 d.errX = (after.pieceX - after.anchorX) * sign;
                 d.errY = after.pieceY - after.anchorY;
                 if (fabs(after.pieceX - last.pieceX) < 1.0 && fabs(after.pieceY - last.pieceY) < 1.0) d.moved = 0;
+                d.anchorOk = 1;   // 这次落地误差可信
 
-                // ⑤ 在线学习 K、M
+                // ⑤ 只学 M（K 保留用户手动标定）
                 double base = fabs(dxNow) > 8.0 ? fabs(dxNow) : dist;
-                double nK = self.K, nM = self.M;
-                JHLearn(&nK, &nM, base, d.errX);
-                if (nK != self.K || nM != self.M) {
-                    self.K = (CGFloat)nK;
+                double nM = self.M;
+                if (JHLearnM(self.K, &nM, base, d.errX)) {
                     self.M = (CGFloat)nM;
                     [self persist];
                 }
