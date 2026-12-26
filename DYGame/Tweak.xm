@@ -301,7 +301,10 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         for (NSInteger x = 0; x < w; x += step) {
             const uint8_t *p = row + x * 4; // BGRA
             sampled++;
-            if (DGIsVividGreen(p[2], p[1], p[0])) {
+            int a = p[3];
+            int r = p[2], g = p[1], b = p[0];
+            if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
+            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) {
                 green++;
                 sx += x;
                 sy += y;
@@ -347,6 +350,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     fmt.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:small format:fmt];
     return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextSetFillColorWithColor(ctx.CGContext, [UIColor blackColor].CGColor);
+        CGContextFillRect(ctx.CGContext, CGRectMake(0, 0, small.width, small.height));
         CGContextScaleCTM(ctx.CGContext, scale, scale);
         if (method == 0) {
             [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
@@ -390,7 +395,10 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             const uint8_t *row = base + y * bpr;
             for (NSInteger x = 0; x < w; x += 2) {
                 const uint8_t *p = row + x * 4;
-                uint8_t r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+                int a = p[3];
+                int ri = bgra ? p[2] : p[0], gi = p[1], bi = bgra ? p[0] : p[2];
+                if (a > 0 && a < 255) { ri = MIN(255, ri * 255 / a); gi = MIN(255, gi * 255 / a); bi = MIN(255, bi * 255 / a); }
+                uint8_t r = (uint8_t)ri, g = (uint8_t)gi, b = (uint8_t)bi;
                 sampled++;
                 if ((int)r + g + b > 60) nonblack++;
                 if (DGIsVividGreen(r, g, b)) vivid++;
@@ -407,7 +415,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             NSInteger y = MIN(h - 1, (NSInteger)(h * pts[i][1]));
             const uint8_t *p = base + y * bpr + x * 4;
             uint8_t r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
-            [samples appendFormat:@" (%.2f,%.2f)=%d,%d,%d", pts[i][0], pts[i][1], r, g, b];
+            [samples appendFormat:@" (%.2f,%.2f)=%d,%d,%d,a%d", pts[i][0], pts[i][1], r, g, b, p[3]];
         }
         [out appendFormat:@"%@ %ldx%ld %@ 非黑%.1f%% 亮绿%.3f%% 宽松绿%.3f%% 最绿(%ld,%ld)=%d,%d,%d 优势%d\n采样%@\n",
             names[m], (long)w, (long)h, bgra ? @"BGRA" : @"RGBA",
