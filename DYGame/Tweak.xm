@@ -608,7 +608,7 @@ static __weak DGPanelViewController *dgPanel = nil;
     _status.tag = 109;
 
     UILabel *hint = [[UILabel alloc] init];
-    hint.text = @"点状态行复制诊断 · 长按状态行复制插件看到的画面";
+    hint.text = @"点状态行复制诊断 · 长按状态行导出诊断文件";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor colorWithWhite:1 alpha:0.4];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -676,9 +676,23 @@ static __weak DGPanelViewController *dgPanel = nil;
 }
 - (void)dgCopyDiagnosticImage:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
+    // 导出诊断文件：报告 txt + 插件看到的画面 png，走系统分享
+    NSString *dir = NSTemporaryDirectory();
+    NSString *txtPath = [dir stringByAppendingPathComponent:@"DYGame诊断.txt"];
+    [[DGDetector shared].diagnosticText writeToFile:txtPath atomically:YES
+                                          encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray *items = [NSMutableArray arrayWithObject:[NSURL fileURLWithPath:txtPath]];
     UIImage *img = [DGDetector shared].diagnosticImage;
-    if (img) [UIPasteboard generalPasteboard].image = img;
-    _status.text = @"插件看到的画面已复制，粘贴发给闹闹";
+    if (img) {
+        NSString *pngPath = [dir stringByAppendingPathComponent:@"DYGame画面.png"];
+        [UIImagePNGRepresentation(img) writeToFile:pngPath atomically:YES];
+        [items addObject:[NSURL fileURLWithPath:pngPath]];
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:items applicationActivities:nil];
+    share.popoverPresentationController.sourceView = _status;
+    share.popoverPresentationController.sourceRect = _status.bounds;
+    [self presentViewController:share animated:YES completion:nil];
 }
 - (void)dgClearSwitchChanged:(UISwitch *)sw {
     DGSetClearOnLaunchEnabled(sw.on);
