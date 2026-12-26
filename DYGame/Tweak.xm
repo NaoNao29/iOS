@@ -196,6 +196,9 @@ static void DGSetupTouch(UITouch *touch, UIWindow *window, UIView *hit, CGPoint 
         [touch _setLocationInWindow:point resetPrevious:YES];
     DGSetTouchIvar(touch, "_window", (__bridge void *)window);
     DGSetTouchIvar(touch, "_view", (__bridge void *)hit);
+    DGSetTouchIvar(touch, "_responder", (__bridge void *)hit);
+    DGSetTouchIvar(touch, "_cachedResponderView", (__bridge void *)hit);
+    DGSetTouchIvar(touch, "_warpedIntoView", (__bridge void *)hit);
     DGSetTouchIvar(touch, "_phase", (void *)(intptr_t)phase);
     DGSetTouchIvar(touch, "_touchPhase", (void *)(intptr_t)phase);
     DGSetTouchIvar(touch, "_tapCount", (void *)(intptr_t)1);
@@ -212,6 +215,7 @@ static UIView *DGFindWebView(UIView *v, NSInteger depth) {
     if (!v || depth > 16) return nil;
     NSString *cls = NSStringFromClass([v class]);
     if ([cls containsString:@"WKWebView"]) return v;
+    if ([v respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) return v;
     // BDPWebViewPage 里藏着 webView 对象，从 ivar/属性里找
     if ([cls containsString:@"BDPWebViewPage"] || [cls containsString:@"WebViewPage"]) {
         for (NSString *key in @[@"webView", @"_webView", @"wkWebView", @"_wkWebView"]) {
@@ -221,18 +225,20 @@ static UIView *DGFindWebView(UIView *v, NSInteger depth) {
                     return (UIView *)obj;
             } @catch (NSException *e) {}
         }
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList([v class], &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *type = ivar_getTypeEncoding(ivs[i]);
-            if (!type || type[0] != '@') continue;
-            id obj = object_getIvar(v, ivs[i]);
-            if (obj && [obj respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
-                free(ivs);
-                return (UIView *)obj;
+        for (Class c = [v class]; c && c != [UIView class]; c = class_getSuperclass(c)) {
+            unsigned int n = 0;
+            Ivar *ivs = class_copyIvarList(c, &n);
+            for (unsigned int i = 0; i < n; i++) {
+                const char *type = ivar_getTypeEncoding(ivs[i]);
+                if (!type || type[0] != '@') continue;
+                id obj = object_getIvar(v, ivs[i]);
+                if (obj && [obj respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
+                    free(ivs);
+                    return (UIView *)obj;
+                }
             }
+            free(ivs);
         }
-        free(ivs);
     }
     for (UIView *sub in v.subviews) {
         UIView *found = DGFindWebView(sub, depth + 1);
@@ -262,6 +268,17 @@ static BOOL DGClickInWebView(UIWindow *window, CGPoint pointInWindow) {
     return YES;
 }
 
+
+static UIView *DGFindContentView(UIView *v, NSInteger depth) {
+    if (!v || depth > 16) return nil;
+    if ([NSStringFromClass([v class]) isEqualToString:@"WKContentView"]) return v;
+    for (UIView *sub in v.subviews) {
+        UIView *found = DGFindContentView(sub, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static NSString *dgLastClickHow = nil;
 static CGPoint dgLastClickPoint = {0, 0};
 static NSString *dgLastHitClass = nil;
@@ -273,6 +290,19 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
     if (DGClickInWebView(window, pointInWindow)) {
         dgLastClickHow = @"游戏内JS点击";
+        return;
+    }
+    UIView *content = DGFindContentView(window, 0);
+    if (content) {
+        DGSetupTouch(touch, window, content, pointInWindow, UITouchPhaseBegan);
+        NSSet *set = [NSSet setWithObject:touch];
+        [content touchesBegan:set withEvent:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DGSetupTouch(touch, window, content, pointInWindow, UITouchPhaseEnded);
+            [content touchesEnded:set withEvent:nil];
+        });
+        dgLastClickHow = @"直送WKContentView";
+        dgLastHitClass = @"WKContentView";
         return;
     }
     UITouch *touch = [[UITouch alloc] init];
