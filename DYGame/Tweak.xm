@@ -184,10 +184,14 @@ static BOOL DGFireTapRecognizer(UIView *v) {
 }
 
 static NSString *dgLastClickHow = nil;
+static CGPoint dgLastClickPoint = {0, 0};
+static NSString *dgLastHitClass = nil;
 static void DGSimulateTap(CGPoint pointInWindow) {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     UIView *hit = [window hitTest:pointInWindow withEvent:nil];
+    dgLastClickPoint = pointInWindow;
+    dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
     UITouch *touch = [[UITouch alloc] init];
     BOOL canSynthesize = [touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)]
         && [touch respondsToSelector:@selector(_setPhase:)]
@@ -207,8 +211,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             [event _addTouch:touch forDelayedDelivery:NO];
         [window sendEvent:event];
         dgLastClickHow = @"模拟触摸";
-        // 20ms 后抬起：足够被认成一次点按，又不拖慢暂停
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 60ms 后抬起：小游戏画布对太短的触摸可能不认
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSTimeInterval t2 = [[NSProcessInfo processInfo] systemUptime];
             if ([touch respondsToSelector:@selector(_setTimestamp:)]) [touch _setTimestamp:t2];
             [touch _setPhase:UITouchPhaseEnded];
@@ -301,6 +305,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSInteger step = MAX(1, w / 220);
     long sampled = 0, green = 0, goSampled = 0, goBright = 0;
     double sx = 0, sy = 0, gx = 0, gy = 0;
+    NSInteger minX = w, maxX = 0, minY = h, maxY = 0;
     for (NSInteger y = 0; y < h; y += step) {
         const uint8_t *row = base + y * bpr;
         double fy = h > 0 ? (double)y / h : 0;
@@ -310,7 +315,9 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
-            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++; sx += x; sy += y; }
+            if (DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++; sx += x; sy += y;
+                if (x < minX) minX = x; if (x > maxX) maxX = x;
+                if (y < minY) minY = y; if (y > maxY) maxY = y; }
             double fx = w > 0 ? (double)x / w : 0;
             if (fx > 0.30 && fx < 0.70 && fy > 0.48 && fy < 0.58) {
                 goSampled++;
@@ -320,7 +327,9 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         }
     }
     if (greenRatio) *greenRatio = sampled > 0 ? (double)green / sampled : 0;
-    if (centroid) *centroid = green > 0 ? CGPointMake((sx / green) / MAX(w, 1), (sy / green) / MAX(h, 1))
+    // 点击点用绿色包围盒中心（绿环+四角角标对称，包围盒中心就是圆心，
+    // 比重心更准，不受辉光强弱影响）
+    if (centroid) *centroid = green > 0 ? CGPointMake(((minX + maxX) / 2.0) / MAX(w, 1), ((minY + maxY) / 2.0) / MAX(h, 1))
                                         : CGPointMake(0.5, 0.5);
     if (goRatio) *goRatio = goSampled > 0 ? (double)goBright / goSampled : 0;
     if (goCentroid) *goCentroid = goBright > 0 ? CGPointMake((gx / goBright) / MAX(w, 1), (gy / goBright) / MAX(h, 1))
@@ -392,6 +401,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         @"DYGame 诊断 v%@\n窗口 %.0fx%.0f 开关%@ 阶段%@ 已点击%ld\n",
         DG_PLUGIN_VERSION, window.bounds.size.width, window.bounds.size.height,
         DGGreenTapEnabled() ? @"开" : @"关", DGLastStage(), (long)_triggerCount];
+    [out appendFormat:@"上次点击 (%.0f,%.0f) 方式%@ 命中%@\n",
+        dgLastClickPoint.x, dgLastClickPoint.y, dgLastClickHow ?: @"无", dgLastHitClass ?: @"无"];
     NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
     for (NSInteger m = 0; m < 3; m++) {
         UIImage *img = [self captureWindow:window method:m scale:0.25];
@@ -493,7 +504,9 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             _source ?: @"检测中", _lastRatio * 100, _lastGoRatio * 100,
             _armed ? @"待命" : @"本轮已点",
             (long)_triggerCount,
-            dgLastClickHow ? [@" · " stringByAppendingString:dgLastClickHow] : @"",
+            dgLastClickHow ? [NSString stringWithFormat:@" · %@ (%.0f,%.0f) %@",
+                              dgLastClickHow, dgLastClickPoint.x, dgLastClickPoint.y,
+                              dgLastHitClass ?: @""] : @"",
             DGLastStage()];
 }
 @end
