@@ -1,0 +1,34 @@
+name: Build JumpHelper dylib
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'JumpHelper/**'
+      - '.github/workflows/build-jumphelper.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        working-directory: JumpHelper
+        run: sh build.sh
+
+      - name: Verify dylib
+        working-directory: JumpHelper
+        run: |
+          file build/libJumpHelper.dylib
+          lipo -info build/libJumpHelper.dylib
+          ls -lh build/libJumpHelper.dylib
+          shasum -a 256 build/libJumpHelper.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: JumpHelper-dylib
+          path: JumpHelper/build/libJumpHelper.dylib
+          retention-days: 30
