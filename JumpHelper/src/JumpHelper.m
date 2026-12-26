@@ -19,28 +19,58 @@ static const CGFloat kJHNormWidth = 375.0;
 static const CGFloat kJHDefaultCoeff = 1.45;   // 按压秒 = 距离(375宽归一化) * 系数 / 375
 static const CGFloat kJHMinCoeff = 0.60;
 static const CGFloat kJHMaxCoeff = 3.00;
-static const NSTimeInterval kJHSettleAfterPress = 2.05; // 松手后等落稳+计分（≥2s 可吃到特殊方块加分）再抓下一帧
+static const NSTimeInterval kJHSettleAfterPress = 2.05; // 松手后等落稳+计分（≥2s 吃特殊方块加分）
 
 static NSString *const kJHKeyCoeff   = @"DSHJumpHelper.coeff";
 static NSString *const kJHKeyCenterX = @"DSHJumpHelper.centerX";
 static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
+static NSString *const kJHKeyVer     = @"DSHJumpHelper.ver";
 
-#pragma mark - Pass-through overlay root view
+// v1.1: 位置的语义变了（默认位置改为避开底部 tab bar），旧坐标一律作废。
+static const int kJHStateVersion = 2;
 
-// 空白区域不拦截触摸，让触摸穿透到下面的微信窗口；只有控制条本身接收触摸。
-@interface JHOverlayRootView : UIView
+#pragma mark - Pass-through overlay
+
+// 关键修复：空白处的触摸要穿过整个 overlay window，落到下面的微信 window。
+// 只重写 rootView 的 hitTest 不够 —— UIWindow 自己会兜住全屏触摸，
+// 必须在 window 层把“命中自身/根视图”的触摸返回 nil，让 UIApplication
+// 继续向低层级 window 找命中目标。
+@interface JHOverlayWindow : UIWindow
 @end
-@implementation JHOverlayRootView
+
+@implementation JHOverlayWindow
+
+// 命中悬浮条/弹窗就返回它，命中窗口自身或根视图就返回 nil。
+// 返回 nil 后 UIApplication 会继续向低层级的微信窗口找命中目标 —— 触摸就穿透了。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *v = [super hitTest:point withEvent:event];
-    return (v == self) ? nil : v;
+    if (!v) return nil;
+    if (v == self) return nil;
+    if (self.rootViewController && v == self.rootViewController.view) return nil;
+    return v;
+}
+
+@end
+
+@interface JHOverlayRootView : UIView
+@end
+
+@implementation JHOverlayRootView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    for (UIView *sub in self.subviews) {
+        if (!sub.userInteractionEnabled || sub.hidden || sub.alpha < 0.01) continue;
+        CGPoint p = [sub convertPoint:point fromView:self];
+        UIView *v = [sub hitTest:p withEvent:event];
+        if (v) return v;
+    }
+    return nil;
 }
 @end
 
 #pragma mark - JHManager
 
 @interface JHManager : NSObject
-@property (nonatomic, strong) UIWindow *overlayWindow;
+@property (nonatomic, strong) JHOverlayWindow *overlayWindow;
 @property (nonatomic, strong) UIViewController *overlayVC;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, strong) UIButton *toggleButton;
@@ -49,6 +79,7 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 @property (nonatomic, strong) UILabel *coeffLabel;
 @property (nonatomic, assign) CGFloat coeff;
 @property (atomic, assign) BOOL running;
+@property (atomic, assign) BOOL touchWarned;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
 + (instancetype)shared;
 - (void)tryInstall;
@@ -70,6 +101,12 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     if (self) {
         _workQueue = dispatch_queue_create("com.dsh.jumphelper.work", DISPATCH_QUEUE_SERIAL);
         NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+        if ([defs integerForKey:kJHKeyVer] != kJHStateVersion) {
+            [defs removeObjectForKey:kJHKeyCenterX];
+            [defs removeObjectForKey:kJHKeyCenterY];
+            [defs setInteger:kJHStateVersion forKey:kJHKeyVer];
+            [defs synchronize];
+        }
         if ([defs objectForKey:kJHKeyCoeff]) {
             _coeff = (CGFloat)[defs doubleForKey:kJHKeyCoeff];
         } else {
@@ -109,8 +146,7 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     return best;
 }
 
-// 取当前微信主窗口：先看 UIApplication.windows（iOS 15 前的主路径），
-// 再按 scene 遍历 connectedScenes.windows（多 scene 时兜底），最后看 keyWindow。
+// 取当前微信主窗口：先看 UIApplication.windows，再按 scene 遍历，最后看 keyWindow。
 - (UIWindow *)activeGameWindow {
     UIWindow *best = [self pickBestWindowFrom:UIApplication.sharedApplication.windows];
     if (best) return best;
@@ -137,18 +173,21 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     UIWindow *host = [self activeGameWindow];
     if (!host) return;
 
-    UIWindow *win = nil;
+    JHOverlayWindow *win = nil;
     if (@available(iOS 13.0, *)) {
-        if (host.windowScene) win = [[UIWindow alloc] initWithWindowScene:host.windowScene];
+        if (host.windowScene) win = [[JHOverlayWindow alloc] initWithWindowScene:host.windowScene];
     }
-    if (!win) win = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    if (!win) win = [[JHOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     win.frame = UIScreen.mainScreen.bounds;
     win.windowLevel = UIWindowLevelAlert + 100;
     win.backgroundColor = [UIColor clearColor];
+    win.opaque = NO;
+    win.rootViewController = nil;
 
     UIViewController *vc = [[UIViewController alloc] init];
     JHOverlayRootView *root = [[JHOverlayRootView alloc] initWithFrame:win.bounds];
     root.backgroundColor = [UIColor clearColor];
+    root.opaque = NO;
     root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     vc.view = root;
     win.rootViewController = vc;
@@ -177,6 +216,7 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
     bar.layer.cornerRadius = 20;
     bar.clipsToBounds = YES;
+    bar.userInteractionEnabled = YES;
     self.bar = bar;
 
     self.toggleButton = [self makeButtonWithTitle:@"自动跳" width:78 fontSize:13];
@@ -206,6 +246,9 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     [bar addSubview:self.plusButton];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    pan.minimumNumberOfTouches = 1;
+    pan.maximumNumberOfTouches = 1;
+    pan.cancelsTouchesInView = NO;   // 不要让拖动吞掉按钮点击
     [bar addGestureRecognizer:pan];
 
     [self.overlayVC.view addSubview:bar];
@@ -215,8 +258,8 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
     CGSize screen = UIScreen.mainScreen.bounds.size;
     CGFloat hw = self.bar.bounds.size.width / 2.0;
     CGFloat hh = self.bar.bounds.size.height / 2.0;
-    CGFloat x = MAX(hw + 4.0, MIN(screen.width - hw - 4.0, c.x));
-    CGFloat y = MAX(hh + 10.0, MIN(screen.height - hh - 10.0, c.y));
+    CGFloat x = MAX(hw + 6.0, MIN(screen.width - hw - 6.0, c.x));
+    CGFloat y = MAX(hh + 24.0, MIN(screen.height - hh - 24.0, c.y));
     return CGPointMake(x, y);
 }
 
@@ -230,7 +273,13 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 
     NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
     CGSize screen = UIScreen.mainScreen.bounds.size;
-    CGPoint c = CGPointMake(screen.width / 2.0, screen.height - 92.0);
+    // 默认贴顶：识别扫描区是 0.22H~0.62H，条放顶部既不影响识别也不挡底部 tab。
+    CGFloat topInset = 44.0;
+    if (@available(iOS 11.0, *)) {
+        topInset = self.overlayWindow.safeAreaInsets.top;
+        if (topInset <= 0) topInset = 44.0;
+    }
+    CGPoint c = CGPointMake(screen.width / 2.0, topInset + 26.0);
     if ([defs objectForKey:kJHKeyCenterX] && [defs objectForKey:kJHKeyCenterY]) {
         c = CGPointMake((CGFloat)[defs doubleForKey:kJHKeyCenterX],
                         (CGFloat)[defs doubleForKey:kJHKeyCenterY]);
@@ -257,6 +306,7 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 
 - (void)onPan:(UIPanGestureRecognizer *)gr {
     CGPoint t = [gr translationInView:self.overlayWindow];
+    if (fabs(t.x) < 3.0 && fabs(t.y) < 3.0) return;   // 小位移视为点击，不拖动
     CGPoint c = CGPointMake(self.bar.center.x + t.x, self.bar.center.y + t.y);
     self.bar.center = [self clampBarCenter:c];
     [gr setTranslation:CGPointZero inView:self.overlayWindow];
@@ -308,7 +358,13 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
         return;
     }
     UIViewController *vc = self.overlayVC;
-    if (!vc || vc.presentedViewController) return;
+    if (!vc) return;
+    if (vc.presentedViewController) {
+        [vc.presentedViewController dismissViewControllerAnimated:NO completion:^{
+            [self showAlertTitle:title message:message];
+        }];
+        return;
+    }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
                                                                message:message
                                                         preferredStyle:UIAlertControllerStyleAlert];
@@ -349,19 +405,37 @@ static UIImage *JHLegacyScreenImage(void) {
 - (UIImage *)snapshotGameWindow {
     UIWindow *host = [self activeGameWindow];
     if (!host) return nil;
+
+    // 只渲染微信自己的窗口树：悬浮条在另一个 UIWindow 上，不会进画面。
     UIImage *img = nil;
     UIGraphicsBeginImageContextWithOptions(host.bounds.size, NO, UIScreen.mainScreen.scale);
     BOOL ok = [host drawViewHierarchyInRect:host.bounds afterScreenUpdates:YES];
     img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     if (!ok || !img) img = nil;
+
 #if !TARGET_OS_SIMULATOR
-    if (!img) img = JHLegacyScreenImage();
+    // 兜底走整屏抓图时，抓图前把悬浮窗藏起来，否则悬浮条会被当成棋子/方块。
+    if (!img) {
+        UIWindow *overlay = self.overlayWindow;
+        BOOL wasHidden = overlay.hidden;
+        BOOL wasAlpha = overlay.alpha;
+        if (overlay) {
+            overlay.hidden = YES;
+            overlay.alpha = 0.0;
+            [overlay layoutIfNeeded];
+        }
+        img = JHLegacyScreenImage();
+        if (overlay) {
+            overlay.hidden = wasHidden;
+            overlay.alpha = wasAlpha;
+        }
+    }
 #endif
     return img;
 }
 
-// 把 UIImage 转成 RGBA8888 后调用 JHDetectRGBA，返回是否识别成功。
+// 把 UIImage 转成 RGBA8888 后调用 JHDetectRGBA。
 - (BOOL)detectImage:(UIImage *)image result:(JHDetectResult *)out {
     if (!image || !out) return NO;
     memset(out, 0, sizeof(*out));
@@ -400,7 +474,6 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     [p stroke];
 }
 
-// 在截图上画出识别结果并保存；album=YES 时同时存到相册（需微信 Info.plist 有相册权限描述）。
 - (void)saveDebugImageFromShot:(UIImage *)shot result:(const JHDetectResult *)res toAlbum:(BOOL)album {
     if (!shot) return;
     CGFloat k = shot.size.width / kJHNormWidth;
@@ -415,17 +488,16 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                                           res->pieceX, res->pieceY, res->targetX, res->targetY,
                                           res->distance, res->distance * self.coeff / kJHNormWidth, self.coeff];
 
-        // 棋子框 + 起跳点
         UIBezierPath *pb = [UIBezierPath bezierPathWithRect:CGRectMake(res->pieceBoxX * k, res->pieceBoxY * k,
                                                                        res->pieceBoxW * k, res->pieceBoxH * k)];
         pb.lineWidth = 2.0; [[UIColor colorWithRed:1.0 green:0.25 blue:0.25 alpha:1.0] setStroke]; [pb stroke];
         JHDrawCross(CGPointMake(res->pieceX * k, res->pieceY * k), 9.0, [UIColor colorWithRed:1.0 green:0.1 blue:0.1 alpha:1.0]);
-        // 目标顶面框 + 中心
+
         UIBezierPath *tb = [UIBezierPath bezierPathWithRect:CGRectMake(res->targetBoxX * k, res->targetBoxY * k,
                                                                        res->targetBoxW * k, res->targetBoxH * k)];
         tb.lineWidth = 2.0; [[UIColor colorWithRed:0.3 green:0.6 blue:1.0 alpha:1.0] setStroke]; [tb stroke];
         JHDrawCross(CGPointMake(res->targetX * k, res->targetY * k), 9.0, [UIColor colorWithRed:0.1 green:0.9 blue:0.2 alpha:1.0]);
-        // 连线
+
         UIBezierPath *ln = [UIBezierPath bezierPath];
         [ln moveToPoint:CGPointMake(res->pieceX * k, res->pieceY * k)];
         [ln addLineToPoint:CGPointMake(res->targetX * k, res->targetY * k)];
@@ -442,7 +514,6 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     UIGraphicsEndImageContext();
     if (!out) return;
 
-    // 写到微信沙盒 Documents，方便有文件访问权限时取用
     NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (dir.length) {
         NSString *path = [dir stringByAppendingPathComponent:@"JumpHelper_debug.png"];
@@ -482,16 +553,16 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     BOOL toAlbum = usage.length > 0;
     [self saveDebugImageFromShot:shot result:(ok ? &res : NULL) toAlbum:toAlbum];
 
-    NSString *msg;
+    NSMutableString *msg = [NSMutableString string];
     if (ok) {
-        msg = [NSString stringWithFormat:@"棋子(%.1f,%.1f) 目标(%.1f,%.1f)\n距离 %.1f，按压 %.3f 秒\n系数 %.2f%@",
-                                         res.pieceX, res.pieceY, res.targetX, res.targetY, res.distance,
-                                         res.distance * self.coeff / kJHNormWidth, self.coeff,
-                                         toAlbum ? @"\n已保存到相册：最近项目" : @"\n已保存到微信 Documents/JumpHelper_debug.png"];
+        [msg appendFormat:@"棋子(%.1f,%.1f) 目标(%.1f,%.1f)\n距离 %.1f，按压 %.3f 秒\n系数 %.2f",
+                          res.pieceX, res.pieceY, res.targetX, res.targetY, res.distance,
+                          res.distance * self.coeff / kJHNormWidth, self.coeff];
     } else {
-        msg = [NSString stringWithFormat:@"没有识别到棋子和目标。\n请停在跳一跳静止画面再试。\n%@",
-                                         toAlbum ? @"截图已保存到相册：最近项目" : @"截图已保存到微信 Documents/JumpHelper_debug.png"];
+        [msg appendString:@"没有识别到棋子和目标。\n请停在跳一跳静止画面再试。"];
     }
+    [msg appendFormat:@"\n%@", toAlbum ? @"截图已存到相册「最近项目」" : @"截图已存到 Documents/JumpHelper_debug.png"];
+    [msg appendFormat:@"\n\n触摸注入：%@", [JHTouch isAvailable] ? @"可用" : @"不可用"];
     [self showAlertTitle:(ok ? @"调试截图已保存" : @"识别失败") message:msg];
 }
 
@@ -500,8 +571,10 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 - (void)startAuto {
     if (self.running) return;
     if (![JHTouch isAvailable]) {
-        [self showAlertTitle:@"无法开始"
-                      message:@"当前系统缺少所需的私有 UITouch/UIEvent 接口或 IOKit 符号，触摸注入不可用。"];
+        [self showAlertTitle:@"触摸注入不可用"
+                      message:[NSString stringWithFormat:
+                               @"系统里缺少必需的私有接口：\n\n%@\n\n请把这段内容发回给开发者。",
+                               [JHTouch diagnostics]]];
         return;
     }
     if (![self activeGameWindow]) {
@@ -523,7 +596,11 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
 - (void)runLoop {
     int failures = 0;
-    [NSThread sleepForTimeInterval:0.35]; // 给用户一点点时间把手指从悬浮条上移开
+    int noMoveStreak = 0;
+    JHDetectResult lastRes;
+    memset(&lastRes, 0, sizeof(lastRes));
+    BOOL haveLast = NO;
+    [NSThread sleepForTimeInterval:0.35]; // 让用户把手指从悬浮条上移开
     while (self.running) {
         @autoreleasepool {
             if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
@@ -562,6 +639,22 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
             failures = 0;
 
+            // 上一跳如果按了却没动，说明合成事件没被接收；连续两次就停下来报错，
+            // 免得用户以为在跑其实白发。
+            if (haveLast) {
+                BOOL moved = fabs(res.pieceX - lastRes.pieceX) > 3.0 ||
+                             fabs(res.pieceY - lastRes.pieceY) > 3.0;
+                if (!moved) {
+                    noMoveStreak++;
+                } else {
+                    noMoveStreak = 0;
+                }
+                if (noMoveStreak >= 2) {
+                    [self stopWithMessage:@"触摸事件已发送，但棋子没有移动 —— 系统没有接收合成触摸。\n\n请把下面这段发给开发者：\n长按系数可看识别图。"];
+                    break;
+                }
+            }
+
             __block BOOL touched = NO;
             __block NSTimeInterval press = 0;
             const CGFloat coeffNow = self.coeff;
@@ -574,15 +667,17 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 press = (NSTimeInterval)(res.distance * coeffNow / kJHNormWidth);
                 if (press < 0.05) press = 0.05;
                 if (press > 2.60) press = 2.60;
-                // 按在棋子起跳点上；跳一跳对“屏幕任意位置按住”都响应
                 CGPoint pt = CGPointMake(host.bounds.origin.x + res.pieceX * k,
                                          host.bounds.origin.y + res.pieceY * k);
                 touched = [JHTouch longPressAtPoint:pt inWindow:host duration:press];
             });
             if (!touched) {
-                [self stopWithMessage:@"触摸注入失败，已停止。"];
+                [self stopWithMessage:[NSString stringWithFormat:
+                                       @"触摸注入失败，已停止。\n\n%@", [JHTouch diagnostics]]];
                 break;
             }
+            lastRes = res;
+            haveLast = YES;
             // 等跳跃动画 + 落稳计分，再抓下一帧
             [NSThread sleepForTimeInterval:press + kJHSettleAfterPress];
         }
@@ -598,8 +693,11 @@ static void JHJumpHelperInit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [JHManager shared];
         [[JHManager shared] tryInstall];
-        // 微信启动后窗口创建稍晚，补一次
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [[JHManager shared] tryInstall];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [[JHManager shared] tryInstall];
         });

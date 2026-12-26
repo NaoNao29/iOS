@@ -1,4 +1,4 @@
-# JumpHelper 1.0.0 — 微信「跳一跳」iOS 自动跳跃插件（lcsign 注入版）
+# JumpHelper 1.1.0 — 微信「跳一跳」iOS 自动跳跃插件（lcsign 注入版）
 
 适用：**微信 8.0.81 / iPhone 18 Pro Max（arm64，iOS 14+）/ 用 lcsign 把 dylib 注入砸壳后的微信 IPA 再签名安装**。
 
@@ -9,7 +9,7 @@
 ## 1. 目录
 
 ```
-JumpHelper-1.0.0/
+JumpHelper-1.1.0/
 ├── build.sh                 # macOS 一键构建 libJumpHelper.dylib（xcrun clang）
 ├── Makefile                 # 可选：Theos 构建
 ├── README.md                # 本文件
@@ -48,7 +48,7 @@ JumpHelper-1.0.0/
 需要一台装有 Xcode 命令行工具的 Mac（`xcrun --sdk iphoneos --show-sdk-path` 能出路径即可）：
 
 ```bash
-cd JumpHelper-1.0.0
+cd JumpHelper-1.1.0
 bash build.sh
 # 产物：build/libJumpHelper.dylib（arm64，install name = @executable_path/Frameworks/libJumpHelper.dylib）
 ```
@@ -74,7 +74,9 @@ make            # 产物在 .theos/obj/libJumpHelper.dylib
 ## 5. 使用
 
 1. 微信 → 发现 → 游戏 → 跳一跳，进入游戏界面（棋子站好、画面静止）。
-2. 屏幕底部会出现悬浮条：`[自动跳] [−] [1.45] [+]`。按住空白处（悬浮条本身）可以拖动，位置会记住。
+2. 屏幕**顶部安全区下方**会出现悬浮条：`[自动跳] [−] [1.45] [+]`。按住条上空白处可拖动，位置会记住。
+   放在顶部是为了不压住识别扫描区（0.22H~0.62H），也不挡微信底部 tab。
+   除悬浮条本身之外，微信其余地方照常点得动（v1.1 已修）。
 3. 点 **自动跳**：按钮变红「停止」，开始识别并连跳；每跳约 2.1 ~ 4.7 秒（按住时间 + 2.05 秒落稳等待，落稳等待 ≥2 秒能让特殊方块加分）。
 4. 再点 **停止** 随时结束。切出微信、离开跳一跳、连续 4 次识别失败会自动停止。
 5. **校准系数**（第一次用建议先试 2~3 跳）：
@@ -94,7 +96,7 @@ make            # 产物在 .theos/obj/libJumpHelper.dylib
 ## 6. 已知边界
 
 - 只支持竖屏全屏的微信界面；分屏/横屏/浮窗不保证。
-- 悬浮条请留在底部或边缘；拖到画面中部会遮挡识别（棋子/目标可能识别成悬浮条）。
-- 自动跳依赖进程内私有 `UITouch/UIEvent` 接口（setWindow:、_setLocationInWindow:resetPrevious:、_setHidEvent: 等）和 IOKit 的 `IOHIDEvent*` 符号；若未来 iOS 改掉这些接口，启动时会弹「触摸注入不可用」而不是误操作。
+- 悬浮条请留在顶部或边缘；拖到 0.22H~0.62H 的识别扫描区会遮挡识别。
+- 自动跳依赖进程内私有 `UITouch/UIEvent` 接口（setWindow:、_setLocationInWindow:resetPrevious:、_setHidEvent: 等）和 IOKit 的 `IOHIDEvent*` 符号；必需集（_touchesEvent / _clearTouches / _addTouch:forDelayedDelivery: / setWindow: / setView: / setPhase: / _setLocationInWindow:resetPrevious:）缺失时，点「自动跳」会弹明细诊断；可选接口与 IOKit 符号都有多路径降级。
 - 识别算法基于经典跳一跳画面（浅色渐变背景 + 3D 方块 + 深蓝紫棋子），也兼容圆柱/圆形顶面方块（取的是顶面颜色区域中心）。若某个新皮肤/新玩法导致识别失败，长按系数存图即可定位。
 - 自动跳只是替你完成「按住屏幕」这一下，分数、排行榜、特殊方块加分逻辑仍由微信端决定。

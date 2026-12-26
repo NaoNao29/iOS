@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // 把整个项目打成 tar.gz（纯 Node 实现 ustar + gzip），方便传到 Mac 上编译。
-// 用法：node tools/pack.cjs   -> 生成 ../JumpHelper-1.0.0.tar.gz
+// 用法：node tools/pack.cjs   -> 生成 ../JumpHelper-1.1.0.tar.gz
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 
 const root = path.join(__dirname, "..");
-const outFile = path.join(root, "..", "JumpHelper-1.0.0.tar.gz");
-const prefix = "JumpHelper-1.0.0";
+const outFile = path.join(root, "..", "JumpHelper-1.1.0.tar.gz");
+const prefix = "JumpHelper-1.1.0";
 
 function walk(dir, list) {
   for (const name of fs.readdirSync(dir).sort()) {

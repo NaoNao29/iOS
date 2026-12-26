@@ -1,64 +1,118 @@
-# RECORD — JumpHelper 1.0.0 交付四件套
+# RECORD — JumpHelper 1.1.0 交付四件套
 
-## MODIFIED（本包内全部文件，均为新建）
+## MODIFIED
 
-| 文件 | 说明 | 字节 | SHA-256 前 16 位 |
-|---|---|---|---|
-| `src/JumpDetect.c` | 纯 C 识别：缩放→模板找棋子→行背景扫上沿→顶面泛洪 | 16658 | `0cbd6d60e75771a9` |
-| `src/JumpDetect.h` | 识别接口 + `JHDetectResult` 结构 | 1590 | `4080e1289318b10d` |
-| `src/JumpTemplate.h` | 内嵌 27×75 棋子模板 RGB（`tools/gen_template.cjs` 生成） | 22096 | `7b213181804d32f4` |
-| `src/JHTouch.h` | 触摸注入接口 | 585 | `8a55fe822d09605a` |
-| `src/JHTouch.m` | 私有 `UITouch/UIEvent` + IOKit `IOHIDEvent*` 长按注入 | 9041 | `480489b407f49b7d` |
-| `src/JumpHelper.m` | 悬浮条、截图、调试存图、自动跳循环、入口 constructor | 25149 | `30c9f81c80882b99` |
-| `build.sh` | macOS 一键编译 `libJumpHelper.dylib` | 975 | `906762287e3d80be` |
-| `Makefile` | Theos 可选构建 | 486 | `d89bf77cd8a6c711` |
-| `tools/detect_test.cjs` | 离线识别测试（与 C 同算法 JS 版） | 12732 | `f16a7897e8d6fb8f` |
-| `tools/png.cjs` | 无依赖 PNG 编解码 | 3418 | `862441757362b758` |
-| `tools/gen_template.cjs` | 重新生成模板头（需 jpeg-js） | 1339 | `b343ad94a3338783` |
-| `tools/run_tests.cjs` | 回归测试脚本 | 2208 | `2867488c0be6153b` |
-| `tools/c_harness.cjs` | 把 `JumpDetect.c` 编成本机小程序与 JS 结果对比（无编译器/无 child_process 时 SKIP） | 4448 | `67a26312c493bb67` |
-| `tools/pack.cjs` | 纯 Node 打 tar.gz 源码包 | — | — |
-| `README.md` | 总说明与使用手册 | — | — |
-| `VERIFICATION.md` | 已运行/未运行清单 | — | — |
-| `lcsign/README.md` | lcsign 注入 8.0.81 步骤与排查 | — | — |
+本轮针对两个真机反馈修复，改动如下（其余文件相对 v1.0.0 未动）。
 
-`testdata/` 为离线测试用截图（真实/合成各 2 张 + 空白负例）；`tools/node_modules/jpeg-js` 仅为重新生成模板用，运行插件不需要。
+| 文件 | 改动 | 行数 |
+|---|---|---|
+| `src/JumpHelper.m` | **重写**：新增 `JHOverlayWindow`（修复全屏触摸被吃）；悬浮条默认移顶部；旧坐标缓存失效（`ver=2`）；兜底整屏抓图前隐藏悬浮窗；拖动/点击冲突处理；「按了没动」检测；弹窗显示触摸诊断；三次尝试挂载 | 706 |
+| `src/JHTouch.m` | **重写**：必需项收缩到最小集；可选项全部按「有就用」；IOKit 四路径 dlopen；finger 事件三选一；HID 失败降级纯 UITouch；新增 `+diagnostics` | 337 |
+| `src/JHTouch.h` | 新增 `+diagnostics` 声明 | 21 |
+| `src/JumpDetect.c` / `.h` / `JumpTemplate.h` | **未改动**（v1.0 版本） | 429 / 47 / 22k |
+| `README.md` | 版本号、悬浮条位置说明、边界说明 | — |
+| `VERIFICATION.md` | 补充 v1.1 修复点与真机待验项 | — |
+| `CHANGELOG.md` | 新增：v1.0.0 → v1.1.0 完整变更说明 | — |
+| `tools/hittest_check.cjs` | 新增：悬浮窗命中判定自检（11 例） | — |
+| `tools/pack.cjs` | 打包前缀改为 1.1.0 | — |
 
-未修改宿主环境任何已存在文件，未写入 `/workspace/DSH-Go` 以外的持久目录。
+## DIFF（关键两处）
 
-## DIFF
+### 1. 触摸穿透 — `src/JumpHelper.m`
 
-本包为新建项目，无上游文件被改，因此没有 unified diff。若要回看每个文件的改动，直接看上面 MODIFIED 表；关键设计点：
+```diff
+-// v1.0：只重写 rootView，window 自己仍会吃掉全屏触摸
+-@interface JHOverlayRootView : UIView
+-@end
+-@implementation JHOverlayRootView
+-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+-    UIView *v = [super hitTest:point withEvent:event];
+-    return (v == self) ? nil : v;
+-}
+-@end
++// v1.1：在 window 层拦截，返回 nil 让 UIApplication 继续找低层级窗口
++@interface JHOverlayWindow : UIWindow
++@end
++@implementation JHOverlayWindow
++- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
++    UIView *v = [super hitTest:point withEvent:event];
++    if (!v) return nil;
++    if (v == self) return nil;
++    if (self.rootViewController && v == self.rootViewController.view) return nil;
++    return v;
++}
++@end
++
++@implementation JHOverlayRootView
++- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
++    for (UIView *sub in self.subviews) {
++        if (!sub.userInteractionEnabled || sub.hidden || sub.alpha < 0.01) continue;
++        CGPoint p = [sub convertPoint:point fromView:self];
++        UIView *v = [sub hitTest:p withEvent:event];
++        if (v) return v;
++    }
++    return nil;   // 不再兜底返回 self
++}
++@end
+```
 
-- 识别坐标全部归一化到 **375 宽**：`distance` 与屏幕分辨率无关，按压秒 = `distance × 系数 / 375`。
-- 棋子走 **模板掩码 SAD 匹配**（只比 1375 个深色像素），失败才退回深蓝紫色连通域兜底。
-- 目标走 **行背景中位数 + 顶面同色泛洪**，泛洪得到的是顶面菱形/椭圆包围盒的真实中心，不是只看上沿顶点。
-- 不 Hook 微信任何类/方法：不依赖 8.0.81 的内部类名，后续小版本升级照样工作。
-- 触摸注入前逐项 `respondsToSelector:` 检查私有接口，缺接口时弹窗拒绝而不是盲点。
+同时 `UIWindow` 的创建类从 `UIWindow` 改为 `JHOverlayWindow`。
+
+### 2. 触摸注入能力探测 — `src/JHTouch.m`
+
+```diff
+-// v1.0：一堆可选项被当成必需项，任缺其一就判不可用
+-ok = [t respondsToSelector:@selector(_setIsFirstTouchForView:)]
+-  && [t respondsToSelector:@selector(_setHidEvent:)]
+-  && [e respondsToSelector:@selector(_setHIDEvent:)] ... // 共 12 项全必需
++// v1.1：必需 7 项，其余全部“有就用”
+++ (BOOL)isAvailable {
++    if (!JHHas(app, @"_touchesEvent")) return NO;
++    if (!JHHas(probe, @"_clearTouches")) return NO;
++    if (!JHHas(probe, @"_addTouch:forDelayedDelivery:")) return NO;
++    if (!JHHas(t, @"setWindow:")) return NO;
++    if (!JHHas(t, @"setView:")) return NO;
++    if (!JHHas(t, @"setPhase:")) return NO;
++    if (!JHHas(t, @"_setLocationInWindow:resetPrevious:")) return NO;
++    return YES;
++}
+```
+
+```diff
+-void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", ...);
+-if (!h) h = dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit", ...);
++static const char *paths[] = {
++    "/System/Library/PrivateFrameworks/IOKit.framework/IOKit",
++    "/System/Library/Frameworks/IOKit.framework/IOKit",
++    "/usr/lib/libIOKit.dylib",
++    "/System/Library/PrivateFrameworks/IOKit.framework/Versions/A/IOKit",
++    NULL
++};
+```
+
+```diff
+-finger = sCreateFingerEventWithQuality(...);   // 只有一个函数，拿不到就放弃
++if (sCreateFingerQuality) finger = sCreateFingerQuality(...);
++if (!finger && sCreateFingerEvent) finger = sCreateFingerEvent(...);
++// 两者都拿不到 → 返回 NULL → 上层降级为纯 UITouch 事件，仍继续发送
+```
 
 ## VERIFICATION
 
-已在当前环境真实运行（详见 `VERIFICATION.md`）：
+见 `VERIFICATION.md`。本轮已跑：
 
-- JS 工具语法检查：4 个文件全部通过。
-- 模板生成：`JumpTemplate.h` 已生成（6075 字节数组）。
-- 识别回归 5 例：真实 375×812、真实 1320×2858、合成 375×812、合成 1320×2858、空白负例 **全部 PASS**。
-- 棋子兜底路径（强制 blob）：结果与模板路径一致（距离 111.1 vs 112.2）。
-- `sh -n build.sh` 通过；三个 C/ObjC 源括号配平为 0。
+- `node tools/run_tests.cjs` → **5 passed, 0 failed**（识别未回归）
+- `node tools/hittest_check.cjs` → **11 passed, 0 failed**（穿透/命中/扫描区不重叠）
+- 6 个 JS 工具语法检查全 OK；`sh -n build.sh` OK
+- 三个 C/ObjC 源括号配平 0 差
+- `node tools/pack.cjs` → 34 文件，991,562 字节
 
-NOT RUN（需 Mac + Xcode 命令行工具）：
-
-- `sh build.sh` 编译 dylib。
-- lcsign 注入、安装、真机悬浮条 / 调试存图 / 自动跳 / 系数校准。
-- 下一条可复现命令：`cd DSH-Go/JumpHelper-1.0.0 && sh build.sh`
+NOT RUN：`sh build.sh` 编译、lcsign 注入、真机验证。
 
 ## ROLLBACK
 
-1. **插件层**：点悬浮条「停止」或退出跳一跳；长按电源键结束微信即可停掉所有长按循环。
-2. **持久化数据**：`NSUserDefaults` 键 `DSHJumpHelper.coeff` / `centerX` / `centerY`（存于微信沙盒）——卸载重装微信或删除这三个键即恢复默认。
-3. **文件层**：本包是独立目录，整目录删除即可：
-   ```sh
-   rm -rf DSH-Go/JumpHelper-1.0.0
-   ```
-4. **签名后安装层**：用注入前的原始砸壳 IPA 重新签名安装，或备份的旧 IPA 覆盖安装，即恢复纯净微信。
-5. **编译产物**：`rm -rf JumpHelper-1.0.0/build` 删除 dylib 与中间产物。
+1. **回到 v1.0 行为**：把 `src/JumpHelper.m` 的 `JHOverlayWindow` 改回 `UIWindow`（会重现“全屏点不动”，不建议）；更实用的是只调悬浮条位置，见下。
+2. **只恢复位置**：删掉 NSUserDefaults 的 `DSHJumpHelper.centerX/centerY`，或把 `kJHStateVersion` 改回 1 触发清除。
+3. **插件层停止**：点「停止」或退出跳一跳；长按电源键结束微信。
+4. **完全卸载**：用注入前的原始砸壳 IPA 重新签名安装；或 `rm -rf DSH-Go/JumpHelper-1.1.0`。
+5. **持久化键**：`DSHJumpHelper.coeff` / `centerX` / `centerY` / `ver`，删 App 即清。
