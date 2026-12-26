@@ -296,6 +296,45 @@ static void DGInstallTouchProbe(void) {
 }
 static CGPoint dgLastClickPoint = {0, 0};
 static NSString *dgLastHitClass = nil;
+
+// 系统级触摸注入（IOHID digitizer），和真手指走同一条系统路径
+#include <dlfcn.h>
+static BOOL DGHIDTap(CGPoint pointInWindow, CGSize windowSize) {
+    typedef void *(*CreateClientFn)(void *);
+    typedef void *(*CreateTouchFn)(void *, uint64_t, uint32_t, uint32_t, uint32_t,
+                                   double, double, double, double, double,
+                                   int, int, uint32_t);
+    typedef void (*DispatchFn)(void *, void *);
+    static CreateClientFn createClient = NULL;
+    static CreateTouchFn createTouch = NULL;
+    static DispatchFn dispatchEvent = NULL;
+    static void *client = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (!io) return;
+        createClient = (CreateClientFn)dlsym(io, "IOHIDEventSystemClientCreate");
+        createTouch = (CreateTouchFn)dlsym(io, "IOHIDEventCreateDigitizerTouchEvent");
+        dispatchEvent = (DispatchFn)dlsym(io, "IOHIDEventSystemClientDispatchEvent");
+        if (createClient) client = createClient(NULL);
+    });
+    if (!client || !createTouch || !dispatchEvent) return NO;
+    double x = pointInWindow.x / MAX(windowSize.width, 1);
+    double y = pointInWindow.y / MAX(windowSize.height, 1);
+    uint64_t ts = (uint64_t)(CACurrentMediaTime() * 1e9);
+    // eventMask: 1=range 2=touch 4=position
+    void *down = createTouch(NULL, ts, 0, 2, 3, x, y, 0, 0, 0, 1, 1, 0);
+    if (!down) return NO;
+    dispatchEvent(client, down);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        uint64_t ts2 = (uint64_t)(CACurrentMediaTime() * 1e9);
+        void *up = createTouch(NULL, ts2, 0, 2, 3, x, y, 0, 0, 0, 0, 0, 0);
+        if (up) dispatchEvent(client, up);
+    });
+    return YES;
+}
+
 static void DGSimulateTap(CGPoint pointInWindow) {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
@@ -303,6 +342,11 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     UITouch *touch = [[UITouch alloc] init];
     dgLastClickPoint = pointInWindow;
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
+    if (DGHIDTap(pointInWindow, window.bounds.size)) {
+        dgLastClickHow = @"系统级HID触摸";
+        dgLastHitClass = @"HID";
+        return;
+    }
     UIView *content = DGFindContentView(window, 0);
     UIView *target = content ?: hit;
     if (target && [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)]) {
