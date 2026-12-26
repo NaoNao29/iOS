@@ -234,6 +234,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 - (void)syncEnabled;
 @property (atomic, assign) BOOL panelVisible;
 @property (nonatomic, readonly) NSString *statusText;
+- (NSString *)diagnosticText;
+- (UIImage *)diagnosticImage;
 @end
 
 @implementation DGDetector {
@@ -335,21 +337,96 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     }
 }
 
+
+// 三种截图方式：0=drawViewHierarchy 1=snapshotView+renderInContext 2=window.layer renderInContext
+- (UIImage *)captureWindow:(UIWindow *)window method:(NSInteger)method scale:(CGFloat)scale {
+    CGSize full = window.bounds.size;
+    CGSize small = CGSizeMake(full.width * scale, full.height * scale);
+    UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:small format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextScaleCTM(ctx.CGContext, scale, scale);
+        if (method == 0) {
+            [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        } else if (method == 1) {
+            UIView *snap = [window snapshotViewAfterScreenUpdates:NO];
+            if (snap) [snap.layer renderInContext:ctx.CGContext];
+        } else {
+            [window.layer renderInContext:ctx.CGContext];
+        }
+    }];
+}
+- (UIImage *)diagnosticImage {
+    UIWindow *window = DGKeyWindow();
+    return window ? [self captureWindow:window method:0 scale:0.5] : nil;
+}
+// 诊断：三种截图方式各扫一遍，报非黑占比、亮绿/宽松绿占比、最绿像素位置和 RGB、
+// 画面中心与四角采样 RGB。绿圈在画面上但占比 0 时，看快照里到底有没有游戏画面。
+- (NSString *)diagnosticText {
+    UIWindow *window = DGKeyWindow();
+    if (!window) return @"DYGame 诊断：没有窗口";
+    NSMutableString *out = [NSMutableString stringWithFormat:
+        @"DYGame 诊断 v%@\n窗口 %.0fx%.0f 开关%@ 阶段%@ 已点击%ld\n",
+        DG_PLUGIN_VERSION, window.bounds.size.width, window.bounds.size.height,
+        DGGreenTapEnabled() ? @"开" : @"关", DGLastStage(), (long)_triggerCount];
+    NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
+    for (NSInteger m = 0; m < 3; m++) {
+        UIImage *img = [self captureWindow:window method:m scale:0.25];
+        CGImageRef cg = img.CGImage;
+        if (!cg) { [out appendFormat:@"%@: 无图\n", names[m]]; continue; }
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(cg));
+        if (!data) { [out appendFormat:@"%@: 无像素\n", names[m]]; continue; }
+        const uint8_t *base = CFDataGetBytePtr(data);
+        NSInteger w = (NSInteger)CGImageGetWidth(cg);
+        NSInteger h = (NSInteger)CGImageGetHeight(cg);
+        NSInteger bpr = (NSInteger)CGImageGetBytesPerRow(cg);
+        BOOL bgra = (CGImageGetBitmapInfo(cg) & kCGBitmapByteOrderMask) == kCGBitmapByteOrder32Little;
+        long sampled = 0, nonblack = 0, vivid = 0, loose = 0;
+        int bestDom = -999; NSInteger bestX = 0, bestY = 0;
+        uint8_t bestR = 0, bestG = 0, bestB = 0;
+        for (NSInteger y = 0; y < h; y += 2) {
+            const uint8_t *row = base + y * bpr;
+            for (NSInteger x = 0; x < w; x += 2) {
+                const uint8_t *p = row + x * 4;
+                uint8_t r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+                sampled++;
+                if ((int)r + g + b > 60) nonblack++;
+                if (DGIsVividGreen(r, g, b)) vivid++;
+                if (g > 120 && g > r + 30 && g > b + 15) loose++;
+                int dom = (int)g - MAX((int)r, (int)b);
+                if (dom > bestDom) { bestDom = dom; bestX = x; bestY = y; bestR = r; bestG = g; bestB = b; }
+            }
+        }
+        // 采样点：中心、上中（圆圈顶部附近）、左上、右上
+        NSMutableString *samples = [NSMutableString string];
+        double pts[4][2] = {{0.5,0.5},{0.5,0.22},{0.15,0.18},{0.85,0.18}};
+        for (int i = 0; i < 4; i++) {
+            NSInteger x = MIN(w - 1, (NSInteger)(w * pts[i][0]));
+            NSInteger y = MIN(h - 1, (NSInteger)(h * pts[i][1]));
+            const uint8_t *p = base + y * bpr + x * 4;
+            uint8_t r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+            [samples appendFormat:@" (%.2f,%.2f)=%d,%d,%d", pts[i][0], pts[i][1], r, g, b];
+        }
+        [out appendFormat:@"%@ %ldx%ld %@ 非黑%.1f%% 亮绿%.3f%% 宽松绿%.3f%% 最绿(%ld,%ld)=%d,%d,%d 优势%d\n采样%@\n",
+            names[m], (long)w, (long)h, bgra ? @"BGRA" : @"RGBA",
+            sampled ? 100.0 * nonblack / sampled : 0,
+            sampled ? 100.0 * vivid / sampled : 0,
+            sampled ? 100.0 * loose / sampled : 0,
+            (long)(bestX * 4), (long)(bestY * 4), bestR, bestG, bestB, bestDom, samples];
+        CFRelease(data);
+    }
+    return out;
+}
+
 // 窗口快照缩小到 1/4 扫描。渲染服务器整屏读画面在签名抖音里一开开关就闪退，已删。
 - (void)scanSnapshotDrawOnly:(BOOL)drawOnly {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     CGSize full = window.bounds.size;
-    CGSize small = CGSizeMake(full.width / 4, full.height / 4);
     DGMarkStage(@"窗口快照");
-    UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
-    fmt.scale = 1;
-    fmt.opaque = YES;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:small format:fmt];
-    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextScaleCTM(ctx.CGContext, 0.25, 0.25);
-        [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
-    }];
+    UIImage *img = [self captureWindow:window method:0 scale:0.25];
     if (drawOnly) { DGMarkStage(@"截图"); return; }
     DGMarkStage(@"扫描");
     CGImageRef cg = img.CGImage;
@@ -394,17 +471,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSTimeInterval now = CACurrentMediaTime();
     if (now < _nextScanAt) return;
     NSTimeInterval t0 = now;
-    // 分阶段启动定位闪退：前 3 秒只计数，3-6 秒只截图不扫描，6 秒后正式扫描。
-    // 哪一步闪退，阶段标记就停在哪一步（清除配置保留标记）。
-    if (_startedAt == 0) _startedAt = now;
-    NSTimeInterval elapsed = now - _startedAt;
-    if (elapsed < 3) {
-        DGMarkStage(@"计数");
-    } else if (elapsed < 6) {
-        [self scanSnapshotDrawOnly:YES];
-    } else {
-        [self scanSnapshotDrawOnly:NO];
-    }
+    [self scanSnapshotDrawOnly:NO];
     NSTimeInterval cost = CACurrentMediaTime() - t0;
     _nextScanAt = t0 + MAX(1.0 / 60.0, cost * 2);
 }
@@ -534,11 +601,14 @@ static __weak DGPanelViewController *dgPanel = nil;
     _status.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     _status.numberOfLines = 2;
+    _status.userInteractionEnabled = YES;
+    [_status addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dgCopyDiagnostic)]];
+    [_status addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(dgCopyDiagnosticImage:)]];
     [host addSubview:_status];
     _status.tag = 109;
 
     UILabel *hint = [[UILabel alloc] init];
-    hint.text = @"双指双击呼出面板 · 抖音设置里也有入口";
+    hint.text = @"点状态行复制诊断 · 长按状态行复制插件看到的画面";
     hint.font = [UIFont systemFontOfSize:11];
     hint.textColor = [UIColor colorWithWhite:1 alpha:0.4];
     hint.textAlignment = NSTextAlignmentCenter;
@@ -599,6 +669,16 @@ static __weak DGPanelViewController *dgPanel = nil;
 - (void)dgSwitchChanged:(UISwitch *)sw {
     DGSetGreenTapEnabled(sw.on);
     [self dgRefreshStatus];
+}
+- (void)dgCopyDiagnostic {
+    [UIPasteboard generalPasteboard].string = [DGDetector shared].diagnosticText;
+    _status.text = @"诊断已复制，粘贴发给闹闹";
+}
+- (void)dgCopyDiagnosticImage:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    UIImage *img = [DGDetector shared].diagnosticImage;
+    if (img) [UIPasteboard generalPasteboard].image = img;
+    _status.text = @"插件看到的画面已复制，粘贴发给闹闹";
 }
 - (void)dgClearSwitchChanged:(UISwitch *)sw {
     DGSetClearOnLaunchEnabled(sw.on);
@@ -692,6 +772,13 @@ static void DGTogglePanel(void) {
         cell.imageView.image = nil;
     }
     return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1 && indexPath.row == 0) {
+        [UIPasteboard generalPasteboard].string = [DGDetector shared].diagnosticText;
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        cell.detailTextLabel.text = @"诊断已复制，粘贴发给闹闹";
+    }
 }
 - (void)dgSwitchChanged:(UISwitch *)sw {
     if (sw.tag == 2) DGSetClearOnLaunchEnabled(sw.on);
