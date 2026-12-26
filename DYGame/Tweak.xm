@@ -535,18 +535,18 @@ static CGPoint DGButtonCenter(void) {
 @implementation DGButtonView
 - (void)dgPan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:self.window];
-    CGPoint c = self.center;
-    c.x += t.x; c.y += t.y;
-    self.center = c;
+    CGRect f = self.window.frame;
+    f.origin.x += t.x; f.origin.y += t.y;
+    self.window.frame = f;
     [g setTranslation:CGPointZero inView:self.window];
     if (g.state == UIGestureRecognizerStateEnded) {
-        CGPoint wc = [self.window convertPoint:self.center fromView:self.superview];
+        CGPoint wc = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
         [[NSUserDefaults standardUserDefaults] setDouble:wc.x forKey:@"DYGameButtonX"];
         [[NSUserDefaults standardUserDefaults] setDouble:wc.y forKey:@"DYGameButtonY"];
     }
 }
 - (void)dgTap {
-    CGPoint wc = [self.window convertPoint:self.center fromView:self.superview];
+    CGPoint wc = CGPointMake(CGRectGetMidX(self.window.frame), CGRectGetMidY(self.window.frame));
     DGRecord([NSString stringWithFormat:@"手动点按钮 (%.0f,%.0f)", wc.x, wc.y]);
     DGSimulateTap(wc);
 }
@@ -559,6 +559,8 @@ static void DGShowButton(BOOL show) {
             for (UIScene *sc in [UIApplication sharedApplication].connectedScenes)
                 if ([sc isKindOfClass:[UIWindowScene class]]) scene = (UIWindowScene *)sc;
             dgButtonWindow = [[UIWindow alloc] initWithWindowScene:scene];
+            CGPoint bc = DGButtonCenter();
+            dgButtonWindow.frame = CGRectMake(bc.x - 32, bc.y - 32, 64, 64); // 窗口只有按钮大小，不挡其他地方
             dgButtonWindow.windowLevel = UIWindowLevelAlert + 100; // 最高级
             dgButtonWindow.backgroundColor = [UIColor clearColor];
             DGButtonView *btn = [[DGButtonView alloc] initWithFrame:CGRectMake(0, 0, 64, 64)];
@@ -577,7 +579,7 @@ static void DGShowButton(BOOL show) {
             UIViewController *vc = [[UIViewController alloc] init];
             vc.view.backgroundColor = [UIColor clearColor];
             [vc.view addSubview:btn];
-            btn.center = DGButtonCenter();
+            btn.frame = CGRectMake(0, 0, 64, 64);
             dgButtonWindow.rootViewController = vc;
         }
         dgButtonWindow.hidden = NO;
