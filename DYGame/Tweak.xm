@@ -314,7 +314,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             double fx = w > 0 ? (double)x / w : 0;
             if (fx > 0.30 && fx < 0.70 && fy > 0.48 && fy < 0.58) {
                 goSampled++;
-                if (r > 160 && g > 200 && b > 200) { goBright++; gx += x; gy += y; }
+                // 青白文字：G/B 明显高于 R；反预乘顶格成纯白的背景不算
+                if (r > 140 && g > 200 && b > 200 && g > r + 25 && b > r + 25) { goBright++; gx += x; gy += y; }
             }
         }
     }
