@@ -415,6 +415,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 static NSMutableString *dgRecordLog = nil;
 static NSTimeInterval dgRecordStart = 0;
 static double dgCurGreenRatio = 0, dgCurGoRatio = 0;
+static double dgScanCostMs = 0, dgScanIntervalMs = 0;
 static BOOL dgPrevGreenHit = NO, dgPrevGoHit = NO;
 static void DGRecord(NSString *line) {
     if (!dgRecordStart) return;
@@ -675,6 +676,7 @@ static void DGInstallRecordProbe(void) {
                 [stack addObject:@[sub, @(depth + 1)]];
         }
     }
+    [out appendFormat:@"扫描耗时 %.1fms 扫描间隔 %.1fms\n", dgScanCostMs, dgScanIntervalMs];
     [out appendFormat:@"%@\n", dgLastJSResult];
     [out appendFormat:@"真手指触摸记录:\n%@", dgRealTouchLog.length ? dgRealTouchLog : @"(无)\n"];
     [out appendFormat:@"全程记录(开开关起):\n%@", dgRecordLog.length ? dgRecordLog : @"(无，先打开开关再玩一局)\n"];
@@ -771,7 +773,9 @@ static void DGInstallRecordProbe(void) {
     NSTimeInterval t0 = now;
     [self scanSnapshotDrawOnly:NO];
     NSTimeInterval cost = CACurrentMediaTime() - t0;
+    dgScanCostMs = cost * 1000;
     _nextScanAt = t0 + MAX(1.0 / 60.0, cost * 2);
+    dgScanIntervalMs = (_nextScanAt - t0) * 1000;
 }
 
 - (NSString *)statusText {

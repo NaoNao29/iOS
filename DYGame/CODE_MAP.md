@@ -35,3 +35,4 @@
 - 2026-12-26 全程记录证据：JS 返回 el=DIV.tt-_-view canvas=0 scrollY=184（小程序视图层，DOM 合成事件无效）；真手指触摸全走 WKContentView；绿圈持续 4% 不消失。点击改窗口 sendEvent 送 WKContentView（真手指同路径），JS 点击移除优先。
 - 2026-12-26 记录证据：插件点击 (236,180) 图层是 UIView<UITransitionView<AWEMaskWindow（遮罩），真手指点游戏区图层是 WKContentView 链。改 GO 命中优先点 GO 文字处。
 - 2026-12-26 用户要求换方案（多次点击从未成功）：自动点击图层始终是遮罩层，窗口事件被重新 hitTest。改系统级 IOHID digitizer 触摸注入优先，窗口事件兜底。
+- 2026-12-26 用户要求查判定点击时机：记录显示绿圈出现与自动点击同毫秒；扫描间隔=max(16.7ms,2倍截图耗时)，诊断加扫描耗时/间隔实测。
