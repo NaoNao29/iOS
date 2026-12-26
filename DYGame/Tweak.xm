@@ -330,21 +330,25 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     UITouch *touch = [[UITouch alloc] init];
     dgLastClickPoint = pointInWindow;
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
-    if (DGClickInWebView(window, pointInWindow)) {
-        dgLastClickHow = @"游戏内JS点击";
-        return;
-    }
     UIView *content = DGFindContentView(window, 0);
-    if (content) {
-        DGSetupTouch(touch, window, content, pointInWindow, UITouchPhaseBegan);
-        NSSet *set = [NSSet setWithObject:touch];
-        [content touchesBegan:set withEvent:nil];
+    UIView *target = content ?: hit;
+    if (target && [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)]) {
+        DGSetupTouch(touch, window, target, pointInWindow, UITouchPhaseBegan);
+        UIEvent *event = [[UIApplication sharedApplication] _touchesEvent];
+        if ([event respondsToSelector:@selector(_setTimestamp:)])
+            [event _setTimestamp:[[NSProcessInfo processInfo] systemUptime]];
+        if ([event respondsToSelector:@selector(_addTouch:forDelayedDelivery:)])
+            [event _addTouch:touch forDelayedDelivery:NO];
+        [window sendEvent:event];
+        dgLastClickHow = content ? @"窗口事件送WKContentView" : @"窗口事件送命中视图";
+        dgLastHitClass = NSStringFromClass([target class]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            DGSetupTouch(touch, window, content, pointInWindow, UITouchPhaseEnded);
-            [content touchesEnded:set withEvent:nil];
+            DGSetupTouch(touch, window, target, pointInWindow, UITouchPhaseEnded);
+            if ([event respondsToSelector:@selector(_setTimestamp:)])
+                [event _setTimestamp:[[NSProcessInfo processInfo] systemUptime]];
+            [window sendEvent:event];
+            if ([event respondsToSelector:@selector(_clearTouches)]) [event _clearTouches];
         });
-        dgLastClickHow = @"直送WKContentView";
-        dgLastHitClass = @"WKContentView";
         return;
     }
     BOOL canSynthesize = [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)];
