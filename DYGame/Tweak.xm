@@ -336,8 +336,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     NSTimeInterval now = CACurrentMediaTime();
     BOOL greenHit = ratio >= kDGTriggerRatio;
     BOOL goHit = goRatio >= 0.008; // GO 文字带亮像素占比
-    if (greenHit || goHit) {
-        if (!greenHit) point = goPoint; // 只有 GO 命中时点文字上方圆心
+    // 绿圈与 GO 文字并存才触发（用户 2026-12-26 定，不是或）
+    if (greenHit && goHit) {
         _greenGoneSince = 0;
         if (_armed && !self.panelVisible) {
             _armed = NO;
@@ -348,7 +348,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
                 [h impactOccurred];
             });
         }
-    } else if (ratio < kDGRearmRatio && goRatio < 0.003) {
+    } else if (ratio < kDGRearmRatio || goRatio < 0.003) {
         if (_greenGoneSince == 0) _greenGoneSince = now;
         else if (now - _greenGoneSince > 0.4) _armed = YES;
     }
