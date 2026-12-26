@@ -209,8 +209,31 @@ static void DGSetupTouch(UITouch *touch, UIWindow *window, UIView *hit, CGPoint 
 
 // 直接从游戏里改：找到小程序的 WKWebView，在页面里派发触摸/点击事件
 static UIView *DGFindWebView(UIView *v, NSInteger depth) {
-    if (!v || depth > 12) return nil;
-    if ([NSStringFromClass([v class]) containsString:@"WKWebView"]) return v;
+    if (!v || depth > 16) return nil;
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls containsString:@"WKWebView"]) return v;
+    // BDPWebViewPage 里藏着 webView 对象，从 ivar/属性里找
+    if ([cls containsString:@"BDPWebViewPage"] || [cls containsString:@"WebViewPage"]) {
+        for (NSString *key in @[@"webView", @"_webView", @"wkWebView", @"_wkWebView"]) {
+            @try {
+                id obj = [v valueForKey:key];
+                if (obj && [obj respondsToSelector:@selector(evaluateJavaScript:completionHandler:)])
+                    return (UIView *)obj;
+            } @catch (NSException *e) {}
+        }
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList([v class], &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *type = ivar_getTypeEncoding(ivs[i]);
+            if (!type || type[0] != '@') continue;
+            id obj = object_getIvar(v, ivs[i]);
+            if (obj && [obj respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
+                free(ivs);
+                return (UIView *)obj;
+            }
+        }
+        free(ivs);
+    }
     for (UIView *sub in v.subviews) {
         UIView *found = DGFindWebView(sub, depth + 1);
         if (found) return found;
@@ -378,7 +401,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
-            BOOL inGameBand = fy > 0.16 && fy < 0.62;
+            BOOL inGameBand = fy > 0.185 && fy < 0.62;
             if (inGameBand && DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
                 if (y < minY) minY = y; if (y > maxY) maxY = y;
@@ -479,6 +502,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         [ivNames appendFormat:@"%s ", ivar_getName(ivs[i])];
     free(ivs);
     [out appendFormat:@"UITouch ivars: %@\n", ivNames];
+    UIView *foundWeb = DGFindWebView(window, 0);
+    [out appendFormat:@"游戏WebView: %@\n", foundWeb ? NSStringFromClass([foundWeb class]) : @"没找到"];
     [out appendString:@"视图树:\n"];
     {
         NSMutableArray *stack = [NSMutableArray arrayWithObject:@[window, @0]];

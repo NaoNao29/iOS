@@ -27,3 +27,4 @@
 - 2026-12-26 诊断：点击 (220,0) 顶部边缘（顶部绿光冒充绿环顶部）、方式为触发点按手势（私有触摸合成不可用）。绿扫描限游戏区 y12-62%；触摸改逐个 selector 尝试+直送 touchesBegan/Ended；诊断加触摸 API 可用性；GO 阈值按实测 0.20% 降到 0.12%。
 - 2026-12-26 诊断：触摸 API location/touchesEvent 在，phase/window/view setter 没了（iOS 27）；点击 (276,116) 仍是顶部绿光。改直接写 UITouch ivar（_phase/_view/_window/_timestamp/_locationInWindow），游戏区收紧 y16-62%，诊断列 UITouch ivars。
 - 2026-12-26 用户要求直接从游戏改：优先找 WKWebView 在页面内派发 touch/pointer/click 事件，诊断加视图树。
+- 2026-12-26 视图树：BDPWebViewPage + WKContentView + BDPKryptonCanvasDrawableView，无 WKWebView 类名。改从 BDPWebViewPage 的属性/ivar 里找 webView 对象再 JS 点击；诊断报是否找到。
