@@ -23,14 +23,14 @@
 // ---- 棋子模板匹配 ----
 #define JH_TPL_LUM_LIMIT      140
 #define JH_TPL_GOOD_SCORE     62.0f
-#define JH_TPL_SEARCH_X0      0.04f
-#define JH_TPL_SEARCH_X1      0.96f
-#define JH_TPL_SEARCH_Y0      0.22f
-#define JH_TPL_SEARCH_Y1      0.82f
+#define JH_TPL_SEARCH_X0      0.00f   // 棋子可能站在贴边的方块上，全宽搜索
+#define JH_TPL_SEARCH_X1      1.00f
+#define JH_TPL_SEARCH_Y0      0.18f
+#define JH_TPL_SEARCH_Y1      0.86f
 
 // ---- 目标方块 ----
 #define JH_TARGET_SCAN_Y0     0.22f
-#define JH_TARGET_SCAN_Y1     0.64f
+#define JH_TARGET_SCAN_Y1     0.70f
 #define JH_TARGET_BG_DIFF     60
 #define JH_TARGET_MIN_RUN     6
 #define JH_TARGET_FACE_DIFF   45
@@ -187,8 +187,8 @@ static inline int JHIsPieceColor(const unsigned char *p) {
 
 static int JHBlobFindPiece(float *boxX, float *boxY, float *boxW, float *boxH) {
     const int W = s_normW, H = s_normH;
-    int sy0 = (int)(H * 0.24f), sy1 = (int)(H * 0.86f);
-    int sx0 = (int)(W * 0.05f), sx1 = (int)(W * 0.95f);
+    int sy0 = (int)(H * 0.20f), sy1 = (int)(H * 0.88f);
+    int sx0 = 0, sx1 = W - 1;
     if (sy1 >= H) sy1 = H - 1;
     if (sx1 >= W) sx1 = W - 1;
     memset(s_seen, 0, (size_t)W * H);
