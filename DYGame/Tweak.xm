@@ -286,6 +286,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     UIWindow *window = DGKeyWindow();
     if (!window) return;
     UIView *hit = [window hitTest:pointInWindow withEvent:nil];
+    UITouch *touch = [[UITouch alloc] init];
     dgLastClickPoint = pointInWindow;
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
     if (DGClickInWebView(window, pointInWindow)) {
@@ -305,7 +306,6 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         dgLastHitClass = @"WKContentView";
         return;
     }
-    UITouch *touch = [[UITouch alloc] init];
     BOOL canSynthesize = [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)];
     if (canSynthesize && hit) {
         DGSetupTouch(touch, window, hit, pointInWindow, UITouchPhaseBegan);
