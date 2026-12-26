@@ -351,7 +351,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 130, 26)];
-    title.text = @"跳一跳助手 v1.3.0";
+    title.text = @"跳一跳助手 v1.3.1";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -1062,7 +1062,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                     dispatch_sync(dispatch_get_main_queue(), ^{ s = [self snapshotGameWindow]; });
                     [self saveDebugImage:s result:NULL extra:@"v1.2.2 识别失败快照"];
                 }
-                if (failures >= 5) {
+                if (failures >= 8) {
                     [self stopWithMessage:@"连续识别失败，已停止。\n可能已经结算或不在跳一跳里。\n停在静止画面后长按系数可保存调试图。"];
                     break;
                 }
@@ -1075,25 +1075,25 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
             failures = 0;
 
-            // ② 必须看得见“棋子脚下那块方块”才动手。
-            //    结算页/聊天页上，棋子是识别不到的，anchor 一定失败 ——
-            //    这条就是防止在结算面板上把头像和文字当成棋子方块乱跳。
-            if (!res.anchorConfident) {
+            // ② 结算页闸门：必须是「模板匹配到棋子」或「看得见脚下那块方块」。
+            //    正常游戏（含魔方/唱片等特殊方块）模板一定命中 → 放行；
+            //    结算页棋子被面板挡住、只剩头像碎片 → 两条都不成立 → 拦住。
+            if (res.pieceSource != 0 && !res.anchorConfident) {
                 failures++;
-                if (failures >= 5) {
-                    [self stopWithMessage:@"看不到棋子脚下的方块，已停止。\n可能已经结算，或不在跳一跳画面里。"];
+                if (failures >= 8) {
+                    [self stopWithMessage:@"连续识别失败，已停止。\n可能已经结算，或不在跳一跳画面里。\n点「再玩一局」后重新开始。"];
                     break;
                 }
-                [NSThread sleepForTimeInterval:0.3];
+                [NSThread sleepForTimeInterval:0.35];
                 continue;
             }
 
             // ③ 画面连续多轮完全一样 → 游戏已经结束（结算页是静止的）
             if (haveLast) {
-                BOOL samePiece = fabs(res.pieceX - last.pieceX) < 2.0 && fabs(res.pieceY - last.pieceY) < 2.0;
-                BOOL sameTarget = fabs(res.targetX - last.targetX) < 2.0 && fabs(res.targetY - last.targetY) < 2.0;
+                BOOL samePiece = fabs(res.pieceX - last.pieceX) < 1.5 && fabs(res.pieceY - last.pieceY) < 1.5;
+                BOOL sameTarget = fabs(res.targetX - last.targetX) < 1.5 && fabs(res.targetY - last.targetY) < 1.5;
                 frozenStreak = (samePiece && sameTarget) ? frozenStreak + 1 : 0;
-                if (frozenStreak >= 2) {
+                if (frozenStreak >= 3) {
                     [self stopWithMessage:@"画面连续没有变化，已停止。\n可能已经结算：点「再玩一局」后重新点「自动跳」。"];
                     break;
                 }

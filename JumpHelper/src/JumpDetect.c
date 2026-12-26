@@ -34,8 +34,8 @@
 #define JH_TARGET_BG_DIFF     60
 #define JH_TARGET_MIN_RUN     6
 #define JH_TARGET_FACE_DIFF   45
-#define JH_TARGET_MIN_AREA    4000
-#define JH_TARGET_MIN_BW      0.22f
+#define JH_TARGET_MIN_AREA    250   // 宽容：魔方单块贴纸/唱片圆盘也能收
+#define JH_TARGET_FALLBACK_DY 26    // 泛洪失败时，用上沿往下估算中心
 
 // ---- 脚下方块（anchor） ----
 #define JH_ANCHOR_SEEDS       3
@@ -442,11 +442,7 @@ static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
     if (JHFlood(sx, sy, JH_TARGET_FACE_DIFF, yMin, yLimit,
                 ex0, ey0, ex1, ey1, (int)(W * 0.88f), (int)(H * 0.36f), &box)) {
         int bw = box.x1 - box.x0 + 1, bh = box.y1 - box.y0 + 1;
-        // 形状约束：方块顶面一定是“又宽又扁”的平行四边形。
-        // 没有这条，结算面板上的文字/头像会被当成方块（v1.2 的就是这样）。
-        int ratioOk = (bh > 0) && (bw >= bh) && (bw <= bh * 4);
-        int wideEnough = bw >= (int)(W * JH_TARGET_MIN_BW);
-        if (bw * bh >= JH_TARGET_MIN_AREA && ratioOk && wideEnough) {
+        if (bw * bh >= JH_TARGET_MIN_AREA) {
             *outX = (float)(box.x0 + box.x1) * 0.5f;
             *outY = (float)(box.y0 + box.y1) * 0.5f;
             *obx = (float)box.x0; *oby = (float)box.y0;
@@ -456,9 +452,17 @@ static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
         }
     }
 
-    // 泛洪失败或用形状校验否决：不做“上沿估算”兜底了 —— 兜底出来的中心
-    // 往往是 UI 元素，会让插件在结算页乱跳。直接判定本帧无效。
-    return 0;
+    // 泛洪不可靠（特殊方块：魔方/唱片/贴纸盒，顶面不是单一颜色）：
+    // 用顶面上沿往下 JH_TARGET_FALLBACK_DY 估算中心。
+    // v1.1 靠这个兜底才跳得过特殊方块，v1.2/1.3 把它删了导致必停 —— 现在恢复。
+    *outX = (float)seedX;
+    *outY = (float)seedY + (float)JH_TARGET_FALLBACK_DY;
+    *obx = (float)seedX - 15.0f;
+    *oby = (float)seedY;
+    *obw = 30.0f;
+    *obh = (float)JH_TARGET_FALLBACK_DY * 2.0f;
+    *outConfident = 0;
+    return 1;
 }
 
 /* ---------------- 对外入口 ---------------- */
