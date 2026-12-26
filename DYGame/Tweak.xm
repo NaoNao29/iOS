@@ -206,6 +206,39 @@ static void DGSetupTouch(UITouch *touch, UIWindow *window, UIView *hit, CGPoint 
     if (liv) *(CGPoint *)((uint8_t *)(__bridge void *)touch + ivar_getOffset(liv)) = point;
 }
 
+
+// 直接从游戏里改：找到小程序的 WKWebView，在页面里派发触摸/点击事件
+static UIView *DGFindWebView(UIView *v, NSInteger depth) {
+    if (!v || depth > 12) return nil;
+    if ([NSStringFromClass([v class]) containsString:@"WKWebView"]) return v;
+    for (UIView *sub in v.subviews) {
+        UIView *found = DGFindWebView(sub, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+static BOOL DGClickInWebView(UIWindow *window, CGPoint pointInWindow) {
+    UIView *web = DGFindWebView(window, 0);
+    if (!web || ![web respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) return NO;
+    CGPoint p = [web convertPoint:pointInWindow fromView:window];
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){var x=%.1f,y=%.1f;"
+         "var el=document.elementFromPoint(x,y)||document.body;"
+         "function ev(type){try{var t=new Touch({identifier:1,target:el,clientX:x,clientY:y,pageX:x,pageY:y,screenX:x,screenY:y});"
+         "el.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,touches:type=='touchend'?[]:[t],targetTouches:type=='touchend'?[]:[t],changedTouches:[t]}));}catch(e){}}"
+         "ev('touchstart');"
+         "try{el.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,clientX:x,clientY:y,pointerId:1,pointerType:'touch'}));}catch(e){}"
+         "setTimeout(function(){ev('touchend');"
+         "try{el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,clientX:x,clientY:y,pointerId:1,pointerType:'touch'}));}catch(e){}"
+         "try{el.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:x,clientY:y}));}catch(e){}"
+         "},60);"
+         "return el.tagName+'.'+(el.className||'');})()",
+        p.x, p.y];
+    ((void (*)(id, SEL, id, id))objc_msgSend)(web,
+        @selector(evaluateJavaScript:completionHandler:), js, nil);
+    return YES;
+}
+
 static NSString *dgLastClickHow = nil;
 static CGPoint dgLastClickPoint = {0, 0};
 static NSString *dgLastHitClass = nil;
@@ -215,6 +248,10 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     UIView *hit = [window hitTest:pointInWindow withEvent:nil];
     dgLastClickPoint = pointInWindow;
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
+    if (DGClickInWebView(window, pointInWindow)) {
+        dgLastClickHow = @"游戏内JS点击";
+        return;
+    }
     UITouch *touch = [[UITouch alloc] init];
     BOOL canSynthesize = [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)];
     if (canSynthesize && hit) {
@@ -442,6 +479,26 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         [ivNames appendFormat:@"%s ", ivar_getName(ivs[i])];
     free(ivs);
     [out appendFormat:@"UITouch ivars: %@\n", ivNames];
+    [out appendString:@"视图树:\n"];
+    {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:@[window, @0]];
+        NSInteger shown = 0;
+        while (stack.count && shown < 60) {
+            NSArray *item = stack.lastObject;
+            [stack removeLastObject];
+            UIView *v = item[0];
+            NSInteger depth = [item[1] integerValue];
+            CGRect f = [v convertRect:v.bounds toView:window];
+            if (f.size.width > 40 && f.size.height > 40) {
+                [out appendFormat:@"%@%@ (%.0f,%.0f %.0fx%.0f)\n",
+                    [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0],
+                    NSStringFromClass([v class]), f.origin.x, f.origin.y, f.size.width, f.size.height];
+                shown++;
+            }
+            for (UIView *sub in v.subviews.reverseObjectEnumerator)
+                [stack addObject:@[sub, @(depth + 1)]];
+        }
+    }
     [out appendFormat:@"上次点击 (%.0f,%.0f) 方式%@ 命中%@\n",
         dgLastClickPoint.x, dgLastClickPoint.y, dgLastClickHow ?: @"无", dgLastHitClass ?: @"无"];
     NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
