@@ -389,6 +389,46 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 // （CARenderServerRenderDisplay，游戏画布/WebView/Metal 都在里面，无弹窗）；
 // 拿不到时降级为窗口快照缩小扫描。
 #import <dlfcn.h>
+
+// 全程记录：开开关起记，绿圈/GO 出现消失、真手指每次触摸都记
+static NSMutableString *dgRecordLog = nil;
+static NSTimeInterval dgRecordStart = 0;
+static double dgCurGreenRatio = 0, dgCurGoRatio = 0;
+static BOOL dgPrevGreenHit = NO, dgPrevGoHit = NO;
+static void DGRecord(NSString *line) {
+    if (!dgRecordStart) return;
+    if (!dgRecordLog) dgRecordLog = [NSMutableString string];
+    [dgRecordLog appendFormat:@"+%.0fms %@\n",
+        (CACurrentMediaTime() - dgRecordStart) * 1000, line];
+    if (dgRecordLog.length > 30000)
+        [dgRecordLog deleteCharactersInRange:NSMakeRange(0, dgRecordLog.length - 30000)];
+}
+static void DGInstallRecordProbe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m = class_getInstanceMethod([UIWindow class], @selector(sendEvent:));
+        IMP orig = method_getImplementation(m);
+        IMP probe = imp_implementationWithBlock(^(UIWindow *self_, UIEvent *event) {
+            if (dgRecordStart && event.type == UIEventTypeTouches) {
+                for (UITouch *t in event.allTouches) {
+                    if (t.phase != UITouchPhaseBegan && t.phase != UITouchPhaseEnded) continue;
+                    CGPoint p = [t locationInView:self_];
+                    NSMutableString *chain = [NSMutableString string];
+                    UIView *v = t.view;
+                    for (int i = 0; v && i < 8; i++, v = v.superview)
+                        [chain appendFormat:@"%@%@", i ? @" < " : @"", NSStringFromClass([v class])];
+                    DGRecord([NSString stringWithFormat:
+                        @"真手指%@ (%.0f,%.0f) 绿色%.2f%% GO%.2f%% 点中图层: %@",
+                        t.phase == UITouchPhaseBegan ? @"按下" : @"抬起",
+                        p.x, p.y, dgCurGreenRatio * 100, dgCurGoRatio * 100, chain]);
+                }
+            }
+            ((void (*)(id, SEL, UIEvent *))orig)(self_, @selector(sendEvent:), event);
+        });
+        method_setImplementation(m, probe);
+    });
+}
+
 @interface DGDetector : NSObject
 + (instancetype)shared;
 - (void)syncEnabled;
@@ -433,6 +473,10 @@ static void DGSimulateTap(CGPoint pointInWindow) {
 }
 - (void)start {
     if (_link) return;
+    dgRecordLog = [NSMutableString string];
+    dgRecordStart = CACurrentMediaTime();
+    dgPrevGreenHit = NO; dgPrevGoHit = NO;
+    DGRecord(@"开关打开，开始记录");
     _armed = YES;
     _greenGoneSince = 0;
     _startedAt = 0; // 关掉面板后第一帧才开始分阶段计时
@@ -447,6 +491,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 - (void)stop {
+    DGRecord(@"开关关闭，停止记录");
+    dgRecordStart = 0;
     [_link invalidate];
     _link = nil;
     _source = @"已关闭";
@@ -500,10 +546,22 @@ static void DGSimulateTap(CGPoint pointInWindow) {
              source:(NSString *)source {
     _lastRatio = ratio;
     _lastGoRatio = goRatio;
+    dgCurGreenRatio = ratio;
+    dgCurGoRatio = goRatio;
     _source = source;
     NSTimeInterval now = CACurrentMediaTime();
     BOOL greenHit = ratio >= kDGTriggerRatio;
     BOOL goHit = goRatio >= 0.0012; // GO 文字带亮像素占比
+    if (greenHit != dgPrevGreenHit) {
+        dgPrevGreenHit = greenHit;
+        DGRecord([NSString stringWithFormat:@"绿圈%@ 绿色%.2f%% GO%.2f%%",
+                  greenHit ? @"出现" : @"消失", ratio * 100, goRatio * 100]);
+    }
+    if (goHit != dgPrevGoHit) {
+        dgPrevGoHit = goHit;
+        DGRecord([NSString stringWithFormat:@"GO文字%@ 绿色%.2f%% GO%.2f%%",
+                  goHit ? @"出现" : @"消失", ratio * 100, goRatio * 100]);
+    }
     // 绿圈与 GO 文字双重保障：任意一个识别到就触发（用户 2026-12-26 定）
     if (greenHit || goHit) {
         if (!greenHit) point = goPoint; // 只有 GO 命中时点文字上方圆心
@@ -511,6 +569,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         if (_armed && !self.panelVisible) {
             _armed = NO;
             _triggerCount++;
+            DGRecord([NSString stringWithFormat:@"插件自动点击 (%.0f,%.0f)", point.x, point.y]);
             dispatch_async(dispatch_get_main_queue(), ^{
                 DGSimulateTap(point);
                 UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -596,7 +655,8 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         }
     }
     [out appendFormat:@"%@\n", dgLastJSResult];
-    [out appendFormat:@"真手指触摸记录:\n%@", dgRealTouchLog.length ? dgRealTouchLog : @"(无，先在游戏里手动点一下再存诊断)\n"];
+    [out appendFormat:@"真手指触摸记录:\n%@", dgRealTouchLog.length ? dgRealTouchLog : @"(无)\n"];
+    [out appendFormat:@"全程记录(开开关起):\n%@", dgRecordLog.length ? dgRecordLog : @"(无，先打开开关再玩一局)\n"];
     [out appendFormat:@"上次点击 (%.0f,%.0f) 方式%@ 命中%@\n",
         dgLastClickPoint.x, dgLastClickPoint.y, dgLastClickHow ?: @"无", dgLastHitClass ?: @"无"];
     NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
@@ -1246,6 +1306,7 @@ static void DGInstallGestureOnWindow(UIWindow *window) {
 
 %ctor {
     DGInstallTouchProbe();
+    DGInstallRecordProbe();
     // 启动抖音清除此插件配置（默认开，面板/设置里可关）：清掉残留配置，
     // 避免开关开着的状态让抖音启动即卡死/闪退。
     if (DGClearOnLaunchEnabled()) DGClearAllConfig();
