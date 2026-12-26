@@ -183,6 +183,29 @@ static BOOL DGFireTapRecognizer(UIView *v) {
     return NO;
 }
 
+
+// iOS 27 没了 _setPhase/_setWindow/_setView，直接写 UITouch 的 ivar
+static BOOL DGSetTouchIvar(UITouch *touch, const char *name, void *value) {
+    Ivar iv = class_getInstanceVariable([UITouch class], name);
+    if (!iv) return NO;
+    *(void **)((uint8_t *)(__bridge void *)touch + ivar_getOffset(iv)) = value;
+    return YES;
+}
+static void DGSetupTouch(UITouch *touch, UIWindow *window, UIView *hit, CGPoint point, UITouchPhase phase) {
+    if ([touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)])
+        [touch _setLocationInWindow:point resetPrevious:YES];
+    DGSetTouchIvar(touch, "_window", (__bridge void *)window);
+    DGSetTouchIvar(touch, "_view", (__bridge void *)hit);
+    DGSetTouchIvar(touch, "_phase", (void *)(intptr_t)phase);
+    DGSetTouchIvar(touch, "_touchPhase", (void *)(intptr_t)phase);
+    DGSetTouchIvar(touch, "_tapCount", (void *)(intptr_t)1);
+    Ivar tiv = class_getInstanceVariable([UITouch class], "_timestamp");
+    if (tiv) *(double *)((uint8_t *)(__bridge void *)touch + ivar_getOffset(tiv)) =
+        [[NSProcessInfo processInfo] systemUptime];
+    Ivar liv = class_getInstanceVariable([UITouch class], "_locationInWindow");
+    if (liv) *(CGPoint *)((uint8_t *)(__bridge void *)touch + ivar_getOffset(liv)) = point;
+}
+
 static NSString *dgLastClickHow = nil;
 static CGPoint dgLastClickPoint = {0, 0};
 static NSString *dgLastHitClass = nil;
@@ -193,50 +216,32 @@ static void DGSimulateTap(CGPoint pointInWindow) {
     dgLastClickPoint = pointInWindow;
     dgLastHitClass = hit ? NSStringFromClass([hit class]) : @"无";
     UITouch *touch = [[UITouch alloc] init];
-    BOOL canSynthesize = [touch respondsToSelector:@selector(_setPhase:)]
-        && [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)];
+    BOOL canSynthesize = [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)];
     if (canSynthesize && hit) {
-        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
-        if ([touch respondsToSelector:@selector(_setWindow:)]) [touch _setWindow:window];
-        if ([touch respondsToSelector:@selector(_setView:)]) [touch _setView:hit];
-        if ([touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)])
-            [touch _setLocationInWindow:pointInWindow resetPrevious:YES];
-        else if ([touch respondsToSelector:@selector(_setLocationInWindow:)])
-            [touch performSelector:@selector(_setLocationInWindow:) withObject:[NSValue valueWithCGPoint:pointInWindow]];
-        if ([touch respondsToSelector:@selector(_setTapCount:)]) [touch _setTapCount:1];
-        if ([touch respondsToSelector:@selector(_setIsFirstTouchForView:)]) [touch _setIsFirstTouchForView:YES];
-        if ([touch respondsToSelector:@selector(_setTimestamp:)]) [touch _setTimestamp:now];
-        [touch _setPhase:UITouchPhaseBegan];
+        DGSetupTouch(touch, window, hit, pointInWindow, UITouchPhaseBegan);
         UIEvent *event = [[UIApplication sharedApplication] _touchesEvent];
-        if ([event respondsToSelector:@selector(_setTimestamp:)]) [event _setTimestamp:now];
+        if ([event respondsToSelector:@selector(_setTimestamp:)])
+            [event _setTimestamp:[[NSProcessInfo processInfo] systemUptime]];
         if ([event respondsToSelector:@selector(_addTouch:forDelayedDelivery:)])
             [event _addTouch:touch forDelayedDelivery:NO];
         [window sendEvent:event];
         dgLastClickHow = @"模拟触摸";
-        // 60ms 后抬起：小游戏画布对太短的触摸可能不认
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            NSTimeInterval t2 = [[NSProcessInfo processInfo] systemUptime];
-            if ([touch respondsToSelector:@selector(_setTimestamp:)]) [touch _setTimestamp:t2];
-            [touch _setPhase:UITouchPhaseEnded];
-            if ([event respondsToSelector:@selector(_setTimestamp:)]) [event _setTimestamp:t2];
+            DGSetupTouch(touch, window, hit, pointInWindow, UITouchPhaseEnded);
+            if ([event respondsToSelector:@selector(_setTimestamp:)])
+                [event _setTimestamp:[[NSProcessInfo processInfo] systemUptime]];
             [window sendEvent:event];
             if ([event respondsToSelector:@selector(_clearTouches)]) [event _clearTouches];
         });
         return;
     }
-    // 私有触摸合成不可用时，直接把 touchesBegan/Ended 送到命中视图
+    // 直送 touchesBegan/Ended 到命中视图
     if (hit) {
-        if ([touch respondsToSelector:@selector(_setWindow:)]) [touch _setWindow:window];
-        if ([touch respondsToSelector:@selector(_setView:)]) [touch _setView:hit];
-        if ([touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)])
-            [touch _setLocationInWindow:pointInWindow resetPrevious:YES];
-        if ([touch respondsToSelector:@selector(_setTimestamp:)])
-            [touch _setTimestamp:[[NSProcessInfo processInfo] systemUptime]];
+        DGSetupTouch(touch, window, hit, pointInWindow, UITouchPhaseBegan);
         NSSet *set = [NSSet setWithObject:touch];
-        if ([touch respondsToSelector:@selector(_setPhase:)]) [touch _setPhase:UITouchPhaseBegan];
         [hit touchesBegan:set withEvent:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if ([touch respondsToSelector:@selector(_setPhase:)]) [touch _setPhase:UITouchPhaseEnded];
+            DGSetupTouch(touch, window, hit, pointInWindow, UITouchPhaseEnded);
             [hit touchesEnded:set withEvent:nil];
         });
         dgLastClickHow = @"直送触摸";
@@ -336,7 +341,7 @@ static void DGSimulateTap(CGPoint pointInWindow) {
             int r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
             if (a > 0 && a < 255) { r = MIN(255, r * 255 / a); g = MIN(255, g * 255 / a); b = MIN(255, b * 255 / a); }
             sampled++;
-            BOOL inGameBand = fy > 0.12 && fy < 0.62;
+            BOOL inGameBand = fy > 0.16 && fy < 0.62;
             if (inGameBand && DGIsVividGreen((uint8_t)r, (uint8_t)g, (uint8_t)b)) { green++;
                 if (x < minX) minX = x; if (x > maxX) maxX = x;
                 if (y < minY) minY = y; if (y > maxY) maxY = y;
@@ -430,6 +435,13 @@ static void DGSimulateTap(CGPoint pointInWindow) {
         [probe respondsToSelector:@selector(_setWindow:)],
         [probe respondsToSelector:@selector(_setView:)],
         [[UIApplication sharedApplication] respondsToSelector:@selector(_touchesEvent)]];
+    unsigned int ivCount = 0;
+    Ivar *ivs = class_copyIvarList([UITouch class], &ivCount);
+    NSMutableString *ivNames = [NSMutableString string];
+    for (unsigned int i = 0; i < ivCount; i++)
+        [ivNames appendFormat:@"%s ", ivar_getName(ivs[i])];
+    free(ivs);
+    [out appendFormat:@"UITouch ivars: %@\n", ivNames];
     [out appendFormat:@"上次点击 (%.0f,%.0f) 方式%@ 命中%@\n",
         dgLastClickPoint.x, dgLastClickPoint.y, dgLastClickHow ?: @"无", dgLastHitClass ?: @"无"];
     NSArray *names = @[@"drawHierarchy", @"snapshotView", @"layerRender"];
