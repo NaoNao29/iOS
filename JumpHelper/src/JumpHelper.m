@@ -59,11 +59,32 @@ typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 
 #pragma mark - 按压模型
 
-// adapt=NO 时就是 v1.1 的线性公式：距离 × K ÷ 375（逐位一致，不会更差）
+// 参考截图里目标顶面的宽度（375 归一化像素）。方块的世界尺寸是固定的，
+// 所以「距离 ÷ 方块屏上宽度」= 缩放无关的世界距离。
+static const double kJHBlockRefW = 139.0;
+static const double kJHZoomMin = 0.62, kJHZoomMax = 1.85;
+
+// 相机缩放补偿系数：方块被拉远（变窄）时放大距离，拉近时缩小。
+static inline double JHZoomScale(double targetW) {
+    if (targetW < 55.0 || targetW > 260.0) return 1.0;   // 读数不可信时不补偿
+    double s = kJHBlockRefW / targetW;
+    if (s < kJHZoomMin) s = kJHZoomMin;
+    if (s > kJHZoomMax) s = kJHZoomMax;
+    return s;
+}
+
+// adapt=NO 时就是 v1.1 的线性公式（乘上缩放补偿）：距离 × K ÷ 375
+static inline double JHPressSecondsZ(double distance, double targetW,
+                                     double K, BOOL adapt, double M) {
+    double z = JHZoomScale(targetW);
+    double dEff = distance * z;
+    if (!adapt) return dEff * K / (double)kJHNormWidth;
+    double u = dEff / (double)kJHNormWidth;
+    return dEff * (K + M * u) / (double)kJHNormWidth;
+}
+
 static inline double JHPressSeconds(double distance, double K, BOOL adapt, double M) {
-    if (!adapt) return distance * K / (double)kJHNormWidth;
-    double u = distance / (double)kJHNormWidth;
-    return distance * (K + M * u) / (double)kJHNormWidth;
+    return JHPressSecondsZ(distance, kJHBlockRefW, K, adapt, M);
 }
 
 // 只学 M（K 完全由用户 −/+ 控制，避免自动学习把用户的手动标定冲掉）。
@@ -99,6 +120,8 @@ typedef struct {
     double driftMs;     // 实测 - 请求
     double errX;        // 落地水平偏差（+ = 越过中心）
     double errY;
+    double targetW;     // 目标顶面屏上宽度（缩放代理量）
+    double zoom;        // 本次使用的缩放补偿系数
     double K, M;        // 本次使用的参数
     int anchorOk;
     int moved;
@@ -351,7 +374,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 130, 26)];
-    title.text = @"跳一跳助手 v1.3.2";
+    title.text = @"跳一跳助手 v1.3.3";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -580,8 +603,8 @@ static const void *kJHGestureKey = &kJHGestureKey;
         int idx = (_diagHead - 1 + kJHDiagCap) % kJHDiagCap;
         JHDiag d = _diags[idx];
         self.recentLabel.text = [NSString stringWithFormat:
-            @"最近：距 %.0f  按 %.3f/%.3fs（漂 %+.0fms）\n落地 x%+.1f y%+.1f  %@",
-            d.dist, d.pressAct, d.pressReq, d.driftMs, d.errX, d.errY,
+            @"最近：距 %.0f 缩放×%.2f 按 %.3f/%.3fs\n落地 x%+.1f y%+.1f  %@",
+            d.dist, d.zoom, d.pressAct, d.pressReq, d.errX, d.errY,
             d.anchorOk ? @"已校准" : @"未校准"];
     }
 }
@@ -909,13 +932,14 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     NSString *path = [dir stringByAppendingPathComponent:name];
 
     NSMutableString *csv = [NSMutableString stringWithString:
-        @"idx,dist,press_req_s,press_act_s,drift_ms,landing_err_x,landing_err_y,anchor_ok,moved,K,M,system\n"];
+        @"idx,dist,target_w,zoom,press_req_s,press_act_s,drift_ms,landing_err_x,landing_err_y,anchor_ok,moved,K,M,system\n"];
     int n = MIN(_diagCount, kJHDiagCap);
     for (int i = 0; i < n; i++) {
         JHDiag d = _diags[i];
-        [csv appendFormat:@"%d,%.2f,%.4f,%.4f,%.1f,%+.2f,%+.2f,%d,%d,%.3f,%.3f,%@\n",
-            i, d.dist, d.pressReq, d.pressAct, d.driftMs, d.errX, d.errY,
-            d.anchorOk, d.moved, d.K, d.M, UIDevice.currentDevice.systemVersion];
+        [csv appendFormat:@"%d,%.2f,%.1f,%.3f,%.4f,%.4f,%.1f,%+.2f,%+.2f,%d,%d,%.3f,%.3f,%@\n",
+            i, d.dist, d.targetW, d.zoom, d.pressReq, d.pressAct, d.driftMs,
+            d.errX, d.errY, d.anchorOk, d.moved, d.K, d.M,
+            UIDevice.currentDevice.systemVersion];
     }
     NSError *err = nil;
     [csv writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
@@ -1152,6 +1176,8 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             d.pressReq = pressReq;
             d.pressAct = pressAct;
             d.driftMs = (pressAct - pressReq) * 1000.0;
+            d.targetW = targetW;
+            d.zoom = zoomNow;
             d.K = kCapture;
             d.M = mCapture;
             d.anchorOk = 0;

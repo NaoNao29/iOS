@@ -52,6 +52,11 @@
 
 typedef struct { int x0, y0, x1, y1; } JHRect;
 
+#ifndef JH_MIN
+#define JH_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define JH_MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+
 static unsigned char s_ready = 0;
 static int s_tplN = 0;
 static unsigned char s_tplX[JH_TPL_MASK_MAX];
@@ -352,6 +357,19 @@ static int JHFindAnchor(float pieceCx, float pieceBottomY,
         if (area > bestArea) { bestArea = area; best = box; }
     }
     if (bestArea < 0) return 0;
+
+    // 有效性校验：棋子的脚必须真的落在这块顶面的包围盒上。
+    // 没有这一步，画面里同色的相邻方块会被泛洪并进来，anchor 量到隔壁块，
+    // 落地偏差就出现 -95 / +44 这种超过整块宽度的假值（v1.3.2 的 CSV 就是这样）。
+    {
+        int feetX = (int)lroundf(pieceCx);
+        int feetY = (int)lroundf(pieceBottomY);
+        int padX = 4;
+        int padYup = 12, padYdown = 12;
+        if (feetX < best.x0 + padX || feetX > best.x1 - padX) return 0;
+        if (feetY < best.y0 - padYup || feetY > best.y1 + padYdown) return 0;
+    }
+
     *outX = (float)(best.x0 + best.x1) * 0.5f;
     *outY = (float)(best.y0 + best.y1) * 0.5f;
     return 1;
@@ -452,9 +470,8 @@ static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
         }
     }
 
-    // 泛洪不可靠（特殊方块：魔方/唱片/贴纸盒，顶面不是单一颜色）：
-    // 用顶面上沿往下 JH_TARGET_FALLBACK_DY 估算中心。
-    // v1.1 靠这个兜底才跳得过特殊方块，v1.2/1.3 把它删了导致必停 —— 现在恢复。
+    // 特殊方块（魔方 3×3 贴纸 / 唱片圆盘 / 贴纸盒）：顶面不是单一颜色，
+    // 泛洪框不住整块，用顶面上沿往下 JH_TARGET_FALLBACK_DY 估算中心。
     *outX = (float)seedX;
     *outY = (float)seedY + (float)JH_TARGET_FALLBACK_DY;
     *obx = (float)seedX - 15.0f;
