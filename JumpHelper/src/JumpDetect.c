@@ -301,6 +301,35 @@ static int JHWidestRun(int seedX, int seedY, int yLimit, int ex0, int ey0, int e
     return 1;
 }
 
+
+// 方块顶面正中的白色小圆点（部分方块有）。找到就用它的质心当目标中心，
+// 比按颜色包围盒估出来的中心更准。
+static int JHFindWhiteDot(int bx0, int by0, int bx1, int by1, float *outX, float *outY) {
+    const int W = s_normW;
+    int sumX = 0, sumY = 0, cnt = 0;
+    int dminX = W, dmaxX = -1, dminY = s_normH, dmaxY = -1;
+    if (bx1 >= W) bx1 = W - 1;
+    if (by1 >= s_normH) by1 = s_normH - 1;
+    for (int y = by0; y <= by1; y++) {
+        for (int x = bx0; x <= bx1; x++) {
+            const unsigned char *p = &s_norm[((size_t)y * W + x) * 3];
+            if (p[0] < 238 || p[1] < 238 || p[2] < 238) continue;
+            int mx = p[0], mn = p[0];
+            if (p[1] > mx) mx = p[1]; if (p[1] < mn) mn = p[1];
+            if (p[2] > mx) mx = p[2]; if (p[2] < mn) mn = p[2];
+            if (mx - mn > 18) continue;      // 不是纯白（偏色）
+            sumX += x; sumY += y; cnt++;
+            if (x < dminX) dminX = x; if (x > dmaxX) dmaxX = x;
+            if (y < dminY) dminY = y; if (y > dmaxY) dmaxY = y;
+        }
+    }
+    if (cnt < 4 || cnt > 900) return 0;                 // 太空/太大（白方块整面白）都不要
+    if (dmaxX - dminX > 34 || dmaxY - dminY > 34) return 0;   // 不是小圆点
+    *outX = (float)sumX / (float)cnt;
+    *outY = (float)sumY / (float)cnt;
+    return 1;
+}
+
 static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float pieceBoxH,
                         float *outX, float *outY, float *outBoxX, float *outBoxY,
                         float *outBoxW, float *outBoxH, int *outConfident) {
@@ -422,6 +451,15 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         // 这种情况用「上沿 + 0.29×宽」重算中心，而不是用 (y0+y1)/2。
         if (bh > 0.85f * (float)bw) {
             *outY = (float)minY + 0.29f * (float)bw;
+        }
+
+        // 顶面上有白色小圆点 → 用它的质心做中心（最准）
+        {
+            float dx = 0, dy = 0;
+            if (JHFindWhiteDot(minX, minY, maxX, maxY, &dx, &dy)) {
+                *outX = dx;
+                *outY = dy;
+            }
         }
 
         *outBoxX = (float)minX;

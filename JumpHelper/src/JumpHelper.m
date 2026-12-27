@@ -113,6 +113,8 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UIButton *toggleButton;
+@property (nonatomic, strong) UIButton *logButton;
+@property (nonatomic, strong) UIView *optionsView;
 @property (nonatomic, strong) UIButton *minButton;
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UIButton *plusButton;
@@ -331,9 +333,9 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = CGRectMake(0, 0, w, 26);
     [b setTitle:t forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor colorWithWhite:0.88 alpha:1] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:0.10 alpha:1] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.13];
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.38];
     b.layer.cornerRadius = 7;
     b.clipsToBounds = YES;
     return b;
@@ -363,16 +365,16 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:glass];
     [panel sendSubviewToBack:glass];
 
-    // 玻璃本身很透，浅色背景下白字看不清 → 叠一层深色 tint 压暗
+    // 液态玻璃：不压暗，改成极浅的一层提亮，让文字用深色显示
     UIView *tint = [[UIView alloc] initWithFrame:panel.bounds];
-    tint.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.55];
+    tint.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     tint.userInteractionEnabled = NO;
     tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [panel addSubview:tint];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳跳侠 v1.1.0+L8";
-    title.textColor = [UIColor whiteColor];
+    title.text = @"跳跳侠 v1.1.0+L9";
+    title.textColor = [UIColor colorWithWhite:0.05 alpha:1];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = YES;
     UILongPressGestureRecognizer *titleLP =
@@ -394,11 +396,12 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     UILabel *kLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 44, 34, 30)];
     kLabel.text = @"系数";
-    kLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
+    kLabel.textColor = [UIColor colorWithWhite:0.12 alpha:1];
     kLabel.font = [UIFont systemFontOfSize:12];
     [panel addSubview:kLabel];
 
-    UIButton *minus = [self mkButton:@"−" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    UIButton *minus = [self mkButton:@"−" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    [minus setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
     minus.frame = CGRectMake(50, 44, 34, 30);
     [minus addTarget:self action:@selector(onMinusTapped) forControlEvents:UIControlEventTouchUpInside];
     self.minusButton = minus;
@@ -406,7 +409,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     UILabel *cv = [[UILabel alloc] initWithFrame:CGRectMake(88, 44, 54, 30)];
     cv.textAlignment = NSTextAlignmentCenter;
-    cv.textColor = [UIColor whiteColor];
+    cv.textColor = [UIColor colorWithWhite:0.05 alpha:1];
     cv.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
     cv.userInteractionEnabled = YES;
     UILongPressGestureRecognizer *lp =
@@ -416,21 +419,22 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.coeffLabel = cv;
     [panel addSubview:cv];
 
-    UIButton *plus = [self mkButton:@"+" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    UIButton *plus = [self mkButton:@"+" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    [plus setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
     plus.frame = CGRectMake(146, 44, 34, 30);
     [plus addTarget:self action:@selector(onPlusTapped) forControlEvents:UIControlEventTouchUpInside];
     self.plusButton = plus;
     [panel addSubview:plus];
 
     UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 78, 272, 18)];
-    st.textColor = [UIColor colorWithWhite:0.72 alpha:1];
+    st.textColor = [UIColor colorWithWhite:0.15 alpha:1];
     st.font = [UIFont systemFontOfSize:11];
     self.statusLabel = st;
     [panel addSubview:st];
 
     UILabel *rc = [[UILabel alloc] initWithFrame:CGRectMake(14, 98, 272, 36)];
     rc.numberOfLines = 2;
-    rc.textColor = [UIColor colorWithWhite:0.62 alpha:1];
+    rc.textColor = [UIColor colorWithWhite:0.18 alpha:1];
     rc.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
     self.recentLabel = rc;
     [panel addSubview:rc];
@@ -442,9 +446,11 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.toggleButton = run;
     [panel addSubview:run];
 
-    UIButton *logBtn = [self mkButton:@"日志" w:84 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    UIButton *logBtn = [self mkButton:@"日志" w:84 h:38 fontSize:13 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    [logBtn setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
     logBtn.frame = CGRectMake(202, 142, 84, 38);
     [logBtn addTarget:self action:@selector(onExportLogTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.logButton = logBtn;
     [panel addSubview:logBtn];
 
     UIPanGestureRecognizer *pan =
@@ -572,41 +578,95 @@ static const void *kJHGestureKey = &kJHGestureKey;
 // 长按「跳跳侠」弹出：5 个信息项各自 隐藏/显示
 - (void)showInfoOptions {
     if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self showInfoOptions]; }); return; }
-    UIViewController *vc = self.overlayVC;
-    if (!vc) return;
-    if (vc.presentedViewController) {
-        [vc.presentedViewController dismissViewControllerAnimated:NO completion:^{ [self showInfoOptions]; }];
-        return;
+    if (!self.optionsView) [self buildOptionsView];
+    CGSize scr = UIScreen.mainScreen.bounds.size;
+    if (self.optionsView.center.x == 0 && self.optionsView.center.y == 0) {
+        self.optionsView.center = CGPointMake(scr.width / 2.0, scr.height / 2.0);
+    } else if (self.optionsView.frame.origin.x == 0 && self.optionsView.frame.origin.y == 0) {
+        self.optionsView.center = CGPointMake(scr.width / 2.0, scr.height / 2.0);
+    }
+    self.optionsView.hidden = NO;
+    [self syncOptionsSwitches];
+    [self.overlayVC.view bringSubviewToFront:self.optionsView];
+}
+
+- (void)buildOptionsView {
+    const CGFloat OW = 268, RH = 34, HH = 34, BH = 42;
+    const CGFloat OH = HH + RH * 5 + BH + 12;
+
+    UIView *ov = [[UIView alloc] initWithFrame:CGRectMake(0, 0, OW, OH)];
+    ov.backgroundColor = [UIColor clearColor];
+    ov.layer.cornerRadius = 20;
+    ov.layer.cornerCurve = kCACornerCurveContinuous;
+    ov.layer.borderWidth = 0.8;
+    ov.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.25].CGColor;
+    ov.clipsToBounds = YES;
+    ov.userInteractionEnabled = YES;
+    self.optionsView = ov;
+
+    UIVisualEffectView *g = [[UIVisualEffectView alloc] initWithEffect:JHLiquidGlassEffect()];
+    g.frame = ov.bounds;
+    g.userInteractionEnabled = NO;
+    g.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    g.layer.cornerRadius = 20;
+    g.clipsToBounds = YES;
+    [ov addSubview:g];
+    [ov sendSubviewToBack:g];
+
+    UIView *tt = [[UIView alloc] initWithFrame:ov.bounds];
+    tt.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    tt.userInteractionEnabled = NO;
+    tt.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [ov addSubview:tt];
+
+    UILabel *head = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, OW - 32, 20)];
+    head.text = @"显示 / 隐藏";
+    head.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    head.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [ov addSubview:head];
+
+    NSArray<NSString *> *names = @[@"运行中：识别 → 按压", @"第 N 跳", @"距离 XX", @"按压 XX 秒", @"系数 XX"];
+    for (int i = 0; i < 5; i++) {
+        CGFloat y = HH + RH * i;
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(16, y, OW - 76, RH)];
+        lb.text = names[i];
+        lb.textColor = [UIColor colorWithWhite:0.08 alpha:1];
+        lb.font = [UIFont systemFontOfSize:12];
+        [ov addSubview:lb];
+
+        UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(OW - 66, y + 3, 51, 31)];
+        sw.tag = 3000 + i;
+        sw.onTintColor = [UIColor colorWithRed:0.13 green:0.62 blue:0.32 alpha:1];
+        [sw addTarget:self action:@selector(onOptionSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        [ov addSubview:sw];
     }
 
-    NSArray<NSArray *> *items = @[
-        @[@"运行中：识别 → 按压", @(self.showStatusLine)],
-        @[@"第 N 跳",            @(self.showJumpIndex)],
-        @[@"距离 XX",            @(self.showDistance)],
-        @[@"按压 XX 秒",         @(self.showPressTime)],
-        @[@"系数 XX",            @(self.showCoeffInfo)],
-    ];
+    UIButton *done = [self mkButton:@"完成" w:OW - 32 h:BH - 10 fontSize:13
+                             color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    done.frame = CGRectMake(16, HH + RH * 5 + 6, OW - 32, BH - 10);
+    [done setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [done addTarget:self action:@selector(onOptionsDone) forControlEvents:UIControlEventTouchUpInside];
+    [ov addSubview:done];
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"显示 / 隐藏"
-                                                              message:@"点一项切换"
-                                                       preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    for (int i = 0; i < items.count; i++) {
-        NSString *name = items[i][0];
-        BOOL on = [items[i][1] boolValue];
-        NSString *title = [NSString stringWithFormat:@"%@  %@", name, on ? @"（显示中，点此隐藏）" : @"（已隐藏，点此显示）"];
-        [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [weakSelf toggleInfoItem:i];
-        }]];
+    [self.overlayVC.view addSubview:ov];
+    ov.hidden = YES;
+}
+
+- (void)syncOptionsSwitches {
+    NSArray<NSNumber *> *vals = @[@(self.showStatusLine), @(self.showJumpIndex), @(self.showDistance),
+                                  @(self.showPressTime), @(self.showCoeffInfo)];
+    for (int i = 0; i < 5; i++) {
+        UISwitch *sw = (UISwitch *)[self.optionsView viewWithTag:3000 + i];
+        if (sw) sw.on = vals[i].boolValue;
     }
-    [ac addAction:[UIAlertAction actionWithTitle:@"全部显示" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [weakSelf setAllInfoVisible:YES];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"全部隐藏" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [weakSelf setAllInfoVisible:NO];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onOptionSwitchChanged:(UISwitch *)sw {
+    [self toggleInfoItem:sw.tag - 3000];
+}
+
+- (void)onOptionsDone {
+    self.optionsView.hidden = YES;
 }
 
 - (void)toggleInfoItem:(int)i {
@@ -685,6 +745,33 @@ static const void *kJHGestureKey = &kJHGestureKey;
     if (self.showCoeffInfo) [parts addObject:[NSString stringWithFormat:@"系数 %.2f", self.coeff]];
     self.recentLabel.text = parts.count ? [parts componentsJoinedByString:@"   "] : @"";
     self.recentLabel.hidden = (parts.count == 0);
+    [self layoutPanelRows];
+}
+
+// 按可见行重排面板：隐藏了就收掉那一块高度，按钮行跟着上移
+- (void)layoutPanelRows {
+    CGFloat y = 78;
+    if (self.showStatusLine) {
+        self.statusLabel.frame = CGRectMake(14, y, 272, 18);
+        y += 20;
+    }
+    BOOL hasRecent = !self.recentLabel.hidden && self.recentLabel.text.length > 0;
+    if (hasRecent) {
+        self.recentLabel.frame = CGRectMake(14, y, 272, 36);
+        y += 38;
+    }
+    CGFloat btnY = y + 4;
+    self.toggleButton.frame = CGRectMake(14, btnY, 180, 38);
+    self.logButton.frame = CGRectMake(202, btnY, 84, 38);
+
+    CGFloat newH = btnY + 38 + 12;
+    if (fabs(newH - self.panel.bounds.size.height) > 0.5) {
+        CGRect f = self.panel.frame;
+        CGFloat top = f.origin.y;
+        f.size.height = newH;
+        f.origin.y = top;
+        self.panel.frame = f;
+    }
 }
 
 - (void)setRecentInfo:(NSString *)text {
