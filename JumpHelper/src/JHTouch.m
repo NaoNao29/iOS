@@ -1,11 +1,11 @@
-// JHTouch.m — 进程内触摸注入（兼容性 + 精确计时版）
-//
-// 与 KIF / FTFakeTouch 同一思路：构造私有 UITouch + UIEvent（尽量附 IOHID 事件），
+// JHTouch.m — 进程内触摸注入【v1.1.0】
+// 构造私有 UITouch + UIEvent（尽量附 IOHID 事件），
 // 通过 -[UIApplication sendEvent:] 送进 App 事件链。
 //
-// 计时精度是跳一跳准不准的关键：按压时长只要抖 20ms，落点就差一个方块。
-// 所以这里用 mach_absolute_time 做绝对截止点，最后 20ms 用 2ms 细粒度切片，
-// 并把“真实按下的秒数”回传给上层，让上层做补偿。
+// 必需项 7 个：_touchesEvent / _clearTouches / _addTouch:forDelayedDelivery: /
+//              setWindow: / setView: / setPhase: / _setLocationInWindow:resetPrevious:
+// 其余全部「有就用」。IOKit 四路径 dlopen，finger 事件两种创建函数任一可用，
+// HID 构造失败也继续发纯 UITouch 事件。
 
 #import "JHTouch.h"
 
@@ -120,16 +120,6 @@ static void JHLoadIOKitOnce(void) {
         : [NSString stringWithFormat:@"IOKit(%@) 符号齐全", from];
 }
 
-static double JHTimebase(void) {
-    static double tb = 0;
-    if (tb <= 0) {
-        mach_timebase_info_data_t info;
-        mach_timebase_info(&info);
-        tb = (double)info.numer / (double)info.denom / 1e9; // ticks -> 秒
-    }
-    return tb;
-}
-
 #if !TARGET_OS_SIMULATOR
 static JHIOHIDEventRef JHCreateHID(UITouch *touch) {
     if (!sCreateDigitizerEvent || !sSetIntValue || !sAppendEvent) return NULL;
@@ -239,21 +229,11 @@ static BOOL JHSendPhase(UITouch *touch, UIEvent *event) {
 }
 
 + (BOOL)longPressAtPoint:(CGPoint)point inWindow:(UIWindow *)window duration:(NSTimeInterval)duration {
-    return [self longPressAtPoint:point inWindow:window duration:duration actualDuration:NULL];
-}
-
-+ (BOOL)longPressAtPoint:(CGPoint)point
-                inWindow:(UIWindow *)window
-                duration:(NSTimeInterval)duration
-          actualDuration:(NSTimeInterval *)actual {
-    if (actual) *actual = 0;
     if (!NSThread.isMainThread) {
         __block BOOL ret = NO;
-        __block NSTimeInterval act = 0;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            ret = [self longPressAtPoint:point inWindow:window duration:duration actualDuration:&act];
+            ret = [self longPressAtPoint:point inWindow:window duration:duration];
         });
-        if (actual) *actual = act;
         return ret;
     }
 #if TARGET_OS_SIMULATOR
@@ -284,42 +264,22 @@ static BOOL JHSendPhase(UITouch *touch, UIEvent *event) {
     if (JHHas(touch, @"setTimestamp:")) [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
     [touch setPhase:UITouchPhaseBegan];
 
-    const double tb = JHTimebase();
-    const uint64_t t0 = mach_absolute_time();
     if (!JHSendPhase(touch, event)) return NO;
 
-    const uint64_t ticks = (uint64_t)(duration / tb);
-    const uint64_t deadline = t0 + ticks;
-    const uint64_t fineWindow = (uint64_t)(0.020 / tb);   // 最后 20ms 细粒度
-    NSTimeInterval lastStationary = 0;
-
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:duration];
     for (;;) {
-        uint64_t now = mach_absolute_time();
-        if (now >= deadline) break;
-        uint64_t remain = deadline - now;
-        double remainSec = (double)remain * tb;
-        double slice = remainSec > 0.020 ? 0.010 : (remainSec > 0.004 ? 0.002 : remainSec * 0.4 + 0.0002);
+        NSTimeInterval remain = [deadline timeIntervalSinceNow];
+        if (remain <= 0) break;
+        NSTimeInterval slice = remain > 0.012 ? 0.012 : remain;
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, false);
-
-        now = mach_absolute_time();
-        if (now >= deadline) break;
-        // 保持按住：每 ~10ms 发一次 Stationary，避免事件太密
-        if ((double)(now - t0) * tb - lastStationary >= 0.008) {
-            lastStationary = (double)(now - t0) * tb;
-            if (JHHas(touch, @"setTimestamp:")) [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
-            [touch setPhase:UITouchPhaseStationary];
-            JHSendPhase(touch, event);
-        }
-        (void)fineWindow;
+        if (JHHas(touch, @"setTimestamp:")) [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
+        [touch setPhase:UITouchPhaseStationary];
+        JHSendPhase(touch, event);
     }
 
-    // 到点立刻松手
-    uint64_t tRelease = mach_absolute_time();
     if (JHHas(touch, @"setTimestamp:")) [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
     [touch setPhase:UITouchPhaseEnded];
     JHSendPhase(touch, event);
-
-    if (actual) *actual = (double)(tRelease - t0) * tb;
     return YES;
 #endif
 }

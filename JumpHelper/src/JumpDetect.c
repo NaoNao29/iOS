@@ -1,13 +1,11 @@
-// JumpDetect.c — 跳一跳画面识别实现（纯 C）
+// JumpDetect.c — 跳一跳画面识别实现【v1.1.0 算法，原样恢复】
 //
 // 管线：
 //   1) 截图双线性缩放到 375 宽（归一化坐标系）。
-//   2) 模板掩码 SAD 找棋子；分数差时退回“深蓝紫窄高连通域”兜底。
-//   3) 目标方块：逐行取行背景中位数 → 找自上而下第一个明显不是背景的
-//      横向连续段（目标顶面上沿）→ 同色泛洪得到顶面包围盒 → 盒中心为目标中心。
-//   4) 额外输出 “脚下方块中心”(anchor)：用于落地误差反馈与自适应增益。
-//
-// 坐标系：一律归一化到 375 宽。距离单位 = 归一化像素。
+//   2) 模板掩码 SAD 找棋子（只比模板里的深色像素）；失败时深蓝紫连通域兜底。
+//   3) 目标方块：逐行取行背景中位数 → 第一个明显非背景横段（顶面上沿）→
+//      同色泛洪得顶面包围盒 → 盒中心。泛洪失败用上沿 +26px 估算。
+//   4) 距离 = 棋子底部中心 → 目标中心。按压秒 = 距离 × 系数 ÷ 375。
 
 #include "JumpDetect.h"
 #include "JumpTemplate.h"
@@ -20,42 +18,22 @@
 #define JH_MAX_NORM_H    1400
 #define JH_TPL_MASK_MAX  2048
 
-// ---- 棋子模板匹配 ----
+// ---- v1.1.0 阈值，一个都没动 ----
 #define JH_TPL_LUM_LIMIT      140
 #define JH_TPL_GOOD_SCORE     62.0f
-#define JH_TPL_SEARCH_X0      0.00f   // 棋子可能站在贴边的方块上，全宽搜索
-#define JH_TPL_SEARCH_X1      1.00f
-#define JH_TPL_SEARCH_Y0      0.18f
-#define JH_TPL_SEARCH_Y1      0.86f
-
-// ---- 目标方块 ----
-#define JH_TARGET_SCAN_Y0     0.22f
-#define JH_TARGET_SCAN_Y1     0.70f
+#define JH_TPL_SEARCH_X0      0.04f
+#define JH_TPL_SEARCH_X1      0.96f
+#define JH_TPL_SEARCH_Y0      0.22f
+#define JH_TPL_SEARCH_Y1      0.82f
+#define JH_TARGET_SCAN_Y0     0.24f
+#define JH_TARGET_SCAN_Y1     0.62f
 #define JH_TARGET_BG_DIFF     60
 #define JH_TARGET_MIN_RUN     6
 #define JH_TARGET_FACE_DIFF   45
-#define JH_TARGET_MIN_AREA    250   // 宽容：魔方单块贴纸/唱片圆盘也能收
-#define JH_TARGET_FALLBACK_DY 26    // 泛洪失败时，用上沿往下估算中心
-
-// ---- 脚下方块（anchor） ----
-#define JH_ANCHOR_SEEDS       3
-#define JH_ANCHOR_SEED_DY0    0.010f
-#define JH_ANCHOR_SEED_STEP   0.014f
-#define JH_ANCHOR_MIN_AREA    320
-#define JH_ANCHOR_MIN_BW      0.16f
-#define JH_ANCHOR_MAX_BW      0.88f
-#define JH_ANCHOR_MAX_BH      0.30f
-#define JH_ANCHOR_MAX_DX      0.28f
-
+#define JH_TARGET_MIN_AREA    250
+#define JH_TARGET_FALLBACK_DY 26
 #define JH_MIN_DISTANCE       25.0f
 #define JH_MAX_DISTANCE       700.0f
-
-typedef struct { int x0, y0, x1, y1; } JHRect;
-
-#ifndef JH_MIN
-#define JH_MIN(a, b) ((a) < (b) ? (a) : (b))
-#define JH_MAX(a, b) ((a) > (b) ? (a) : (b))
-#endif
 
 static unsigned char s_ready = 0;
 static int s_tplN = 0;
@@ -134,7 +112,7 @@ static int JHNormalize(const uint8_t *rgba, int w, int h) {
     return 1;
 }
 
-/* ---------------- 棋子：模板掩码 SAD ---------------- */
+// ---------------- 模板匹配找棋子 ----------------
 
 static int JHTemplateSAD(int tx, int ty) {
     const unsigned char *base = s_norm + (size_t)ty * JH_NORM_W * 3 + (size_t)tx * 3;
@@ -182,7 +160,7 @@ static int JHTemplateFind(int *outX, int *outY, float *outScore) {
     return 1;
 }
 
-/* ---------------- 棋子兜底：深蓝紫连通域 ---------------- */
+// ---------------- 深蓝紫色块兜底找棋子 ----------------
 
 static inline int JHIsPieceColor(const unsigned char *p) {
     int r = p[0], g = p[1], b = p[2];
@@ -192,8 +170,8 @@ static inline int JHIsPieceColor(const unsigned char *p) {
 
 static int JHBlobFindPiece(float *boxX, float *boxY, float *boxW, float *boxH) {
     const int W = s_normW, H = s_normH;
-    int sy0 = (int)(H * 0.20f), sy1 = (int)(H * 0.88f);
-    int sx0 = 0, sx1 = W - 1;
+    int sy0 = (int)(H * 0.24f), sy1 = (int)(H * 0.86f);
+    int sx0 = (int)(W * 0.05f), sx1 = (int)(W * 0.95f);
     if (sy1 >= H) sy1 = H - 1;
     if (sx1 >= W) sx1 = W - 1;
     memset(s_seen, 0, (size_t)W * H);
@@ -252,130 +230,7 @@ static int JHBlobFindPiece(float *boxX, float *boxY, float *boxW, float *boxH) {
     return 1;
 }
 
-/* ---------------- 通用：同色泛洪 ---------------- */
-
-static inline int JHInRect(int x, int y, int x0, int y0, int x1, int y1) {
-    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
-}
-
-// 从 (sx,sy) 泛洪；跳过 [ex0..ex1][ey0..ey1]；行范围 [yMin,yMax]；宽高上限 [maxW,maxH]
-static int JHFlood(int sx, int sy, int diffTh, int yMin, int yMax,
-                   int ex0, int ey0, int ex1, int ey1,
-                   int maxW, int maxH, JHRect *out) {
-    const int W = s_normW, H = s_normH;
-    if (sx < 0 || sx >= W || sy < 0 || sy >= H) return 0;
-    if (yMin < 0) yMin = 0;
-    if (yMax > H - 1) yMax = H - 1;
-    if (yMin > yMax) return 0;
-    if (JHInRect(sx, sy, ex0, ey0, ex1, ey1)) return 0;
-
-    const unsigned char *sp = &s_norm[((size_t)sy * W + sx) * 3];
-    const int tr = sp[0], tg = sp[1], tb = sp[2];
-
-    memset(s_seen, 0, (size_t)W * H);
-    int top = 0;
-    const int start = sy * W + sx;
-    s_stack[top++] = start;
-    s_seen[start] = 1;
-    int count = 0, minX = W, maxX = -1, minY = H, maxY = -1;
-    while (top > 0) {
-        int cur = s_stack[--top];
-        int cx = cur % W, cy = cur / W;
-        const unsigned char *p = &s_norm[(size_t)cur * 3];
-        int d = abs((int)p[0] - tr) + abs((int)p[1] - tg) + abs((int)p[2] - tb);
-        if (d > diffTh) continue;
-        count++;
-        if (count > 90000) return 0;
-        if (cx < minX) minX = cx;
-        if (cx > maxX) maxX = cx;
-        if (cy < minY) minY = cy;
-        if (cy > maxY) maxY = cy;
-        if (maxX - minX + 1 > maxW || maxY - minY + 1 > maxH) return 0;
-        int nbs[4] = { cur - 1, cur + 1, cur - W, cur + W };
-        for (int k = 0; k < 4; k++) {
-            int nx = cx + (k == 0 ? -1 : (k == 1 ? 1 : 0));
-            int ny = cy + (k == 2 ? -1 : (k == 3 ? 1 : 0));
-            if (nx < 0 || nx >= W || ny < yMin || ny > yMax) continue;
-            if (JHInRect(nx, ny, ex0, ey0, ex1, ey1)) continue;
-            int ni = nbs[k];
-            if (s_seen[ni]) continue;
-            s_seen[ni] = 1;
-            s_stack[top++] = ni;
-        }
-    }
-    if (count < 1) return 0;
-    out->x0 = minX; out->y0 = minY; out->x1 = maxX; out->y1 = maxY;
-    return 1;
-}
-
-/* ---------------- 脚下方块中心（anchor） ---------------- */
-
-// 在棋子脚底下方找它站着的那块方块顶面，返回顶面中心。
-// 用于“落地误差反馈”，从而做自适应增益。
-static int JHFindAnchor(float pieceCx, float pieceBottomY,
-                        int ex0, int ey0, int ex1, int ey1,
-                        float *outX, float *outY) {
-    const int W = s_normW, H = s_normH;
-    const int minBw = (int)(W * JH_ANCHOR_MIN_BW);
-    const int maxBw = (int)(W * JH_ANCHOR_MAX_BW);
-    const int maxBh = (int)(H * JH_ANCHOR_MAX_BH);
-    const int maxDx = (int)(W * JH_ANCHOR_MAX_DX);
-    const int yMin = (int)(pieceBottomY - H * 0.03f);
-    const int yMax = (int)(pieceBottomY + H * 0.26f);
-
-    int sx = (int)lroundf(pieceCx);
-    if (sx < 2) sx = 2;
-    if (sx > W - 3) sx = W - 3;
-
-    int bestArea = -1;
-    JHRect best = {0, 0, 0, 0};
-
-    for (int k = 0; k < JH_ANCHOR_SEEDS; k++) {
-        int sy = (int)(pieceBottomY + (JH_ANCHOR_SEED_DY0 + (float)k * JH_ANCHOR_SEED_STEP) * (float)H);
-        if (sy < yMin) sy = yMin;
-        if (sy > yMax) break;
-        if (JHInRect(sx, sy, ex0, ey0, ex1, ey1)) {
-            sy = ey1 + 3;
-            if (sy > yMax) break;
-        }
-        if (sy < 0 || sy >= H) continue;
-
-        // 注意：不能用“左右 9px 是不是同色”判断脚下是否空白 ——
-        // 站在大方块顶面中央时左右 9px 仍是方块本身，颜色一致（dbg≈0），
-        // 会把真正有效的种子全部否掉（v1.2.0 的 anchor 大面积失效就是这个原因）。
-        // 改为：直接泛洪，用后面的宽度/高度/面积/中心偏差做校验。
-
-        JHRect box;
-        if (!JHFlood(sx, sy, JH_TARGET_FACE_DIFF, yMin, yMax,
-                     ex0, ey0, ex1, ey1, maxBw, maxBh, &box)) continue;
-        int bw = box.x1 - box.x0 + 1, bh = box.y1 - box.y0 + 1;
-        if (bw < minBw || bw > maxBw || bh > maxBh) continue;
-        int area = bw * bh;
-        if (area < JH_ANCHOR_MIN_AREA) continue;
-        float cx = (float)(box.x0 + box.x1) * 0.5f;
-        if (fabsf(cx - pieceCx) > (float)maxDx) continue;
-        if (area > bestArea) { bestArea = area; best = box; }
-    }
-    if (bestArea < 0) return 0;
-
-    // 有效性校验：棋子的脚必须真的落在这块顶面的包围盒上。
-    // 没有这一步，画面里同色的相邻方块会被泛洪并进来，anchor 量到隔壁块，
-    // 落地偏差就出现 -95 / +44 这种超过整块宽度的假值（v1.3.2 的 CSV 就是这样）。
-    {
-        int feetX = (int)lroundf(pieceCx);
-        int feetY = (int)lroundf(pieceBottomY);
-        int padX = 4;
-        int padYup = 12, padYdown = 12;
-        if (feetX < best.x0 + padX || feetX > best.x1 - padX) return 0;
-        if (feetY < best.y0 - padYup || feetY > best.y1 + padYdown) return 0;
-    }
-
-    *outX = (float)(best.x0 + best.x1) * 0.5f;
-    *outY = (float)(best.y0 + best.y1) * 0.5f;
-    return 1;
-}
-
-/* ---------------- 目标方块 ---------------- */
+// ---------------- 目标方块定位 ----------------
 
 static int JHMedian3(int *a, int n) {
     for (int i = 1; i < n; i++) {
@@ -386,7 +241,8 @@ static int JHMedian3(int *a, int n) {
     return a[n / 2];
 }
 
-static void JHRowBackground(int y, int ex0, int ex1, int *bgR, int *bgG, int *bgB) {
+static void JHRowBackground(int y, int ex0, int ex1,
+                            int *bgR, int *bgG, int *bgB) {
     int rs[128], gs[128], bs[128], n = 0;
     const unsigned char *row = &s_norm[(size_t)y * s_normW * 3];
     for (int x = 0; x < s_normW && n < 128; x += 4) {
@@ -402,15 +258,14 @@ static void JHRowBackground(int y, int ex0, int ex1, int *bgR, int *bgG, int *bg
     *bgB = JHMedian3(bs, n);
 }
 
-static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
-                        float *outX, float *outY,
-                        float *obx, float *oby, float *obw, float *obh,
-                        int *outConfident) {
+static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float pieceBoxH,
+                        float *outX, float *outY, float *outBoxX, float *outBoxY,
+                        float *outBoxW, float *outBoxH, int *outConfident) {
     const int W = s_normW, H = s_normH;
-    const int ex0 = (int)floorf(pbx) - 6;
-    const int ex1 = (int)ceilf(pbx + pbw) + 6;
-    const int ey0 = (int)floorf(pby) - 6;
-    const int ey1 = (int)ceilf(pby + pbh) + 6;
+    const int ex0 = (int)floorf(pieceBoxX) - 6;
+    const int ex1 = (int)ceilf(pieceBoxX + pieceBoxW) + 6;
+    const int ey0 = (int)floorf(pieceBoxY) - 6;
+    const int ey1 = (int)ceilf(pieceBoxY + pieceBoxH) + 6;
 
     int seedX = -1, seedY = -1;
     const int yStart = (int)(H * JH_TARGET_SCAN_Y0);
@@ -426,7 +281,7 @@ static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
                 const unsigned char *p = &row[x * 3];
                 int d = abs((int)p[0] - bgR) + abs((int)p[1] - bgG) + abs((int)p[2] - bgB);
                 fg = d > JH_TARGET_BG_DIFF;
-                if (JHInRect(x, y, ex0, ey0, ex1, ey1)) fg = 0;
+                if (x >= ex0 && x <= ex1 && y >= ey0 && y <= ey1) fg = 0;
             }
             if (fg) {
                 if (run == 0) runStart = x;
@@ -445,44 +300,74 @@ static int JHTargetFind(float pbx, float pby, float pbw, float pbh,
 
     int sx = seedX, sy = seedY + 4;
     if (sy >= H) sy = H - 1;
-    if (JHInRect(sx, sy, ex0, ey0, ex1, ey1)) {
+    if (sx >= ex0 && sx <= ex1 && sy >= ey0 && sy <= ey1) {
         sx = ex1 + 4;
         if (sx >= W) return 0;
-        if (JHInRect(sx, sy, ex0, ey0, ex1, ey1)) return 0;
+        if (sx >= ex0 && sx <= ex1 && sy >= ey0 && sy <= ey1) return 0;
     }
+    const unsigned char *sp = &s_norm[((size_t)sy * W + sx) * 3];
+    const int tr = sp[0], tg = sp[1], tb = sp[2];
 
     int yLimit = seedY + (int)(H * 0.22f);
     if (yLimit >= H) yLimit = H - 1;
-    int yMin = seedY - 2;
-    if (yMin < 0) yMin = 0;
+    int yMin = seedY - 2; if (yMin < 0) yMin = 0;
 
-    JHRect box;
-    if (JHFlood(sx, sy, JH_TARGET_FACE_DIFF, yMin, yLimit,
-                ex0, ey0, ex1, ey1, (int)(W * 0.88f), (int)(H * 0.36f), &box)) {
-        int bw = box.x1 - box.x0 + 1, bh = box.y1 - box.y0 + 1;
-        if (bw * bh >= JH_TARGET_MIN_AREA) {
-            *outX = (float)(box.x0 + box.x1) * 0.5f;
-            *outY = (float)(box.y0 + box.y1) * 0.5f;
-            *obx = (float)box.x0; *oby = (float)box.y0;
-            *obw = (float)bw; *obh = (float)bh;
-            *outConfident = 1;
-            return 1;
+    memset(s_seen, 0, (size_t)W * H);
+    int count = 0, minX = W, maxX = -1, minY = H, maxY = -1;
+    int sp2 = 0;
+    int startIdx = sy * W + sx;
+    s_stack[sp2++] = startIdx;
+    s_seen[startIdx] = 1;
+    int aborted = 0;
+    while (sp2 > 0) {
+        int cur = s_stack[--sp2];
+        int cx = cur % W, cy = cur / W;
+        const unsigned char *p = &s_norm[(size_t)cur * 3];
+        int d = abs((int)p[0] - tr) + abs((int)p[1] - tg) + abs((int)p[2] - tb);
+        if (d > JH_TARGET_FACE_DIFF) continue;
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        if (count > 90000) { aborted = 1; break; }
+        int nbs[4] = { cur - 1, cur + 1, cur - W, cur + W };
+        for (int k = 0; k < 4; k++) {
+            int nx = cx + (k == 0 ? -1 : (k == 1 ? 1 : 0));
+            int ny = cy + (k == 2 ? -1 : (k == 3 ? 1 : 0));
+            if (nx < 0 || nx >= W || ny < yMin || ny > yLimit) continue;
+            if (nx >= ex0 && nx <= ex1 && ny >= ey0 && ny <= ey1) continue;
+            int ni = nbs[k];
+            if (s_seen[ni]) continue;
+            s_seen[ni] = 1;
+            s_stack[sp2++] = ni;
         }
     }
 
-    // 特殊方块（魔方 3×3 贴纸 / 唱片圆盘 / 贴纸盒）：顶面不是单一颜色，
-    // 泛洪框不住整块，用顶面上沿往下 JH_TARGET_FALLBACK_DY 估算中心。
-    *outX = (float)seedX;
-    *outY = (float)seedY + (float)JH_TARGET_FALLBACK_DY;
-    *obx = (float)seedX - 15.0f;
-    *oby = (float)seedY;
-    *obw = 30.0f;
-    *obh = (float)JH_TARGET_FALLBACK_DY * 2.0f;
-    *outConfident = 0;
+    int bw = maxX - minX + 1, bh = maxY - minY + 1;
+    if (!aborted && count >= JH_TARGET_MIN_AREA &&
+        bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
+        *outX = (float)(minX + maxX) / 2.0f;
+        *outY = (float)(minY + maxY) / 2.0f;
+        *outBoxX = (float)minX;
+        *outBoxY = (float)minY;
+        *outBoxW = (float)bw;
+        *outBoxH = (float)bh;
+        *outConfident = 1;
+    } else {
+        // 泛洪不可靠：用上沿估算中心
+        *outX = (float)seedX;
+        *outY = (float)seedY + (float)JH_TARGET_FALLBACK_DY;
+        *outBoxX = (float)seedX - 15.0f;
+        *outBoxY = (float)seedY;
+        *outBoxW = 30.0f;
+        *outBoxH = (float)JH_TARGET_FALLBACK_DY * 2.0f;
+        *outConfident = 0;
+    }
     return 1;
 }
 
-/* ---------------- 对外入口 ---------------- */
+// ---------------- 对外入口 ----------------
 
 int JHDetectRGBA(const uint8_t *rgba, int width, int height, JHDetectResult *out) {
     if (!out) return 0;
@@ -490,7 +375,6 @@ int JHDetectRGBA(const uint8_t *rgba, int width, int height, JHDetectResult *out
     JHDetectInit();
     if (!JHNormalize(rgba, width, height)) return 0;
 
-    // 棋子
     int tx = 0, ty = 0;
     float score = 1e9f;
     int havePiece = 0;
@@ -504,25 +388,18 @@ int JHDetectRGBA(const uint8_t *rgba, int width, int height, JHDetectResult *out
         havePiece = 1;
         source = 0;
     } else {
-        float fx, fy, fw, fh;
-        if (JHBlobFindPiece(&fx, &fy, &fw, &fh)) {
-            bx = fx; by = fy; bw = fw; bh = fh;
-            px = fx + fw * 0.5f;
-            py = fy + fh;
+        float fbX, fbY, fbW, fbH;
+        if (JHBlobFindPiece(&fbX, &fbY, &fbW, &fbH)) {
+            bx = fbX; by = fbY; bw = fbW; bh = fbH;
+            px = fbX + fbW * 0.5f;
+            py = fbY + fbH;
             havePiece = 1;
             source = 1;
         }
     }
     if (!havePiece) return 0;
 
-    // 脚下方块中心（anchor）
-    int ax0 = (int)floorf(bx) - 6, ay0 = (int)floorf(by) - 6;
-    int ax1 = (int)ceilf(bx + bw) + 6, ay1 = (int)ceilf(by + bh) + 6;
-    float anchorX = px, anchorY = py;
-    int anchorOk = JHFindAnchor(px, py, ax0, ay0, ax1, ay1, &anchorX, &anchorY);
-
-    // 目标
-    float gx, gy, gbx, gby, gbw, gbh;
+    float gx = 0, gy = 0, gbx = 0, gby = 0, gbw = 0, gbh = 0;
     int confident = 0;
     if (!JHTargetFind(bx, by, bw, bh, &gx, &gy, &gbx, &gby, &gbw, &gbh, &confident)) return 0;
 
@@ -532,15 +409,11 @@ int JHDetectRGBA(const uint8_t *rgba, int width, int height, JHDetectResult *out
     out->ok = 1;
     out->pieceSource = source;
     out->targetConfident = confident;
-    out->anchorConfident = anchorOk;
     out->pieceScore = score;
     out->pieceX = px; out->pieceY = py;
     out->pieceBoxX = bx; out->pieceBoxY = by; out->pieceBoxW = bw; out->pieceBoxH = bh;
-    out->anchorX = anchorX; out->anchorY = anchorY;
     out->targetX = gx; out->targetY = gy;
     out->targetBoxX = gbx; out->targetBoxY = gby; out->targetBoxW = gbw; out->targetBoxH = gbh;
     out->distance = dist;
-    out->dx = gx - px;
-    out->dy = gy - py;
     return 1;
 }

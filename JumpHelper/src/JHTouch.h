@@ -1,23 +1,17 @@
-// JHTouch.h — 进程内触摸注入（不依赖越狱触碰库）
+// JHTouch.h — 进程内触摸注入（v1.1.0 接口）
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface JHTouch : NSObject
 
-/// 当前系统上必需的私有 UITouch/UIEvent 接口是否齐全（可选接口缺失不影响）。
+/// 必需私有 UITouch/UIEvent 接口是否齐全。
 + (BOOL)isAvailable;
 
-/// 能力探测明细，失败时直接展示给用户，便于定位是哪个符号缺失。
+/// 能力探测明细。
 + (NSString *)diagnostics;
 
-/// 长按注入。actual 非空时回填真实按压秒数（用于补偿计时误差）。
-+ (BOOL)longPressAtPoint:(CGPoint)point
-                inWindow:(UIWindow *)window
-                duration:(NSTimeInterval)duration
-          actualDuration:(nullable NSTimeInterval *)actual;
-
-/// 只要结果、不关心实测时长的便捷入口。
+/// 在主线程对 window 的 point 发起一次按下—保持 duration 秒—抬起的长按。
 + (BOOL)longPressAtPoint:(CGPoint)point inWindow:(UIWindow *)window duration:(NSTimeInterval)duration;
 
 @end
