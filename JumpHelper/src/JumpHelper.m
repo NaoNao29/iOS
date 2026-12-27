@@ -22,7 +22,7 @@ static const CGFloat kJHNormWidth = 375.0;
 static const CGFloat kJHDefaultCoeff = 1.45;   // 按压秒 = 距离 × 系数 ÷ 375
 static const CGFloat kJHMinCoeff = 0.60;
 static const CGFloat kJHMaxCoeff = 3.00;
-static const NSTimeInterval kJHSettleAfterPress = 2.05;
+static const NSTimeInterval kJHSettleAfterPress = 2.05;   // 留足落稳+计分：特殊方块停留≥2s 才有加分
 
 static NSString *const kJHKeyCoeff   = @"DSHJumpHelper.coeff";
 static NSString *const kJHKeyUI      = @"DSHJumpHelper.ui";
@@ -121,6 +121,13 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
 @property (nonatomic, strong) UILabel *recentLabel;
 @property (nonatomic, copy) NSString *lastInfo;
 @property (nonatomic, assign) int jumpCount;
+@property (nonatomic, assign) BOOL showStatusLine;   // 运行中：识别 → 按压
+@property (nonatomic, assign) BOOL showJumpIndex;    // 第 N 跳
+@property (nonatomic, assign) BOOL showDistance;     // 距离 XX
+@property (nonatomic, assign) BOOL showPressTime;    // 按压 XX 秒
+@property (nonatomic, assign) BOOL showCoeffInfo;    // 系数 XX
+@property (nonatomic, assign) double lastDist;
+@property (nonatomic, assign) double lastPress;
 @property (nonatomic, assign) CGFloat coeff;
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) kJHUIState uiState;
@@ -168,6 +175,11 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
         if (st < kJHUIHidden || st > kJHPanel) st = kJHPanel;
         _uiState = (kJHUIState)st;
         _lastInfo = @"第 0 跳：还没跳。";
+        _showStatusLine = ([d objectForKey:@"DSHJumpHelper.showStatus"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showStatus"];
+        _showJumpIndex  = ([d objectForKey:@"DSHJumpHelper.showIdx"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showIdx"];
+        _showDistance   = ([d objectForKey:@"DSHJumpHelper.showDist"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showDist"];
+        _showPressTime  = ([d objectForKey:@"DSHJumpHelper.showPress"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showPress"];
+        _showCoeffInfo  = ([d objectForKey:@"DSHJumpHelper.showCoeff"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showCoeff"];
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(bootstrap)
@@ -351,10 +363,22 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:glass];
     [panel sendSubviewToBack:glass];
 
+    // 玻璃本身很透，浅色背景下白字看不清 → 叠一层深色 tint 压暗
+    UIView *tint = [[UIView alloc] initWithFrame:panel.bounds];
+    tint.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.55];
+    tint.userInteractionEnabled = NO;
+    tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [panel addSubview:tint];
+
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L6";
+    title.text = @"跳跳侠 v1.1.0+L8";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    title.userInteractionEnabled = YES;
+    UILongPressGestureRecognizer *titleLP =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onPillLongPress:)];
+    titleLP.minimumPressDuration = 0.45;
+    [title addGestureRecognizer:titleLP];
     [panel addSubview:title];
 
     UIButton *minBtn = [self mkSmall:@"缩小" w:44];
@@ -428,7 +452,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     pan.cancelsTouchesInView = NO;
     [panel addGestureRecognizer:pan];
 
-    // 缩小后的胶囊
+    // 缩小后：胶囊（104×32），和之前一样
     UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
     pill.backgroundColor = [UIColor clearColor];
     pill.layer.cornerRadius = 16;
@@ -448,6 +472,12 @@ static const void *kJHGestureKey = &kJHGestureKey;
     pillGlass.clipsToBounds = YES;
     [pill addSubview:pillGlass];
     [pill sendSubviewToBack:pillGlass];
+
+    UIView *pillTint = [[UIView alloc] initWithFrame:pill.bounds];
+    pillTint.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.55];
+    pillTint.userInteractionEnabled = NO;
+    pillTint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [pill addSubview:pillTint];
 
     UILabel *pt = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
     pt.tag = 1001;
@@ -529,6 +559,83 @@ static const void *kJHGestureKey = &kJHGestureKey;
 - (void)onCloseTapped    { [self setUIState:kJHUIHidden]; }
 - (void)onPillTapped     { [self setUIState:kJHPanel]; }
 
+- (void)onPillLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    if (@available(iOS 10.0, *)) {
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    }
+    [self showInfoOptions];
+}
+
+// 长按「跳跳侠」弹出：5 个信息项各自 隐藏/显示
+- (void)showInfoOptions {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self showInfoOptions]; }); return; }
+    UIViewController *vc = self.overlayVC;
+    if (!vc) return;
+    if (vc.presentedViewController) {
+        [vc.presentedViewController dismissViewControllerAnimated:NO completion:^{ [self showInfoOptions]; }];
+        return;
+    }
+
+    NSArray<NSArray *> *items = @[
+        @[@"运行中：识别 → 按压", @(self.showStatusLine)],
+        @[@"第 N 跳",            @(self.showJumpIndex)],
+        @[@"距离 XX",            @(self.showDistance)],
+        @[@"按压 XX 秒",         @(self.showPressTime)],
+        @[@"系数 XX",            @(self.showCoeffInfo)],
+    ];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"显示 / 隐藏"
+                                                              message:@"点一项切换"
+                                                       preferredStyle:UIAlertControllerStyleActionSheet];
+    for (int i = 0; i < items.count; i++) {
+        NSString *name = items[i][0];
+        BOOL on = [items[i][1] boolValue];
+        NSString *title = [NSString stringWithFormat:@"%@  %@", name, on ? @"（显示中，点此隐藏）" : @"（已隐藏，点此显示）"];
+        __weak typeof(self) weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [weakSelf toggleInfoItem:i];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"全部显示" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf setAllInfoVisible:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"全部隐藏" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [weakSelf setAllInfoVisible:NO];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)toggleInfoItem:(int)i {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    switch (i) {
+        case 0: self.showStatusLine = !self.showStatusLine; [d setBool:self.showStatusLine forKey:@"DSHJumpHelper.showStatus"]; break;
+        case 1: self.showJumpIndex = !self.showJumpIndex;  [d setBool:self.showJumpIndex forKey:@"DSHJumpHelper.showIdx"]; break;
+        case 2: self.showDistance = !self.showDistance;    [d setBool:self.showDistance forKey:@"DSHJumpHelper.showDist"]; break;
+        case 3: self.showPressTime = !self.showPressTime;  [d setBool:self.showPressTime forKey:@"DSHJumpHelper.showPress"]; break;
+        case 4: self.showCoeffInfo = !self.showCoeffInfo;  [d setBool:self.showCoeffInfo forKey:@"DSHJumpHelper.showCoeff"]; break;
+        default: break;
+    }
+    [d synchronize];
+    [self refreshLabels];
+}
+
+- (void)setAllInfoVisible:(BOOL)on {
+    self.showStatusLine = on; self.showJumpIndex = on; self.showDistance = on;
+    self.showPressTime = on; self.showCoeffInfo = on;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setBool:on forKey:@"DSHJumpHelper.showStatus"];
+    [d setBool:on forKey:@"DSHJumpHelper.showIdx"];
+    [d setBool:on forKey:@"DSHJumpHelper.showDist"];
+    [d setBool:on forKey:@"DSHJumpHelper.showPress"];
+    [d setBool:on forKey:@"DSHJumpHelper.showCoeff"];
+    [d synchronize];
+    [self refreshLabels];
+}
+
 - (void)onPan:(UIPanGestureRecognizer *)gr {
     UIView *v = gr.view;
     if ((v == self.panel && self.panel.hidden) || (v == self.pill && self.pill.hidden)) return;
@@ -559,17 +666,25 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.coeff];
     UILabel *pt = (UILabel *)[self.pill viewWithTag:1001];
     pt.text = [NSString stringWithFormat:@"跳 %.2f", self.coeff];
-
     BOOL run = self.running;
     [self.toggleButton setTitle:(run ? @"停止" : @"自动跳") forState:UIControlStateNormal];
     self.toggleButton.backgroundColor = run
         ? [UIColor colorWithRed:0.85 green:0.20 blue:0.18 alpha:0.96]
         : [UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96];
 
+    self.statusLabel.hidden = !self.showStatusLine;
     self.statusLabel.text = run
         ? @"运行中：识别 → 按压"
         : ([JHTouch isAvailable] ? @"就绪（三指长按屏幕呼出面板）" : @"触摸注入不可用，点自动跳看原因");
-    self.recentLabel.text = self.lastInfo.length ? self.lastInfo : @"第 0 跳：还没跳。";
+
+    // 第 N 跳 / 距离 / 按压 / 系数：各自独立显示开关
+    NSMutableArray *parts = [NSMutableArray array];
+    if (self.showJumpIndex) [parts addObject:[NSString stringWithFormat:@"第 %d 跳", _jumpCount]];
+    if (self.showDistance)  [parts addObject:[NSString stringWithFormat:@"距离 %.0f", self.lastDist]];
+    if (self.showPressTime) [parts addObject:[NSString stringWithFormat:@"按压 %.3f 秒", self.lastPress]];
+    if (self.showCoeffInfo) [parts addObject:[NSString stringWithFormat:@"系数 %.2f", self.coeff]];
+    self.recentLabel.text = parts.count ? [parts componentsJoinedByString:@"   "] : @"";
+    self.recentLabel.hidden = (parts.count == 0);
 }
 
 - (void)setRecentInfo:(NSString *)text {
@@ -888,6 +1003,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
 // 失败时：立即存快照 + 写一行 FAIL 记录
 - (void)onJumpFailure:(JHJumpLog)last shot:(UIImage *)shot burst:(NSArray *)burst preShot:(UIImage *)preShot {
+    self.running = NO;   // 同步置位，避免主线程弹窗抢在前面造成「停不下来/再点无反应」
     NSString *reason = [self analyzeFailure:last];
     self.lastFailReason = reason;
 
@@ -1111,8 +1227,9 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 break;
             }
             _jumpCount++;
-            [self setRecentInfo:[NSString stringWithFormat:@"第 %d 跳：距离 %.0f  按压 %.3f 秒\n系数 %.2f",
-                                 _jumpCount, res.distance, press, coeffNow]];
+            self.lastDist = res.distance;
+            self.lastPress = press;
+            [self setRecentInfo:nil];
             pending.idx = jumpIdx++;
             pending.t = CACurrentMediaTime() - t0;
             pending.pieceX = res.pieceX;

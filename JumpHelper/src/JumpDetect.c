@@ -32,7 +32,7 @@
 #define JH_TARGET_FACE_DIFF   45
 #define JH_TARGET_MIN_AREA    250
 #define JH_TARGET_FALLBACK_DY 26
-#define JH_MIN_DISTANCE       25.0f
+#define JH_MIN_DISTANCE       55.0f
 #define JH_MAX_DISTANCE       700.0f
 
 static unsigned char s_ready = 0;
