@@ -258,6 +258,49 @@ static void JHRowBackground(int y, int ex0, int ex1,
     *bgB = JHMedian3(bs, n);
 }
 
+
+// 找包含 seedX 的最宽前景行（菱形顶面的水平中线）。
+// 用于顶面不纯色的方块（魔方 3×3 贴纸、黄色纸盒、灰色箱）：泛洪只能框到一部分，
+// 但「整行的前景宽度」在菱形中线处最大，直接给出中心。
+static int JHWidestRun(int seedX, int seedY, int yLimit, int ex0, int ey0, int ex1, int ey1,
+                       const int *bgR, const int *bgG, const int *bgB,
+                       int *outCx, int *outCy, int *outW) {
+    const int W = s_normW;
+    int bestW = 0, bestY = -1, bestCx = seedX;
+    for (int y = seedY; y <= yLimit && y < s_normH; y++) {
+        if (y >= ey0 && y <= ey1) continue;           // 与棋子重叠的行跳过
+        const unsigned char *row = &s_norm[(size_t)y * W * 3];
+        int r = bgR[y], g = bgG[y], b = bgB[y];
+        // 从 seedX 向左右扩，取包含 seedX 的前景段
+        int cx0 = seedX;
+        if (cx0 < 0 || cx0 >= W) break;
+        {
+            const unsigned char *p = &row[cx0 * 3];
+            if (abs((int)p[0] - r) + abs((int)p[1] - g) + abs((int)p[2] - b) <= JH_TARGET_BG_DIFF) {
+                continue;   // seedX 这一行不是前景（被贴纸缝/阴影打断）
+            }
+        }
+        int l = seedX, rr = seedX;
+        while (l - 1 >= 0) {
+            const unsigned char *p = &row[(l - 1) * 3];
+            if (abs((int)p[0] - r) + abs((int)p[1] - g) + abs((int)p[2] - b) <= JH_TARGET_BG_DIFF) break;
+            l--;
+        }
+        while (rr + 1 < W) {
+            const unsigned char *p = &row[(rr + 1) * 3];
+            if (abs((int)p[0] - r) + abs((int)p[1] - g) + abs((int)p[2] - b) <= JH_TARGET_BG_DIFF) break;
+            rr++;
+        }
+        int w = rr - l + 1;
+        if (w > bestW) { bestW = w; bestY = y; bestCx = (l + rr) / 2; }
+        // 宽度开始下降说明过了中线
+        if (bestW > 0 && w < bestW - 2) break;
+    }
+    if (bestW < 40 || bestY < 0) return 0;
+    *outCx = bestCx; *outCy = bestY; *outW = bestW;
+    return 1;
+}
+
 static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float pieceBoxH,
                         float *outX, float *outY, float *outBoxX, float *outBoxY,
                         float *outBoxW, float *outBoxH, int *outConfident) {
@@ -349,6 +392,26 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
     }
 
     int bw = maxX - minX + 1, bh = maxY - minY + 1;
+
+    // 泛洪框太小（魔方单块贴纸 32×18 之类）→ 用「最宽前景行」求真实中心
+    if (!aborted && (bw < 70 || bh < 30)) {
+        int bgR[2048], bgG[2048], bgB[2048];
+        int yLim = seedY + (int)(H * 0.25f);
+        if (yLim >= H) yLim = H - 1;
+        for (int yy = seedY; yy <= yLim && yy < 2048; yy++) JHRowBackground(yy, ex0, ex1, &bgR[yy], &bgG[yy], &bgB[yy]);
+        int cx = 0, cy = 0, wd = 0;
+        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, bgR, bgG, bgB, &cx, &cy, &wd)) {
+            *outX = (float)cx;
+            *outY = (float)cy;
+            *outBoxX = (float)(cx - wd / 2);
+            *outBoxY = (float)cy;
+            *outBoxW = (float)wd;
+            *outBoxH = (float)(wd * 0.58f);
+            *outConfident = 1;
+            return 1;
+        }
+    }
+
     if (!aborted && count >= JH_TARGET_MIN_AREA &&
         bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
         *outX = (float)(minX + maxX) / 2.0f;
@@ -367,7 +430,23 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         *outBoxH = (float)bh;
         *outConfident = 1;
     } else {
-        // 泛洪不可靠：用上沿估算中心
+        // 泛洪不可靠：先试最宽前景行
+        int bgR[2048], bgG[2048], bgB[2048];
+        int yLim = seedY + (int)(H * 0.25f);
+        if (yLim >= H) yLim = H - 1;
+        for (int yy = seedY; yy <= yLim && yy < 2048; yy++) JHRowBackground(yy, ex0, ex1, &bgR[yy], &bgG[yy], &bgB[yy]);
+        int cx = 0, cy = 0, wd = 0;
+        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, bgR, bgG, bgB, &cx, &cy, &wd)) {
+            *outX = (float)cx;
+            *outY = (float)cy;
+            *outBoxX = (float)(cx - wd / 2);
+            *outBoxY = (float)cy;
+            *outBoxW = (float)wd;
+            *outBoxH = (float)(wd * 0.58f);
+            *outConfident = 1;
+            return 1;
+        }
+        // 实在不行：用上沿估算中心
         *outX = (float)seedX;
         *outY = (float)seedY + (float)JH_TARGET_FALLBACK_DY;
         *outBoxX = (float)seedX - 15.0f;

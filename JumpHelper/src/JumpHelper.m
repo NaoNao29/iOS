@@ -88,6 +88,7 @@ typedef struct {
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UIButton *toggleButton;
+@property (nonatomic, strong) UIButton *minButton;
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UIButton *plusButton;
 @property (nonatomic, strong) UILabel *coeffLabel;
@@ -313,7 +314,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L4";
+    title.text = @"跳一跳助手 v1.1.0+L5";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -321,6 +322,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *minBtn = [self mkSmall:@"缩小" w:44];
     minBtn.frame = CGRectMake(PW - 44 - 58, 9, 44, 26);
     [minBtn addTarget:self action:@selector(onMinimizeTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.minButton = minBtn;
     [panel addSubview:minBtn];
 
     UIButton *closeBtn = [self mkSmall:@"关闭" w:44];
@@ -465,7 +467,16 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [self installOpenGesture];
 }
 
-- (void)onMinimizeTapped { [self setUIState:kJHPill]; }
+- (void)onMinimizeTapped {
+    // 胶囊出现在「缩小」按钮原来的位置（而不是固定到面板中心）
+    if (self.minButton) {
+        CGPoint c = [self.minButton convertPoint:CGPointMake(self.minButton.bounds.size.width / 2.0,
+                                                             self.minButton.bounds.size.height / 2.0)
+                                         toView:self.overlayWindow];
+        self.pill.center = [self clampCenter:c forView:self.pill];
+    }
+    [self setUIState:kJHPill];
+}
 - (void)onCloseTapped    { [self setUIState:kJHUIHidden]; }
 - (void)onPillTapped     { [self setUIState:kJHPanel]; }
 
