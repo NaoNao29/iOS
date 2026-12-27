@@ -1135,7 +1135,9 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
             // ③ 计算按压时长（含计时漂移补偿）
             const double dist = res.distance;
-            double pressReq = JHPressSeconds(dist, self.K, self.adaptEnabled, self.M);
+            const double targetW = res.targetBoxW;
+            const double zoomNow = JHZoomScale(targetW);
+            double pressReq = JHPressSecondsZ(dist, targetW, self.K, self.adaptEnabled, self.M);
             if (pressReq < 0.05) pressReq = 0.05;
             if (pressReq > 2.60) pressReq = 2.60;
 
