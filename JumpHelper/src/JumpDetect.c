@@ -268,12 +268,14 @@ static void JHRowBackground(int y, int ex0, int ex1,
 // 用于顶面不纯色的方块（魔方 3×3 贴纸、黄色纸盒、灰色箱）：泛洪只能框到一部分，
 // 但「整行的前景宽度」在菱形中线处最大，直接给出中心。
 static int JHWidestRun(int seedX, int seedY, int yLimit, int ex0, int ey0, int ex1, int ey1,
+                       int feetY,
                        const int *bgR, const int *bgG, const int *bgB,
                        int *outCx, int *outCy, int *outW) {
     const int W = s_normW;
     int bestW = 0, bestY = -1, bestCx = seedX;
     for (int y = seedY; y <= yLimit && y < s_normH; y++) {
         if (y >= ey0 && y <= ey1) continue;           // 与棋子重叠的行跳过
+        if (feetY > 0 && y > feetY - 6) break;        // 不越过棋子脚下往下找
         const unsigned char *row = &s_norm[(size_t)y * W * 3];
         int r = bgR[y], g = bgG[y], b = bgB[y];
         // 从 seedX 向左右扩，取包含 seedX 的前景段
@@ -468,7 +470,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         if (yLim >= H) yLim = H - 1;
         for (int yy = seedY; yy <= yLim && yy < 2048; yy++) JHRowBackground(yy, ex0, ex1, &bgR[yy], &bgG[yy], &bgB[yy]);
         int cx = 0, cy = 0, wd = 0;
-        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, bgR, bgG, bgB, &cx, &cy, &wd)) {
+        int feetY1 = (int)(pieceBoxY + pieceBoxH);
+        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, feetY1, bgR, bgG, bgB, &cx, &cy, &wd)) {
             *outX = (float)cx;
             *outY = (float)cy;
             *outBoxX = (float)(cx - wd / 2);
@@ -533,7 +536,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         if (yLim >= H) yLim = H - 1;
         for (int yy = seedY; yy <= yLim && yy < 2048; yy++) JHRowBackground(yy, ex0, ex1, &bgR[yy], &bgG[yy], &bgB[yy]);
         int cx = 0, cy = 0, wd = 0;
-        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, bgR, bgG, bgB, &cx, &cy, &wd)) {
+        int feetY2 = (int)(pieceBoxY + pieceBoxH);
+        if (JHWidestRun(seedX, seedY, yLim, ex0, ey0, ex1, ey1, feetY2, bgR, bgG, bgB, &cx, &cy, &wd)) {
             *outX = (float)cx;
             *outY = (float)cy;
             *outBoxX = (float)(cx - wd / 2);

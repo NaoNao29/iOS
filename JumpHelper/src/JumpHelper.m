@@ -404,7 +404,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:tint];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳跳侠 v1.1.0+L17";
+    title.text = @"跳跳侠 v1.1.0+L18";
     title.textColor = JHPrimaryTextColor();
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = YES;
