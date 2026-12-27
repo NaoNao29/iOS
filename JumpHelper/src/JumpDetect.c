@@ -345,7 +345,9 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
     }
 
     int bw = maxX - minX + 1, bh = maxY - minY + 1;
-    if (!aborted && count >= JH_TARGET_MIN_AREA &&
+    // 过小的框 = 魔方/贴纸/小字，不能当顶面（会误判中心）→ 交给「上沿+26」兜底
+    int boxUsable = (bw >= 55 && bh >= 24);
+    if (!aborted && count >= JH_TARGET_MIN_AREA && boxUsable &&
         bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
         *outX = (float)(minX + maxX) / 2.0f;
         *outY = (float)(minY + maxY) / 2.0f;

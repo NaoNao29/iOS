@@ -94,6 +94,7 @@ typedef struct {
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *recentLabel;
 @property (nonatomic, copy) NSString *lastInfo;
+@property (nonatomic, assign) int jumpCount;
 @property (nonatomic, assign) CGFloat coeff;
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) kJHUIState uiState;
@@ -140,7 +141,7 @@ typedef struct {
         NSInteger st = [d objectForKey:kJHKeyUI] ? [d integerForKey:kJHKeyUI] : kJHPanel;
         if (st < kJHUIHidden || st > kJHPanel) st = kJHPanel;
         _uiState = (kJHUIState)st;
-        _lastInfo = @"最近：还没跳。";
+        _lastInfo = @"第 0 跳：还没跳。";
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(bootstrap)
@@ -226,6 +227,13 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
 - (void)onThreeFingerLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateEnded) return;
+    // 震动反馈：呼出面板时给一次中等力度回弹，确认手势被识别到
+    if (@available(iOS 10.0, *)) {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen prepare];
+        [gen impactOccurred];
+    }
     [self setUIState:kJHPanel];
 }
 
@@ -305,7 +313,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L2";
+    title.text = @"跳一跳助手 v1.1.0+L3";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -501,12 +509,20 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.statusLabel.text = run
         ? @"运行中：识别 → 按压"
         : ([JHTouch isAvailable] ? @"就绪（三指长按屏幕呼出面板）" : @"触摸注入不可用，点自动跳看原因");
-    self.recentLabel.text = self.lastInfo.length ? self.lastInfo : @"最近：还没跳。";
+    self.recentLabel.text = self.lastInfo.length ? self.lastInfo : @"第 0 跳：还没跳。";
 }
 
 - (void)setRecentInfo:(NSString *)text {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lastInfo = text;
+        [self refreshLabels];
+    });
+}
+
+- (void)resetJumpCount {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        _jumpCount = 0;
+        self.lastInfo = @"第 0 跳：还没跳。";
         [self refreshLabels];
     });
 }
@@ -608,6 +624,17 @@ static UIImage *JHLegacyScreenImage(void) {
     return img;
 }
 
+// 低开销截图：afterScreenUpdates:NO（用于连拍，避免每跳 4 次重渲染导致卡顿）
+- (UIImage *)cheapSnapshot {
+    UIWindow *host = [self activeGameWindow];
+    if (!host) return nil;
+    UIGraphicsBeginImageContextWithOptions(host.bounds.size, NO, 1.0);
+    [host drawViewHierarchyInRect:host.bounds afterScreenUpdates:NO];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
 - (BOOL)detectImage:(UIImage *)image result:(JHDetectResult *)out {
     if (!image || !out) return NO;
     memset(out, 0, sizeof(*out));
@@ -682,7 +709,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     UIGraphicsEndImageContext();
     if (!out) return;
 
-    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [self documentsDir];
     if (dir.length) {
         [UIImagePNGRepresentation(out) writeToFile:[dir stringByAppendingPathComponent:@"JumpHelper_debug.png"]
                                        atomically:YES];
@@ -724,8 +751,18 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
 #pragma mark 诊断日志（完整记录 + 失败快照 + 原因分析）
 
+// 所有日志与图片都放在 Documents/JumpHelper/ 下，不再散落到 Documents 根目录
 - (NSString *)documentsDir {
-    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return nil;
+    NSString *dir = [docs stringByAppendingPathComponent:@"JumpHelper"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:dir]) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    }
+    return dir;
 }
 
 - (NSString *)stamp {
@@ -889,6 +926,8 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
         return;
     }
     [self beginSession];
+    _jumpCount = 0;
+    self.lastInfo = @"第 0 跳：刚开始";
     self.running = YES;
     [self refreshLabels];
     __weak typeof(self) weakSelf = self;
@@ -898,6 +937,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 - (void)runLoop {
     int failures = 0;
     int noMoveStreak = 0;
+    int tinyStreak = 0;
     JHDetectResult lastRes;
     memset(&lastRes, 0, sizeof(lastRes));
     BOOL haveLast = NO;
@@ -967,16 +1007,24 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
 
             // 结算页上的「418」这类小字会被当成目标框（例如 39×37）。
-            // 正常方块顶面在 375 归一化下宽 60~160、高 30~130。
-            if (res.targetConfident == 1 && (res.targetBoxW < 60 || res.targetBoxH < 30)) {
-                JHJumpLog failEntry;
-                memset(&failEntry, 0, sizeof(failEntry));
-                failEntry.idx = jumpIdx - 1;
-                failEntry.targetW = res.targetBoxW;
-                failEntry.targetH = res.targetBoxH;
-                failEntry.targetConfident = res.targetConfident;
-                [self onJumpFailure:failEntry shot:shot burst:self.burstFrames preShot:self.lastPreShot];
-                return;
+            // 但魔方的单块贴纸也会是小框（如 37×21）—— 两者不能一刀切。
+            // 规则：连续 2 次都是小框才判定为「结算页」并停止；单次小框照常继续。
+            BOOL tinyTarget = (res.targetConfident == 1 &&
+                               (res.targetBoxW < 60 || res.targetBoxH < 30));
+            if (tinyTarget) {
+                tinyStreak++;
+                if (tinyStreak >= 2) {
+                    JHJumpLog failEntry;
+                    memset(&failEntry, 0, sizeof(failEntry));
+                    failEntry.idx = jumpIdx - 1;
+                    failEntry.targetW = res.targetBoxW;
+                    failEntry.targetH = res.targetBoxH;
+                    failEntry.targetConfident = res.targetConfident;
+                    [self onJumpFailure:failEntry shot:shot burst:self.burstFrames preShot:self.lastPreShot];
+                    return;
+                }
+            } else {
+                tinyStreak = 0;
             }
 
             if (haveLast) {
@@ -1008,8 +1056,9 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 [self stopWithMessage:[NSString stringWithFormat:@"触摸注入失败，已停止。\n\n%@", [JHTouch diagnostics]]];
                 break;
             }
-            [self setRecentInfo:[NSString stringWithFormat:@"最近：距离 %.0f  按压 %.3f 秒\n系数 %.2f",
-                                 res.distance, press, coeffNow]];
+            _jumpCount++;
+            [self setRecentInfo:[NSString stringWithFormat:@"第 %d 跳：距离 %.0f  按压 %.3f 秒\n系数 %.2f",
+                                 _jumpCount, res.distance, press, coeffNow]];
             pending.idx = jumpIdx++;
             pending.t = CACurrentMediaTime() - t0;
             pending.pieceX = res.pieceX;
@@ -1029,14 +1078,15 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
             // 松手后按时间点连拍，抓「跳空」瞬间（不增加总耗时：仍然在 press+2.05 的等待里完成）
             {
+                // 只拍 2 帧，且用 afterScreenUpdates:NO 的低开销截图（防止游戏卡顿）
                 NSMutableArray *burst = [NSMutableArray array];
-                const NSTimeInterval marks[4] = {0.22, 0.45, 0.75, 1.10};
+                const NSTimeInterval marks[2] = {0.45, 1.00};
                 CFTimeInterval tRelease = CACurrentMediaTime();
-                for (int bi = 0; bi < 4; bi++) {
+                for (int bi = 0; bi < 2; bi++) {
                     NSTimeInterval wait = marks[bi] - (CACurrentMediaTime() - tRelease);
                     if (wait > 0) [NSThread sleepForTimeInterval:wait];
                     __block UIImage *bs = nil;
-                    dispatch_sync(dispatch_get_main_queue(), ^{ bs = [self snapshotGameWindow]; });
+                    dispatch_sync(dispatch_get_main_queue(), ^{ bs = [self cheapSnapshot]; });
                     if (bs) [burst addObject:bs];
                 }
                 self.burstFrames = burst;
