@@ -590,11 +590,11 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"显示 / 隐藏"
                                                               message:@"点一项切换"
                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
     for (int i = 0; i < items.count; i++) {
         NSString *name = items[i][0];
         BOOL on = [items[i][1] boolValue];
         NSString *title = [NSString stringWithFormat:@"%@  %@", name, on ? @"（显示中，点此隐藏）" : @"（已隐藏，点此显示）"];
-        __weak typeof(self) weakSelf = self;
         [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [weakSelf toggleInfoItem:i];
         }]];
