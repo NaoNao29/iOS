@@ -11,6 +11,7 @@
 #import <dlfcn.h>
 #import <math.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -47,6 +48,30 @@ typedef struct {
 } JHJumpLog;
 
 #define kJHLogCap 32
+
+#pragma mark - Liquid Glass 外观
+
+// iOS 26/27 的 UIGlassEffect（Liquid Glass）。运行时探测，老系统退回毛玻璃。
+static UIVisualEffect *JHLiquidGlassEffect(void) {
+    static UIVisualEffect *effect = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class glass = NSClassFromString(@"UIGlassEffect");
+        if (glass) {
+            // UIGlassEffect：iOS 26 起提供（有 UIGlassEffectStyleRegular / Clear）
+            id obj = [[glass alloc] init];
+            if ([glass respondsToSelector:NSSelectorFromString(@"effectWithStyle:")]) {
+                id (*call)(id, SEL, NSInteger) = (id (*)(id, SEL, NSInteger))objc_msgSend;
+                obj = call(glass, NSSelectorFromString(@"effectWithStyle:"), 0); // 0 = regular
+            }
+            if ([obj isKindOfClass:[UIVisualEffect class]]) effect = (UIVisualEffect *)obj;
+        }
+        if (!effect) {
+            effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+        }
+    });
+    return effect;
+}
 
 #pragma mark - 穿透式悬浮层
 
@@ -227,7 +252,8 @@ static const void *kJHGestureKey = &kJHGestureKey;
 }
 
 - (void)onThreeFingerLongPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateEnded) return;
+    // 三指按住达到 0.5 秒（Began）就立刻呼出面板，不需要等手松开
+    if (g.state != UIGestureRecognizerStateBegan) return;
     // 震动反馈：呼出面板时给一次中等力度回弹，确认手势被识别到
     if (@available(iOS 10.0, *)) {
         UIImpactFeedbackGenerator *gen =
@@ -305,16 +331,28 @@ static const void *kJHGestureKey = &kJHGestureKey;
     const CGFloat PW = 300, PH = 192;
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, PW, PH)];
-    panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.90];
-    panel.layer.cornerRadius = 16;
-    panel.layer.borderWidth = 0.5;
-    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    panel.backgroundColor = [UIColor clearColor];   // 液态玻璃自带半透明
+    panel.layer.cornerRadius = 22;
+    panel.layer.cornerCurve = kCACornerCurveContinuous;
+    panel.layer.borderWidth = 0.8;
+    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
     panel.clipsToBounds = YES;
     panel.userInteractionEnabled = YES;
     self.panel = panel;
 
+    // iOS 26/27 液态玻璃背景（老系统退回毛玻璃）
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:JHLiquidGlassEffect()];
+    glass.frame = panel.bounds;
+    glass.userInteractionEnabled = NO;
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    glass.layer.cornerRadius = 22;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.clipsToBounds = YES;
+    [panel addSubview:glass];
+    [panel sendSubviewToBack:glass];
+
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L5";
+    title.text = @"跳一跳助手 v1.1.0+L6";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -392,13 +430,24 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     // 缩小后的胶囊
     UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
-    pill.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.90];
+    pill.backgroundColor = [UIColor clearColor];
     pill.layer.cornerRadius = 16;
-    pill.layer.borderWidth = 0.5;
-    pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.borderWidth = 0.8;
+    pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
     pill.clipsToBounds = YES;
     pill.userInteractionEnabled = YES;
     self.pill = pill;
+
+    UIVisualEffectView *pillGlass = [[UIVisualEffectView alloc] initWithEffect:JHLiquidGlassEffect()];
+    pillGlass.frame = pill.bounds;
+    pillGlass.userInteractionEnabled = NO;
+    pillGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    pillGlass.layer.cornerRadius = 16;
+    pillGlass.layer.cornerCurve = kCACornerCurveContinuous;
+    pillGlass.clipsToBounds = YES;
+    [pill addSubview:pillGlass];
+    [pill sendSubviewToBack:pillGlass];
 
     UILabel *pt = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
     pt.tag = 1001;
@@ -899,17 +948,33 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 }
 
 - (void)onExportLogTapped {
-    NSString *csv = [self logCSV];
     NSString *dir = [self documentsDir];
     if (!dir.length) { [self alertTitle:@"导出失败" message:@"拿不到 Documents 目录。"]; return; }
-    NSString *name = [NSString stringWithFormat:@"JumpHelper_log_%@.csv", [self stamp]];
+    NSString *name = [NSString stringWithFormat:@"JumpHelper_export_%@.csv", [self stamp]];
     NSString *path = [dir stringByAppendingPathComponent:name];
+
+    // 本轮会话文件是「每一跳都实时追加」的，直接整份拷出来（不限条数）
+    NSString *content = nil;
+    if (self.logPath.length) {
+        content = [NSString stringWithContentsOfFile:self.logPath encoding:NSUTF8StringEncoding error:nil];
+    }
+    int rows = 0;
+    if (content.length) {
+        for (NSString *line in [content componentsSeparatedByString:@"\n"]) {
+            if (line.length) rows++;
+        }
+        if (rows > 0) rows--;   // 去掉表头
+    } else {
+        content = [self logCSV];   // 没有会话文件时退回内存缓冲
+        rows = _logCount;
+    }
+
     NSError *err = nil;
-    [csv writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    [content writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
     if (err) {
         [self alertTitle:@"导出失败" message:err.localizedDescription];
     } else {
-        [self alertTitle:@"已导出日志" message:[NSString stringWithFormat:@"%@\n共 %d 条\n\n位置：微信沙盒 Documents 目录", name, _logCount]];
+        [self alertTitle:@"已导出日志" message:[NSString stringWithFormat:@"%@\n共 %d 条\n\n位置：Documents/JumpHelper/", name, rows]];
     }
 }
 
