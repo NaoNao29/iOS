@@ -101,6 +101,8 @@ typedef struct {
 @property (nonatomic, copy) NSString *logPath;        // 本次会话日志文件
 @property (nonatomic, copy) NSString *lastFailReason; // 最近一次失败原因
 @property (nonatomic, copy) NSString *lastFailShot;   // 最近一次失败快照文件名
+@property (nonatomic, strong) NSMutableArray *burstFrames; // 上一跳松手后的连续抓帧
+@property (nonatomic, strong) UIImage *lastPreShot;        // 上一跳按下前的原始帧
 + (instancetype)shared;
 - (void)tryInstall;
 - (void)installOpenGesture;
@@ -303,7 +305,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L";
+    title.text = @"跳一跳助手 v1.1.0+L2";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -788,18 +790,34 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 }
 
 // 失败时：立即存快照 + 写一行 FAIL 记录
-- (void)onJumpFailure:(JHJumpLog)last shot:(UIImage *)shot {
+- (void)onJumpFailure:(JHJumpLog)last shot:(UIImage *)shot burst:(NSArray *)burst preShot:(UIImage *)preShot {
     NSString *reason = [self analyzeFailure:last];
     self.lastFailReason = reason;
 
-    // 快照
+    // 快照：失败瞬间的帧 + 按下前的帧 + 松手后的连拍帧，全部落盘
     NSString *dir = [self documentsDir];
-    if (shot && dir.length) {
-        NSString *name = [NSString stringWithFormat:@"JumpHelper_fail_%@.png", [self stamp]];
-        NSString *path = [dir stringByAppendingPathComponent:name];
-        [UIImagePNGRepresentation(shot) writeToFile:path atomically:YES];
-        self.lastFailShot = name;
+    NSMutableArray *saved = [NSMutableArray array];
+    if (dir.length) {
+        NSString *st = [self stamp];
+        if (preShot) {
+            NSString *n = [NSString stringWithFormat:@"JumpHelper_fail_%@_0_press.png", st];
+            [UIImagePNGRepresentation(preShot) writeToFile:[dir stringByAppendingPathComponent:n] atomically:YES];
+            [saved addObject:n];
+        }
+        for (int i = 0; i < (int)burst.count; i++) {
+            UIImage *img = burst[i];
+            NSString *n = [NSString stringWithFormat:@"JumpHelper_fail_%@_%d_after.png", st, i];
+            [UIImagePNGRepresentation(img) writeToFile:[dir stringByAppendingPathComponent:n] atomically:YES];
+            [saved addObject:n];
+        }
+        if (shot) {
+            NSString *n = [NSString stringWithFormat:@"JumpHelper_fail_%@_9_now.png", st];
+            [UIImagePNGRepresentation(shot) writeToFile:[dir stringByAppendingPathComponent:n] atomically:YES];
+            [saved addObject:n];
+        }
+        if (self.logPath.length) [saved insertObject:self.logPath.lastPathComponent atIndex:0];
     }
+    self.lastFailShot = saved.count ? [saved componentsJoinedByString:@"\n"] : @"-";
 
     // 记一行带原因的记录
     JHJumpLog e = last;
@@ -920,7 +938,9 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 if (havePending) {
                     // 上一跳之后这一帧识别不到了 → 大概率跳空
                     havePending = NO;
-                    [self onJumpFailure:pending shot:shot];
+                    [self onJumpFailure:pending shot:shot
+                                   burst:self.burstFrames
+                                 preShot:self.lastPreShot];
                     return;
                 }
                 failures++;
@@ -944,6 +964,19 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                                  fabs(res.pieceY - pending.pieceY) > 3.0) ? 1 : 0;
                 [self appendLog:pending];
                 havePending = NO;
+            }
+
+            // 结算页上的「418」这类小字会被当成目标框（例如 39×37）。
+            // 正常方块顶面在 375 归一化下宽 60~160、高 30~130。
+            if (res.targetConfident == 1 && (res.targetBoxW < 60 || res.targetBoxH < 30)) {
+                JHJumpLog failEntry;
+                memset(&failEntry, 0, sizeof(failEntry));
+                failEntry.idx = jumpIdx - 1;
+                failEntry.targetW = res.targetBoxW;
+                failEntry.targetH = res.targetBoxH;
+                failEntry.targetConfident = res.targetConfident;
+                [self onJumpFailure:failEntry shot:shot burst:self.burstFrames preShot:self.lastPreShot];
+                return;
             }
 
             if (haveLast) {
@@ -993,6 +1026,23 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
             lastRes = res;
             haveLast = YES;
+
+            // 松手后按时间点连拍，抓「跳空」瞬间（不增加总耗时：仍然在 press+2.05 的等待里完成）
+            {
+                NSMutableArray *burst = [NSMutableArray array];
+                const NSTimeInterval marks[4] = {0.22, 0.45, 0.75, 1.10};
+                CFTimeInterval tRelease = CACurrentMediaTime();
+                for (int bi = 0; bi < 4; bi++) {
+                    NSTimeInterval wait = marks[bi] - (CACurrentMediaTime() - tRelease);
+                    if (wait > 0) [NSThread sleepForTimeInterval:wait];
+                    __block UIImage *bs = nil;
+                    dispatch_sync(dispatch_get_main_queue(), ^{ bs = [self snapshotGameWindow]; });
+                    if (bs) [burst addObject:bs];
+                }
+                self.burstFrames = burst;
+                self.lastPreShot = shot;
+            }
+
             // v1.1.0：松手后固定等待
             [NSThread sleepForTimeInterval:press + kJHSettleAfterPress];
         }

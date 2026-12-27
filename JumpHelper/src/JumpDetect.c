@@ -349,6 +349,14 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
         *outX = (float)(minX + maxX) / 2.0f;
         *outY = (float)(minY + maxY) / 2.0f;
+
+        // 顶面是又宽又扁的菱形（参考截图 139×81，高/宽 ≈ 0.58）。
+        // 如果泛洪把侧面也吞进来，框会变成「高 ≈ 宽」甚至更高，中心被拉向下方。
+        // 这种情况用「上沿 + 0.29×宽」重算中心，而不是用 (y0+y1)/2。
+        if (bh > 0.85f * (float)bw) {
+            *outY = (float)minY + 0.29f * (float)bw;
+        }
+
         *outBoxX = (float)minX;
         *outBoxY = (float)minY;
         *outBoxW = (float)bw;
