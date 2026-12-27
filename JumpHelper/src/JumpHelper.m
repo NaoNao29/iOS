@@ -30,6 +30,24 @@ static NSString *const kJHKeyCenterY = @"DSHJumpHelper.centerY";
 
 typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 
+// 每跳一条记录：只读数据，不改任何行为
+typedef struct {
+    int    idx;
+    double t;                  // 距开始运行的秒数
+    float  pieceX, pieceY;     // 识别到的棋子
+    float  targetX, targetY;   // 识别到的目标
+    float  targetW, targetH;   // 目标框尺寸
+    int    targetConfident;    // 1 = 顶面泛洪成功, 0 = 上沿+26 兜底
+    int    pieceSource;        // 0 = 模板, 1 = 深蓝紫兜底
+    float  distance;
+    double press;              // 实际按压秒
+    int    nextOk;             // 跳完后下一帧是否还识别得到
+    float  nextPieceX, nextPieceY;
+    int    moved;              // 棋子是否移动（1=动了）
+} JHJumpLog;
+
+#define kJHLogCap 32
+
 #pragma mark - 穿透式悬浮层
 
 // 空白处触摸必须穿透到下面的微信窗口：
@@ -80,12 +98,19 @@ typedef enum { kJHUIHidden = 0, kJHPill = 1, kJHPanel = 2 } kJHUIState;
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) kJHUIState uiState;
 @property (nonatomic, strong) dispatch_queue_t workQueue;
+@property (nonatomic, copy) NSString *logPath;        // 本次会话日志文件
+@property (nonatomic, copy) NSString *lastFailReason; // 最近一次失败原因
+@property (nonatomic, copy) NSString *lastFailShot;   // 最近一次失败快照文件名
 + (instancetype)shared;
 - (void)tryInstall;
 - (void)installOpenGesture;
 @end
 
-@implementation JHManager
+@implementation JHManager {
+    JHJumpLog _log[kJHLogCap];
+    int       _logCount;
+    int       _logHead;
+}
 
 + (instancetype)shared {
     static JHManager *manager = nil;
@@ -278,7 +303,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.1";
+    title.text = @"跳一跳助手 v1.1.0+L";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -336,12 +361,17 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.recentLabel = rc;
     [panel addSubview:rc];
 
-    UIButton *run = [self mkButton:@"自动跳" w:272 h:38 fontSize:14
+    UIButton *run = [self mkButton:@"自动跳" w:180 h:38 fontSize:14
                              color:[UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96]];
-    run.frame = CGRectMake(14, 142, 272, 38);
+    run.frame = CGRectMake(14, 142, 180, 38);
     [run addTarget:self action:@selector(onToggleTapped) forControlEvents:UIControlEventTouchUpInside];
     self.toggleButton = run;
     [panel addSubview:run];
+
+    UIButton *logBtn = [self mkButton:@"日志" w:84 h:38 fontSize:13 color:[UIColor colorWithWhite:1 alpha:0.16]];
+    logBtn.frame = CGRectMake(202, 142, 84, 38);
+    [logBtn addTarget:self action:@selector(onExportLogTapped) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:logBtn];
 
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
@@ -690,6 +720,133 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     [self alertTitle:(ok ? @"识别正常" : @"识别失败") message:msg];
 }
 
+#pragma mark 诊断日志（完整记录 + 失败快照 + 原因分析）
+
+- (NSString *)documentsDir {
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+}
+
+- (NSString *)stamp {
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyyMMdd_HHmmss";
+    return [df stringFromDate:[NSDate date]];
+}
+
+// 每次点「自动跳」开一个新会话文件，从第一跳记到结束
+- (void)beginSession {
+    NSString *dir = [self documentsDir];
+    if (!dir.length) return;
+    NSString *name = [NSString stringWithFormat:@"JumpHelper_log_%@.csv", [self stamp]];
+    self.logPath = [dir stringByAppendingPathComponent:name];
+    @synchronized (self) { _logCount = 0; _logHead = 0; }
+    self.lastFailReason = nil;
+    self.lastFailShot = nil;
+    NSString *header = @"idx,t_s,piece_x,piece_y,target_x,target_y,target_w,target_h,target_confident,piece_source,distance,press_s,next_ok,next_piece_x,next_piece_y,moved,note\n";
+    [header writeToFile:self.logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (void)appendLogLine:(NSString *)line {
+    if (!self.logPath.length) return;
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:self.logPath];
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    } @catch (__unused NSException *ex) {}
+    [fh closeFile];
+}
+
+// 一行记录（note 用于标注失败原因）
+- (void)appendLog:(JHJumpLog)e note:(NSString *)note {
+    @synchronized (self) {
+        _log[_logHead] = e;
+        _logHead = (_logHead + 1) % kJHLogCap;
+        if (_logCount < kJHLogCap) _logCount++;
+    }
+    NSString *line = [NSString stringWithFormat:
+        @"%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%d,%d,%.1f,%.4f,%d,%.1f,%.1f,%d,%@\n",
+        e.idx, e.t, e.pieceX, e.pieceY, e.targetX, e.targetY, e.targetW, e.targetH,
+        e.targetConfident, e.pieceSource, e.distance, e.press,
+        e.nextOk, e.nextPieceX, e.nextPieceY, e.moved, note ?: @""];
+    [self appendLogLine:line];
+}
+
+- (void)appendLog:(JHJumpLog)e { [self appendLog:e note:@""]; }
+
+// 从这一跳的数据推断失败原因
+- (NSString *)analyzeFailure:(JHJumpLog)d {
+    NSMutableArray *r = [NSMutableArray array];
+    if (d.pieceSource == 1) [r addObject:@"棋子用色块兜底定位，坐标偏差大"];
+    if (d.targetConfident == 0) [r addObject:@"目标中心是“上沿+26”估算（泛洪失败），中心可能偏"];
+    if (d.targetW > 0 && d.targetW < 70) [r addObject:@"目标框过窄，可能误检或特殊方块"];
+    if (d.targetW > 200) [r addObject:@"目标框过宽，泛洪可能漏到侧面"];
+    if (d.press <= 0.0505) [r addObject:@"按压触到下界 0.05s"];
+    if (d.press >= 2.599) [r addObject:@"按压触到上界 2.60s"];
+    if (d.distance < 30) [r addObject:@"距离过近，可能把当前方块当成目标"];
+    if (r.count == 0) [r addObject:@"识别与按压数值都在正常范围，可能是落点恰在边缘"];
+    return [r componentsJoinedByString:@"；"];
+}
+
+// 失败时：立即存快照 + 写一行 FAIL 记录
+- (void)onJumpFailure:(JHJumpLog)last shot:(UIImage *)shot {
+    NSString *reason = [self analyzeFailure:last];
+    self.lastFailReason = reason;
+
+    // 快照
+    NSString *dir = [self documentsDir];
+    if (shot && dir.length) {
+        NSString *name = [NSString stringWithFormat:@"JumpHelper_fail_%@.png", [self stamp]];
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        [UIImagePNGRepresentation(shot) writeToFile:path atomically:YES];
+        self.lastFailShot = name;
+    }
+
+    // 记一行带原因的记录
+    JHJumpLog e = last;
+    e.nextOk = 0;
+    e.moved = 0;
+    [self appendLog:e note:[NSString stringWithFormat:@"FAIL:%@", reason]];
+
+    // 停
+    [self stopWithMessage:[NSString stringWithFormat:
+        @"这一跳跳空了。\n\n原因分析：\n%@\n\n已保存：\n日志 %@\n快照 %@\n（都在微信 Documents 目录）",
+        reason,
+        self.logPath.lastPathComponent ?: @"-",
+        self.lastFailShot ?: @"-"]];
+}
+
+- (NSString *)logCSV {
+    NSMutableString *csv = [NSMutableString stringWithString:
+        @"idx,t_s,piece_x,piece_y,target_x,target_y,target_w,target_h,target_confident,piece_source,distance,press_s,next_ok,next_piece_x,next_piece_y,moved\n"];
+    @synchronized (self) {
+        int n = _logCount;
+        for (int i = 0; i < n; i++) {
+            int idx = (_logHead - n + i + kJHLogCap * 2) % kJHLogCap;
+            JHJumpLog d = _log[idx];
+            [csv appendFormat:@"%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%d,%d,%.1f,%.4f,%d,%.1f,%.1f,%d\n",
+                d.idx, d.t, d.pieceX, d.pieceY, d.targetX, d.targetY, d.targetW, d.targetH,
+                d.targetConfident, d.pieceSource, d.distance, d.press,
+                d.nextOk, d.nextPieceX, d.nextPieceY, d.moved];
+        }
+    }
+    return csv;
+}
+
+- (void)onExportLogTapped {
+    NSString *csv = [self logCSV];
+    NSString *dir = [self documentsDir];
+    if (!dir.length) { [self alertTitle:@"导出失败" message:@"拿不到 Documents 目录。"]; return; }
+    NSString *name = [NSString stringWithFormat:@"JumpHelper_log_%@.csv", [self stamp]];
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    NSError *err = nil;
+    [csv writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    if (err) {
+        [self alertTitle:@"导出失败" message:err.localizedDescription];
+    } else {
+        [self alertTitle:@"已导出日志" message:[NSString stringWithFormat:@"%@\n共 %d 条\n\n位置：微信沙盒 Documents 目录", name, _logCount]];
+    }
+}
+
 #pragma mark 自动循环（v1.1.0 逻辑：单帧识别 + 线性按压）
 
 - (void)onToggleTapped {
@@ -713,6 +870,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
         [self alertTitle:@"无法开始" message:@"没有找到微信窗口。"];
         return;
     }
+    [self beginSession];
     self.running = YES;
     [self refreshLabels];
     __weak typeof(self) weakSelf = self;
@@ -725,6 +883,13 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     JHDetectResult lastRes;
     memset(&lastRes, 0, sizeof(lastRes));
     BOOL haveLast = NO;
+
+    // 诊断日志：上一跳的记录先挂起，等下一帧识别结果回来再补齐
+    JHJumpLog pending;
+    memset(&pending, 0, sizeof(pending));
+    BOOL havePending = NO;
+    int jumpIdx = 0;
+    CFTimeInterval t0 = CACurrentMediaTime();
 
     [NSThread sleepForTimeInterval:0.35];
     while (self.running) {
@@ -752,6 +917,12 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             memset(&res, 0, sizeof(res));
             BOOL ok = [self detectImage:shot result:&res];
             if (!ok) {
+                if (havePending) {
+                    // 上一跳之后这一帧识别不到了 → 大概率跳空
+                    havePending = NO;
+                    [self onJumpFailure:pending shot:shot];
+                    return;
+                }
                 failures++;
                 if (failures == 2) {
                     [self saveDebugImageFromShot:shot result:NULL toAlbum:NO];
@@ -764,6 +935,16 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 continue;
             }
             failures = 0;
+
+            if (havePending) {
+                pending.nextOk = 1;
+                pending.nextPieceX = res.pieceX;
+                pending.nextPieceY = res.pieceY;
+                pending.moved = (fabs(res.pieceX - pending.pieceX) > 3.0 ||
+                                 fabs(res.pieceY - pending.pieceY) > 3.0) ? 1 : 0;
+                [self appendLog:pending];
+                havePending = NO;
+            }
 
             if (haveLast) {
                 BOOL moved = fabs(res.pieceX - lastRes.pieceX) > 3.0 || fabs(res.pieceY - lastRes.pieceY) > 3.0;
@@ -796,6 +977,20 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             }
             [self setRecentInfo:[NSString stringWithFormat:@"最近：距离 %.0f  按压 %.3f 秒\n系数 %.2f",
                                  res.distance, press, coeffNow]];
+            pending.idx = jumpIdx++;
+            pending.t = CACurrentMediaTime() - t0;
+            pending.pieceX = res.pieceX;
+            pending.pieceY = res.pieceY;
+            pending.targetX = res.targetX;
+            pending.targetY = res.targetY;
+            pending.targetW = res.targetBoxW;
+            pending.targetH = res.targetBoxH;
+            pending.targetConfident = res.targetConfident;
+            pending.pieceSource = res.pieceSource;
+            pending.distance = res.distance;
+            pending.press = press;
+            havePending = YES;
+
             lastRes = res;
             haveLast = YES;
             // v1.1.0：松手后固定等待
