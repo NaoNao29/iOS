@@ -313,7 +313,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.panel = panel;
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳一跳助手 v1.1.0+L3";
+    title.text = @"跳一跳助手 v1.1.0+L4";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [panel addSubview:title];
@@ -937,7 +937,6 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 - (void)runLoop {
     int failures = 0;
     int noMoveStreak = 0;
-    int tinyStreak = 0;
     JHDetectResult lastRes;
     memset(&lastRes, 0, sizeof(lastRes));
     BOOL haveLast = NO;
@@ -1004,27 +1003,6 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                                  fabs(res.pieceY - pending.pieceY) > 3.0) ? 1 : 0;
                 [self appendLog:pending];
                 havePending = NO;
-            }
-
-            // 结算页上的「418」这类小字会被当成目标框（例如 39×37）。
-            // 但魔方的单块贴纸也会是小框（如 37×21）—— 两者不能一刀切。
-            // 规则：连续 2 次都是小框才判定为「结算页」并停止；单次小框照常继续。
-            BOOL tinyTarget = (res.targetConfident == 1 &&
-                               (res.targetBoxW < 60 || res.targetBoxH < 30));
-            if (tinyTarget) {
-                tinyStreak++;
-                if (tinyStreak >= 2) {
-                    JHJumpLog failEntry;
-                    memset(&failEntry, 0, sizeof(failEntry));
-                    failEntry.idx = jumpIdx - 1;
-                    failEntry.targetW = res.targetBoxW;
-                    failEntry.targetH = res.targetBoxH;
-                    failEntry.targetConfident = res.targetConfident;
-                    [self onJumpFailure:failEntry shot:shot burst:self.burstFrames preShot:self.lastPreShot];
-                    return;
-                }
-            } else {
-                tinyStreak = 0;
             }
 
             if (haveLast) {

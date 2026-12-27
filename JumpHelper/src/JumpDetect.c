@@ -288,9 +288,13 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
                 run++;
             } else {
                 if (run >= JH_TARGET_MIN_RUN) {
-                    seedX = runStart + run / 2;
-                    seedY = y;
-                    break;
+                    int cx = runStart + run / 2;
+                    // 贴边的窄条（x<5%W 或 >95%W）是状态栏/UI 残影，不是方块（log 里 x=13 的假目标）
+                    if (cx >= (int)(W * 0.05f) && cx <= (int)(W * 0.95f)) {
+                        seedX = cx;
+                        seedY = y;
+                        break;
+                    }
                 }
                 run = 0;
             }
@@ -345,9 +349,7 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
     }
 
     int bw = maxX - minX + 1, bh = maxY - minY + 1;
-    // 过小的框 = 魔方/贴纸/小字，不能当顶面（会误判中心）→ 交给「上沿+26」兜底
-    int boxUsable = (bw >= 55 && bh >= 24);
-    if (!aborted && count >= JH_TARGET_MIN_AREA && boxUsable &&
+    if (!aborted && count >= JH_TARGET_MIN_AREA &&
         bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
         *outX = (float)(minX + maxX) / 2.0f;
         *outY = (float)(minY + maxY) / 2.0f;
