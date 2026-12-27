@@ -328,7 +328,27 @@ static int JHFindWhiteDot(int bx0, int by0, int bx1, int by1, float *outX, float
         }
     }
     if (cnt < 4 || cnt > 900) return 0;                 // 太空/太大（白方块整面白）都不要
-    if (dmaxX - dminX > 34 || dmaxY - dminY > 34) return 0;   // 不是小圆点
+    int dw = dmaxX - dminX + 1, dh = dmaxY - dminY + 1;
+    if (dw > 34 || dh > 34) return 0;                   // 不是小圆点
+    if (dw > 3 * dh || dh > 3 * dw) return 0;           // 长条（白边/纸页）不要
+
+    // 孤立性检查：点外围一圈应当基本不是白的，否则是白纸/白箱面的一块，不能当中心
+    {
+        int whiteRing = 0, ringAll = 0;
+        for (int y = dminY - 4; y <= dmaxY + 4; y++) {
+            if (y < 0 || y >= s_normH) continue;
+            for (int x = dminX - 4; x <= dmaxX + 4; x++) {
+                if (x < 0 || x >= W) continue;
+                int insideX = (x >= dminX - 1 && x <= dmaxX + 1);
+                int insideY = (y >= dminY - 1 && y <= dmaxY + 1);
+                if (insideX && insideY) continue;       // 跳过点本身
+                const unsigned char *q = &s_norm[((size_t)y * W + x) * 3];
+                ringAll++;
+                if (q[0] >= 238 && q[1] >= 238 && q[2] >= 238) whiteRing++;
+            }
+        }
+        if (ringAll > 0 && (float)whiteRing / (float)ringAll > 0.45f) return 0;   // 周围也白 → 不是孤立点
+    }
     *outX = (float)sumX / (float)cnt;
     *outY = (float)sumY / (float)cnt;
     return 1;
@@ -447,8 +467,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
 
     // 白点优先：直接用顶面白点定中心（不做泛洪）
     if (s_dotMode == 1) {
-        int x0 = seedX - 70, x1 = seedX + 70;
-        int y0 = seedY, y1 = seedY + (int)(H * 0.18f);
+        int x0 = seedX - 45, x1 = seedX + 45;
+        int y0 = seedY, y1 = seedY + (int)(H * 0.12f);
         if (x0 < 0) x0 = 0;
         if (x1 >= W) x1 = W - 1;
         if (y1 >= H) y1 = H - 1;

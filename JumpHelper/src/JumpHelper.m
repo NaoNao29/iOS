@@ -49,6 +49,30 @@ typedef struct {
 
 #define kJHLogCap 32
 
+#pragma mark - 文字颜色（跟随深/浅色模式）
+
+static UIColor *JHPrimaryTextColor(void) {
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return (tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+                ? [UIColor colorWithWhite:0.97 alpha:1]
+                : [UIColor colorWithWhite:0.05 alpha:1];
+        }];
+    }
+    return [UIColor colorWithWhite:0.05 alpha:1];
+}
+
+static UIColor *JHSecondaryTextColor(void) {
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return (tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+                ? [UIColor colorWithWhite:0.82 alpha:1]
+                : [UIColor colorWithWhite:0.15 alpha:1];
+        }];
+    }
+    return [UIColor colorWithWhite:0.15 alpha:1];
+}
+
 #pragma mark - Liquid Glass 外观
 
 // iOS 26/27 的 UIGlassEffect（Liquid Glass）。运行时探测，老系统退回毛玻璃。
@@ -339,7 +363,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = CGRectMake(0, 0, w, 26);
     [b setTitle:t forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [b setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     b.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.14];
     b.layer.cornerRadius = 7;
@@ -379,8 +403,8 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:tint];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳跳侠 v1.1.0+L13";
-    title.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    title.text = @"跳跳侠 v1.1.0+L14";
+    title.textColor = JHPrimaryTextColor();
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = YES;
     UILongPressGestureRecognizer *titleLP =
@@ -402,12 +426,12 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     UILabel *kLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 44, 34, 30)];
     kLabel.text = @"系数";
-    kLabel.textColor = [UIColor colorWithWhite:0.12 alpha:1];
+    kLabel.textColor = JHSecondaryTextColor();
     kLabel.font = [UIFont systemFontOfSize:12];
     [panel addSubview:kLabel];
 
     UIButton *minus = [self mkButton:@"−" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
-    [minus setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [minus setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     minus.frame = CGRectMake(50, 44, 34, 30);
     [minus addTarget:self action:@selector(onMinusTapped) forControlEvents:UIControlEventTouchUpInside];
     self.minusButton = minus;
@@ -415,7 +439,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     UILabel *cv = [[UILabel alloc] initWithFrame:CGRectMake(88, 44, 54, 30)];
     cv.textAlignment = NSTextAlignmentCenter;
-    cv.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    cv.textColor = JHPrimaryTextColor();
     cv.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
     cv.userInteractionEnabled = YES;
     UILongPressGestureRecognizer *lp =
@@ -426,21 +450,21 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:cv];
 
     UIButton *plus = [self mkButton:@"+" w:34 h:30 fontSize:19 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
-    [plus setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [plus setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     plus.frame = CGRectMake(146, 44, 34, 30);
     [plus addTarget:self action:@selector(onPlusTapped) forControlEvents:UIControlEventTouchUpInside];
     self.plusButton = plus;
     [panel addSubview:plus];
 
     UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(14, 78, 272, 18)];
-    st.textColor = [UIColor colorWithWhite:0.15 alpha:1];
+    st.textColor = JHSecondaryTextColor();
     st.font = [UIFont systemFontOfSize:11];
     self.statusLabel = st;
     [panel addSubview:st];
 
     UILabel *rc = [[UILabel alloc] initWithFrame:CGRectMake(14, 98, 272, 36)];
     rc.numberOfLines = 2;
-    rc.textColor = [UIColor colorWithWhite:0.18 alpha:1];
+    rc.textColor = JHSecondaryTextColor();
     rc.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightRegular];
     self.recentLabel = rc;
     [panel addSubview:rc];
@@ -448,7 +472,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *order = [self mkButton:@"标准" w:104 h:30 fontSize:11.5
                                color:[UIColor colorWithWhite:0.05 alpha:0.14]];
     order.frame = CGRectMake(182, 44, 104, 30);
-    [order setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [order setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     [order addTarget:self action:@selector(onDetectOrderTapped) forControlEvents:UIControlEventTouchUpInside];
     self.orderButton = order;
     [panel addSubview:order];
@@ -461,7 +485,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:run];
 
     UIButton *logBtn = [self mkButton:@"日志" w:84 h:38 fontSize:13 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
-    [logBtn setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [logBtn setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     logBtn.frame = CGRectMake(202, 142, 84, 38);
     [logBtn addTarget:self action:@selector(onExportLogTapped) forControlEvents:UIControlEventTouchUpInside];
     self.logButton = logBtn;
@@ -502,7 +526,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UILabel *pt = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
     pt.tag = 1001;
     pt.textAlignment = NSTextAlignmentCenter;
-    pt.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    pt.textColor = JHPrimaryTextColor();
     pt.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
     [pill addSubview:pt];
 
@@ -635,7 +659,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
     UILabel *head = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, OW - 32, 20)];
     head.text = @"显示 / 隐藏";
-    head.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    head.textColor = JHPrimaryTextColor();
     head.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [ov addSubview:head];
 
@@ -644,7 +668,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
         CGFloat y = HH + RH * i;
         UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(16, y, OW - 76, RH)];
         lb.text = names[i];
-        lb.textColor = [UIColor colorWithWhite:0.08 alpha:1];
+        lb.textColor = JHPrimaryTextColor();
         lb.font = [UIFont systemFontOfSize:12];
         [ov addSubview:lb];
 
@@ -658,14 +682,14 @@ static const void *kJHGestureKey = &kJHGestureKey;
     CGFloat cy = HH + RH * 5;
     UILabel *pickLb = [[UILabel alloc] initWithFrame:CGRectMake(16, cy, 120, RH)];
     pickLb.text = @"缩小后显示";
-    pickLb.textColor = [UIColor colorWithWhite:0.08 alpha:1];
+    pickLb.textColor = JHPrimaryTextColor();
     pickLb.font = [UIFont systemFontOfSize:12];
     [ov addSubview:pickLb];
 
     UIButton *pick = [self mkButton:@"" w:120 h:28 fontSize:12
                               color:[UIColor colorWithWhite:0.05 alpha:0.14]];
     pick.frame = CGRectMake(OW - 136, cy + 3, 120, 28);
-    [pick setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [pick setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     pick.tag = 4000;
     [pick addTarget:self action:@selector(onPillContentTapped) forControlEvents:UIControlEventTouchUpInside];
     [ov addSubview:pick];
@@ -673,7 +697,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *done = [self mkButton:@"完成" w:OW - 32 h:BH - 10 fontSize:13
                              color:[UIColor colorWithWhite:0.05 alpha:0.14]];
     done.frame = CGRectMake(16, HH + RH * 6 + 6, OW - 32, BH - 10);
-    [done setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [done setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
     [done addTarget:self action:@selector(onOptionsDone) forControlEvents:UIControlEventTouchUpInside];
     [ov addSubview:done];
 
@@ -711,7 +735,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
 }
 
 - (NSArray<NSString *> *)detectOrderNames {
-    return @[@"标准（框→白点）", @"白点优先", @"不用白点"];
+    return @[@"标准", @"小白", @"不用白点"];
 }
 
 - (void)onDetectOrderTapped {
