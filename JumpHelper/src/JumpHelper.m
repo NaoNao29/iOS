@@ -114,6 +114,7 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
 @property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UIButton *toggleButton;
 @property (nonatomic, strong) UIButton *logButton;
+@property (nonatomic, strong) UIButton *orderButton;
 @property (nonatomic, strong) UIView *optionsView;
 @property (nonatomic, strong) UIButton *minButton;
 @property (nonatomic, strong) UIButton *minusButton;
@@ -130,6 +131,8 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
 @property (nonatomic, assign) BOOL showCoeffInfo;    // 系数 XX
 @property (nonatomic, assign) double lastDist;
 @property (nonatomic, assign) double lastPress;
+@property (nonatomic, assign) int pillContent;   // 0=系数 1=第N跳 2=距离 3=按压 4=状态
+@property (nonatomic, assign) int detectOrder;    // 0=标准 1=白点优先 2=不用白点
 @property (nonatomic, assign) CGFloat coeff;
 @property (atomic, assign) BOOL running;
 @property (nonatomic, assign) kJHUIState uiState;
@@ -182,6 +185,9 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
         _showDistance   = ([d objectForKey:@"DSHJumpHelper.showDist"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showDist"];
         _showPressTime  = ([d objectForKey:@"DSHJumpHelper.showPress"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showPress"];
         _showCoeffInfo  = ([d objectForKey:@"DSHJumpHelper.showCoeff"] == nil) ? YES : [d boolForKey:@"DSHJumpHelper.showCoeff"];
+        _pillContent    = ([d objectForKey:@"DSHJumpHelper.pillContent"] == nil) ? 0 : (int)[d integerForKey:@"DSHJumpHelper.pillContent"];
+        _detectOrder    = ([d objectForKey:@"DSHJumpHelper.detectOrder"] == nil) ? 0 : (int)[d integerForKey:@"DSHJumpHelper.detectOrder"];
+        JHDetectSetOrder(_detectOrder);
 
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(bootstrap)
@@ -333,9 +339,9 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = CGRectMake(0, 0, w, 26);
     [b setTitle:t forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor colorWithWhite:0.10 alpha:1] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.38];
+    b.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.14];
     b.layer.cornerRadius = 7;
     b.clipsToBounds = YES;
     return b;
@@ -373,7 +379,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:tint];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳跳侠 v1.1.0+L9";
+    title.text = @"跳跳侠 v1.1.0+L13";
     title.textColor = [UIColor colorWithWhite:0.05 alpha:1];
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = YES;
@@ -439,6 +445,14 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.recentLabel = rc;
     [panel addSubview:rc];
 
+    UIButton *order = [self mkButton:@"标准" w:104 h:30 fontSize:11.5
+                               color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    order.frame = CGRectMake(182, 44, 104, 30);
+    [order setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    [order addTarget:self action:@selector(onDetectOrderTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.orderButton = order;
+    [panel addSubview:order];
+
     UIButton *run = [self mkButton:@"自动跳" w:180 h:38 fontSize:14
                              color:[UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96]];
     run.frame = CGRectMake(14, 142, 180, 38);
@@ -464,7 +478,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     pill.layer.cornerRadius = 16;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.layer.borderWidth = 0.8;
-    pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    pill.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.22].CGColor;
     pill.clipsToBounds = YES;
     pill.userInteractionEnabled = YES;
     self.pill = pill;
@@ -480,7 +494,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [pill sendSubviewToBack:pillGlass];
 
     UIView *pillTint = [[UIView alloc] initWithFrame:pill.bounds];
-    pillTint.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.55];
+    pillTint.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
     pillTint.userInteractionEnabled = NO;
     pillTint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [pill addSubview:pillTint];
@@ -488,8 +502,8 @@ static const void *kJHGestureKey = &kJHGestureKey;
     UILabel *pt = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 104, 32)];
     pt.tag = 1001;
     pt.textAlignment = NSTextAlignmentCenter;
-    pt.textColor = [UIColor whiteColor];
-    pt.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    pt.textColor = [UIColor colorWithWhite:0.05 alpha:1];
+    pt.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
     [pill addSubview:pt];
 
     [pill addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onPillTapped)]];
@@ -592,7 +606,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
 
 - (void)buildOptionsView {
     const CGFloat OW = 268, RH = 34, HH = 34, BH = 42;
-    const CGFloat OH = HH + RH * 5 + BH + 12;
+    const CGFloat OH = HH + RH * 5 + RH + BH + 12;
 
     UIView *ov = [[UIView alloc] initWithFrame:CGRectMake(0, 0, OW, OH)];
     ov.backgroundColor = [UIColor clearColor];
@@ -641,9 +655,24 @@ static const void *kJHGestureKey = &kJHGestureKey;
         [ov addSubview:sw];
     }
 
+    CGFloat cy = HH + RH * 5;
+    UILabel *pickLb = [[UILabel alloc] initWithFrame:CGRectMake(16, cy, 120, RH)];
+    pickLb.text = @"缩小后显示";
+    pickLb.textColor = [UIColor colorWithWhite:0.08 alpha:1];
+    pickLb.font = [UIFont systemFontOfSize:12];
+    [ov addSubview:pickLb];
+
+    UIButton *pick = [self mkButton:@"" w:120 h:28 fontSize:12
+                              color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    pick.frame = CGRectMake(OW - 136, cy + 3, 120, 28);
+    [pick setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
+    pick.tag = 4000;
+    [pick addTarget:self action:@selector(onPillContentTapped) forControlEvents:UIControlEventTouchUpInside];
+    [ov addSubview:pick];
+
     UIButton *done = [self mkButton:@"完成" w:OW - 32 h:BH - 10 fontSize:13
                              color:[UIColor colorWithWhite:0.05 alpha:0.14]];
-    done.frame = CGRectMake(16, HH + RH * 5 + 6, OW - 32, BH - 10);
+    done.frame = CGRectMake(16, HH + RH * 6 + 6, OW - 32, BH - 10);
     [done setTitleColor:[UIColor colorWithWhite:0.05 alpha:1] forState:UIControlStateNormal];
     [done addTarget:self action:@selector(onOptionsDone) forControlEvents:UIControlEventTouchUpInside];
     [ov addSubview:done];
@@ -659,10 +688,39 @@ static const void *kJHGestureKey = &kJHGestureKey;
         UISwitch *sw = (UISwitch *)[self.optionsView viewWithTag:3000 + i];
         if (sw) sw.on = vals[i].boolValue;
     }
+    UIButton *pick = (UIButton *)[self.optionsView viewWithTag:4000];
+    if (pick) [pick setTitle:[self pillContentNames][self.pillContent] forState:UIControlStateNormal];
 }
 
 - (void)onOptionSwitchChanged:(UISwitch *)sw {
     [self toggleInfoItem:sw.tag - 3000];
+}
+
+- (NSArray<NSString *> *)pillContentNames {
+    return @[@"系数", @"第 N 跳", @"距离", @"按压", @"状态"];
+}
+
+- (void)onPillContentTapped {
+    self.pillContent = (self.pillContent + 1) % 5;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setInteger:self.pillContent forKey:@"DSHJumpHelper.pillContent"];
+    [d synchronize];
+    UIButton *pick = (UIButton *)[self.optionsView viewWithTag:4000];
+    [pick setTitle:[self pillContentNames][self.pillContent] forState:UIControlStateNormal];
+    [self refreshLabels];
+}
+
+- (NSArray<NSString *> *)detectOrderNames {
+    return @[@"标准（框→白点）", @"白点优先", @"不用白点"];
+}
+
+- (void)onDetectOrderTapped {
+    self.detectOrder = (self.detectOrder + 1) % 3;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setInteger:self.detectOrder forKey:@"DSHJumpHelper.detectOrder"];
+    [d synchronize];
+    JHDetectSetOrder(self.detectOrder);
+    [self refreshLabels];
 }
 
 - (void)onOptionsDone {
@@ -725,7 +783,14 @@ static const void *kJHGestureKey = &kJHGestureKey;
     }
     self.coeffLabel.text = [NSString stringWithFormat:@"%.2f", self.coeff];
     UILabel *pt = (UILabel *)[self.pill viewWithTag:1001];
-    pt.text = [NSString stringWithFormat:@"跳 %.2f", self.coeff];
+    switch (self.pillContent) {
+        case 1: pt.text = [NSString stringWithFormat:@"第 %d 跳", _jumpCount]; break;
+        case 2: pt.text = [NSString stringWithFormat:@"距 %.0f", self.lastDist]; break;
+        case 3: pt.text = [NSString stringWithFormat:@"按 %.2f", self.lastPress]; break;
+        case 4: pt.text = self.running ? @"运行中" : @"就绪"; break;
+        default: pt.text = [NSString stringWithFormat:@"跳 %.2f", self.coeff]; break;
+    }
+    [self.orderButton setTitle:[self detectOrderNames][self.detectOrder] forState:UIControlStateNormal];
     BOOL run = self.running;
     [self.toggleButton setTitle:(run ? @"停止" : @"自动跳") forState:UIControlStateNormal];
     self.toggleButton.backgroundColor = run
@@ -895,6 +960,78 @@ static UIImage *JHLegacyScreenImage(void) {
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return img;
+}
+
+static double JHMedian3(double a, double b, double c) {
+    if (a > b) { double t = a; a = b; b = t; }
+    if (b > c) { double t = b; b = c; c = t; }
+    if (a > b) { double t = a; a = b; b = t; }
+    return b;
+}
+
+// 三帧投票：连拍 3 帧（间隔 60ms）分别识别，坐标取中位数。
+// 单帧抖一下不会带偏结果；两帧成功就继续，三帧都在但散得太开就再取一轮。
+- (BOOL)detectStable:(JHDetectResult *)out shotOut:(UIImage **)shotOut {
+    for (int round = 0; round < 2; round++) {
+        JHDetectResult r[3];
+        BOOL ok[3] = {NO, NO, NO};
+        UIImage *imgs[3] = {nil, nil, nil};
+
+        for (int i = 0; i < 3; i++) {
+            if (i > 0) [NSThread sleepForTimeInterval:0.06];
+            __block UIImage *im = nil;
+            if (i == 0) {
+                dispatch_sync(dispatch_get_main_queue(), ^{ im = [self snapshotGameWindow]; });
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), ^{ im = [self cheapSnapshot]; });
+            }
+            imgs[i] = im;
+            memset(&r[i], 0, sizeof(JHDetectResult));
+            if (im) ok[i] = [self detectImage:im result:&r[i]];
+        }
+
+        NSMutableArray<NSNumber *> *hit = [NSMutableArray array];
+        for (int i = 0; i < 3; i++) if (ok[i]) [hit addObject:@(i)];
+        if (shotOut) *shotOut = imgs[0] ?: (imgs[1] ?: imgs[2]);
+
+        if (hit.count == 0) continue;
+
+        int i0 = hit[0].intValue;
+        if (hit.count == 1) { *out = r[i0]; return YES; }   // 只有一帧成功也先用
+
+        int i1 = hit[1].intValue;
+        JHDetectResult m = r[i0];
+        if (hit.count == 2) {
+            m.pieceX = (float)((r[i0].pieceX + r[i1].pieceX) / 2.0);
+            m.pieceY = (float)((r[i0].pieceY + r[i1].pieceY) / 2.0);
+            m.targetX = (float)((r[i0].targetX + r[i1].targetX) / 2.0);
+            m.targetY = (float)((r[i0].targetY + r[i1].targetY) / 2.0);
+            m.targetBoxW = (float)((r[i0].targetBoxW + r[i1].targetBoxW) / 2.0);
+            m.targetBoxH = (float)((r[i0].targetBoxH + r[i1].targetBoxH) / 2.0);
+            m.targetConfident = (r[i0].targetConfident && r[i1].targetConfident) ? 1 : 0;
+        } else {
+            int i2 = hit[2].intValue;
+            m.pieceX = (float)JHMedian3(r[i0].pieceX, r[i1].pieceX, r[i2].pieceX);
+            m.pieceY = (float)JHMedian3(r[i0].pieceY, r[i1].pieceY, r[i2].pieceY);
+            m.targetX = (float)JHMedian3(r[i0].targetX, r[i1].targetX, r[i2].targetX);
+            m.targetY = (float)JHMedian3(r[i0].targetY, r[i1].targetY, r[i2].targetY);
+            m.targetBoxW = (float)JHMedian3(r[i0].targetBoxW, r[i1].targetBoxW, r[i2].targetBoxW);
+            m.targetBoxH = (float)JHMedian3(r[i0].targetBoxH, r[i1].targetBoxH, r[i2].targetBoxH);
+            int conf = r[i0].targetConfident + r[i1].targetConfident + r[i2].targetConfident;
+            m.targetConfident = (conf >= 2) ? 1 : 0;
+
+            // 三帧散得离谱 = 这一帧画面还在动，重取一轮
+            double dpx = fabs(r[i0].pieceX - r[i2].pieceX);
+            double dpy = fabs(r[i0].pieceY - r[i2].pieceY);
+            if (round == 0 && (dpx > 12.0 || dpy > 12.0)) continue;
+        }
+
+        m.distance = (float)hypot((double)m.targetX - (double)m.pieceX,
+                                  (double)m.targetY - (double)m.pieceY);
+        *out = m;
+        return YES;
+    }
+    return NO;
 }
 
 - (BOOL)detectImage:(UIImage *)image result:(JHDetectResult *)out {
@@ -1251,7 +1388,9 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
 
             JHDetectResult res;
             memset(&res, 0, sizeof(res));
-            BOOL ok = [self detectImage:shot result:&res];
+            UIImage *votedShot = nil;
+            BOOL ok = [self detectStable:&res shotOut:&votedShot];
+            if (votedShot) shot = votedShot;
             if (!ok) {
                 if (havePending) {
                     // 上一跳之后这一帧识别不到了 → 大概率跳空

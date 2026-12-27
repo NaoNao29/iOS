@@ -29,6 +29,9 @@ void JHDetectInit(void);
 // 返回 1 表示识别成功。
 int JHDetectRGBA(const uint8_t *rgba, int width, int height, JHDetectResult *out);
 
+void JHDetectSetOrder(int mode);   // 0=标准(框→白点精修) 1=白点优先 2=不用白点
+int  JHDetectGetOrder(void);
+
 int JHDetectLastNormWidth(void);
 int JHDetectLastNormHeight(void);
 

@@ -26,13 +26,13 @@
 #define JH_TPL_SEARCH_Y0      0.22f
 #define JH_TPL_SEARCH_Y1      0.82f
 #define JH_TARGET_SCAN_Y0     0.24f
-#define JH_TARGET_SCAN_Y1     0.62f
+#define JH_TARGET_SCAN_Y1     0.78f
 #define JH_TARGET_BG_DIFF     60
 #define JH_TARGET_MIN_RUN     6
 #define JH_TARGET_FACE_DIFF   45
 #define JH_TARGET_MIN_AREA    250
 #define JH_TARGET_FALLBACK_DY 26
-#define JH_MIN_DISTANCE       55.0f
+#define JH_MIN_DISTANCE       40.0f
 #define JH_MAX_DISTANCE       700.0f
 
 static unsigned char s_ready = 0;
@@ -441,6 +441,26 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
         }
     }
 
+    // 白点优先：直接用顶面白点定中心（不做泛洪）
+    if (s_dotMode == 1) {
+        int x0 = seedX - 70, x1 = seedX + 70;
+        int y0 = seedY, y1 = seedY + (int)(H * 0.18f);
+        if (x0 < 0) x0 = 0;
+        if (x1 >= W) x1 = W - 1;
+        if (y1 >= H) y1 = H - 1;
+        float dx = 0, dy = 0;
+        if (JHFindWhiteDot(x0, y0, x1, y1, &dx, &dy)) {
+            *outX = dx;
+            *outY = dy;
+            *outBoxX = dx - 30.0f;
+            *outBoxY = dy - 15.0f;
+            *outBoxW = 60.0f;
+            *outBoxH = 30.0f;
+            *outConfident = 1;
+            return 1;
+        }
+    }
+
     if (!aborted && count >= JH_TARGET_MIN_AREA &&
         bw <= (int)(W * 0.80f) && bh <= (int)(H * 0.35f)) {
         *outX = (float)(minX + maxX) / 2.0f;
@@ -453,8 +473,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
             *outY = (float)minY + 0.29f * (float)bw;
         }
 
-        // 顶面上有白色小圆点 → 用它的质心做中心（最准）
-        {
+        // 顶面上有白色小圆点 → 用它的质心做中心（最准）；模式 2 时跳过
+        if (s_dotMode != 2) {
             float dx = 0, dy = 0;
             if (JHFindWhiteDot(minX, minY, maxX, maxY, &dx, &dy)) {
                 *outX = dx;
