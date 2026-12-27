@@ -32,7 +32,7 @@
 #define JH_TARGET_FACE_DIFF   45
 #define JH_TARGET_MIN_AREA    250
 #define JH_TARGET_FALLBACK_DY 26
-#define JH_MIN_DISTANCE       40.0f
+#define JH_MIN_DISTANCE       20.0f
 #define JH_MAX_DISTANCE       700.0f
 
 static unsigned char s_ready = 0;
@@ -213,6 +213,16 @@ static int JHBlobFindPiece(float *boxX, float *boxY, float *boxW, float *boxH) {
                 }
             }
             int bw = maxX - minX + 1, bh = maxY - minY + 1;
+
+    // 泛洪框把棋子所在的方块整个包住了 → 这是脚下这块，不是目标
+    {
+        float feetX = pieceBoxX + pieceBoxW * 0.5f;
+        float feetY = pieceBoxY + pieceBoxH;
+        if (!aborted && feetX >= (float)minX && feetX <= (float)maxX &&
+            feetY >= (float)minY - 4.0f && feetY <= (float)maxY + 4.0f) {
+            return 0;
+        }
+    }
             if (area < 60) continue;
             if (bw < 7 || bw > 46) continue;
             if (bh < 14 || bh > 130) continue;
@@ -366,6 +376,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
     int seedX = -1, seedY = -1;
     const int yStart = (int)(H * JH_TARGET_SCAN_Y0);
     const int yEnd = (int)(H * JH_TARGET_SCAN_Y1);
+    for (int pass = 0; pass < 2 && seedY < 0; pass++) {
+    const int diffTh = (pass == 0) ? JH_TARGET_BG_DIFF : 32;   // 第二遍：白色方块/圆柱对浅色背景
     for (int y = yStart; y <= yEnd && seedY < 0; y++) {
         int bgR, bgG, bgB;
         JHRowBackground(y, ex0, ex1, &bgR, &bgG, &bgB);
@@ -376,7 +388,7 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
             if (x < W) {
                 const unsigned char *p = &row[x * 3];
                 int d = abs((int)p[0] - bgR) + abs((int)p[1] - bgG) + abs((int)p[2] - bgB);
-                fg = d > JH_TARGET_BG_DIFF;
+                fg = d > diffTh;
                 if (x >= ex0 && x <= ex1 && y >= ey0 && y <= ey1) fg = 0;
             }
             if (fg) {
@@ -386,7 +398,8 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
                 if (run >= JH_TARGET_MIN_RUN) {
                     int cx = runStart + run / 2;
                     // 贴边的窄条（x<5%W 或 >95%W）是状态栏/UI 残影，不是方块（log 里 x=13 的假目标）
-                    if (cx >= (int)(W * 0.05f) && cx <= (int)(W * 0.95f)) {
+                    int inScore = (cx < (int)(W * 0.45f) && y < (int)(H * 0.30f));
+                    if (!inScore && cx >= (int)(W * 0.05f) && cx <= (int)(W * 0.95f)) {
                         seedX = cx;
                         seedY = y;
                         break;
@@ -395,6 +408,7 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
                 run = 0;
             }
         }
+    }
     }
     if (seedY < 0) return 0;
 

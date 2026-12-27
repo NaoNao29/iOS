@@ -139,6 +139,7 @@ static UIVisualEffect *JHLiquidGlassEffect(void) {
 @property (nonatomic, strong) UIButton *toggleButton;
 @property (nonatomic, strong) UIButton *logButton;
 @property (nonatomic, strong) UIButton *orderButton;
+@property (nonatomic, strong) UIButton *clearButton;
 @property (nonatomic, strong) UIView *optionsView;
 @property (nonatomic, strong) UIButton *minButton;
 @property (nonatomic, strong) UIButton *minusButton;
@@ -403,7 +404,7 @@ static const void *kJHGestureKey = &kJHGestureKey;
     [panel addSubview:tint];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, 150, 26)];
-    title.text = @"跳跳侠 v1.1.0+L14";
+    title.text = @"跳跳侠 v1.1.0+L17";
     title.textColor = JHPrimaryTextColor();
     title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = YES;
@@ -477,19 +478,27 @@ static const void *kJHGestureKey = &kJHGestureKey;
     self.orderButton = order;
     [panel addSubview:order];
 
-    UIButton *run = [self mkButton:@"自动跳" w:180 h:38 fontSize:14
+    UIButton *run = [self mkButton:@"自动跳" w:136 h:38 fontSize:14
                              color:[UIColor colorWithRed:0.08 green:0.60 blue:0.30 alpha:0.96]];
-    run.frame = CGRectMake(14, 142, 180, 38);
+    run.frame = CGRectMake(14, 142, 136, 38);
     [run addTarget:self action:@selector(onToggleTapped) forControlEvents:UIControlEventTouchUpInside];
     self.toggleButton = run;
     [panel addSubview:run];
 
-    UIButton *logBtn = [self mkButton:@"日志" w:84 h:38 fontSize:13 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
+    UIButton *logBtn = [self mkButton:@"日志" w:60 h:38 fontSize:13 color:[UIColor colorWithWhite:0.05 alpha:0.14]];
     [logBtn setTitleColor:JHPrimaryTextColor() forState:UIControlStateNormal];
-    logBtn.frame = CGRectMake(202, 142, 84, 38);
+    logBtn.frame = CGRectMake(156, 142, 60, 38);
     [logBtn addTarget:self action:@selector(onExportLogTapped) forControlEvents:UIControlEventTouchUpInside];
     self.logButton = logBtn;
     [panel addSubview:logBtn];
+
+    // 一键清空：插件文件夹里的日志和图片
+    UIButton *clearBtn = [self mkButton:@"清空" w:64 h:38 fontSize:13
+                                  color:[UIColor colorWithRed:0.75 green:0.18 blue:0.16 alpha:0.92]];
+    clearBtn.frame = CGRectMake(222, 142, 64, 38);
+    [clearBtn addTarget:self action:@selector(onClearFilesTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.clearButton = clearBtn;
+    [panel addSubview:clearBtn];
 
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
@@ -850,8 +859,9 @@ static const void *kJHGestureKey = &kJHGestureKey;
         y += 38;
     }
     CGFloat btnY = y + 4;
-    self.toggleButton.frame = CGRectMake(14, btnY, 180, 38);
-    self.logButton.frame = CGRectMake(202, btnY, 84, 38);
+    self.toggleButton.frame = CGRectMake(14, btnY, 136, 38);
+    self.logButton.frame = CGRectMake(156, btnY, 60, 38);
+    self.clearButton.frame = CGRectMake(222, btnY, 64, 38);
 
     CGFloat newH = btnY + 38 + 12;
     if (fabs(newH - self.panel.bounds.size.height) > 0.5) {
@@ -1311,6 +1321,24 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
     return csv;
 }
 
+- (void)onClearFilesTapped {
+    NSString *dir = [self documentsDir];
+    if (!dir.length) { [self alertTitle:@"清空失败" message:@"拿不到目录。"]; return; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+    int n = 0;
+    for (NSString *name in items) {
+        NSString *p = [dir stringByAppendingPathComponent:name];
+        if ([fm removeItemAtPath:p error:nil]) n++;
+    }
+    @synchronized (self) { _logCount = 0; _logHead = 0; }
+    self.logPath = nil;
+    self.lastFailShot = nil;
+    self.lastFailReason = nil;
+    [self alertTitle:[NSString stringWithFormat:@"已清空 %d 个文件", n]
+             message:@"日志和截图都已删除。\n下次开始自动跳会重新建日志。"];
+}
+
 - (void)onExportLogTapped {
     NSString *dir = [self documentsDir];
     if (!dir.length) { [self alertTitle:@"导出失败" message:@"拿不到 Documents 目录。"]; return; }
@@ -1428,11 +1456,11 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
                 if (failures == 2) {
                     [self saveDebugImageFromShot:shot result:NULL toAlbum:NO];
                 }
-                if (failures >= 4) {
+                if (failures >= 6) {
                     [self stopWithMessage:@"连续识别失败，已停止。\n停在跳一跳静止画面后，长按系数（如 1.45）可保存调试图到相册检查。"];
                     break;
                 }
-                [NSThread sleepForTimeInterval:0.35];
+                [NSThread sleepForTimeInterval:0.30 + 0.15 * failures];
                 continue;
             }
             failures = 0;
@@ -1450,7 +1478,7 @@ static void JHDrawCross(CGPoint c, CGFloat half, UIColor *color) {
             if (haveLast) {
                 BOOL moved = fabs(res.pieceX - lastRes.pieceX) > 3.0 || fabs(res.pieceY - lastRes.pieceY) > 3.0;
                 if (!moved) noMoveStreak++; else noMoveStreak = 0;
-                if (noMoveStreak >= 2) {
+                if (noMoveStreak >= 3) {
                     [self stopWithMessage:@"触摸事件已发送，但棋子没有移动 —— 系统没有接收合成触摸。\n\n请把下面这段发给开发者：\n长按系数可看识别图。"];
                     break;
                 }
