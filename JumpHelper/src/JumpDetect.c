@@ -36,6 +36,10 @@
 #define JH_MAX_DISTANCE       700.0f
 
 static unsigned char s_ready = 0;
+static int s_dotMode = 0;   // 0=标准(框→白点精修) 1=白点优先 2=不用白点
+
+void JHDetectSetOrder(int mode) { s_dotMode = mode; }
+int  JHDetectGetOrder(void) { return s_dotMode; }
 static int s_tplN = 0;
 static unsigned char s_tplX[JH_TPL_MASK_MAX];
 static unsigned char s_tplY[JH_TPL_MASK_MAX];
