@@ -214,15 +214,6 @@ static int JHBlobFindPiece(float *boxX, float *boxY, float *boxW, float *boxH) {
             }
             int bw = maxX - minX + 1, bh = maxY - minY + 1;
 
-    // 泛洪框把棋子所在的方块整个包住了 → 这是脚下这块，不是目标
-    {
-        float feetX = pieceBoxX + pieceBoxW * 0.5f;
-        float feetY = pieceBoxY + pieceBoxH;
-        if (!aborted && feetX >= (float)minX && feetX <= (float)maxX &&
-            feetY >= (float)minY - 4.0f && feetY <= (float)maxY + 4.0f) {
-            return 0;
-        }
-    }
             if (area < 60) continue;
             if (bw < 7 || bw > 46) continue;
             if (bh < 14 || bh > 130) continue;
@@ -459,6 +450,16 @@ static int JHTargetFind(float pieceBoxX, float pieceBoxY, float pieceBoxW, float
     }
 
     int bw = maxX - minX + 1, bh = maxY - minY + 1;
+
+    // 泛洪框把棋子所在的方块整个包住了 → 这是脚下这块，不是目标
+    {
+        float feetX = pieceBoxX + pieceBoxW * 0.5f;
+        float feetY = pieceBoxY + pieceBoxH;
+        if (!aborted && feetX >= (float)minX && feetX <= (float)maxX &&
+            feetY >= (float)minY - 4.0f && feetY <= (float)maxY + 4.0f) {
+            return 0;
+        }
+    }
 
     // 泛洪框太小（魔方单块贴纸 32×18 之类）→ 用「最宽前景行」求真实中心
     if (!aborted && (bw < 70 || bh < 30)) {
