@@ -198,6 +198,11 @@ static void zvip_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL anim, i
 
 @implementation ZVIPWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 面板/警告弹出时（rootViewController.presentedViewController 非空）把交互放回本窗，
+    // 否则 ActionSheet 里的按钮也会被下面的 return nil 吃掉 → “点了没反应”
+    if (self.rootViewController.presentedViewController) {
+        return [super hitTest:point withEvent:event];
+    }
     UIView *t = self.zvip_targetView;
     if (!t || t.hidden) return nil;                     // 不是按钮区域 -> 该点不拦
     CGPoint p = [self convertPoint:point toView:t.superview];
