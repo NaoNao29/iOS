@@ -74,6 +74,7 @@ static id zvip_far_date(id self, SEL _cmd) { return [NSDate dateWithTimeInterval
 
 static IMP gOrigIsVip = NULL;
 static long long zvip_isVip(id self, SEL _cmd) {
+    if (gDiag) zvip_dlog(@"CALL -[XCAccount isVip]");
     if (!gEnabled) {
         long long (*o)(id, SEL) = (void *)gOrigIsVip;
         return o ? o(self, _cmd) : 0;
@@ -125,6 +126,7 @@ static id zvip_fake_vip_model(void) {
 
 static IMP gOrigVipModel = NULL;
 static id zvip_vipModel(id self, SEL _cmd) {
+    if (gDiag) zvip_dlog(@"CALL -[XCAccount vipModel]");
     if (gOrigVipModel) {
         id (*o)(id, SEL) = (void *)gOrigVipModel;
         id m = o(self, _cmd);
@@ -176,16 +178,38 @@ static void zvip_log_response(NSData *data, NSURLResponse *resp, NSError *err) {
                [[resp URL] absoluteString], err ? err.localizedDescription : @"", body]);
 }
 
+static void zvip_dlog_stack(NSString *tag) {
+    if (!gDiag) return;
+    NSArray *st = [NSThread callStackSymbols];
+    NSMutableArray *keep = [NSMutableArray array];
+    NSUInteger n = st.count < 25 ? st.count : 25;
+    for (NSUInteger i = 0; i < n; i++) [keep addObject:st[i]];
+    zvip_dlog([NSString stringWithFormat:@"STACK %@\n  %@", tag, [keep componentsJoinedByString:@"\n  "]]);
+}
+
+static BOOL zvip_name_is_interesting(NSString *nm) {
+    return [nm containsString:@"Pay"] || [nm containsString:@"Vip"] || [nm containsString:@"VIP"] ||
+           [nm containsString:@"Member"] || [nm containsString:@"VipCenter"] || [nm containsString:@"Privilege"];
+}
+
 static IMP gOrigViewDidAppear = NULL;
 static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
-    if (gDiag) zvip_dlog([NSString stringWithFormat:@"PAGE %s", class_getName(object_getClass(self))]);
+    if (gDiag) {
+        NSString *nm = [NSString stringWithUTF8String:class_getName(object_getClass(self))];
+        zvip_dlog([NSString stringWithFormat:@"PAGE %@", nm]);
+        if (zvip_name_is_interesting(nm)) zvip_dlog_stack([NSString stringWithFormat:@"PAGE %@", nm]);
+    }
     void (*o)(id, SEL, BOOL) = (void *)gOrigViewDidAppear;
     if (o) o(self, _cmd, animated);
 }
 
 static IMP gOrigPresent = NULL;
 static void zvip_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL anim, id comp) {
-    if (gDiag && vc) zvip_dlog([NSString stringWithFormat:@"PRESENT %s", class_getName(object_getClass(vc))]);
+    if (gDiag && vc) {
+        NSString *nm = [NSString stringWithUTF8String:class_getName(object_getClass(vc))];
+        zvip_dlog([NSString stringWithFormat:@"PRESENT %@", nm]);
+        if (zvip_name_is_interesting(nm)) zvip_dlog_stack([NSString stringWithFormat:@"PRESENT %@", nm]);
+    }
     void (*o)(id, SEL, UIViewController *, BOOL, id) = (void *)gOrigPresent;
     if (o) o(self, _cmd, vc, anim, comp);
 }
