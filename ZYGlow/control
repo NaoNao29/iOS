@@ -1,0 +1,9 @@
+Package: com.naonao.zyglow
+Name: ZYGlow
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: 最右助手
+Maintainer: Carolina
+Author: Carolina
+Section: Tweaks
+Depends: mobilesubstrate
