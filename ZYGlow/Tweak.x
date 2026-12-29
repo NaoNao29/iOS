@@ -6,6 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <UIKit/UIKit.h>
+#import <dispatch/dispatch.h>
 #import <string.h>
 #import <stdlib.h>
 
