@@ -214,6 +214,25 @@ static void zvip_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL anim, i
     if (o) o(self, _cmd, vc, anim, comp);
 }
 
+
+static IMP gOrigPush = NULL;
+static void zvip_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL anim) {
+    if (gDiag && vc) {
+        NSString *nm = [NSString stringWithUTF8String:class_getName(object_getClass(vc))];
+        zvip_dlog([NSString stringWithFormat:@"PUSH %@", nm]);
+        if (zvip_name_is_interesting(nm)) zvip_dlog_stack([NSString stringWithFormat:@"PUSH %@", nm]);
+    }
+    void (*o)(id, SEL, UIViewController *, BOOL) = (void *)gOrigPush;
+    if (o) o(self, _cmd, vc, anim);
+}
+
+static IMP gOrigTranslateToVip = NULL;
+static void zvip_translateToVip(id self, SEL _cmd) {
+    if (gDiag) { zvip_dlog(@"CALL translateToVip"); zvip_dlog_stack(@"translateToVip"); }
+    void (*o)(id, SEL) = (void *)gOrigTranslateToVip;
+    if (o) o(self, _cmd);
+}
+
 #pragma mark - 悬浮窗（点击透传）
 
 @interface ZVIPWindow : UIWindow
@@ -400,6 +419,8 @@ static void zvip_install_hooks(void) {
     // 诊断用（诊断模式下才真正打日志）
     gOrigDataTaskReq = zvip_hook("NSURLSession", "dataTaskWithRequest:completionHandler:",
                                  (IMP)zvip_dataTaskWithRequest);
+    gOrigPush = zvip_hook("UINavigationController", "pushViewController:animated:", (IMP)zvip_pushVC);
+    gOrigTranslateToVip = zvip_hook("ZYVIPManager", "translateToVip", (IMP)zvip_translateToVip);
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
