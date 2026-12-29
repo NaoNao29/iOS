@@ -1,9 +1,9 @@
-Package: com.naonao.zyglow
-Name: ZYGlow
-Version: 0.1.0
+Package: com.dshapi.zuiyouvip
+Name: ZuiyouVip
+Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: 最右助手
-Maintainer: Carolina
-Author: Carolina
+Description: 最右 App 会员特权解锁（模糊 Hook + 网络字段改写）
+Maintainer: dshapi
+Author: dshapi
 Section: Tweaks
 Depends: mobilesubstrate
