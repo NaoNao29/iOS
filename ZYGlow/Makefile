@@ -1,5 +1,5 @@
 TARGET = iphone:clang:16.5:14.0
-ARCHS = arm64
+ARCHS = arm64e arm64
 INSTALL_TARGET_PROCESSES = Zuiyou
 
 include $(THEOS)/makefiles/common.mk
