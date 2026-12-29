@@ -198,6 +198,12 @@ static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
         NSString *nm = [NSString stringWithUTF8String:class_getName(object_getClass(self))];
         zvip_dlog([NSString stringWithFormat:@"PAGE %@", nm]);
         if (zvip_name_is_interesting(nm)) zvip_dlog_stack([NSString stringWithFormat:@"PAGE %@", nm]);
+        if ([nm rangeOfString:@"Web"].location != NSNotFound) {
+            @try {
+                id u = [self valueForKey:@"url"];
+                if (u) zvip_dlog([NSString stringWithFormat:@"WEBVIEW URL %@", u]);
+            } @catch (id e) {}
+        }
     }
     void (*o)(id, SEL, BOOL) = (void *)gOrigViewDidAppear;
     if (o) o(self, _cmd, animated);
@@ -233,6 +239,66 @@ static void zvip_translateToVip(id self, SEL _cmd) {
     if (o) o(self, _cmd);
 }
 
+
+#pragma mark - H5 页解锁（个性图标等 WKWebView 页）
+
+static NSString *zvip_web_js(void) {
+    return
+           @"(function(){\n"
+           @"if (window.__zvipPatched) return; window.__zvipPatched = 1;\n"
+           @"var TS = 4102444800;\n"
+           @"var pk = ['package','avatar_deco','review_bubble_eid','dynamic_avatar','skin','background','danmaku','floating_deco'];\n"
+           @"var vk = ['is_vip','isVip','is_member','isMember','has_membership','hasMembership','vip_status','member_status'];\n"
+           @"function pp(p){ for (var i=0;i<pk.length;i++){ try{ p[pk[i]] = TS; }catch(e){} } }\n"
+           @"function fix(o, d){\n"
+           @"  if (!o || typeof o !== 'object' || d > 6) return o;\n"
+           @"  try {\n"
+           @"    if (o.priv_info && typeof o.priv_info === 'object') pp(o.priv_info);\n"
+           @"    if (o.memberinfo && o.memberinfo.priv_info) pp(o.memberinfo.priv_info);\n"
+           @"    for (var i=0;i<vk.length;i++){ var k=vk[i]; if (o[k]===0||o[k]===false||o[k]==='0'||o[k]==='false'){ o[k] = (typeof o[k]==='number')?1:((typeof o[k]==='boolean')?true:'1'); } }\n"
+           @"    for (var x in o){ if (Object.prototype.hasOwnProperty.call(o,x)) fix(o[x], d+1); }\n"
+           @"  } catch(e){}\n"
+           @"  return o;\n"
+           @"}\n"
+           @"var jp = JSON.parse;\n"
+           @"JSON.parse = function(){ var o = jp.apply(JSON, arguments); return fix(o, 0); };\n"
+           @"var X = XMLHttpRequest.prototype;\n"
+           @"var dt = Object.getOwnPropertyDescriptor(X, 'responseText');\n"
+           @"if (dt && dt.get) Object.defineProperty(X, 'responseText', { get: function(){\n"
+           @"  var t = dt.get.call(this);\n"
+           @"  if (typeof t === 'string' && t.length > 2 && (t.charAt(0) === '{' || t.charAt(0) === '[')) {\n"
+           @"    try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){}\n"
+           @"  }\n"
+           @"  return t;\n"
+           @"}});\n"
+           @"var dr = Object.getOwnPropertyDescriptor(X, 'response');\n"
+           @"if (dr && dr.get) Object.defineProperty(X, 'response', { get: function(){ var r = dr.get.call(this); if (r && typeof r === 'object') { try { fix(r, 0); } catch(e){} } return r; }});\n"
+           @"if (window.fetch) { var of = window.fetch; window.fetch = function(){\n"
+           @"  return of.apply(window, arguments).then(function(res){\n"
+           @"    try { var oj = res.json; if (oj) res.json = function(){ return oj.call(res).then(function(j){ return fix(j, 0); }); }; } catch(e){}\n"
+           @"    return res; });\n"
+           @"};}\n"
+           @"})();\n"
+    ;
+}
+
+static IMP gOrigAddUserScript = NULL;
+static void zvip_addUserScript(id self, SEL _cmd, id script) {
+    void (*o)(id, SEL, id) = (void *)gOrigAddUserScript;
+    if (!o) { return; }
+    o(self, _cmd, script);
+    if (!gEnabled) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id cls = NSClassFromString(@"WKUserScript");
+        if (!cls) return;
+        id (*initFn)(id, SEL, NSString *, NSInteger, BOOL) = (void *)objc_msgSend;
+        id s = initFn([cls alloc],
+                      sel_registerName("initWithSource:injectionTime:forMainFrameOnly:"),
+                      zvip_web_js(), 0, NO);
+        if (s) o(self, _cmd, s);
+    });
+}
 
 #pragma mark - Flutter 会员页解锁：改 ZYOFMCHttp 的返回 JSON（priv_info.package）
 
@@ -498,6 +564,10 @@ static void zvip_install_hooks(void) {
     gOrigHttpGet      = zvip_hook("ZYOFMCHttp", "get:result:", (IMP)zvip_http_get);
     gOrigHttpPostPath = zvip_hook("ZYOFMCHttp", "postPath:result:", (IMP)zvip_http_postPath);
     gOrigHttpGetPath  = zvip_hook("ZYOFMCHttp", "getPath:result:", (IMP)zvip_http_getPath);
+
+    // H5（个性图标等）：webview 里 isVip 一律 YES + 注入 JS 改写返回 JSON 的 vip 字段
+    zvip_hook("ZYWebViewController", "isVip", (IMP)zvip_B_yes);
+    gOrigAddUserScript = zvip_hook("WKUserContentController", "addUserScript:", (IMP)zvip_addUserScript);
 }
 
 __attribute__((constructor))
