@@ -1,10 +1,7 @@
-// ZuiyouVip.x v4 — 最右 7.5.11
-// 在 v3 精准 hook 基础上：
-//   · 新增「悬浮窗设置入口」（拖得动，点开是开关面板）
-//   · 新增 -[XCAccountManager vip_prompt] -> nil（隐藏「开通最右会员」横幅）
-//   · 新增 -[XCAccountManager checkCanUpdateNickNameWithSuccess:failure:] 直接走 success
-//   · 新增 ZYUserVipTableViewModel.isVip / ZYHeadOwnerViewViewModel.hasVipLogo / ZYMessageMemberModel.isVip -> YES
-//   · 开关写 NSUserDefaults：zvip_enabled / zvip_hidepromo / zvip_verbose
+// ZuiyouVip.x v5 — 最右 7.5.11
+// 修复：悬浮窗全屏拦截点击 —— 用 ZVIPWindow 子类重写 hitTest:，只有按钮区域才吃触摸，其它点透传
+// 新增：诊断模式（gDiag）—— 记录页面跳转 / 网络请求与响应 / hook 明细，可一键导出 txt 并复制到剪贴板
+// 新增：设置面板加入「开启/关闭诊断」「导出诊断报告」「清空诊断日志」
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -14,23 +11,39 @@
 
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
-static BOOL gEnabled   = YES;   // 会员状态
-static BOOL gHidePromo = YES;   // 隐藏开通会员横幅
+static BOOL gEnabled   = YES;
+static BOOL gHidePromo = YES;
 static BOOL gVerbose   = YES;
+static BOOL gDiag      = NO;
 static int  gHookCount = 0;
 
-#pragma mark - 开关存取
+static NSMutableArray<NSString *> *gDiagLines = nil;
+static NSMutableArray<NSString *> *gHookedList = nil;
+
+#pragma mark - 配置
 
 static void zvip_load_prefs(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if ([d objectForKey:@"zvip_enabled"])   gEnabled   = [d boolForKey:@"zvip_enabled"];
     if ([d objectForKey:@"zvip_hidepromo"]) gHidePromo = [d boolForKey:@"zvip_hidepromo"];
     if ([d objectForKey:@"zvip_verbose"])   gVerbose   = [d boolForKey:@"zvip_verbose"];
+    if ([d objectForKey:@"zvip_diag"])      gDiag      = [d boolForKey:@"zvip_diag"];
 }
 
 static void zvip_save_pref(NSString *key, BOOL v) {
     [[NSUserDefaults standardUserDefaults] setBool:v forKey:key];
     [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+#pragma mark - 诊断日志
+
+static void zvip_dlog(NSString *s) {
+    if (!gDiag) return;
+    if (!gDiagLines) gDiagLines = [NSMutableArray array];
+    NSString *line = [NSString stringWithFormat:@"%.3f %@", [[NSDate date] timeIntervalSince1970], s];
+    [gDiagLines addObject:line];
+    if (gDiagLines.count > 500) [gDiagLines removeObjectAtIndex:0];
+    NSLog(@"[ZVIP][D] %@", s);
 }
 
 #pragma mark - hook 工具
@@ -43,6 +56,8 @@ static IMP zvip_hook(const char *clsname, const char *selname, IMP newimp) {
     if (!m) { ZLOG("miss -[%s %s]", clsname, selname); return NULL; }
     IMP old = method_setImplementation(m, newimp);
     gHookCount++;
+    if (!gHookedList) gHookedList = [NSMutableArray array];
+    [gHookedList addObject:[NSString stringWithFormat:@"-[%s %s]", clsname, selname]];
     ZLOG("hooked -[%s %s]", clsname, selname);
     return old;
 }
@@ -57,7 +72,6 @@ static void zvip_v_noop(id self, SEL _cmd) {}
 static id zvip_str_expire(id self, SEL _cmd) { return @"2099-12-31 23:59:59"; }
 static id zvip_far_date(id self, SEL _cmd) { return [NSDate dateWithTimeIntervalSince1970:4102444799.0]; }
 
-// isVip：可开关
 static IMP gOrigIsVip = NULL;
 static long long zvip_isVip(id self, SEL _cmd) {
     if (!gEnabled) {
@@ -67,7 +81,6 @@ static long long zvip_isVip(id self, SEL _cmd) {
     return 1;
 }
 
-// vip_prompt：可开关（nil = 不显示“开通最右会员”横幅）
 static IMP gOrigVipPrompt = NULL;
 static id zvip_vip_prompt(id self, SEL _cmd) {
     if (gHidePromo) return nil;
@@ -75,7 +88,6 @@ static id zvip_vip_prompt(id self, SEL _cmd) {
     return o ? o(self, _cmd) : nil;
 }
 
-// 修改昵称前的校验：直接放行
 static void zvip_checkCanUpdateNickName(id self, SEL _cmd, id success, id failure) {
     ZLOG("checkCanUpdateNickName -> success");
     if (success) ((void (^)(BOOL))success)(YES);
@@ -121,10 +133,81 @@ static id zvip_vipModel(id self, SEL _cmd) {
     return zvip_fake_vip_model();
 }
 
-#pragma mark - 悬浮设置窗
+#pragma mark - 诊断：网络 / 页面
+
+static void zvip_log_response(NSData *data, NSURLResponse *resp, NSError *err);
+
+static IMP gOrigDataTaskReq = NULL;
+static id zvip_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *req, id completion) {
+    if (gDiag) {
+        NSString *body = @"";
+        NSData *bd = [req HTTPBody];
+        if (bd.length) {
+            NSString *s = [[NSString alloc] initWithData:bd encoding:NSUTF8StringEncoding];
+            body = s ? (s.length > 200 ? [s substringToIndex:200] : s)
+                     : [NSString stringWithFormat:@"<bin %lu>", (unsigned long)bd.length];
+        }
+        zvip_dlog([NSString stringWithFormat:@"REQ %@ %@ body=%@", [req HTTPMethod],
+                   [[req URL] absoluteString], body]);
+    }
+    id (*orig)(id, SEL, id, id) = (void *)gOrigDataTaskReq;
+    if (gDiag && completion) {
+        void (^origComp)(NSData *, NSURLResponse *, NSError *) = completion;
+        void (^newComp)(NSData *, NSURLResponse *, NSError *) =
+        ^(NSData *data, NSURLResponse *resp, NSError *err) {
+            @try { zvip_log_response(data, resp, err); } @catch (NSException *e) {}
+            origComp(data, resp, err);
+        };
+        return orig(self, _cmd, req, [newComp copy]);
+    }
+    return orig(self, _cmd, req, completion);
+}
+
+static void zvip_log_response(NSData *data, NSURLResponse *resp, NSError *err) {
+    NSInteger code = -1;
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) code = [(NSHTTPURLResponse *)resp statusCode];
+    NSString *body = @"";
+    if (data.length) {
+        NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        body = s ? (s.length > 400 ? [s substringToIndex:400] : s)
+                 : [NSString stringWithFormat:@"<bin %lu>", (unsigned long)data.length];
+    }
+    zvip_dlog([NSString stringWithFormat:@"RESP %ld %@ err=%@ body=%@", (long)code,
+               [[resp URL] absoluteString], err ? err.localizedDescription : @"", body]);
+}
+
+static IMP gOrigViewDidAppear = NULL;
+static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gDiag) zvip_dlog([NSString stringWithFormat:@"PAGE %s", class_getName(object_getClass(self))]);
+    void (*o)(id, SEL, BOOL) = (void *)gOrigViewDidAppear;
+    if (o) o(self, _cmd, animated);
+}
+
+static IMP gOrigPresent = NULL;
+static void zvip_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL anim, id comp) {
+    if (gDiag && vc) zvip_dlog([NSString stringWithFormat:@"PRESENT %s", class_getName(object_getClass(vc))]);
+    void (*o)(id, SEL, UIViewController *, BOOL, id) = (void *)gOrigPresent;
+    if (o) o(self, _cmd, vc, anim, comp);
+}
+
+#pragma mark - 悬浮窗（点击透传）
+
+@interface ZVIPWindow : UIWindow
+@property (nonatomic, weak) UIView *zvip_targetView;
+@end
+
+@implementation ZVIPWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *t = self.zvip_targetView;
+    if (!t || t.hidden) return nil;                     // 不是按钮区域 -> 该点不拦
+    CGPoint p = [self convertPoint:point toView:t.superview];
+    if (CGRectContainsPoint(t.frame, p)) return t;       // 只有按钮吃触摸
+    return nil;                                          // 其它地方透传到底下的 App 窗口
+}
+@end
 
 @interface ZVIPOverlay : NSObject
-@property (nonatomic, strong) UIWindow *win;
+@property (nonatomic, strong) ZVIPWindow *win;
 @property (nonatomic, strong) UIButton *btn;
 @end
 
@@ -132,29 +215,74 @@ static ZVIPOverlay *gOverlay = nil;
 
 @implementation ZVIPOverlay
 
+- (void)exportReport {
+    NSMutableString *s = [NSMutableString string];
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    UIDevice *dev = [UIDevice currentDevice];
+    [s appendString:@"==== ZVIP 诊断报告 ====\n"];
+    [s appendFormat:@"时间: %@\n", [NSDate date]];
+    [s appendFormat:@"设备: %@ %@\n", dev.name, dev.model];
+    [s appendFormat:@"系统: %@ %@\n", dev.systemName, dev.systemVersion];
+    [s appendFormat:@"App: %@ %@ (%@)\n",
+        info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"],
+        info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
+    [s appendFormat:@"bundle: %@\n", [[NSBundle mainBundle] bundleIdentifier]];
+    [s appendFormat:@"开关: enabled=%d hidepromo=%d verbose=%d diag=%d\n",
+        gEnabled, gHidePromo, gVerbose, gDiag];
+    [s appendFormat:@"\n---- Hooks (%lu) ----\n", (unsigned long)gHookedList.count];
+    for (NSString *h in gHookedList) [s appendFormat:@"%@\n", h];
+
+    [s appendFormat:@"\n---- 诊断日志 (%lu) ----\n", (unsigned long)gDiagLines.count];
+    for (NSString *l in gDiagLines) [s appendFormat:@"%@\n", l];
+    [s appendString:@"==== END ====\n"];
+
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *name = [NSString stringWithFormat:@"ZVIP_diag_%@.txt", [f stringFromDate:[NSDate date]]];
+    NSURL *dir = [[[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                          inDomains:NSUserDomainMask] firstObject] URLByAppendingPathComponent:name];
+    NSError *err = nil;
+    [s writeToURL:dir atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    [UIPasteboard generalPasteboard].string = s;
+
+    UIAlertController *al = [UIAlertController alertControllerWithTitle:@"诊断报告已导出"
+        message:[NSString stringWithFormat:@"已复制到剪贴板，可直接粘贴发送。\n文件：%@\n长度：%lu 字符",
+                 dir.path, (unsigned long)s.length]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self.win.rootViewController presentViewController:al animated:YES completion:nil];
+    NSLog(@"[ZVIP] report %@ -> %@", dir.path, err ? err.localizedDescription : @"ok");
+}
+
 - (void)showSettings {
-    UIWindow *w = self.win;
-    UIViewController *vc = w.rootViewController;
+    UIViewController *vc = self.win.rootViewController;
     if (!vc) return;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ZVIP 设置"
                                                                message:@"最右会员解锁"
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
-    NSString *t1 = gEnabled ? @"关闭会员状态" : @"开启会员状态";
-    [ac addAction:[UIAlertAction actionWithTitle:t1 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gEnabled = !gEnabled;
-        zvip_save_pref(@"zvip_enabled", gEnabled);
-        NSLog(@"[ZVIP] enabled=%d", gEnabled);
+    [ac addAction:[UIAlertAction actionWithTitle:(gEnabled ? @"关闭会员状态" : @"开启会员状态")
+                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        gEnabled = !gEnabled; zvip_save_pref(@"zvip_enabled", gEnabled);
     }]];
-    NSString *t2 = gHidePromo ? @"显示「开通会员」横幅" : @"隐藏「开通会员」横幅";
-    [ac addAction:[UIAlertAction actionWithTitle:t2 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gHidePromo = !gHidePromo;
-        zvip_save_pref(@"zvip_hidepromo", gHidePromo);
-        NSLog(@"[ZVIP] hidepromo=%d", gHidePromo);
+    [ac addAction:[UIAlertAction actionWithTitle:(gHidePromo ? @"显示「开通会员」横幅" : @"隐藏「开通会员」横幅")
+                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        gHidePromo = !gHidePromo; zvip_save_pref(@"zvip_hidepromo", gHidePromo);
     }]];
-    NSString *t3 = gVerbose ? @"关闭日志" : @"开启日志";
-    [ac addAction:[UIAlertAction actionWithTitle:t3 style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gVerbose = !gVerbose;
-        zvip_save_pref(@"zvip_verbose", gVerbose);
+    [ac addAction:[UIAlertAction actionWithTitle:(gDiag ? @"关闭诊断模式" : @"开启诊断模式")
+                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        gDiag = !gDiag; zvip_save_pref(@"zvip_diag", gDiag);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"导出诊断报告 (txt)"
+                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self exportReport];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"清空诊断日志"
+                                           style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [gDiagLines removeAllObjects];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(gVerbose ? @"关闭 NSLog" : @"开启 NSLog")
+                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        gVerbose = !gVerbose; zvip_save_pref(@"zvip_verbose", gVerbose);
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
@@ -174,9 +302,9 @@ static ZVIPOverlay *gOverlay = nil;
     for (id s in app.connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]]) { scene = s; break; }
     }
-    UIWindow *win = nil;
-    if (scene) win = [[UIWindow alloc] initWithWindowScene:scene];
-    else       win = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    ZVIPWindow *win = nil;
+    if (scene) win = [[ZVIPWindow alloc] initWithWindowScene:scene];
+    else       win = [[ZVIPWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     win.frame = [UIScreen mainScreen].bounds;
     win.windowLevel = UIWindowLevelAlert + 1000;
     win.backgroundColor = [UIColor clearColor];
@@ -196,6 +324,7 @@ static ZVIPOverlay *gOverlay = nil;
     [btn addGestureRecognizer:pan];
     [root.view addSubview:btn];
 
+    win.zvip_targetView = btn;
     self.win = win;
     self.btn = btn;
     win.hidden = NO;
@@ -208,29 +337,26 @@ static void zvip_install_overlay(void) {
         if (gOverlay) return;
         gOverlay = [ZVIPOverlay new];
         [gOverlay build];
-        ZLOG("overlay button installed");
+        ZLOG("overlay installed (pass-through window)");
     });
 }
 
 #pragma mark - 安装
 
 static void zvip_install_hooks(void) {
-    // 会员总开关 / 模型
-    gOrigIsVip = zvip_hook("XCAccount", "isVip", (IMP)zvip_isVip);
+    gOrigIsVip    = zvip_hook("XCAccount", "isVip", (IMP)zvip_isVip);
     gOrigVipModel = zvip_hook("XCAccount", "vipModel", (IMP)zvip_vipModel);
     zvip_hook("ZYVipModel", "status", (IMP)zvip_ll_1);
     zvip_hook("ZYVipModel", "due", (IMP)zvip_far_date);
     zvip_hook("ZYVipModel", "expire_str", (IMP)zvip_str_expire);
     zvip_hook("ZYVIPJurisdictionModel", "package", (IMP)zvip_ll_max);
 
-    // 听 VIP 的主题/底栏（保持原样，避免图标丢失）
     zvip_hook("ZYVIPManager", "canPerformVipTheme", (IMP)zvip_B_no);
     zvip_hook("ZYCustomThemeManager", "enableVipStyle", (IMP)zvip_B_no);
     zvip_hook("ZYCustomThemeManager", "setEnableVipStyle:", (IMP)zvip_v_noop);
     zvip_hook("ZYTabBarController", "tabbar_translateToVip", (IMP)zvip_v_noop);
     zvip_hook("ZYTabBarController", "vipThemeDidChange", (IMP)zvip_v_noop);
 
-    // 其他 vip getter
     zvip_hook("ZYUserVipTableViewModel", "isVip", (IMP)zvip_B_yes);
     zvip_hook("ZYHeadOwnerViewViewModel", "hasVipLogo", (IMP)zvip_B_yes);
     zvip_hook("ZYMessageMemberModel", "isVip", (IMP)zvip_B_yes);
@@ -238,10 +364,16 @@ static void zvip_install_hooks(void) {
     zvip_hook("TBComment", "hasVipEmoji", (IMP)zvip_B_yes);
     zvip_hook("ZYSubReview", "hasVipEmoji", (IMP)zvip_B_yes);
 
-    // 推广横幅 / 昵称校验
     gOrigVipPrompt = zvip_hook("XCAccountManager", "vip_prompt", (IMP)zvip_vip_prompt);
     zvip_hook("XCAccountManager", "checkCanUpdateNickNameWithSuccess:failure:",
               (IMP)zvip_checkCanUpdateNickName);
+
+    // 诊断用（诊断模式下才真正打日志）
+    gOrigDataTaskReq = zvip_hook("NSURLSession", "dataTaskWithRequest:completionHandler:",
+                                 (IMP)zvip_dataTaskWithRequest);
+    gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
+    gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
+                             (IMP)zvip_presentVC);
 }
 
 __attribute__((constructor))
@@ -250,6 +382,6 @@ static void zvip_bootstrap(void) {
         zvip_load_prefs();
         zvip_install_hooks();
         zvip_install_overlay();
-        ZLOG("v4 ready, hooks=%d", gHookCount);
+        ZLOG("v5 ready, hooks=%d", gHookCount);
     }
 }
