@@ -242,7 +242,7 @@ static id zvip_fix_json(id obj, int depth) {
                 ZLOG("json %@ -> %@", ks, d[k]);
             } else if ([v isKindOfClass:[NSString class]]) {
                 if (timeKey)                                      d[k] = @"2099-12-31 23:59:59";
-                else if ([v isEqualToString:@"0"] || v.length==0)  d[k] = @"1";
+                else if ([v isEqualToString:@"0"] || [(NSString *)v length] == 0) d[k] = @"1";
                 ZLOG("json %@ -> %@", ks, d[k]);
             }
         }
