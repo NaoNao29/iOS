@@ -244,94 +244,50 @@ static void zvip_translateToVip(id self, SEL _cmd) {
 
 static NSString *zvip_web_js(void) {
     return
-           @"(function(){
-"
-           @"if (window.__zvipPatched) return; window.__zvipPatched = 1;
-"
-           @"var TS = 4102444800;
-"
-           @"var pk = ['package','avatar_deco','review_bubble_eid','dynamic_avatar','skin','background','danmaku','floating_deco'];
-"
-           @"var pk2 = ['avatarDeco','reviewBubbleEid','dynamicAvatar','floatingDeco'];
-"
-           @"var vk = ['is_vip','isVip','is_member','isMember','has_membership','hasMembership','vip_status','member_status'];
-"
-           @"function pp(p){ for (var i=0;i<pk.length;i++){ try{ p[pk[i]] = TS; }catch(e){} } for (var j=0;j<pk2.length;j++){ try{ if (typeof p[pk2[j]] !== 'undefined') p[pk2[j]] = TS; }catch(e){} } }
-"
-           @"function fix(o, d){
-"
-           @"  if (!o || typeof o !== 'object' || d > 6) return o;
-"
-           @"  try {
-"
-           @"    if (o.priv_info && typeof o.priv_info === 'object') pp(o.priv_info);
-"
-           @"    if (o.privInfo && typeof o.privInfo === 'object') pp(o.privInfo);
-"
-           @"    if (o.memberinfo && o.memberinfo.privInfo) pp(o.memberinfo.privInfo);
-"
-           @"    if (o.memberinfo && o.memberinfo.priv_info) pp(o.memberinfo.priv_info);
-"
-           @"    for (var i=0;i<vk.length;i++){ var k=vk[i]; if (o[k]===0||o[k]===false||o[k]==='0'||o[k]==='false'){ o[k] = (typeof o[k]==='number')?1:((typeof o[k]==='boolean')?true:'1'); } }
-"
-           @"    for (var x in o){ if (Object.prototype.hasOwnProperty.call(o,x)) fix(o[x], d+1); }
-"
-           @"  } catch(e){}
-"
-           @"  return o;
-"
-           @"}
-"
-           @"var jp = JSON.parse;
-"
-           @"JSON.parse = function(){ var o = jp.apply(JSON, arguments); return fix(o, 0); };
-"
-           @"var X = XMLHttpRequest.prototype;
-"
-           @"var dt = Object.getOwnPropertyDescriptor(X, 'responseText');
-"
-           @"if (dt && dt.get) Object.defineProperty(X, 'responseText', { get: function(){
-"
-           @"  var t = dt.get.call(this);
-"
-           @"  if (typeof t === 'string' && t.length > 2 && (t.charAt(0) === '{' || t.charAt(0) === '[')) {
-"
-           @"    try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){}
-"
-           @"  }
-"
-           @"  return t;
-"
-           @"}});
-"
-           @"var dr = Object.getOwnPropertyDescriptor(X, 'response');
-"
-           @"if (dr && dr.get) Object.defineProperty(X, 'response', { get: function(){ var r = dr.get.call(this); if (r && typeof r === 'object') { try { fix(r, 0); } catch(e){} } return r; }});
-"
-           @"if (window.fetch) { var of = window.fetch; window.fetch = function(){
-"
-           @"  return of.apply(window, arguments).then(function(res){
-"
-           @"    try { var oj = res.json; if (oj) res.json = function(){ return oj.call(res).then(function(j){ return fix(j, 0); }); }; var otx = res.text; if (otx) res.text = function(){ return otx.call(res).then(function(t){ try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){ return t; } }); }; } catch(e){}
-"
-           @"    return res; });
-"
-           @"};}
-"
-           @"try { if (window.APP_INITIAL_STATE) window.APP_INITIAL_STATE = fix(window.APP_INITIAL_STATE, 0); } catch(e){}
-"
-           @"try {
-"
-           @"  var _v = window.APP_INITIAL_STATE;
-"
-           @"  var _d = Object.getOwnPropertyDescriptor(window, 'APP_INITIAL_STATE');
-"
-           @"  if (!_d || _d.configurable) Object.defineProperty(window, 'APP_INITIAL_STATE', { configurable: true, get: function(){ return _v; }, set: function(v){ _v = fix(v, 0); } });
-"
-           @"} catch(e){}
-"
-           @"})();
-"
+           @"(function(){\n"
+           @"if (window.__zvipPatched) return; window.__zvipPatched = 1;\n"
+           @"var TS = 4102444800;\n"
+           @"var pk = ['package','avatar_deco','review_bubble_eid','dynamic_avatar','skin','background','danmaku','floating_deco'];\n"
+           @"var pk2 = ['avatarDeco','reviewBubbleEid','dynamicAvatar','floatingDeco'];\n"
+           @"var vk = ['is_vip','isVip','is_member','isMember','has_membership','hasMembership','vip_status','member_status'];\n"
+           @"function pp(p){ for (var i=0;i<pk.length;i++){ try{ p[pk[i]] = TS; }catch(e){} } for (var j=0;j<pk2.length;j++){ try{ if (typeof p[pk2[j]] !== 'undefined') p[pk2[j]] = TS; }catch(e){} } }\n"
+           @"function fix(o, d){\n"
+           @"  if (!o || typeof o !== 'object' || d > 6) return o;\n"
+           @"  try {\n"
+           @"    if (o.priv_info && typeof o.priv_info === 'object') pp(o.priv_info);\n"
+           @"    if (o.privInfo && typeof o.privInfo === 'object') pp(o.privInfo);\n"
+           @"    if (o.memberinfo && o.memberinfo.privInfo) pp(o.memberinfo.privInfo);\n"
+           @"    if (o.memberinfo && o.memberinfo.priv_info) pp(o.memberinfo.priv_info);\n"
+           @"    for (var i=0;i<vk.length;i++){ var k=vk[i]; if (o[k]===0||o[k]===false||o[k]==='0'||o[k]==='false'){ o[k] = (typeof o[k]==='number')?1:((typeof o[k]==='boolean')?true:'1'); } }\n"
+           @"    for (var x in o){ if (Object.prototype.hasOwnProperty.call(o,x)) fix(o[x], d+1); }\n"
+           @"  } catch(e){}\n"
+           @"  return o;\n"
+           @"}\n"
+           @"var jp = JSON.parse;\n"
+           @"JSON.parse = function(){ var o = jp.apply(JSON, arguments); return fix(o, 0); };\n"
+           @"var X = XMLHttpRequest.prototype;\n"
+           @"var dt = Object.getOwnPropertyDescriptor(X, 'responseText');\n"
+           @"if (dt && dt.get) Object.defineProperty(X, 'responseText', { get: function(){\n"
+           @"  var t = dt.get.call(this);\n"
+           @"  if (typeof t === 'string' && t.length > 2 && (t.charAt(0) === '{' || t.charAt(0) === '[')) {\n"
+           @"    try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){}\n"
+           @"  }\n"
+           @"  return t;\n"
+           @"}});\n"
+           @"var dr = Object.getOwnPropertyDescriptor(X, 'response');\n"
+           @"if (dr && dr.get) Object.defineProperty(X, 'response', { get: function(){ var r = dr.get.call(this); if (r && typeof r === 'object') { try { fix(r, 0); } catch(e){} } return r; }});\n"
+           @"if (window.fetch) { var of = window.fetch; window.fetch = function(){\n"
+           @"  return of.apply(window, arguments).then(function(res){\n"
+           @"    try { var oj = res.json; if (oj) res.json = function(){ return oj.call(res).then(function(j){ return fix(j, 0); }); }; var otx = res.text; if (otx) res.text = function(){ return otx.call(res).then(function(t){ try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){ return t; } }); }; } catch(e){}\n"
+           @"    return res; });\n"
+           @"};}\n"
+           @"try { if (window.APP_INITIAL_STATE) window.APP_INITIAL_STATE = fix(window.APP_INITIAL_STATE, 0); } catch(e){}\n"
+           @"try {\n"
+           @"  var _v = window.APP_INITIAL_STATE;\n"
+           @"  var _d = Object.getOwnPropertyDescriptor(window, 'APP_INITIAL_STATE');\n"
+           @"  if (!_d || _d.configurable) Object.defineProperty(window, 'APP_INITIAL_STATE', { configurable: true, get: function(){ return _v; }, set: function(v){ _v = fix(v, 0); } });\n"
+           @"} catch(e){}\n"
+           @"})();\n"
     ;
 }
 
