@@ -50,6 +50,15 @@ jobs:
           ls "$THEOS/sdks"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
 
+      - name: Install Linux iOS toolchain
+        run: |
+          # 修复③：theos 在 Linux 上没有内置 clang，需要下载 linux/iphone 工具链
+          # 否则报 "$THEOS/toolchain/linux/iphone/bin/clang: No such file or directory"
+          sudo apt-get install -y -qq libtinfo6 || true
+          curl -sSL "$(curl -sL 'https://api.github.com/repos/L1ghtmann/llvm-project/releases/latest' | grep '"browser_download_url"' | grep 'x86_64' | sed -e 's/.*: "//; s/".*//')" \
+            | tar -xJ -C "$THEOS/toolchain/"
+          ls "$THEOS/toolchain/linux/iphone/bin" | head
+
       - name: Show theos env
         run: |
           echo "THEOS=$THEOS"
