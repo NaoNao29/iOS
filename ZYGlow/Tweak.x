@@ -233,6 +233,74 @@ static void zvip_translateToVip(id self, SEL _cmd) {
     if (o) o(self, _cmd);
 }
 
+
+#pragma mark - Flutter 会员页解锁：改 ZYOFMCHttp 的返回 JSON（priv_info.package）
+
+static NSDictionary *zvip_priv_info_dict(void) {
+    static NSDictionary *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        long long ts = 4102444800LL;   // 2100-01-01
+        d = @{ @"avatar_deco": @(ts), @"review_bubble_eid": @(ts), @"dynamic_avatar": @(ts),
+               @"skin": @(ts), @"package": @(ts), @"background": @(ts),
+               @"danmaku": @(ts), @"floating_deco": @(ts) };
+    });
+    return d;
+}
+
+static void zvip_walk_json(id obj, int depth) {
+    if (depth > 8 || !obj) return;
+    if ([obj isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *d = (NSMutableDictionary *)obj;
+        id priv = d[@"priv_info"];
+        if ([priv isKindOfClass:[NSMutableDictionary class]]) {
+            [(NSMutableDictionary *)priv addEntriesFromDictionary:zvip_priv_info_dict()];
+            zvip_dlog(@"FLUTTER priv_info injected (merge)");
+        } else if (d[@"memberinfo"] || d[@"sign_status"]) {
+            d[@"priv_info"] = [zvip_priv_info_dict() mutableCopy];
+            zvip_dlog(@"FLUTTER priv_info injected (new)");
+        }
+        for (id k in [[d allKeys] copy]) zvip_walk_json(d[k], depth + 1);
+    } else if ([obj isKindOfClass:[NSMutableArray class]]) {
+        for (id v in (NSArray *)obj) zvip_walk_json(v, depth + 1);
+    }
+}
+
+static id zvip_fix_flutter_result(id r) {
+    if (!gEnabled || !r) return r;
+    if ([r isKindOfClass:[NSString class]]) {
+        NSData *data = [(NSString *)r dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return r;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:NULL];
+        if (!obj) return r;
+        zvip_walk_json(obj, 0);
+        NSData *out = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+        if (!out) return r;
+        NSString *s = [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+        return s ?: r;
+    }
+    if ([r isKindOfClass:[NSMutableDictionary class]] || [r isKindOfClass:[NSMutableArray class]]) {
+        zvip_walk_json(r, 0);
+    }
+    return r;
+}
+
+static IMP gOrigHttpPost = NULL, gOrigHttpGet = NULL, gOrigHttpPostPath = NULL, gOrigHttpGetPath = NULL;
+
+static void zvip_http_common(id self, SEL _cmd, id args, id completion, IMP orig) {
+    void (*o)(id, SEL, id, id) = (void *)orig;
+    if (!o) return;
+    if (!completion) { o(self, _cmd, args, completion); return; }
+    void (^cb)(id) = completion;
+    void (^wrap)(id) = ^(id r) { cb(zvip_fix_flutter_result(r)); };
+    o(self, _cmd, args, [wrap copy]);
+}
+
+static void zvip_http_post(id s, SEL c, id a, id r)     { zvip_http_common(s, c, a, r, gOrigHttpPost); }
+static void zvip_http_get(id s, SEL c, id a, id r)      { zvip_http_common(s, c, a, r, gOrigHttpGet); }
+static void zvip_http_postPath(id s, SEL c, id a, id r) { zvip_http_common(s, c, a, r, gOrigHttpPostPath); }
+static void zvip_http_getPath(id s, SEL c, id a, id r)  { zvip_http_common(s, c, a, r, gOrigHttpGetPath); }
+
 #pragma mark - 悬浮窗（点击透传）
 
 @interface ZVIPWindow : UIWindow
@@ -424,6 +492,12 @@ static void zvip_install_hooks(void) {
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
+
+    // Flutter 会员页：改 ZYOFMCHttp 返回的 JSON，让 priv_info.package 变成 2100 年
+    gOrigHttpPost     = zvip_hook("ZYOFMCHttp", "post:result:", (IMP)zvip_http_post);
+    gOrigHttpGet      = zvip_hook("ZYOFMCHttp", "get:result:", (IMP)zvip_http_get);
+    gOrigHttpPostPath = zvip_hook("ZYOFMCHttp", "postPath:result:", (IMP)zvip_http_postPath);
+    gOrigHttpGetPath  = zvip_hook("ZYOFMCHttp", "getPath:result:", (IMP)zvip_http_getPath);
 }
 
 __attribute__((constructor))
