@@ -28,14 +28,32 @@ jobs:
             libssl-dev libplist-dev libxml2-dev zlib1g-dev \
             libcurl4-openssl-dev pkg-config \
             ldid || true
-          if ! command -v ldid >/dev/null 2>&1; then
-            echo "apt ldid 缺失，改用 Procursus 静态版"
-            curl -sSL -o /tmp/ldid \
-              https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
-            sudo install -m755 /tmp/ldid /usr/local/bin/ldid
-          fi
-          ldid --version 2>&1 || true
           clang --version | head -1
+
+      - name: Install ldid (robust)
+        run: |
+          # Ubuntu 的 apt 源里没有 ldid，改用 Procursus 静态二进制。
+          # 修复④：GitHub 偶发返回 HTML 错误页（syntax error near unexpected token '<'），
+          # 所以下载后必须校验 ELF 头（7f 45 4c 46）并重试。
+          if command -v ldid >/dev/null 2>&1 && ldid 2>&1 | grep -qi 'usage'; then
+            echo "系统已有可用 ldid"; exit 0
+          fi
+          for ver in v2.1.5-procursus8 v2.1.5-procursus7; do
+            url="https://github.com/ProcursusTeam/ldid/releases/download/${ver}/ldid_linux_x86_64"
+            for try in 1 2 3; do
+              echo "try $try: $url"
+              curl -fsSL --retry 3 --retry-delay 3 -o /tmp/ldid "$url" || { sleep 3; continue; }
+              magic=$(head -c 4 /tmp/ldid | od -An -tx1 | tr -d ' \n')
+              echo "magic=$magic"
+              if [ "$magic" = "7f454c46" ]; then
+                sudo install -m755 /tmp/ldid /usr/local/bin/ldid
+                ldid 2>&1 | head -1
+                exit 0
+              fi
+              echo "不是 ELF，可能是 HTML 错误页，重试"; sleep 5
+            done
+          done
+          echo "ldid 安装失败（下载到的文件不是 ELF）"; exit 1
 
       - name: Install Theos + SDK
         run: |
