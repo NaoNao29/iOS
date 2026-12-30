@@ -851,7 +851,7 @@ static void zvip_img_fire(NSTimer *tm);
 @end
 
 static NSTimer *gImgTimer = nil;
-static CGPoint gImgPoint = CGPointZero;
+static CGPoint gImgPoint;
 static NSTimer *gTriTimer = nil;
 
 static void zvip_tri_fire(NSTimer *tm) {
