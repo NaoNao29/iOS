@@ -5,7 +5,7 @@ INSTALL_TARGET_PROCESSES = Zuiyou
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ZuiyouVip
-ZuiyouVip_FILES = Tweak.x
+ZuiyouVip_FILES = Tweak.x ZVIPEdit.m
 ZuiyouVip_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
 ZuiyouVip_FRAMEWORKS = Foundation UIKit CoreFoundation
 ZuiyouVip_PRIVATE_FRAMEWORKS =

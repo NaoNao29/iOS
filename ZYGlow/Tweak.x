@@ -9,12 +9,16 @@
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 
+extern void ZVipShowImageMenu(UIImage *img, UIViewController *presenter);
+
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
 static BOOL gHidePromo = YES;
 static BOOL gVerbose   = YES;
 static BOOL gDiag      = NO;
+static BOOL gFloatTab  = YES;
+static BOOL gHidePub   = NO;
 static int  gHookCount = 0;
 
 static NSMutableArray<NSString *> *gDiagLines = nil;
@@ -697,10 +701,13 @@ static void zvip_do_export(UIViewController *presenter) {
         @"导出诊断报告",
         @"清空诊断日志（ZYGlow）",
         @"清除假头像（恢复原头像）",
-        [NSString stringWithFormat:@"NSLog · %@", gVerbose ? @"开" : @"关"]
+        [NSString stringWithFormat:@"NSLog · %@", gVerbose ? @"开" : @"关"],
+        [NSString stringWithFormat:@"悬浮底栏 · %@", gFloatTab ? @"开" : @"关"],
+        [NSString stringWithFormat:@"隐藏＋按钮 · %@", gHidePub ? @"开" : @"关"]
     ];
     NSArray *symbols = @[@"crown.fill", @"eye.slash.fill", @"waveform.path.ecg", @"doc.text.fill",
-                         @"trash.fill", @"person.crop.circle.badge.xmark", @"terminal.fill"];
+                         @"trash.fill", @"person.crop.circle.badge.xmark", @"terminal.fill",
+                         @"rectangle.bottomthird.inset.filled", @"plus.circle"];
     CGFloat rowH = 52, gap = 8, top = 74, bottom = 18;
     CGFloat ch = top + titles.count * (rowH + gap) - gap + bottom;
     CGRect cf = CGRectMake((W - cw) / 2.0, ([UIScreen mainScreen].bounds.size.height - ch) / 2.0, cw, ch);
@@ -802,6 +809,8 @@ static void zvip_do_export(UIViewController *presenter) {
         [ud synchronize];
     }
     else if (i == 7) { gVerbose = !gVerbose; }
+    else if (i == 8) { gFloatTab = !gFloatTab; zvip_save_pref(@"zvip_floattab", gFloatTab); }
+    else if (i == 9) { gHidePub = !gHidePub; zvip_save_pref(@"zvip_hidepub", gHidePub); }
     [self rebuild];
 }
 @end
@@ -826,9 +835,11 @@ static void zvip_show_panel(void) {
 @interface ZVIPHost : NSObject
 @end
 static void zvip_tri_fire(NSTimer *tm);
+static void zvip_img_fire(NSTimer *tm);
 
 @implementation ZVIPHost
 - (void)onTimer:(NSTimer *)t { zvip_tri_fire(t); }
+- (void)onImgTimer:(NSTimer *)t { zvip_img_fire(t); }
 + (instancetype)shared {
     static ZVIPHost *h; static dispatch_once_t once;
     dispatch_once(&once, ^{ h = [ZVIPHost new]; });
@@ -855,6 +866,25 @@ static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
                 UITouchPhase p = t.phase;
                 if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) n++;
             }
+            NSUInteger n2 = 0;
+            CGPoint pt = CGPointZero;
+            for (UITouch *t in [event allTouches]) {
+                UITouchPhase p = t.phase;
+                if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) {
+                    n2++;
+                    if (n2 == 1) pt = [t locationInView:nil];
+                }
+            }
+            if (n2 >= 2 && n2 < 3) {
+                gImgPoint = pt;
+                if (!gImgTimer) {
+                    gImgTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:[ZVIPHost shared]
+                                                              selector:@selector(onImgTimer:) userInfo:nil repeats:NO];
+                }
+            } else if (gImgTimer) {
+                [gImgTimer invalidate];
+                gImgTimer = nil;
+            }
             if (n >= 3) {
                 if (!gTriTimer) {
                     gTriTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:[ZVIPHost shared]
@@ -868,6 +898,92 @@ static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
     } @catch (id e) {}
     void (*o)(id, SEL, id) = (void *)gOrigSendEvent;
     if (o) o(self, _cmd, event);
+}
+
+#pragma mark - 双指长按图片 / 悬浮底栏
+
+static NSTimer *gImgTimer = nil;
+static CGPoint gImgPoint = CGPointZero;
+
+static UIImage *zvip_image_in_view(UIView *v) {
+    UIView *cur = v;
+    for (int i = 0; i < 8 && cur; i++) {
+        if ([cur isKindOfClass:[UIImageView class]]) {
+            UIImage *img = ((UIImageView *)cur).image;
+            if (img) return img;
+        }
+        if ([cur respondsToSelector:sel_registerName("image")]) {
+            @try {
+                id img = [cur valueForKey:@"image"];
+                if ([img isKindOfClass:[UIImage class]]) return img;
+            } @catch (id e) {}
+        }
+        if ([cur respondsToSelector:sel_registerName("currentImage")]) {
+            @try {
+                id img = [cur valueForKey:@"currentImage"];
+                if ([img isKindOfClass:[UIImage class]]) return img;
+            } @catch (id e) {}
+        }
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+static void zvip_img_fire(NSTimer *tm) {
+    gImgTimer = nil;
+    @try {
+        UIWindow *w = nil;
+        for (UIWindow *win in [UIApplication sharedApplication].windows) {
+            if (win.windowLevel == UIWindowLevelNormal && win.rootViewController) { w = win; break; }
+        }
+        if (!w) return;
+        UIView *hit = [w hitTest:gImgPoint withEvent:nil];
+        UIImage *img = zvip_image_in_view(hit);
+        if (img) ZVipShowImageMenu(img, nil);
+    } @catch (id e) {}
+}
+
+static IMP gOrigTabLayout = NULL;
+static void zvip_tabLayout(id self, SEL _cmd) {
+    void (*o)(id, SEL) = (void *)gOrigTabLayout;
+    if (o) o(self, _cmd);
+    if (!gEnabled) return;
+    @try {
+        if (gHidePub) {
+            id pb = [self valueForKey:@"publisherButton"];
+            if ([pb isKindOfClass:[UIView class]]) ((UIView *)pb).hidden = YES;
+        }
+    } @catch (id e) {}
+    if (!gFloatTab) return;
+    @try {
+        UITabBar *tb = nil;
+        for (UIView *v in [self view].subviews) {
+            if ([v isKindOfClass:[UITabBar class]]) { tb = (UITabBar *)v; break; }
+        }
+        if (!tb) {
+            for (UIView *v in [self view].subviews) {
+                for (UIView *s2 in v.subviews) {
+                    if ([s2 isKindOfClass:[UITabBar class]]) { tb = (UITabBar *)s2; break; }
+                }
+                if (tb) break;
+            }
+        }
+        if (!tb) return;
+        CGRect sb = [UIScreen mainScreen].bounds;
+        CGFloat h = 58, inset = 14, bottom = 22;
+        tb.frame = CGRectMake(inset, sb.size.height - h - bottom, sb.size.width - inset * 2, h);
+        tb.layer.cornerRadius = h / 2.0;
+        tb.layer.cornerCurve = kCACornerCurveContinuous;
+        tb.clipsToBounds = YES;
+        UITabBarAppearance *ap = [[UITabBarAppearance alloc] init];
+        [ap configureWithDefaultBackground];
+        ap.backgroundEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        ap.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        ap.shadowColor = [UIColor clearColor];
+        tb.standardAppearance = ap;
+        if ([tb respondsToSelector:sel_registerName("setScrollEdgeAppearance:")])
+            ((void (*)(id, SEL, id))objc_msgSend)(tb, sel_registerName("setScrollEdgeAppearance:"), ap);
+    } @catch (id e) {}
 }
 
 #pragma mark - 安装
@@ -910,6 +1026,7 @@ static void zvip_install_hooks(void) {
     gOrigTranslateToVip = zvip_hook("ZYVIPManager", "translateToVip", (IMP)zvip_translateToVip);
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
     gOrigSendEvent = zvip_hook("UIWindow", "sendEvent:", (IMP)zvip_sendEvent);
+    gOrigTabLayout = zvip_hook("ZYTabBarController", "viewDidLayoutSubviews", (IMP)zvip_tabLayout);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
