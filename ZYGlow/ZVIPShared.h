@@ -1,4 +1,4 @@
-// ZVIPShared.h — v25：Tweak.x 与 ZVIPEdit.m 共用的声明
+// ZVIPShared.h — v26：Tweak.x 与 ZVIPEdit.m 共用的声明
 #pragma once
 #import <UIKit/UIKit.h>
 
@@ -16,7 +16,14 @@ void ZVipGlassSetCorner(UIVisualEffectView *v, CGFloat cornerRadius);
 NSInteger ZVipHostCompatFlag(void);
 // 当前最顶层 VC（主窗口）
 UIViewController *ZVipTopVC(void);
-// 轻提示（玻璃胶囊；symbol 可为 nil）
+// v26 开关（ZVIPEdit.m 定义，Tweak.x 读写偏好）：编辑器双指缩放 / 复制保存触感反馈，默认都关
+extern BOOL gZVipEditZoom;
+extern BOOL gZVipHaptics;
+// 触感：成功 / 失败（UINotificationFeedbackGenerator；开关关时什么都不做）
+void ZVipHaptic(BOOL ok);
+// 复制 / 保存结果：触感 + 顶部玻璃胶囊（成功 ✓ / 失败 ✕）
+void ZVipToastResult(BOOL ok, NSString *text);
+// 轻提示（玻璃胶囊，从顶部滑入，1.5s 后收起；symbol 可为 nil）
 void ZVipToast(NSString *text);
 void ZVipToastIcon(NSString *text, NSString *symbol);
 

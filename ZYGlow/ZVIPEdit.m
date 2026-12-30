@@ -15,6 +15,8 @@
 
 void (*gZVipDiagFn)(NSString *line) = NULL;
 BOOL gZVipOverlayActive = NO;
+BOOL gZVipEditZoom = NO;
+BOOL gZVipHaptics = NO;
 
 static void ZVDiag(NSString *s) {
     if (gZVipDiagFn) gZVipDiagFn(s);
@@ -224,7 +226,19 @@ UIViewController *ZVipTopVC(void) {
 }
 
 static UIView *gZVToast = nil;
+static NSUInteger gZVToastSeq = 0;
 
+void ZVipHaptic(BOOL ok) {
+    if (!gZVipHaptics) return;
+    dispatch_block_t b = ^{
+        UINotificationFeedbackGenerator *g = [UINotificationFeedbackGenerator new];
+        [g prepare];
+        [g notificationOccurred:ok ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
+    };
+    if ([NSThread isMainThread]) b(); else dispatch_async(dispatch_get_main_queue(), b);
+}
+
+// v26：玻璃胶囊从顶部滑入（安全区下方），停 1.5s 后向上滑出；新提示顶掉旧提示
 void ZVipToastIcon(NSString *text, NSString *symbol) {
     if (!text.length) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -233,35 +247,41 @@ void ZVipToastIcon(NSString *text, NSString *symbol) {
             if (!x.hidden && x.windowLevel >= UIWindowLevelNormal && (!w || x.windowLevel >= w.windowLevel)) w = x;
         }
         if (!w) return;
-        [gZVToast removeFromSuperview];
+        UIView *old = gZVToast;
+        if (old) {
+            gZVToast = nil;
+            [UIView animateWithDuration:0.18 animations:^{ old.alpha = 0; old.transform = CGAffineTransformMakeTranslation(0, -20); }
+                             completion:^(BOOL f) { [old removeFromSuperview]; }];
+        }
         UIFont *f = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-        CGFloat maxW = w.bounds.size.width - 80;
+        CGFloat maxW = w.bounds.size.width - 64;
         CGFloat iconW = symbol.length ? 22 : 0;
         CGSize ts = [text boundingRectWithSize:CGSizeMake(maxW - iconW - 40, 80)
                                        options:NSStringDrawingUsesLineFragmentOrigin
                                     attributes:@{NSFontAttributeName: f} context:nil].size;
         CGFloat tw = ceil(ts.width), th = ceil(ts.height);
-        CGFloat bh = MAX(44, th + 22);
+        CGFloat bh = MAX(46, th + 22);
         CGFloat bw = tw + iconW + (symbol.length ? 8 : 0) + 40;
-        UIView *holder = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - bw) / 2, w.safeAreaInsets.top + 54, bw, bh)];
+        CGFloat top = MAX(w.safeAreaInsets.top, 20) + 6;
+        UIView *holder = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - bw) / 2, top, bw, bh)];
         holder.userInteractionEnabled = NO;
         holder.layer.shadowColor = [UIColor blackColor].CGColor;
         holder.layer.shadowOpacity = 0.18;
         holder.layer.shadowRadius = 16;
         holder.layer.shadowOffset = CGSizeMake(0, 6);
-        UIVisualEffectView *g = ZVipMakeGlass(-1, NO);
+        UIVisualEffectView *g = ZVipMakeGlass(-1, NO);   // UIGlassEffect（有则用），否则模糊
         g.frame = holder.bounds;
         g.userInteractionEnabled = NO;
         ZVipGlassSetCorner(g, bh / 2);
         [holder addSubview:g];
-        // 可读性底色：亮色白 / 暗色黑，半透明，叠在玻璃上（不影响玻璃本身）
+        // 可读性底色：亮色白 / 暗色黑，轻度半透明，叠在玻璃上
         UIView *tint = [[UIView alloc] initWithFrame:holder.bounds];
         tint.userInteractionEnabled = NO;
         tint.layer.cornerRadius = bh / 2;
         tint.layer.cornerCurve = kCACornerCurveContinuous;
         tint.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-            return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.08 alpha:0.55]
-                                                                      : [UIColor colorWithWhite:1 alpha:0.62];
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:0.08 alpha:0.42]
+                                                                      : [UIColor colorWithWhite:1 alpha:0.45];
         }];
         [holder addSubview:tint];
         CGFloat x = 20;
@@ -270,7 +290,9 @@ void ZVipToastIcon(NSString *text, NSString *symbol) {
             iv.image = [UIImage systemImageNamed:symbol withConfiguration:
                         [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
             iv.contentMode = UIViewContentModeScaleAspectFit;
-            iv.tintColor = [UIColor labelColor];
+            BOOL bad = [symbol hasPrefix:@"xmark"] || [symbol hasPrefix:@"exclamationmark"];
+            BOOL good = [symbol hasPrefix:@"checkmark"];
+            iv.tintColor = bad ? [UIColor systemRedColor] : (good ? [UIColor systemGreenColor] : [UIColor labelColor]);
             [holder addSubview:iv];
             x += iconW + 8;
         }
@@ -278,16 +300,26 @@ void ZVipToastIcon(NSString *text, NSString *symbol) {
         l.text = text; l.font = f; l.numberOfLines = 2;
         l.textColor = [UIColor labelColor];
         [holder addSubview:l];
-        holder.alpha = 0; holder.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        CGFloat hide = -(top + bh + 20);
+        holder.transform = CGAffineTransformMakeTranslation(0, hide);
         [w addSubview:holder];
         gZVToast = holder;
-        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.75 initialSpringVelocity:0.5 options:0 animations:^{
-            holder.alpha = 1; holder.transform = CGAffineTransformIdentity;
-        } completion:^(BOOL fin) {
-            [UIView animateWithDuration:0.25 delay:1.5 options:0 animations:^{ holder.alpha = 0; }
-                             completion:^(BOOL f2) { [holder removeFromSuperview]; if (gZVToast == holder) gZVToast = nil; }];
-        }];
+        NSUInteger seq = ++gZVToastSeq;
+        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.4 options:0 animations:^{
+            holder.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (seq != gZVToastSeq || gZVToast != holder) return;   // 已被新提示顶掉
+            [UIView animateWithDuration:0.32 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                holder.transform = CGAffineTransformMakeTranslation(0, hide);
+            } completion:^(BOOL f2) { [holder removeFromSuperview]; if (gZVToast == holder) gZVToast = nil; }];
+        });
     });
+}
+
+void ZVipToastResult(BOOL ok, NSString *text) {
+    ZVipHaptic(ok);
+    ZVipToastIcon(text, ok ? @"checkmark.circle.fill" : @"xmark.circle.fill");
 }
 
 void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
@@ -309,7 +341,7 @@ void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
 }
 - (void)saveImage:(UIImage *)img tag:(NSString *)tag { [self saveImage:img tag:tag done:nil]; }
 - (void)saveImage:(UIImage *)img tag:(NSString *)tag done:(void (^)(BOOL ok))done {
-    if (!img) { ZVipToastIcon(@"没有可保存的图片", @"exclamationmark.triangle.fill"); if (done) done(NO); return; }
+    if (!img) { ZVipToastResult(NO, @"没有可保存的图片"); if (done) done(NO); return; }
     objc_setAssociatedObject(img, "zvtag", tag ?: @"img", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (done) objc_setAssociatedObject(img, "zvdone", done, OBJC_ASSOCIATION_COPY_NONATOMIC);
     UIImageWriteToSavedPhotosAlbum(img, self, @selector(image:didFinishSavingWithError:contextInfo:), NULL);
@@ -318,8 +350,8 @@ void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
     NSString *tag = objc_getAssociatedObject(image, "zvtag") ?: @"img";
     ZVDiag([NSString stringWithFormat:@"zy %@ save result=%@ size=%.0fx%.0f err=%@", tag, error ? @"fail" : @"ok",
             image.size.width * image.scale, image.size.height * image.scale, error.localizedDescription ?: @""]);
-    if (error) ZVipToastIcon([NSString stringWithFormat:@"保存失败：%@", error.localizedDescription], @"exclamationmark.triangle.fill");
-    else ZVipToastIcon(@"已保存到相册", @"checkmark.circle.fill");
+    if (error) ZVipToastResult(NO, [NSString stringWithFormat:@"保存失败：%@", error.localizedDescription]);
+    else ZVipToastResult(YES, @"已保存到相册");
     void (^done)(BOOL) = objc_getAssociatedObject(image, "zvdone");
     if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(error == nil); });
 }
@@ -331,13 +363,13 @@ void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
         completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *err) {
         if (err || !loc) {
             ZVDiag([NSString stringWithFormat:@"zy video download fail %@", err.localizedDescription ?: @"nil"]);
-            ZVipToastIcon(@"视频下载失败", @"exclamationmark.triangle.fill");
+            ZVipToastResult(NO, @"视频下载失败");
             return;
         }
         NSString *mime = resp.MIMEType.lowercaseString ?: @"";
         if ([mime hasPrefix:@"image/"] || [mime hasPrefix:@"text/"]) {   // 绝不把封面图当视频存
             ZVDiag([NSString stringWithFormat:@"zy video download notvideo mime=%@", mime]);
-            ZVipToastIcon(@"该地址不是视频文件", @"exclamationmark.triangle.fill");
+            ZVipToastResult(NO, @"该地址不是视频文件");
             return;
         }
         NSString *ext = url.pathExtension.length ? url.pathExtension : @"mp4";
@@ -348,7 +380,7 @@ void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
         NSError *mvErr = nil;
         [[NSFileManager defaultManager] moveItemAtURL:loc toURL:[NSURL fileURLWithPath:dst] error:&mvErr];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (mvErr) { ZVipToastIcon(@"视频保存失败", @"exclamationmark.triangle.fill"); return; }
+            if (mvErr) { ZVipToastResult(NO, @"视频保存失败"); return; }
             [self saveLocalVideo:dst];
         });
     }];
@@ -357,14 +389,14 @@ void ZVipToast(NSString *text) { ZVipToastIcon(text, nil); }
 - (void)saveLocalVideo:(NSString *)path {
     if (!UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(path)) {
         ZVDiag([NSString stringWithFormat:@"zy video save incompatible %@", path.lastPathComponent]);
-        ZVipToastIcon(@"该视频格式无法存入相册", @"exclamationmark.triangle.fill");
+        ZVipToastResult(NO, @"该视频格式无法存入相册");
         return;
     }
     UISaveVideoAtPathToSavedPhotosAlbum(path, self, @selector(video:didFinishSavingWithError:contextInfo:), NULL);
 }
 - (void)video:(NSString *)path didFinishSavingWithError:(NSError *)error contextInfo:(void *)ctx {
     ZVDiag([NSString stringWithFormat:@"zy video save result=%@ err=%@", error ? @"fail" : @"ok", error.localizedDescription ?: @""]);
-    ZVipToastIcon(error ? @"视频保存失败" : @"视频已保存到相册", error ? @"exclamationmark.triangle.fill" : @"checkmark.circle.fill");
+    ZVipToastResult(error == nil, error ? @"视频保存失败" : @"视频已保存到相册");
     if ([path hasPrefix:NSTemporaryDirectory()]) [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
 }
 @end
@@ -416,26 +448,41 @@ static BOOL ZVIsMask(ZVOpType t) { return t == ZVOpMosaic || t == ZVOpFrost || t
 }
 @end
 
-// v25：每一笔 = 一条 UIBezierPath（二次贝塞尔中点平滑：控制点取采样点，终点取相邻两点中点），
-// 圆头圆角；实时预览与原图导出都走 ZVDrawOp → 这里，同一份路径代码，不再逐段绘制。
+// v26：每一笔 = 一条 UIBezierPath，向心 Catmull-Rom（α = 0.5，Yuksel 等的无尖点/无自交参数化）穿过全部采样点，
+// 转成三次贝塞尔段；首尾用镜像点补齐端点切线；圆头圆角。采样点在录入时已做轻度低通去抖（见 ZVCanvas）。
+// 实时预览（CAShapeLayer，视图坐标）与导出（图片坐标 × 渲染倍率）都用这一条路径，只差一个仿射变换 → 两边完全一致。
 static UIBezierPath *ZVPenPath(NSArray<NSValue *> *pts, CGFloat width) {
     UIBezierPath *bp = [UIBezierPath bezierPath];
     bp.lineWidth = width;
     bp.lineCapStyle = kCGLineCapRound;
     bp.lineJoinStyle = kCGLineJoinRound;
+    bp.flatness = 0.1;
     NSUInteger n = pts.count;
     if (!n) return bp;
     CGPoint a = pts[0].CGPointValue;
     [bp moveToPoint:a];
     if (n == 1) { [bp addLineToPoint:CGPointMake(a.x + 0.01, a.y + 0.01)]; return bp; }   // 单点 → 圆点
     if (n == 2) { [bp addLineToPoint:pts[1].CGPointValue]; return bp; }
-    CGPoint b = pts[1].CGPointValue;
-    [bp addLineToPoint:CGPointMake((a.x + b.x) / 2, (a.y + b.y) / 2)];
-    for (NSUInteger i = 1; i + 1 < n; i++) {
-        CGPoint c = pts[i].CGPointValue, d = pts[i + 1].CGPointValue;
-        [bp addQuadCurveToPoint:CGPointMake((c.x + d.x) / 2, (c.y + d.y) / 2) controlPoint:c];
+    for (NSUInteger i = 0; i + 1 < n; i++) {
+        CGPoint p1 = pts[i].CGPointValue, p2 = pts[i + 1].CGPointValue;
+        CGPoint p0 = i > 0 ? pts[i - 1].CGPointValue : CGPointMake(2 * p1.x - p2.x, 2 * p1.y - p2.y);
+        CGPoint p3 = i + 2 < n ? pts[i + 2].CGPointValue : CGPointMake(2 * p2.x - p1.x, 2 * p2.y - p1.y);
+        CGFloat d1 = hypot(p1.x - p0.x, p1.y - p0.y), d2 = hypot(p2.x - p1.x, p2.y - p1.y), d3 = hypot(p3.x - p2.x, p3.y - p2.y);
+        if (d2 < 1e-6) continue;
+        CGFloat r1 = sqrt(d1), r2 = sqrt(d2), r3 = sqrt(d3);   // d^α，α = 0.5
+        CGPoint b1 = p1, b2 = p2;
+        if (d1 > 1e-6) {
+            CGFloat den = 3 * r1 * (r1 + r2);
+            b1.x = (d1 * p2.x - d2 * p0.x + (2 * d1 + 3 * r1 * r2 + d2) * p1.x) / den;
+            b1.y = (d1 * p2.y - d2 * p0.y + (2 * d1 + 3 * r1 * r2 + d2) * p1.y) / den;
+        }
+        if (d3 > 1e-6) {
+            CGFloat den = 3 * r3 * (r3 + r2);
+            b2.x = (d3 * p1.x - d2 * p3.x + (2 * d3 + 3 * r3 * r2 + d2) * p2.x) / den;
+            b2.y = (d3 * p1.y - d2 * p3.y + (2 * d3 + 3 * r3 * r2 + d2) * p2.y) / den;
+        }
+        [bp addCurveToPoint:p2 controlPoint1:b1 controlPoint2:b2];
     }
-    [bp addLineToPoint:pts[n - 1].CGPointValue];
     return bp;
 }
 
@@ -602,7 +649,7 @@ static CGRect ZVCurrentCrop(NSArray<ZVOp *> *ops, CGSize is) {
 
 typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCrop };
 
-@interface ZVCanvas : UIView
+@interface ZVCanvas : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIImage *base;        // 原图（方向已校正，scale 1）
 @property (nonatomic, strong) UIImage *preview;     // 预览图（最长边 ≤ 1600）
 @property (nonatomic, copy) NSArray<ZVOp *> *ops;   // 当前状态（不可变快照）
@@ -628,6 +675,23 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
 @property (nonatomic) NSInteger cropHandle;  // 0 无 1 左上 2 右上 3 左下 4 右下 5 左 6 右 7 上 8 下 9 移动
 @property (nonatomic) CGRect cropStartRect;
 @property (nonatomic) CGPoint cropStartPt;
+// v26 矢量实时笔迹 / 去抖
+@property (nonatomic, strong) CAShapeLayer *penLayer, *penMask;
+@property (nonatomic, weak) UITouch *drawTouch;
+@property (nonatomic) CGPoint filt;
+@property (nonatomic) CFTimeInterval lastCommitTime;
+@property (nonatomic) BOOL lastCommitTiny;
+// v26 缩放（模型：zoom 1..5，pan = 图片中心相对适配中心的偏移，视图点）
+@property (nonatomic) CGFloat zoom;
+@property (nonatomic) CGPoint pan;
+@property (nonatomic) NSInteger gCount;
+@property (nonatomic) BOOL pinchActive;
+@property (nonatomic) CGRect gR0;
+@property (nonatomic) CGFloat gZ, pz0;
+@property (nonatomic) CGPoint gP, pp0, pAnchor, pb0, pt0;
+@property (nonatomic, weak) UIPinchGestureRecognizer *pinchGR;
+@property (nonatomic, weak) UIPanGestureRecognizer *panGR;
+@property (nonatomic, weak) UITapGestureRecognizer *dtapGR;
 @end
 
 @implementation ZVCanvas
@@ -644,9 +708,18 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
         self.dragIndex = -1;
         self.selIndex = -1;
         self.backgroundColor = [UIColor clearColor];
-        self.multipleTouchEnabled = NO;
+        self.multipleTouchEnabled = YES;   // v26：要能看到第二根手指，好立刻取消进行中的单指笔画
         self.contentMode = UIViewContentModeRedraw;
         self.pendingCrop = CGRectMake(0, 0, self.base.size.width, self.base.size.height);
+        self.zoom = 1;
+        self.penLayer = [CAShapeLayer layer];
+        self.penLayer.fillColor = nil;
+        self.penLayer.lineCap = kCALineCapRound;
+        self.penLayer.lineJoin = kCALineJoinRound;
+        self.penLayer.contentsScale = [UIScreen mainScreen].scale;
+        self.penMask = [CAShapeLayer layer];
+        self.penLayer.mask = self.penMask;
+        [self.layer addSublayer:self.penLayer];
     }
     return self;
 }
@@ -657,8 +730,8 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
 // 当前在视图里显示原图的哪一块
 - (CGRect)displayRect { return self.mode == ZVModeCrop ? self.fullRect : self.cropRect; }
 
-// aspect-fit 区域（视图坐标）
-- (CGRect)imageRect {
+// aspect-fit 区域（视图坐标，未缩放）
+- (CGRect)fitRect {
     CGSize is = self.displayRect.size, vs = self.bounds.size;
     CGFloat pad = self.mode == ZVModeCrop ? 22 : 0;
     vs.width -= pad * 2; vs.height -= pad * 2;
@@ -666,6 +739,42 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     CGFloat k = MIN(vs.width / is.width, vs.height / is.height);
     CGSize s = CGSizeMake(is.width * k, is.height * k);
     return CGRectMake(pad + (vs.width - s.width) / 2, pad + (vs.height - s.height) / 2, s.width, s.height);
+}
+- (CGRect)rectForZoom:(CGFloat)z pan:(CGPoint)pan {
+    CGRect f = self.fitRect;
+    if (self.mode == ZVModeCrop || (z <= 1.0001 && pan.x == 0 && pan.y == 0)) return f;
+    CGSize sz = CGSizeMake(f.size.width * z, f.size.height * z);
+    CGPoint c = CGPointMake(CGRectGetMidX(f) + pan.x, CGRectGetMidY(f) + pan.y);
+    return CGRectMake(c.x - sz.width / 2, c.y - sz.height / 2, sz.width, sz.height);
+}
+// 放大后图片不能被拖离视图：比视图窄的方向居中，比视图宽的方向边缘不内缩
+- (CGPoint)clampPan:(CGPoint)pan zoom:(CGFloat)z {
+    CGRect f = self.fitRect;
+    CGSize vs = self.bounds.size;
+    CGFloat w = f.size.width * z, h = f.size.height * z;
+    CGFloat cx = CGRectGetMidX(f) + pan.x, cy = CGRectGetMidY(f) + pan.y;
+    cx = w <= vs.width ? CGRectGetMidX(f) : MIN(MAX(cx, vs.width - w / 2), w / 2);
+    cy = h <= vs.height ? CGRectGetMidY(f) : MIN(MAX(cy, vs.height - h / 2), h / 2);
+    return CGPointMake(cx - CGRectGetMidX(f), cy - CGRectGetMidY(f));
+}
+// 当前显示区域（含缩放 / 平移）；所有 视图⇄图片 映射都走它，任意缩放下单指落点都准
+- (CGRect)imageRect { return self.mode == ZVModeCrop ? self.fitRect : [self rectForZoom:self.zoom pan:self.pan]; }
+// 图片坐标 → 视图坐标 的仿射变换（实时笔迹用）
+- (CGAffineTransform)imageToView {
+    CGRect r = self.imageRect, d = self.displayRect;
+    CGFloat k = self.viewToImage;
+    if (k <= 0) return CGAffineTransformIdentity;
+    return CGAffineTransformMake(1 / k, 0, 0, 1 / k, r.origin.x - d.origin.x / k, r.origin.y - d.origin.y / k);
+}
+// 导出倍率：max(1, 适配显示宽(pt) × 3 / 裁剪后图宽(px))，并限制总像素
+- (CGFloat)exportScale {
+    CGSize is = self.cropRect.size, vs = self.bounds.size;
+    if (is.width < 1 || is.height < 1 || vs.width < 1 || vs.height < 1) return 1;
+    CGFloat fit = MIN(vs.width / is.width, vs.height / is.height);
+    CGFloat k = MAX(1, fit * 3);
+    CGFloat maxPx = 4096.0 * 4096.0;
+    if (is.width * is.height * k * k > maxPx) k = sqrt(maxPx / (is.width * is.height));
+    return MIN(MAX(k, 1), 6);
 }
 - (CGFloat)viewToImage { CGRect r = self.imageRect; return r.size.width > 0 ? self.displayRect.size.width / r.size.width : 1; }
 - (CGPoint)toImage:(CGPoint)p {
@@ -731,7 +840,13 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
 
 - (void)setMode:(ZVCanvasMode)mode {
     if (_mode == mode) return;
+    if (mode == ZVModeCrop) { self.transform = CGAffineTransformIdentity; self.zoom = 1; self.pan = CGPointZero; self.gCount = 0; }
     _mode = mode;
+    self.pinchGR.enabled = mode != ZVModeCrop;
+    self.panGR.enabled = mode != ZVModeCrop;
+    self.dtapGR.enabled = mode == ZVModeDraw;
+    self.penLayer.path = nil;
+    self.drawTouch = nil;
     self.active = nil;
     self.hiddenIndex = -1;
     self.dragIndex = -1;
@@ -741,8 +856,13 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.penLayer.frame = self.bounds;
+    [CATransaction commit];
     if (!CGSizeEqualToSize(self.lastSize, self.bounds.size)) {
         self.lastSize = self.bounds.size;
+        self.pan = [self clampPan:self.pan zoom:self.zoom];
         [self refresh];
     }
 }
@@ -751,7 +871,8 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     if (!self.committed) [self rebuildCommitted];
     [self.committed drawInRect:self.bounds];
     CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (self.active) [self drawOps:@[] active:self.active inContext:ctx rect:self.imageRect withBase:NO];
+    if (self.active && self.active.type != ZVOpPen)   // 涂鸦笔迹由 penLayer 矢量显示
+        [self drawOps:@[] active:self.active inContext:ctx rect:self.imageRect withBase:NO];
     if (self.mode == ZVModeCrop) [self drawCropOverlay:ctx];
     if (self.mode == ZVModeText) {
         ZVOp *sel = self.active;
@@ -980,11 +1101,61 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     self.pendingCrop = CGRectIntersection(r, full);
 }
 
+#pragma mark 实时矢量笔迹
+
+- (void)updatePenLayer:(NSArray<UITouch *> *)predicted {
+    ZVOp *op = self.active;
+    if (op.type != ZVOpPen) { self.penLayer.path = nil; return; }
+    NSArray<NSValue *> *pts = op.pts;
+    if (predicted.count) {   // 预测触摸只用于显示，不写进笔画
+        NSMutableArray *m = [op.pts mutableCopy];
+        CGFloat minD = 0.75 * self.viewToImage;
+        for (UITouch *pt in predicted) {
+            CGPoint p = [self toImage:[pt locationInView:self]];
+            CGPoint last = [m.lastObject CGPointValue];
+            if (hypot(p.x - last.x, p.y - last.y) >= minD) [m addObject:[NSValue valueWithCGPoint:p]];
+        }
+        pts = m;
+    }
+    UIBezierPath *bp = ZVPenPath(pts, op.width);
+    [bp applyTransform:[self imageToView]];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.penLayer.frame = self.bounds;
+    self.penMask.frame = self.bounds;
+    self.penMask.path = [UIBezierPath bezierPathWithRect:self.imageRect].CGPath;
+    self.penLayer.strokeColor = (op.color ?: [UIColor redColor]).CGColor;
+    self.penLayer.lineWidth = op.width / MAX(self.viewToImage, 1e-6);
+    self.penLayer.path = bp.CGPath;
+    [CATransaction commit];
+}
+
+- (void)clearPenLayer {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.penLayer.path = nil;
+    [CATransaction commit];
+}
+
+// 取消进行中的单指动作（第二根手指落下 / 双指手势开始）
+- (void)cancelActive {
+    self.drawTouch = nil;
+    self.active = nil;
+    self.dragIndex = -1;
+    self.cropHandle = 0;
+    [self clearPenLayer];
+    if (self.hiddenIndex >= 0) { self.hiddenIndex = -1; [self rebuildCommitted]; }
+    [self setNeedsDisplay];
+}
+
 #pragma mark 触摸
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (event.allTouches.count > 1) return;
-    CGPoint pv = [touches.anyObject locationInView:self];
+    if (self.gCount > 0) return;
+    if (self.drawTouch || touches.count > 1 || event.allTouches.count > 1) { [self cancelActive]; return; }
+    UITouch *t = touches.anyObject;
+    self.drawTouch = t;
+    CGPoint pv = [t locationInView:self];
     if (self.mode == ZVModeCrop) {
         self.cropHandle = [self cropHandleAt:pv];
         self.cropStartRect = self.pendingCrop;
@@ -1004,12 +1175,16 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     if (!op) return;
     op.p1 = p; op.p2 = p;
     op.pts = [NSMutableArray arrayWithObject:[NSValue valueWithCGPoint:p]];
+    self.filt = p;
     self.active = op;
-    [self setNeedsDisplay];
+    if (op.type == ZVOpPen) [self updatePenLayer:nil];
+    else [self setNeedsDisplay];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = touches.anyObject;
+    UITouch *t = self.drawTouch;
+    if (!t || ![touches containsObject:t]) return;
+    if (event.allTouches.count > 1) { [self cancelActive]; return; }
     if (self.mode == ZVModeCrop) {
         if (self.cropHandle) { [self dragCropTo:[t locationInView:self]]; [self setNeedsDisplay]; }
         return;
@@ -1034,24 +1209,37 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     }
     ZVOp *op = self.active;
     if (!op) return;
-    if (event.allTouches.count > 1) { self.active = nil; [self setNeedsDisplay]; return; }
-    // v25：密集采样 —— 取全部合并触摸（120Hz 下一帧多个点），只丢掉不足约 0.5 屏幕点的重复点
+    // v26：全部合并触摸（120Hz 一帧多个点）→ 轻度低通去抖（α 0.55）→ 丢掉不足 0.75 屏幕点的点
     NSArray *co = nil;
     if ([event respondsToSelector:@selector(coalescedTouchesForTouch:)]) co = [event coalescedTouchesForTouch:t];
     if (!co.count) co = @[t];
-    CGFloat minD = MAX(0.25, self.viewToImage * 0.5);
+    BOOL stroke = op.type == ZVOpPen || ZVIsMask(op.type);
+    CGFloat minD = 0.75 * self.viewToImage;
     for (UITouch *ct in co) {
-        CGPoint p = [self toImage:[ct locationInView:self]];
-        op.p2 = p;
-        if (op.type == ZVOpPen || ZVIsMask(op.type)) {
+        CGPoint raw = [self toImage:[ct locationInView:self]];
+        op.p2 = raw;
+        if (stroke) {
+            CGPoint f = self.filt;
+            f.x += 0.55 * (raw.x - f.x);
+            f.y += 0.55 * (raw.y - f.y);
+            self.filt = f;
             CGPoint last = op.pts.lastObject.CGPointValue;
-            if (hypot(p.x - last.x, p.y - last.y) >= minD) [op.pts addObject:[NSValue valueWithCGPoint:p]];
+            if (hypot(f.x - last.x, f.y - last.y) >= minD) [op.pts addObject:[NSValue valueWithCGPoint:f]];
         }
     }
-    [self setNeedsDisplay];
+    if (op.type == ZVOpPen) {
+        NSArray *pred = nil;
+        if ([event respondsToSelector:@selector(predictedTouchesForTouch:)]) pred = [event predictedTouchesForTouch:t];
+        [self updatePenLayer:pred];
+    } else {
+        [self setNeedsDisplay];
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *t = self.drawTouch;
+    if (!t || ![touches containsObject:t]) return;
+    self.drawTouch = nil;
     if (self.mode == ZVModeCrop) { self.cropHandle = 0; [self setNeedsDisplay]; return; }
     if (self.mode == ZVModeText) {
         NSInteger idx = self.dragIndex;
@@ -1063,15 +1251,15 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
             if (self.textTap) self.textTap(-2 - idx, moved.p1);   // ≤ -2：拖动结束，选中该文本
             return;
         }
-        CGPoint p = [self toImage:[touches.anyObject locationInView:self]];
+        CGPoint p = [self toImage:[t locationInView:self]];
         if (!CGRectContainsPoint(self.cropRect, p) && idx < 0) return;
         if (self.textTap) self.textTap(idx, p);
         return;
     }
     ZVOp *op = self.active;
     self.active = nil;
-    if (!op) return;
-    // 终点补齐
+    if (!op) { [self clearPenLayer]; return; }
+    // 终点补齐（手指抬起处的原始点，低通滞后不留缺口）
     if ((op.type == ZVOpPen || ZVIsMask(op.type)) && op.pts.count) {
         CGPoint last = op.pts.lastObject.CGPointValue;
         if (!CGPointEqualToPoint(last, op.p2)) [op.pts addObject:[NSValue valueWithCGPoint:op.p2]];
@@ -1083,22 +1271,180 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     } else if (op.type == ZVOpLine || op.type == ZVOpArrow) {
         keep = hypot(op.p2.x - op.p1.x, op.p2.y - op.p1.y) >= minLen;
     }
-    if (keep) [self appendOp:op];
-    else [self setNeedsDisplay];
+    if (keep) {
+        BOOL tiny = NO;
+        if (op.type == ZVOpPen || ZVIsMask(op.type)) {
+            CGFloat x0 = CGFLOAT_MAX, y0 = CGFLOAT_MAX, x1 = -CGFLOAT_MAX, y1 = -CGFLOAT_MAX;
+            for (NSValue *v in op.pts) { CGPoint q = v.CGPointValue; x0 = MIN(x0, q.x); y0 = MIN(y0, q.y); x1 = MAX(x1, q.x); y1 = MAX(y1, q.y); }
+            tiny = MAX(x1 - x0, y1 - y0) / MAX(self.viewToImage, 1e-6) < 14;
+        }
+        self.lastCommitTime = CACurrentMediaTime();
+        self.lastCommitTiny = tiny;
+        [self appendOp:op];
+    } else {
+        [self setNeedsDisplay];
+    }
+    [self clearPenLayer];   // 同一事务：committed 已含这一笔
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    self.active = nil;
-    self.dragIndex = -1;
-    self.cropHandle = 0;
-    if (self.hiddenIndex >= 0) { self.hiddenIndex = -1; [self rebuildCommitted]; }
-    [self setNeedsDisplay];
+    [self cancelActive];
 }
 
-// 原图分辨率导出（纯函数，可在后台线程调用）
-+ (UIImage *)renderBase:(UIImage *)base ops:(NSArray<ZVOp *> *)ops {
+#pragma mark v26 双指缩放 / 平移 / 双击复原
+
+- (void)previewRect:(CGRect)R {
+    CGRect R0 = self.gR0;
+    if (R0.size.width <= 0) return;
+    CGFloat s = R.size.width / R0.size.width;
+    CGPoint c = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CGFloat tx = R.origin.x - s * R0.origin.x - c.x + s * c.x;
+    CGFloat ty = R.origin.y - s * R0.origin.y - c.y + s * c.y;
+    self.transform = CGAffineTransformMake(s, 0, 0, s, tx, ty);
+}
+
+// 手势点 → 本视图「未变换布局」坐标（预览期间视图带 transform，locationInView:self 会被反变换，不能直接用）
+- (CGPoint)layoutLoc:(UIGestureRecognizer *)g {
+    CGPoint q = [g locationInView:self.superview];
+    return CGPointMake(q.x - (self.center.x - self.bounds.size.width / 2), q.y - (self.center.y - self.bounds.size.height / 2));
+}
+
+- (void)gestureBegin {
+    if (self.gCount == 0) {
+        [self cancelActive];
+        self.transform = CGAffineTransformIdentity;
+        self.gR0 = self.imageRect;
+        self.gZ = self.zoom;
+        self.gP = self.pan;
+    }
+    self.gCount++;
+}
+
+- (void)gestureEnd {
+    if (self.gCount <= 0) return;
+    if (--self.gCount > 0) return;
+    self.transform = CGAffineTransformIdentity;
+    self.zoom = self.gZ;
+    self.pan = [self clampPan:self.gP zoom:self.gZ];
+    [self refresh];
+}
+
+- (void)onPinch:(UIPinchGestureRecognizer *)g {
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan: {
+            [self gestureBegin];
+            self.pinchActive = YES;
+            self.pz0 = self.gZ;
+            self.pp0 = self.gP;
+            CGRect R = [self rectForZoom:self.gZ pan:self.gP];   // 当前预览中的图片区域（未变换布局坐标）
+            CGPoint lv = [self layoutLoc:g];
+            self.pAnchor = CGPointMake(R.size.width > 0 ? (lv.x - R.origin.x) / R.size.width : 0.5,
+                                       R.size.height > 0 ? (lv.y - R.origin.y) / R.size.height : 0.5);
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (g.numberOfTouches < 2) break;
+            CGFloat z = MIN(MAX(self.pz0 * g.scale, 1), 5);
+            CGPoint loc = [self layoutLoc:g];
+            CGRect f = self.fitRect;
+            CGSize sz = CGSizeMake(f.size.width * z, f.size.height * z);
+            CGPoint org = CGPointMake(loc.x - self.pAnchor.x * sz.width, loc.y - self.pAnchor.y * sz.height);
+            CGPoint pan = CGPointMake(org.x + sz.width / 2 - CGRectGetMidX(f), org.y + sz.height / 2 - CGRectGetMidY(f));
+            self.gZ = z;
+            self.gP = [self clampPan:pan zoom:z];
+            [self previewRect:[self rectForZoom:self.gZ pan:self.gP]];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            if (self.pinchActive) { self.pinchActive = NO; [self gestureEnd]; }
+            if (self.panGR.state == UIGestureRecognizerStateChanged || self.panGR.state == UIGestureRecognizerStateBegan) {
+                self.pb0 = self.gP; self.pt0 = [self.panGR translationInView:self.superview];   // 平移接着走，不跳
+            }
+            break;
+        default: break;
+    }
+}
+
+- (void)onPan2:(UIPanGestureRecognizer *)g {
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan:
+            [self gestureBegin];
+            self.pb0 = self.gP;
+            self.pt0 = [g translationInView:self.superview];
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGPoint t = [g translationInView:self.superview];
+            if (self.pinchActive) { self.pb0 = self.gP; self.pt0 = t; break; }   // 捏合进行中由捏合的中心点带动平移
+            self.gP = [self clampPan:CGPointMake(self.pb0.x + t.x - self.pt0.x, self.pb0.y + t.y - self.pt0.y) zoom:self.gZ];
+            [self previewRect:[self rectForZoom:self.gZ pan:self.gP]];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self gestureEnd];
+            break;
+        default: break;
+    }
+}
+
+- (void)onDoubleTap:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded || self.gCount > 0) return;
+    // 第一下单击已经落了一个点 → 撤掉（不进重做栈）
+    if (CACurrentMediaTime() - self.lastCommitTime < 0.6 && self.lastCommitTiny && self.undoStack.count) {
+        self.ops = self.undoStack.lastObject;
+        [self.undoStack removeLastObject];
+        self.lastCommitTiny = NO;
+        [self refresh];
+        if (self.changed) self.changed();
+    }
+    [self cancelActive];
+    if (self.zoom <= 1.0001 && self.pan.x == 0 && self.pan.y == 0) return;
+    self.transform = CGAffineTransformIdentity;
+    self.gR0 = self.imageRect;
+    CGRect fit = self.fitRect;
+    self.gCount = 1;
+    [UIView animateWithDuration:0.28 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+        [self previewRect:fit];
+    } completion:^(BOOL f) {
+        self.gZ = 1; self.gP = CGPointZero;
+        [self gestureEnd];
+    }];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    return (a == self.pinchGR && b == self.panGR) || (a == self.panGR && b == self.pinchGR);
+}
+
+- (void)installZoomGestures {
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
+    pinch.delegate = self;
+    [self addGestureRecognizer:pinch];
+    self.pinchGR = pinch;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan2:)];
+    pan.minimumNumberOfTouches = 2;
+    pan.maximumNumberOfTouches = 2;
+    pan.delegate = self;
+    [self addGestureRecognizer:pan];
+    self.panGR = pan;
+    UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onDoubleTap:)];
+    dt.numberOfTapsRequired = 2;
+    dt.delaysTouchesBegan = NO;
+    dt.delaysTouchesEnded = NO;   // 不拖慢单指笔画的结束
+    [self addGestureRecognizer:dt];
+    self.dtapGR = dt;
+    pinch.enabled = self.mode != ZVModeCrop;
+    pan.enabled = self.mode != ZVModeCrop;
+    dt.enabled = self.mode == ZVModeDraw;
+}
+
+// 导出（纯函数，可在后台线程调用）。v26：按 scale 倍率渲染（底图插值放大，笔迹/形状/文字按矢量在高分辨率下重画），
+// 小图导出也和屏幕上看到的一样圆滑；scale = 1 即原图分辨率。
++ (UIImage *)renderBase:(UIImage *)base ops:(NSArray<ZVOp *> *)ops scale:(CGFloat)scale {
     if (!base) return nil;
-    if (!ops.count) return base;
+    if (!ops.count && scale <= 1.0001) return base;
     CGSize is = base.size;
     CGRect crop = ZVCurrentCrop(ops, is);
     NSMutableDictionary *fxCache = [NSMutableDictionary dictionary];
@@ -1109,13 +1455,16 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
         return e;
     };
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
-    fmt.scale = 1;
+    fmt.scale = MAX(scale, 1);
     UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:crop.size format:fmt];
-    return [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
+    UIImage *out = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        CGContextSetInterpolationQuality(c.CGContext, kCGInterpolationHigh);
         CGContextTranslateCTM(c.CGContext, -crop.origin.x, -crop.origin.y);
         [base drawInRect:CGRectMake(0, 0, is.width, is.height)];
         for (ZVOp *op in ops) ZVDrawOp(c.CGContext, op, is, fx);
     }];
+    if (!out.CGImage) return out;
+    return [UIImage imageWithCGImage:out.CGImage scale:1 orientation:UIImageOrientationUp];   // 像素即尺寸，存相册 / 粘贴一致
 }
 @end
 
@@ -1137,7 +1486,7 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
 @property (nonatomic, strong) UIColor *color;
 @property (nonatomic) CGFloat penW, shapeW, maskW, strength, textSize;   // 屏幕 pt
 @property (nonatomic) NSInteger ratioSel;
-@property (nonatomic, strong) UIView *topBar;
+@property (nonatomic, strong) UIView *topBar, *stage;
 @property (nonatomic, strong) UIVisualEffectView *card, *bar, *actBar;
 @property (nonatomic, strong) UIButton *undoBtn, *redoBtn, *cpButton, *saveBtn;
 @property (nonatomic, strong) NSArray<UIButton *> *catBtns;
@@ -1181,7 +1530,12 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     self.canvas.makeOp = ^ZVOp *{ return [ws newOp]; };
     self.canvas.changed = ^{ [ws refreshUndo]; };
     self.canvas.textTap = ^(NSInteger idx, CGPoint p) { [ws onTextTap:idx at:p]; };
-    [self.view addSubview:self.canvas];
+    // v26：画布放进裁剪容器（缩放预览时画布带 transform，不能盖到上下工具条外面）
+    self.stage = [UIView new];
+    self.stage.clipsToBounds = YES;
+    [self.view addSubview:self.stage];
+    [self.stage addSubview:self.canvas];
+    if (gZVipEditZoom) [self.canvas installZoomGestures];
 
     // 顶栏：只有取消
     self.topBar = [UIView new];
@@ -1315,7 +1669,8 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     self.card.frame = CGRectMake(14, CGRectGetMinY(self.bar.frame) - 8 - ch, W - 28, ch);
     [self layoutCard];
     CGFloat cTop = CGRectGetMaxY(self.topBar.frame) + 8;
-    self.canvas.frame = CGRectMake(0, cTop, W, CGRectGetMinY(self.card.frame) - 8 - cTop);
+    self.stage.frame = CGRectMake(0, cTop, W, CGRectGetMinY(self.card.frame) - 8 - cTop);
+    if (CGAffineTransformIsIdentity(self.canvas.transform)) self.canvas.frame = self.stage.bounds;
 }
 
 - (void)centerVertical:(UIButton *)b {
@@ -1710,9 +2065,14 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     self.cpButton.enabled = NO; self.saveBtn.enabled = NO;
     UIImage *base = self.canvas.base;
     NSArray *ops = [self.canvas.ops copy];
+    CGFloat k = [self.canvas exportScale];
+    CGSize cs = self.canvas.cropRect.size;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *out = nil;
-        @try { out = [ZVCanvas renderBase:base ops:ops]; } @catch (id e) { out = nil; }
+        @try { out = [ZVCanvas renderBase:base ops:ops scale:k]; } @catch (id e) { out = nil; }
+        ZVDiag([NSString stringWithFormat:@"zy editor export base=%.0fx%.0f crop=%.0fx%.0f scale=%.2f out=%.0fx%.0f ops=%lu",
+                base.size.width, base.size.height, cs.width, cs.height, k,
+                out.size.width * out.scale, out.size.height * out.scale, (unsigned long)ops.count]);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
             self.cpButton.enabled = YES; self.saveBtn.enabled = YES;
@@ -1733,14 +2093,14 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
         if (img) [UIPasteboard generalPasteboard].image = img;
         ZVDiag([NSString stringWithFormat:@"zy editor copy result=%@ size=%.0fx%.0f ops=%lu", img ? @"ok" : @"fail",
                 img.size.width * img.scale, img.size.height * img.scale, (unsigned long)n]);
-        if (img) { ZVipToastIcon(@"已复制到剪贴板", @"doc.on.doc.fill"); [self closeSoon]; }
-        else ZVipToastIcon(@"复制失败", @"exclamationmark.triangle.fill");
+        if (img) { ZVipToastResult(YES, @"已复制到剪贴板"); [self closeSoon]; }
+        else ZVipToastResult(NO, @"复制失败");
     }];
 }
 
 - (void)onSave {
     [self exportThen:^(UIImage *img) {
-        if (!img) { ZVDiag(@"zy editor save result=fail(render)"); ZVipToastIcon(@"保存失败", @"exclamationmark.triangle.fill"); return; }
+        if (!img) { ZVDiag(@"zy editor save result=fail(render)"); ZVipToastResult(NO, @"保存失败"); return; }
         self.busy = YES;
         [[ZVipSaver shared] saveImage:img tag:@"editor" done:^(BOOL ok) {
             self.busy = NO;
@@ -1875,7 +2235,11 @@ void ZVipShowMediaMenu(UIImage *image, NSURL *videoURL, CGPoint point) {
         }
         if (!videoURL.isFileURL) {
             [items addObject:@{ @"title": @"复制链接", @"symbol": @"link",
-                                @"block": ^{ [UIPasteboard generalPasteboard].string = videoURL.absoluteString; ZVipToastIcon(@"链接已复制", @"link"); } }];
+                                @"block": ^{
+                                    [UIPasteboard generalPasteboard].string = videoURL.absoluteString;
+                                    BOOL ok = [[UIPasteboard generalPasteboard].string isEqualToString:videoURL.absoluteString];
+                                    ZVipToastResult(ok, ok ? @"链接已复制" : @"复制失败");
+                                } }];
         }
         [items addObject:@{ @"title": @"分享", @"symbol": @"square.and.arrow.up",
                             @"block": ^{ ZVShare(@[videoURL], ZVipTopVC(), point); } }];
@@ -1883,7 +2247,11 @@ void ZVipShowMediaMenu(UIImage *image, NSURL *videoURL, CGPoint point) {
         [items addObject:@{ @"title": @"保存到相册", @"symbol": @"square.and.arrow.down",
                             @"block": ^{ [[ZVipSaver shared] saveImage:image tag:@"menu"]; } }];
         [items addObject:@{ @"title": @"复制图片", @"symbol": @"doc.on.doc",
-                            @"block": ^{ [UIPasteboard generalPasteboard].image = image; ZVipToastIcon(@"图片已复制", @"doc.on.doc.fill"); } }];
+                            @"block": ^{
+                                [UIPasteboard generalPasteboard].image = image;
+                                BOOL ok = [UIPasteboard generalPasteboard].hasImages;
+                                ZVipToastResult(ok, ok ? @"图片已复制" : @"复制失败");
+                            } }];
         [items addObject:@{ @"title": @"编辑图片", @"symbol": @"pencil.tip.crop.circle",
                             @"block": ^{ ZVipOpenEditor(image); } }];
         [items addObject:@{ @"title": @"分享", @"symbol": @"square.and.arrow.up",
