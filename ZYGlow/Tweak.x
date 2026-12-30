@@ -825,7 +825,10 @@ static void zvip_show_panel(void) {
 
 @interface ZVIPHost : NSObject
 @end
+static void zvip_tri_fire(NSTimer *tm);
+
 @implementation ZVIPHost
+- (void)onTimer:(NSTimer *)t { zvip_tri_fire(t); }
 + (instancetype)shared {
     static ZVIPHost *h; static dispatch_once_t once;
     dispatch_once(&once, ^{ h = [ZVIPHost new]; });
@@ -834,7 +837,6 @@ static void zvip_show_panel(void) {
 - (void)onTriple:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) zvip_show_panel();
 }
-- (void)onTimer:(NSTimer *)t { zvip_tri_fire(t); }
 @end
 
 static NSTimer *gTriTimer = nil;
