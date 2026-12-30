@@ -50,6 +50,15 @@ defaults write com.zuiyou.app zvip_verbose -bool YES
 
 ## 6. 更新记录
 
+### v24
+- **真液态玻璃**：v23 给 `UIGlassEffect` 视图设了 `clipsToBounds=YES`，会让玻璃退化成普通模糊。现在玻璃视图不裁剪，圆角走 iOS 26 `setCornerConfiguration:`（运行时探测 `UICornerConfiguration` / `UICornerRadius` 的选择器及参数类型），探测不到退回 `_setContinuousCornerRadius:` / `layer.cornerRadius`（仍不裁剪）；只有 `UIBlurEffect` 回退时才裁剪。设置面板、双指菜单、编辑器工具条、悬浮底栏、提示统一走它；面板分组行改为半透明。
+  - **注意**：最右 7.5.11 的 Info.plist 带 `UIDesignRequiresCompatibility = YES`（SDK 26.2 构建），系统会以旧设计运行整个 App，原生玻璃很可能只画成模糊。两种解法：① 重签前把 IPA 里 `Info.plist` 的这个键删掉或改成 NO（最稳）；② 面板「界面 → 系统液态玻璃（重启生效）」，启动时在 UIApplicationMain 前把信息字典里的值改成 NO（会改变全 App 系统控件外观，默认关）。
+- **悬浮底栏白条**：胶囊下方露出的是系统 `ZYTabBar`（不透明白底）和 footer 背景。悬浮时 tabBar 改透明 + translucent（子页面铺到屏幕底，底部安全区仍是 tabBar 高度，列表末行不被挡），footer / `_footerBgView` 的背景色与 layer.contents 清空；子页面仍短于屏幕时兜底拉长。关闭悬浮全部还原。
+- **双指长按视频**：v23 在帖子流里命中的是视频封面 `ZYPostlistMediaItemView`（UIImageView 子类），所以存成了封面图。现在先认视频格子（`imageModel` 为 `ZYPostImageModel` 且 `isVideo`），地址取自 `ZYPostListMediaWallView.layout.videoInfos[imageId]`（键优先 `urlext` → `url` → `urlsrc` → `url_high` → `urlwm`），其次 `cell.sectionBean.beanObject.videos`，最后交给 App 的 `-[ZYMedia initWithMediaImageModel:andVideosDic:post:]`。命中视频但拿不到地址时不出「保存」，只提示并记 `zy 2f video nourl`；下载结果是图片/文本 MIME 也拒存。
+- **编辑器**：选中色环改为独立圆环（正方形帧 + 半径一半，不再在 transform 下设 frame → 正圆）；涂鸦 Catmull-Rom 平滑 + 抽稀 + 圆头圆角；新增 **文本**（点按添加、点按编辑/删除、拖动、颜色、大小）与 **裁剪**（自由 / 原始 / 1:1 / 4:3 / 16:9，再点比例可翻转横竖，拖角 / 边 / 整体，应用后进撤销栈）；打码去掉毛玻璃，只留马赛克、模糊，默认粗细 26（≈30%）、强度 0.05（≈5%，按截图量取）；复制 / 保存移到底部动作条（顶栏只剩取消），完成后玻璃提示（SF 符号 + 主色文字）并自动关闭编辑器。撤销改为快照式。
+- **tab 标题乱码**：`%s` 拼 UTF-8 C 字符串被按 MacRoman 解码（「ÈúÄÄè≥」），改用 NSString 字面量：最右 / 右友 / 发布 / 消息 / 我的。
+- 提示（toast）重做：玻璃胶囊 + 半透明可读底色，按窗口明暗配色，宽度随文字。
+
 ### v23
 - **双指长按（统一入口，三指已移除）**：按住约 0.55 秒、两指不移动（>12pt 视为捏合/滑动而取消）。
   - 命中图片/视频 → 从触点长出的液态玻璃菜单。图片：保存到相册 / 复制图片 / 编辑图片 / 分享；视频：保存视频 / 复制链接 / 分享（m3u8 不提供保存）。
@@ -63,10 +72,14 @@ defaults write com.zuiyou.app zvip_verbose -bool YES
 - 玻璃效果：运行时有 `UIGlassEffect` 用原生液态玻璃，否则退回 `UIBlurEffect`。
 
 ### 偏好键（NSUserDefaults）
-`zvip_enabled` `zvip_hidepromo` `zvip_verbose` `zvip_diag` `zvip_mediamenu` `zvip_floatbar` `zvip_tabhide_0..4`（0 最右 / 1 右友 / 2 ⊕发布 / 3 消息 / 4 我的）
+`zvip_enabled` `zvip_hidepromo` `zvip_verbose` `zvip_diag` `zvip_mediamenu` `zvip_floatbar` `zvip_forceglass`（v24）`zvip_tabhide_0..4`（0 最右 / 1 右友 / 2 ⊕发布 / 3 消息 / 4 我的）
 
 ### 诊断行（诊断模式下写入 Documents/ZYGlow/ZVip_log.txt）
-- `zy v23 boot hooks=… floatbar=… tabhide=… mediamenu=… glass=native|blur`
+- `zy v24 boot hooks=… floatbar=… tabhide=… mediamenu=… glass=native|blur compat=<1|0|-1> forceglass=… override=off|ok|nochange|immutable|notneeded`
+- `zy glass cls=<effect> view=<cls> corner=<cfg.xxx|_setContinuousCornerRadius|layer.noclip|blur.clip> compat=YES|NO|unset ios=… tree=<子视图类> ccsel=<UICornerConfiguration 类方法>`（只记一次）
+- `zy floatbar fill tabBar=… f=… hidden=… tr=… child=… before=… after=… sa=… tv=…`（只记一次）
+- `zy 2f video url via=<路径> scheme=… ext=… host=…`（每条路径一次）/ `zy 2f video nourl cls=<父链>` / `zy video download notvideo mime=…`
+- `zy editor crop applied=0|1 rect=x,y,WxH`
 - `zy tabbar dump cls=ZYTabBarController footer=… frame=… tabBar=… vcs=… sel=… items=<cls:x,y,w,h>…`（只记一次）
 - `zy 2f hit=image|video|panel cls=…`
 - `zy editor copy result=ok|fail size=WxH ops=N` / `zy editor save result=ok|fail …` / `zy menu save result=…` / `zy video save result=…`
