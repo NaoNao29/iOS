@@ -1,4 +1,7 @@
-// ZuiyouVip.x v26 — 最右 7.5.11
+// ZuiyouVip.x v27 — 最右 7.5.11
+// v27：「首页顶栏玻璃」重做：宿主分段栏整条藏起（对象保留），换系统 UISegmentedControl（标题运行时读 segmentDataList）+ 玻璃搜索键；
+//      选中走 -[ZYHomePageSegmentView setSelectedIndex:animate:]（=真点击路径），滑动换页 hook changeTopSelectedIndex: 同步；
+//      顶栏背景全透明，子页滚动视图上移到顶 + contentInset.top 补齐（只加一次，记账恢复），刷新头开 automaticallyChangeAlpha；restore 带原因日志
 // v26：原生底栏下内容铺到屏幕底（宿主各页按 +[UIDevice zy_tabBarFullHeight] 自己扣掉底栏高度 → 运行时把这些视图拉到底，
 //      滚动视图补 bottom inset = 原生栏高度）；新开关「首页顶栏玻璃」（XCNavigationBar 背景清掉 + 分段栏外包玻璃胶囊）；
 //      一次性诊断行改为独立保存（不受 500 行环形缓冲挤掉 / 诊断后开 / 清空影响）并在导出里单列；
@@ -22,7 +25,7 @@
 #import <dispatch/dispatch.h>
 #import "ZVIPShared.h"
 
-#define ZVIP_VERSION @"v26"
+#define ZVIP_VERSION @"v27"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
@@ -757,7 +760,7 @@ static NSString *zvip_tab_title(int i) {
     [ui addObject:@{ @"t": @"底栏下铺满内容", @"s": @"rectangle.bottomthird.inset.filled", @"c": [UIColor systemIndigoColor], @"k": @"zvip_nativefill",
                      @"p": [NSValue valueWithPointer:&gNativeFill], @"d": @"原生底栏模式下页面延伸到屏幕底，列表底部留出栏高" }];
     [ui addObject:@{ @"t": @"首页顶栏玻璃", @"s": @"capsule.portrait", @"c": [UIColor systemBlueColor], @"k": @"zvip_homeglass",
-                     @"p": [NSValue valueWithPointer:&gHomeGlass], @"d": @"首页 关注/推荐… 分段栏去白底，包成玻璃胶囊" }];
+                     @"p": [NSValue valueWithPointer:&gHomeGlass], @"d": @"首页顶栏换成系统玻璃分段 + 玻璃搜索键，内容铺到顶" }];
     NSArray *tabSyms = @[@"house.fill", @"person.2.fill", @"plus.circle.fill", @"bubble.left.fill", @"person.crop.circle.fill"];
     for (int i = 0; i < 5; i++) {
         [ui addObject:@{ @"t": [NSString stringWithFormat:@"隐藏「%@」", zvip_tab_title(i)], @"s": tabSyms[i],
@@ -1870,19 +1873,33 @@ static void zvip_native_apply(UIViewController *ctrl) {
 }
 
 
-#pragma mark - v26 首页顶栏玻璃
-// 依据（tieba 7.5.11 反汇编）：-[ZYHomePageViewController initView] 里 [self.view addSubview:self.mainScrollView]、
-// [self.navigationBar addSubview:self.segmentedView]；navigationBar 是 ZYViewController 的属性，类型 XCNavigationBar（UIView 子类，
-// ivar _backgroundImageView / _effectView / _bottomLine；它的 setBackgroundColor: 只改 backgroundImageView 的底色）；
-// segmentedView = ivar _segmentedView（ZYHomeStretchSegmentView，关注/发现/推荐/视频/图文 在它的 _segmentTabView 里，
-// 搜索按钮 = getRightView 返回的 navRightSearchButton，作为分段栏的 rightView）。
-// 开关打开：挂在 -[XCNavigationBar layoutSubviews] 后面（只认属于 ZYHomePageViewController 的那条）——
-// 藏起背景图 / 毛玻璃 / 底线，清掉自身 layer 底色与内容图、分段栏及其铺满的背景子视图底色，
-// 在分段栏下面垫一条玻璃胶囊（高 40、左右各留 12）；分段栏 / 搜索本身不动，点击与切换照旧。关掉：全部按记账恢复。
+#pragma mark - v27 首页顶栏玻璃（原生分段控件 + 内容铺到顶）
+// 依据（tieba 7.5.11 反汇编，v27 复核）：
+// · -[ZYHomePageViewController initView]：[self.view addSubview:self.mainScrollView]、[self.navigationBar addSubview:self.segmentedView]；
+//   navigationBar = XCNavigationBar（ivar _backgroundImageView/_effectView/_bottomLine），segmentedView = ivar _segmentedView
+//   （ZYHomeStretchSegmentView，ivar _segmentTabView = ZYHomePageSegmentView，ivar _rightView = getRightView 返回的 navRightSearchButton）。
+// · 点分段：-[ZYHomePageSegmentView didClickItemView:] 只做 [self setSelectedIndex:itemView.tag animate:YES]；
+//   setSelectedIndex:animate: → delegate(ZYHomeStretchSegmentView) segmentTabViewDidSelectedIndexWithSegmentTabView:index:preIndex:
+//   → delegate(ZYHomePageViewController) selectedSegmentIndex: → selectedSegmentTableViewIndex:（切页、挂子页、setContentOffset）。
+//   → 原生分段 valueChanged 直接走 [tabView setSelectedIndex:i animate:YES]，与真点击同一路径。
+// · 标题：tabView.segmentDataList 里是 ZYHomePageSegmentItem（-name / -ename）；兜底 subV 里 ZYHomePageSegmentItemView.titleLabel。
+// · 滑动换页：scrollViewDidEndDecelerating: → tabView setSelectedIndex:animate: + selectedSegmentTableViewIndex:，
+//   后者最后调用 -[ZYHomePageViewController changeTopSelectedIndex:]（宿主里是空实现 ret）→ hook 它同步选中态。
+// · 搜索：getRightView 里 navRightSearchButton addTarget:action:forControlEvents:（→ tapToSearch: → searchAction）。
+// · 内容：mainScrollView 帧 = (0,0,屏宽,屏高−zy_tabBarFullHeight)，子页 view 帧 = (W*i,0,W,mainScrollView.h)，
+//   -[ZYPostFeedViewController __setupUI] 把 collectionView 放在 y = zy_statusBarHeight_real + zy_navigationBarHeight（=顶栏底边），
+//   navigationLine 也在这条线上；下拉刷新 = ZYADRefreshGifHeader : MJRefreshGifHeader（MJRefreshHeader placeSubviews：
+//   mj_y = −mj_h − ignoredScrollViewContentInsetTop；scrollViewContentOffsetDidChange 非刷新态时把 scrollViewOriginalInset 取当前 inset）。
+//   → 子页里「顶边正好在顶栏底边、全宽」的滚动视图：frame 上移 d 并加高 d（底边不动），contentInset.top/指示器 += d（只加一次，记账），
+//   contentInsetAdjustmentBehavior 暂设 Never（防系统再叠安全区）。刷新头 ignoredScrollViewContentInsetTop 保持 0（头正好贴在内容上沿 =
+//   胶囊下方），并开 automaticallyChangeAlpha（静止时 alpha=0，不会在透明顶栏里露出来）。关掉开关：全部按记账恢复。
 
-static const NSInteger kZVHomeCapTag = 0x5A6713;
-static char kZVHGLayerBg, kZVHGContents, kZVHGBg;
-static NSHashTable *gHGViews = nil;
+static const NSInteger kZVHomeCapTag = 0x5A6713, kZVHomeSegTag = 0x5A6714, kZVHomeSearchTag = 0x5A6715;
+static char kZVHGLayerBg, kZVHGContents, kZVHGBg, kZVHGSig, kZVHGMove, kZVHGInset, kZVHGAdj, kZVHGHdrAlpha;
+static NSHashTable *gHGViews = nil, *gHGMoved = nil, *gHGHidden = nil;
+static __weak UIViewController *gHGHome = nil;
+static BOOL gHGActive = NO;
+static NSString *gHGRestoreWhy = nil;
 
 // 视图所在的 VC：沿父视图最多上找 3 层，取第一个 nextResponder 是 VC 的
 static UIViewController *zvip_vc_of(UIView *v) {
@@ -1901,6 +1918,13 @@ static void zvip_hg_clearbg(UIView *v) {
     [gHGViews addObject:v];
 }
 
+static void zvip_hg_hide(UIView *v) {
+    if (![v isKindOfClass:[UIView class]] || v.hidden) return;
+    zvip_tab_hide(v, YES);
+    if (!gHGHidden) gHGHidden = [NSHashTable weakObjectsHashTable];
+    [gHGHidden addObject:v];
+}
+
 static NSString *zvip_subs_desc(UIView *v) {
     NSMutableArray *a = [NSMutableArray array];
     for (UIView *s in v.subviews) {
@@ -1910,13 +1934,301 @@ static NSString *zvip_subs_desc(UIView *v) {
     return [a componentsJoinedByString:@" "];
 }
 
-static void zvip_hg_restore(UIView *nav) {
-    UIView *cap = [nav viewWithTag:kZVHomeCapTag];
-    if (!cap && !objc_getAssociatedObject(nav, &kZVHGLayerBg)) return;
-    [cap removeFromSuperview];
+static id zvip_msg0(id o, const char *sel) {
+    SEL s = sel_registerName(sel);
+    if (!o || ![o respondsToSelector:s]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(o, s);
+}
+
+static long long zvip_msg_ll(id o, const char *sel, long long dflt) {
+    SEL s = sel_registerName(sel);
+    if (!o || ![o respondsToSelector:s]) return dflt;
+    return ((long long (*)(id, SEL))objc_msgSend)(o, s);
+}
+
+#pragma mark 标题 / 选中
+
+static NSArray<NSString *> *zvip_hg_titles(UIView *tab, NSString **src) {
+    NSMutableArray *t = [NSMutableArray array];
+    NSArray *list = zvip_msg0(tab, "segmentDataList");
+    NSArray *subV = zvip_msg0(tab, "subV");
+    if ([list isKindOfClass:[NSArray class]]) {
+        for (NSUInteger i = 0; i < list.count; i++) {
+            NSString *n = zvip_msg0(list[i], "name");
+            if (![n isKindOfClass:[NSString class]] || !n.length) {
+                id iv = ([subV isKindOfClass:[NSArray class]] && i < subV.count) ? subV[i] : nil;
+                UILabel *l = zvip_msg0(iv, "titleLabel");
+                n = [l isKindOfClass:[UILabel class]] ? l.text : nil;
+            }
+            [t addObject:n.length ? n : @"·"];
+        }
+        if (src) *src = @"segmentDataList.name";
+    }
+    if (!t.count && [subV isKindOfClass:[NSArray class]]) {
+        for (id iv in subV) {
+            UILabel *l = zvip_msg0(iv, "titleLabel");
+            NSString *n = [l isKindOfClass:[UILabel class]] ? l.text : nil;
+            [t addObject:n.length ? n : @"·"];
+        }
+        if (src) *src = @"subV.titleLabel";
+    }
+    if (!t.count) {
+        [t addObjectsFromArray:@[ @"关注", @"发现", @"推荐", @"视频", @"图文" ]];
+        if (src) *src = @"fallback";
+    }
+    return t;
+}
+
+static UIView *zvip_hg_tab(UIViewController *vc) {
+    UIView *seg = zvip_ivar(vc, "_segmentedView");
+    UIView *tab = zvip_ivar(seg, "_segmentTabView");
+    return [tab isKindOfClass:[UIView class]] ? tab : nil;
+}
+
+static NSInteger zvip_hg_host_index(UIViewController *vc) {
+    long long i = zvip_msg_ll(zvip_hg_tab(vc), "selectIndex", -1);
+    if (i < 0) i = zvip_msg_ll(vc, "currentIndex", -1);
+    return (NSInteger)i;
+}
+
+static void zvip_hg_sync(UIViewController *vc, NSInteger idx) {
+    SEL ns = sel_registerName("navigationBar");
+    if (![vc respondsToSelector:ns]) return;
+    UIView *nav = ((id (*)(id, SEL))objc_msgSend)(vc, ns);
+    UISegmentedControl *sc = (UISegmentedControl *)[nav viewWithTag:kZVHomeSegTag];
+    if (![sc isKindOfClass:[UISegmentedControl class]]) return;
+    if (idx < 0) idx = zvip_hg_host_index(vc);
+    if (idx >= 0 && idx < (NSInteger)sc.numberOfSegments && sc.selectedSegmentIndex != idx) sc.selectedSegmentIndex = idx;
+}
+
+@interface ZVIPHomeTarget : NSObject
++ (instancetype)shared;
+@end
+@implementation ZVIPHomeTarget
++ (instancetype)shared { static ZVIPHomeTarget *t; if (!t) t = [ZVIPHomeTarget new]; return t; }
+- (void)onSeg:(UISegmentedControl *)sc {
+    UIViewController *vc = gHGHome;
+    NSInteger i = sc.selectedSegmentIndex;
+    if (!vc || i < 0) return;
+    UIView *tab = zvip_hg_tab(vc);
+    SEL s1 = sel_registerName("setSelectedIndex:animate:");
+    SEL s2 = sel_registerName("selectedSegmentIndex:");
+    NSString *how = @"none";
+    @try {
+        if (tab && [tab respondsToSelector:s1]) {
+            ((void (*)(id, SEL, long long, BOOL))objc_msgSend)(tab, s1, (long long)i, YES);
+            how = @"-[ZYHomePageSegmentView setSelectedIndex:animate:]";
+        } else if ([vc respondsToSelector:s2]) {
+            ((void (*)(id, SEL, long long))objc_msgSend)(vc, s2, (long long)i);
+            how = @"-[ZYHomePageViewController selectedSegmentIndex:]";
+        }
+    } @catch (id e) { how = @"exception"; }
+    zvip_once(@"homeglass-select", [NSString stringWithFormat:@"zy homeglass select idx=%ld via %@ tab=%@ hostIdx=%ld",
+                                    (long)i, how, NSStringFromClass([tab class]), (long)zvip_hg_host_index(vc)]);
+    // 宿主可能拦截（例如同页） → 下一轮按宿主真实选中回正
+    __weak UIViewController *wv = vc;
+    dispatch_async(dispatch_get_main_queue(), ^{ zvip_hg_sync(wv, -1); });
+}
+- (void)onSearch:(UIButton *)b {
+    UIViewController *vc = gHGHome;
+    if (!vc) return;
+    id host = zvip_msg0(vc, "navRightSearchButton");
+    if (![host isKindOfClass:[UIControl class]]) host = zvip_ivar(zvip_ivar(vc, "_segmentedView"), "_rightView");
+    NSString *how = @"none";
+    if ([host isKindOfClass:[UIControl class]] && [(UIControl *)host allTargets].count) {
+        [(UIControl *)host sendActionsForControlEvents:UIControlEventTouchUpInside];
+        how = [NSString stringWithFormat:@"sendActions %@", NSStringFromClass([host class])];
+    } else if ([vc respondsToSelector:sel_registerName("searchAction")]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, sel_registerName("searchAction"));
+        how = @"searchAction";
+    }
+    zvip_once(@"homeglass-search", [NSString stringWithFormat:@"zy homeglass search via %@", how]);
+}
+@end
+
+// 搜索：iOS 26 +[UIButtonConfiguration glassButtonConfiguration]（运行时探测），否则 UIButton + 玻璃视图
+static UIButton *zvip_hg_make_search(CGFloat size, NSString **modeOut) {
+    UIButton *b = nil;
+    NSString *mode = @"effect";
+    UIImage *img = [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:
+                    [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
+    Class cfgCls = NSClassFromString(@"UIButtonConfiguration");
+    SEL glassSel = sel_registerName("glassButtonConfiguration");
+    SEL mkSel = sel_registerName("buttonWithConfiguration:primaryAction:");
+    if (cfgCls && [cfgCls respondsToSelector:glassSel] && [UIButton respondsToSelector:mkSel]) {
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(cfgCls, glassSel);
+        if ([cfg isKindOfClass:cfgCls]) {
+            if ([cfg respondsToSelector:sel_registerName("setImage:")])
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, sel_registerName("setImage:"), img);
+            if ([cfg respondsToSelector:sel_registerName("setCornerStyle:")])
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(cfg, sel_registerName("setCornerStyle:"), 4);   // Capsule
+            b = ((id (*)(id, SEL, id, id))objc_msgSend)([UIButton class], mkSel, cfg, nil);
+            if (b) mode = @"config";
+        }
+    }
+    if (!b) {
+        b = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIVisualEffectView *g = ZVipMakeGlass(-1, NO);
+        g.frame = CGRectMake(0, 0, size, size);
+        g.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        g.userInteractionEnabled = NO;
+        [b insertSubview:g atIndex:0];
+        [b setImage:img forState:UIControlStateNormal];
+        b.tintColor = [UIColor labelColor];
+        if (b.imageView) [b bringSubviewToFront:b.imageView];
+    }
+    b.tag = kZVHomeSearchTag;
+    b.frame = CGRectMake(0, 0, size, size);
+    [b addTarget:[ZVIPHomeTarget shared] action:@selector(onSearch:) forControlEvents:UIControlEventTouchUpInside];
+    if (modeOut) *modeOut = mode;
+    return b;
+}
+
+#pragma mark 内容铺到顶
+
+static void zvip_hg_header(UIScrollView *sc, BOOL on, NSMutableString *log) {
+    id hdr = zvip_msg0(sc, "mj_header");
+    if (!hdr) return;
+    SEL gA = sel_registerName("isAutomaticallyChangeAlpha"), sA = sel_registerName("setAutomaticallyChangeAlpha:");
+    SEL gI = sel_registerName("ignoredScrollViewContentInsetTop");
+    if (![hdr respondsToSelector:gA] || ![hdr respondsToSelector:sA]) {
+        if (log) [log appendFormat:@" header=%@(no autoAlpha)", NSStringFromClass([hdr class])];
+        return;
+    }
+    if (on) {
+        if (objc_getAssociatedObject(sc, &kZVHGHdrAlpha)) return;
+        BOOL orig = ((BOOL (*)(id, SEL))objc_msgSend)(hdr, gA);
+        objc_setAssociatedObject(sc, &kZVHGHdrAlpha, @(orig), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!orig) ((void (*)(id, SEL, BOOL))objc_msgSend)(hdr, sA, YES);
+        if (log) {
+            double ig = [hdr respondsToSelector:gI] ? ((double (*)(id, SEL))objc_msgSend)(hdr, gI) : -1;
+            [log appendFormat:@" header=%@ ignoredTop=%.0f(kept) autoAlpha=%d→1", NSStringFromClass([hdr class]), ig, orig];
+        }
+    } else {
+        NSNumber *orig = objc_getAssociatedObject(sc, &kZVHGHdrAlpha);
+        if (!orig) return;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(hdr, sA, orig.boolValue);
+        objc_setAssociatedObject(sc, &kZVHGHdrAlpha, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void zvip_hg_move(UIScrollView *sc, CGFloat d, NSString *owner) {
+    CGRect of = sc.frame;
+    UIEdgeInsets oi = sc.contentInset;
+    NSNumber *moved = objc_getAssociatedObject(sc, &kZVHGMove);
+    CGRect f = of;
+    f.origin.y -= d;
+    f.size.height += d;
+    sc.frame = f;
+    // 宿主重设过 frame = 之前的上移已被抹掉 → 只记这一次的 d（恢复时不会多加）
+    objc_setAssociatedObject(sc, &kZVHGMove, @(d), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!gHGMoved) gHGMoved = [NSHashTable weakObjectsHashTable];
+    [gHGMoved addObject:sc];
+    if (moved) {   // 宿主把 frame 重设回了顶栏底边：只补 frame，inset 已加过不再加
+        zvip_once([NSString stringWithFormat:@"homeglass-reframe-%@", owner],
+                  [NSString stringWithFormat:@"zy homeglass content reframe %@ sv=%@ %@→%@ (inset untouched)", owner,
+                   NSStringFromClass([sc class]), NSStringFromCGRect(of), NSStringFromCGRect(f)]);
+        return;
+    }
+    UIEdgeInsets in = oi; in.top += d; sc.contentInset = in;
+    UIEdgeInsets si = sc.scrollIndicatorInsets; si.top += d; sc.scrollIndicatorInsets = si;
+    objc_setAssociatedObject(sc, &kZVHGInset, @(d), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (@available(iOS 11.0, *)) {
+        objc_setAssociatedObject(sc, &kZVHGAdj, @(sc.contentInsetAdjustmentBehavior), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        sc.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    }
+    // 原本停在顶部 → 保持「第一条在胶囊下」
+    if (sc.contentOffset.y <= -oi.top + 1) sc.contentOffset = CGPointMake(sc.contentOffset.x, -in.top);
+    NSMutableString *log = [NSMutableString string];
+    zvip_hg_header(sc, YES, log);
+    zvip_once([NSString stringWithFormat:@"homeglass-content-%@", owner],
+              [NSString stringWithFormat:@"zy homeglass content moved %@ sv=%@ %@→%@ insetTop %.0f→%.0f adj→never%@", owner,
+               NSStringFromClass([sc class]), NSStringFromCGRect(of), NSStringFromCGRect(f), oi.top, in.top, log]);
+}
+
+static void zvip_hg_content(UIViewController *vc, UIView *nav) {
+    UIView *root = vc.view;
+    UIScrollView *main = zvip_ivar(vc, "_mainScrollView");
+    if (!root || ![main isKindOfClass:[UIScrollView class]]) {
+        zvip_once(@"homeglass-content-miss", [NSString stringWithFormat:@"zy homeglass content miss main=%@", NSStringFromClass([main class])]);
+        return;
+    }
+    CGFloat top = CGRectGetMaxY([nav.superview convertRect:nav.frame toView:root]);
+    CGFloat W = root.bounds.size.width;
+    if (top < 20 || top > 200) return;
+    for (UIView *page in [main.subviews copy]) {
+        if ([page isKindOfClass:[UIImageView class]] || page.bounds.size.width < W * 0.9) continue;   // 滚动条等
+        UIViewController *pvc = [page.nextResponder isKindOfClass:[UIViewController class]] ? (UIViewController *)page.nextResponder : nil;
+        NSString *owner = NSStringFromClass([(pvc ?: (id)page) class]);
+        CGFloat pageTop = CGRectGetMinY([main convertRect:page.frame toView:root]);
+        BOOL hit = NO;
+        NSMutableArray *q = [NSMutableArray arrayWithObject:page];
+        NSMutableArray *dq = [NSMutableArray arrayWithObject:@0];
+        while (q.count) {
+            UIView *v = q[0]; int dep = [dq[0] intValue];
+            [q removeObjectAtIndex:0]; [dq removeObjectAtIndex:0];
+            for (UIView *s in v.subviews) {
+                if (s.hidden) continue;
+                CGRect r = [v convertRect:s.frame toView:root];
+                BOOL wide = r.size.width >= W * 0.9;
+                if ([s isKindOfClass:[UIScrollView class]]) {
+                    UIScrollView *sc = (UIScrollView *)s;
+                    if (wide && !sc.pagingEnabled && r.size.height > 200 && fabs(CGRectGetMinY(r) - top) < 1.5) {
+                        zvip_hg_move(sc, CGRectGetMinY(r) - pageTop, owner);
+                        hit = YES;
+                    } else if (objc_getAssociatedObject(sc, &kZVHGMove)) hit = YES;
+                    continue;   // 不往滚动视图里钻
+                }
+                if (wide && r.size.height <= 1.5 && fabs(CGRectGetMinY(r) - top) < 2.0 && s.subviews.count == 0) {
+                    zvip_hg_hide(s);   // 顶栏底线（如 ZYPostFeedViewController.navigationLine）
+                    continue;
+                }
+                if (dep < 2) { [q addObject:s]; [dq addObject:@(dep + 1)]; }
+            }
+        }
+        if (!hit) zvip_once([NSString stringWithFormat:@"homeglass-content-skip-%@", owner],
+                            [NSString stringWithFormat:@"zy homeglass content skip %@ top=%.0f subs=[%@]", owner, top, zvip_subs_desc(page)]);
+    }
+}
+
+static void zvip_hg_content_restore(void) {
+    for (UIScrollView *sc in [gHGMoved allObjects]) {
+        NSNumber *d = objc_getAssociatedObject(sc, &kZVHGMove);
+        if (d) {
+            CGRect f = sc.frame;
+            f.origin.y += d.doubleValue;
+            f.size.height = MAX(0, f.size.height - d.doubleValue);
+            sc.frame = f;
+        }
+        NSNumber *ins = objc_getAssociatedObject(sc, &kZVHGInset);
+        if (ins) {
+            BOOL atTop = sc.contentOffset.y <= -sc.contentInset.top + 1;
+            UIEdgeInsets in = sc.contentInset; in.top -= ins.doubleValue; sc.contentInset = in;
+            UIEdgeInsets si = sc.scrollIndicatorInsets; si.top -= ins.doubleValue; sc.scrollIndicatorInsets = si;
+            if (atTop) sc.contentOffset = CGPointMake(sc.contentOffset.x, -in.top);
+        }
+        NSNumber *adj = objc_getAssociatedObject(sc, &kZVHGAdj);
+        if (adj) { if (@available(iOS 11.0, *)) sc.contentInsetAdjustmentBehavior = (UIScrollViewContentInsetAdjustmentBehavior)adj.integerValue; }
+        zvip_hg_header(sc, NO, nil);
+        objc_setAssociatedObject(sc, &kZVHGMove, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(sc, &kZVHGInset, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(sc, &kZVHGAdj, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [gHGMoved removeAllObjects];
+}
+
+#pragma mark 装 / 拆
+
+static void zvip_hg_restore(UIView *nav, NSString *why) {
+    UIView *seg = [nav viewWithTag:kZVHomeSegTag], *srch = [nav viewWithTag:kZVHomeSearchTag], *cap = [nav viewWithTag:kZVHomeCapTag];
+    BOOL any = seg || srch || cap || objc_getAssociatedObject(nav, &kZVHGLayerBg) || gHGMoved.count || gHGHidden.count || gHGViews.count;
+    if (!any) return;
+    [seg removeFromSuperview]; [srch removeFromSuperview]; [cap removeFromSuperview];
     zvip_tab_hide(zvip_ivar(nav, "_backgroundImageView"), NO);
     zvip_tab_hide(zvip_ivar(nav, "_effectView"), NO);
     zvip_tab_hide(zvip_ivar(nav, "_bottomLine"), NO);
+    for (UIView *v in [gHGHidden allObjects]) zvip_tab_hide(v, NO);
+    [gHGHidden removeAllObjects];
     id lb = objc_getAssociatedObject(nav, &kZVHGLayerBg);
     if (lb) nav.layer.backgroundColor = [lb isKindOfClass:[UIColor class]] ? ((UIColor *)lb).CGColor : NULL;
     id ct = objc_getAssociatedObject(nav, &kZVHGContents);
@@ -1929,20 +2241,32 @@ static void zvip_hg_restore(UIView *nav) {
         objc_setAssociatedObject(v, &kZVHGBg, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     [gHGViews removeAllObjects];
-    zvip_dlog(@"zy homeglass restored");
+    zvip_hg_content_restore();
+    gHGActive = NO;
+    // v27：每次恢复都带原因（v26 设备日志里开关开着却出现两次 restored，原因不明 → 记下触发方与开关值）
+    zvip_dlog([NSString stringWithFormat:@"zy homeglass restored why=%@ enabled=%d homeglass=%d nav=%p",
+               why ?: gHGRestoreWhy ?: @"?", gEnabled, gHomeGlass, nav]);
 }
 
-static void zvip_hg_apply(UIView *nav) {
+static void zvip_hg_apply(UIView *nav, NSString *caller) {
     Class hc = objc_getClass("ZYHomePageViewController");
     UIViewController *vc = zvip_vc_of(nav.superview);
     if (!hc || ![vc isKindOfClass:hc]) return;
-    if (!(gEnabled && gHomeGlass)) { zvip_hg_restore(nav); return; }
-    UIView *seg = zvip_ivar(vc, "_segmentedView");
-    if (![seg isKindOfClass:[UIView class]] || seg.superview != nav) {
-        zvip_once(@"homeglass-miss", [NSString stringWithFormat:@"zy homeglass miss seg=%@ super=%@",
-                                      NSStringFromClass([seg class]), NSStringFromClass([seg.superview class])]);
+    if (!(gEnabled && gHomeGlass)) {
+        zvip_hg_restore(nav, [NSString stringWithFormat:@"%@ switch off (enabled=%d homeglass=%d)", caller, gEnabled, gHomeGlass]);
         return;
     }
+    UIView *seg = zvip_ivar(vc, "_segmentedView");
+    if (![seg isKindOfClass:[UIView class]] || seg.superview != nav) {
+        zvip_once(@"homeglass-miss", [NSString stringWithFormat:@"zy homeglass miss seg=%@ super=%@ caller=%@",
+                                      NSStringFromClass([seg class]), NSStringFromClass([seg.superview class]), caller]);
+        return;   // 不拆已装的（避免布局中途的瞬态把整套拆掉再装）
+    }
+    gHGHome = vc;
+    BOOL first = !gHGActive;
+    gHGActive = YES;
+    // v26 的玻璃胶囊不要了
+    [[nav viewWithTag:kZVHomeCapTag] removeFromSuperview];
     zvip_tab_hide(zvip_ivar(nav, "_backgroundImageView"), YES);
     zvip_tab_hide(zvip_ivar(nav, "_effectView"), YES);
     zvip_tab_hide(zvip_ivar(nav, "_bottomLine"), YES);
@@ -1952,52 +2276,87 @@ static void zvip_hg_apply(UIView *nav) {
         objc_setAssociatedObject(nav, &kZVHGContents, nav.layer.contents ?: [NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (nav.layer.backgroundColor) nav.layer.backgroundColor = NULL;   // 不走 XCNavigationBar 的 setBackgroundColor:
-    if (nav.layer.contents) nav.layer.contents = nil;                  // 会员主题顶图（setVip_contentsImageNamePicker: 设在 layer 上）
-    zvip_hg_clearbg(seg);
-    CGFloat sw = seg.bounds.size.width;
-    for (UIView *s in seg.subviews) {
-        if ([s isKindOfClass:[UIControl class]]) continue;
-        if (s.bounds.size.width >= sw * 0.8) {
-            zvip_hg_clearbg(s);
-            for (UIView *s2 in s.subviews) if (![s2 isKindOfClass:[UIControl class]] && s2.bounds.size.width >= sw * 0.8) zvip_hg_clearbg(s2);
-        }
+    if (nav.layer.contents) nav.layer.contents = nil;                  // 会员主题顶图（设在 layer 上）
+    // 顶栏里其它全宽的纯色底（非控件）→ 透明
+    CGFloat W = nav.bounds.size.width;
+    for (UIView *s in nav.subviews) {
+        if (s == seg || s.tag == kZVHomeSegTag || s.tag == kZVHomeSearchTag || [s isKindOfClass:[UIControl class]]) continue;
+        if (s.bounds.size.width >= W * 0.8) zvip_hg_clearbg(s);
     }
-    UIVisualEffectView *cap = (UIVisualEffectView *)[nav viewWithTag:kZVHomeCapTag];
+    // 宿主分段栏整条藏起（视图与对象都留着，选中/搜索仍走它们）
+    zvip_hg_hide(seg);
+
+    UIView *tab = zvip_hg_tab(vc);
+    NSString *tsrc = nil;
+    NSArray<NSString *> *titles = zvip_hg_titles(tab, &tsrc);
+    NSString *sig = [titles componentsJoinedByString:@"|"];
+    UISegmentedControl *sc = (UISegmentedControl *)[nav viewWithTag:kZVHomeSegTag];
     BOOL fresh = NO;
-    if (![cap isKindOfClass:[UIVisualEffectView class]]) {
-        cap = ZVipMakeGlass(-1, NO);
-        cap.tag = kZVHomeCapTag;
-        cap.userInteractionEnabled = NO;
-        cap.layer.shadowColor = [UIColor blackColor].CGColor;
-        cap.layer.shadowOpacity = 0.10;
-        cap.layer.shadowRadius = 10;
-        cap.layer.shadowOffset = CGSizeMake(0, 3);
-        [nav insertSubview:cap belowSubview:seg];
+    if (![sc isKindOfClass:[UISegmentedControl class]]) {
+        sc = [[UISegmentedControl alloc] initWithItems:titles];
+        sc.tag = kZVHomeSegTag;
+        [sc setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium] } forState:UIControlStateNormal];
+        [sc setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold] } forState:UIControlStateSelected];
+        [sc addTarget:[ZVIPHomeTarget shared] action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
+        objc_setAssociatedObject(sc, &kZVHGSig, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [nav addSubview:sc];
         fresh = YES;
+    } else if (![objc_getAssociatedObject(sc, &kZVHGSig) isEqualToString:sig]) {
+        [sc removeAllSegments];
+        for (NSUInteger i = 0; i < titles.count; i++) [sc insertSegmentWithTitle:titles[i] atIndex:i animated:NO];
+        objc_setAssociatedObject(sc, &kZVHGSig, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        zvip_dlog([NSString stringWithFormat:@"zy homeglass titles changed → %@", sig]);
     }
-    CGFloat W = nav.bounds.size.width, h = 40, m = 12;
-    CGRect sf = seg.frame;
-    CGRect cf = CGRectMake(m, round(CGRectGetMidY(sf) - h / 2), W - m * 2, h);
-    if (!CGRectEqualToRect(cap.frame, cf)) cap.frame = cf;
-    NSUInteger ci = [nav.subviews indexOfObject:cap], si = [nav.subviews indexOfObject:seg];
-    if (ci == NSNotFound || si == NSNotFound || ci + 1 != si) [nav insertSubview:cap belowSubview:seg];
+    UIButton *sb = (UIButton *)[nav viewWithTag:kZVHomeSearchTag];
+    NSString *smode = nil;
+    if (![sb isKindOfClass:[UIButton class]]) {
+        sb = zvip_hg_make_search(36, &smode);
+        [nav addSubview:sb];
+    }
+    // 布局：分段栏那一行（seg.frame，已在状态栏/安全区下方），高 36 垂直居中，左右 16，搜索 36×36，间距 8
+    CGRect row = seg.frame;
+    CGFloat h = 36, m = 16, gap = 8;
+    CGFloat y = round(CGRectGetMidY(row) - h / 2);
+    CGRect bf = CGRectMake(W - m - h, y, h, h);
+    CGRect sf = CGRectMake(m, y, MAX(80, W - m * 2 - h - gap), h);
+    if (!CGRectEqualToRect(sc.frame, sf)) sc.frame = sf;
+    if (!CGRectEqualToRect(sb.frame, bf)) sb.frame = bf;
+    if (nav.subviews.lastObject != sb) { [nav bringSubviewToFront:sc]; [nav bringSubviewToFront:sb]; }
+    zvip_hg_sync(vc, -1);
     if (fresh) {
-        UIView *tab = zvip_ivar(seg, "_segmentTabView");
-        zvip_once(@"homeglass", [NSString stringWithFormat:@"zy homeglass nav=%@ %@ seg=%@ %@ tab=%@ %@ right=%@ cap=%@ navsubs=[%@] segsubs=[%@]",
-                                 NSStringFromClass([nav class]), NSStringFromCGRect(nav.frame),
-                                 NSStringFromClass([seg class]), NSStringFromCGRect(sf),
-                                 NSStringFromClass([tab class]), NSStringFromCGRect(tab.frame),
-                                 NSStringFromClass([zvip_ivar(seg, "_rightView") class]), NSStringFromCGRect(cf),
-                                 zvip_subs_desc(nav), zvip_subs_desc(seg)]);
+        zvip_once(@"homeglass-seg", [NSString stringWithFormat:@"zy homeglass native segment titles=[%@] src=%@ frame=%@ sel=%ld search=%@ mode=%@ nav=%@ %@ row=%@ tab=%@ right=%@ navsubs=[%@]",
+                                     sig, tsrc, NSStringFromCGRect(sf), (long)sc.selectedSegmentIndex, NSStringFromCGRect(bf), smode ?: @"reuse",
+                                     NSStringFromClass([nav class]), NSStringFromCGRect(nav.frame), NSStringFromCGRect(row),
+                                     NSStringFromClass([tab class]), NSStringFromClass([zvip_ivar(seg, "_rightView") class]), zvip_subs_desc(nav)]);
     }
+    if (first) zvip_dlog([NSString stringWithFormat:@"zy homeglass applied caller=%@", caller]);
+    zvip_hg_content(vc, nav);
 }
 
 static IMP gOrigNavLayout = NULL;
 static void zvip_navLayout(id self, SEL _cmd) {
     void (*o)(id, SEL) = (void *)gOrigNavLayout;
     if (o) o(self, _cmd);
-    if (!gHomeGlass && ![(UIView *)self viewWithTag:kZVHomeCapTag]) return;   // 开关关、也没装过 → 零开销
-    @try { zvip_hg_apply(self); } @catch (id e) {}
+    UIView *nav = self;
+    if (!gHomeGlass && !gHGActive && ![nav viewWithTag:kZVHomeCapTag]) return;   // 开关关、也没装过 → 零开销
+    @try { zvip_hg_apply(nav, @"navLayout"); } @catch (id e) {}
+}
+
+// 宿主切页（点分段 / 滑动换页 / switchSegmentWithEname: 都经 selectedSegmentTableViewIndex: → changeTopSelectedIndex:）
+static IMP gOrigHomeChangeTop = NULL;
+static void zvip_homeChangeTop(id self, SEL _cmd, long long idx) {
+    void (*o)(id, SEL, long long) = (void *)gOrigHomeChangeTop;
+    if (o) o(self, _cmd, idx);
+    if (!gHGActive) return;
+    @try { zvip_hg_sync(self, (NSInteger)idx); } @catch (id e) {}
+    __weak UIViewController *wv = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = wv;
+        SEL ns = sel_registerName("navigationBar");
+        if (!vc || !gHGActive || ![vc respondsToSelector:ns]) return;
+        UIView *nav = ((id (*)(id, SEL))objc_msgSend)(vc, ns);
+        @try { if ([nav isKindOfClass:[UIView class]]) zvip_hg_content(vc, nav); } @catch (id e) {}
+    });
 }
 
 static void zvip_hg_refresh(void) {
@@ -2009,11 +2368,8 @@ static void zvip_hg_refresh(void) {
         SEL ns = sel_registerName("navigationBar");
         if (![vc respondsToSelector:ns]) continue;
         UIView *nav = ((id (*)(id, SEL))objc_msgSend)(vc, ns);
-        if (gHomeGlass) zvip_once(@"homeglass-nav", [NSString stringWithFormat:@"zy homeglass navbar=%@ super=%@ owner=%@",
-                                                     NSStringFromClass([nav class]), NSStringFromClass([nav.superview class]),
-                                                     NSStringFromClass([zvip_vc_of(nav.superview) class])]);
         if ([nav isKindOfClass:[UIView class]]) {
-            @try { zvip_hg_apply(nav); } @catch (id e) {}
+            @try { zvip_hg_apply(nav, @"panelSwitch"); } @catch (id e) {}
             [nav setNeedsLayout];
         }
     }
@@ -2100,6 +2456,8 @@ static void zvip_install_hooks(void) {
     gOrigTabSetSel = zvip_hook("ZYTabBarController", "setSelectedIndex:", (IMP)zvip_tabSetSel);
     // v26 首页顶栏玻璃：XCNavigationBar 自己实现了 layoutSubviews（7.5.11 classlist 已核对），开关关时只透传
     gOrigNavLayout = zvip_hook("XCNavigationBar", "layoutSubviews", (IMP)zvip_navLayout);
+    // v27：宿主切页收尾（selectedSegmentTableViewIndex: 末尾调用，宿主里是空实现）→ 同步原生分段选中态 + 新挂子页铺到顶
+    gOrigHomeChangeTop = zvip_hook("ZYHomePageViewController", "changeTopSelectedIndex:", (IMP)zvip_homeChangeTop);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
