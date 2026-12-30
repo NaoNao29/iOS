@@ -850,6 +850,8 @@ static void zvip_img_fire(NSTimer *tm);
 }
 @end
 
+static NSTimer *gImgTimer = nil;
+static CGPoint gImgPoint = CGPointZero;
 static NSTimer *gTriTimer = nil;
 
 static void zvip_tri_fire(NSTimer *tm) {
@@ -901,9 +903,6 @@ static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
 }
 
 #pragma mark - 双指长按图片 / 悬浮底栏
-
-static NSTimer *gImgTimer = nil;
-static CGPoint gImgPoint = CGPointZero;
 
 static UIImage *zvip_image_in_view(UIView *v) {
     UIView *cur = v;
