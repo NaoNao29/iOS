@@ -105,7 +105,6 @@ static IMP gOrigFunnyStatic = NULL;
 static IMP gOrigFunnyAnim   = NULL;
 static IMP gOrigFunnyEid    = NULL;
 static IMP gOrigAvatarImageUrl = NULL;
-static IMP gOrigAvatarImageModel = NULL;
 
 static id zvip_funny_static(id self, SEL _cmd) {
     NSString *v = zvip_p(@"zvip_funny_img");
