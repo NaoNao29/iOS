@@ -1,4 +1,4 @@
-// ZVIPShared.h — v24：Tweak.x 与 ZVIPEdit.m 共用的声明
+// ZVIPShared.h — v25：Tweak.x 与 ZVIPEdit.m 共用的声明
 #pragma once
 #import <UIKit/UIKit.h>
 

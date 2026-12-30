@@ -1,4 +1,7 @@
-// ZuiyouVip.x v24 — 最右 7.5.11
+// ZuiyouVip.x v25 — 最右 7.5.11
+// v25：自绘悬浮玻璃底栏删除 → 开关「原生玻璃底栏」（默认关）：藏起 _footerView/_footerBgView/ZYTabBar，放系统 UITabBar
+//      （iOS 26 自己画液态玻璃），点选调宿主 click*Button:；⊕ 独立圆形玻璃按钮触发原 _publisherButton 动作；
+//      面板去掉「系统液态玻璃」(zvip_forceglass) 及运行时改 Info 字典代码，改为只读「兼容模式」状态行；涂鸦每笔一条 UIBezierPath
 // v24：真液态玻璃（不裁剪 + cornerConfiguration，面板行改半透明）；悬浮底栏去掉白条（ZYTabBar 透明 + 内容铺到底）；
 //      双指长按视频改为从帖子模型取真实视频地址（ZYPostListMediaWallView.layout.videoInfos[imageId]），绝不再把封面当视频存；
 //      编辑器：色环正圆、笔迹平滑、裁剪、文本、打码去毛玻璃、复制/保存移到底栏；tab 标题乱码修复（%s → NSString）
@@ -14,7 +17,7 @@
 #import <dispatch/dispatch.h>
 #import "ZVIPShared.h"
 
-#define ZVIP_VERSION @"v24"
+#define ZVIP_VERSION @"v25"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
@@ -22,11 +25,9 @@ static BOOL gHidePromo = YES;
 static BOOL gVerbose   = YES;
 static BOOL gDiag      = NO;
 static BOOL gMediaMenu = YES;   // 双指长按图片/视频菜单（v22 已有功能，保持默认开）
-static BOOL gFloatTab  = NO;    // v23 新悬浮底栏，默认关
-static BOOL gTabHide[5] = { NO, NO, NO, NO, NO };   // 最右 / 右友 / ⊕发布 / 消息 / 我的，默认都不隐藏
-static BOOL gForceGlass = NO;
-static NSInteger gCompatOrig = -2;          // 启动时宿主原值（-1 未设置）
-static NSString *gCompatOverride = @"off";   // v24：运行时把宿主 UIDesignRequiresCompatibility 改成 NO（重启生效，默认关）
+static BOOL gNativeBar = NO;    // v25 原生玻璃底栏（系统 UITabBar），默认关
+static BOOL gTabHide[5] = { NO, NO, NO, NO, NO };   // 最右 / 右友 / ⊕发布 / 消息 / 我的，默认都不隐藏（仅原生底栏下生效）
+static NSInteger gCompatOrig = -2;          // 启动时读宿主 Info.plist 的 UIDesignRequiresCompatibility（-1 未设置）
 static int  gHookCount = 0;
 
 static NSMutableArray<NSString *> *gDiagLines = nil;
@@ -43,8 +44,7 @@ static void zvip_load_prefs(void) {
     if ([d objectForKey:@"zvip_verbose"])   gVerbose   = [d boolForKey:@"zvip_verbose"];
     if ([d objectForKey:@"zvip_diag"])      gDiag      = [d boolForKey:@"zvip_diag"];
     if ([d objectForKey:@"zvip_mediamenu"]) gMediaMenu = [d boolForKey:@"zvip_mediamenu"];
-    if ([d objectForKey:@"zvip_floatbar"])  gFloatTab  = [d boolForKey:@"zvip_floatbar"];
-    if ([d objectForKey:@"zvip_forceglass"]) gForceGlass = [d boolForKey:@"zvip_forceglass"];
+    if ([d objectForKey:@"zvip_nativebar"]) gNativeBar = [d boolForKey:@"zvip_nativebar"];
     for (int i = 0; i < 5; i++) {
         if ([d objectForKey:zvip_tabhide_key(i)]) gTabHide[i] = [d boolForKey:zvip_tabhide_key(i)];
     }
@@ -668,11 +668,11 @@ static void zvip_do_export(UIViewController *presenter) {
         info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"],
         info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
     [s appendFormat:@"bundle: %@\n", [[NSBundle mainBundle] bundleIdentifier]];
-    [s appendFormat:@"开关: enabled=%d hidepromo=%d verbose=%d diag=%d mediamenu=%d floatbar=%d tabhide=%d%d%d%d%d\n",
-        gEnabled, gHidePromo, gVerbose, gDiag, gMediaMenu, gFloatTab,
+    [s appendFormat:@"开关: enabled=%d hidepromo=%d verbose=%d diag=%d mediamenu=%d nativebar=%d tabhide=%d%d%d%d%d\n",
+        gEnabled, gHidePromo, gVerbose, gDiag, gMediaMenu, gNativeBar,
         gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4]];
-    [s appendFormat:@"glass: UIGlassEffect=%@ UIDesignRequiresCompatibility=%ld(-1未设置) forceglass=%d\n",
-        NSClassFromString(@"UIGlassEffect") ? @"yes" : @"no(blur)", (long)gCompatOrig, gForceGlass];
+    [s appendFormat:@"glass: UIGlassEffect=%@ UIDesignRequiresCompatibility=%ld(-1未设置)\n",
+        NSClassFromString(@"UIGlassEffect") ? @"yes" : @"no(blur)", (long)gCompatOrig];
     [s appendFormat:@"\n---- Hooks (%lu) ----\n", (unsigned long)gHookedList.count];
     for (NSString *h in gHookedList) [s appendFormat:@"%@\n", h];
     [s appendFormat:@"\n---- 诊断日志 (%lu) ----\n", (unsigned long)gDiagLines.count];
@@ -717,16 +717,18 @@ static NSString *zvip_tab_title(int i) {
 - (NSArray *)makeSections {
     __weak typeof(self) ws = self;
     NSMutableArray *ui = [NSMutableArray array];
-    [ui addObject:@{ @"t": @"悬浮底栏", @"s": @"capsule.fill", @"c": [UIColor systemIndigoColor], @"k": @"zvip_floatbar",
-                     @"p": [NSValue valueWithPointer:&gFloatTab], @"d": @"底栏变为悬浮玻璃胶囊" }];
+    [ui addObject:@{ @"t": @"原生玻璃底栏", @"s": @"capsule.fill", @"c": [UIColor systemIndigoColor], @"k": @"zvip_nativebar",
+                     @"p": [NSValue valueWithPointer:&gNativeBar], @"d": @"系统 UITabBar（iOS 26 液态玻璃）+ 独立 ⊕；下面的隐藏项只在此模式生效" }];
     NSArray *tabSyms = @[@"house.fill", @"person.2.fill", @"plus.circle.fill", @"bubble.left.fill", @"person.crop.circle.fill"];
     for (int i = 0; i < 5; i++) {
         [ui addObject:@{ @"t": [NSString stringWithFormat:@"隐藏「%@」", zvip_tab_title(i)], @"s": tabSyms[i],
                          @"c": [UIColor systemTealColor], @"k": zvip_tabhide_key(i),
                          @"p": [NSValue valueWithPointer:&gTabHide[i]], @"tab": @(i) }];
     }
-    [ui addObject:@{ @"t": @"系统液态玻璃（重启生效）", @"s": @"sparkles", @"c": [UIColor systemPurpleColor], @"k": @"zvip_forceglass",
-                     @"p": [NSValue valueWithPointer:&gForceGlass], @"restart": @YES }];
+    NSInteger cf = gCompatOrig == -2 ? ZVipHostCompatFlag() : gCompatOrig;
+    [ui addObject:@{ @"t": cf == 1 ? @"兼容模式：开（玻璃会变成模糊，需删 Info.plist 键）"
+                                   : (cf == 0 ? @"兼容模式：关" : @"兼容模式：关（Info.plist 未设置）"),
+                     @"s": @"sparkles", @"c": cf == 1 ? [UIColor systemOrangeColor] : [UIColor systemPurpleColor], @"info": @YES }];
     return @[
         @{ @"h": @"会员", @"rows": @[
             @{ @"t": @"会员状态", @"s": @"crown.fill", @"c": [UIColor systemOrangeColor], @"k": @"zvip_enabled",
@@ -885,10 +887,12 @@ static NSString *zvip_tab_title(int i) {
     [ic addSubview:iv];
     [row addSubview:ic];
     BOOL isSwitch = r[@"p"] != nil;
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(56, 0, f.size.width - 56 - (isSwitch ? 72 : 36), f.size.height)];
+    BOOL isInfo = r[@"info"] != nil;   // v25：只读状态行（无开关、无箭头）
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(56, 0, f.size.width - 56 - (isSwitch ? 72 : (isInfo ? 14 : 36)), f.size.height)];
     l.text = r[@"t"];
-    l.font = [UIFont systemFontOfSize:16];
-    l.textColor = [UIColor labelColor];
+    l.font = [UIFont systemFontOfSize:isInfo ? 14 : 16];
+    if (isInfo) { l.numberOfLines = 2; l.textColor = [UIColor secondaryLabelColor]; }
+    if (!isInfo) l.textColor = [UIColor labelColor];
     l.adjustsFontSizeToFitWidth = YES;
     l.minimumScaleFactor = 0.8;
     [row addSubview:l];
@@ -902,7 +906,7 @@ static NSString *zvip_tab_title(int i) {
         sw.tag = tag;
         [sw addTarget:self action:@selector(onSwitch:) forControlEvents:UIControlEventValueChanged];
         [row addSubview:sw];
-    } else {
+    } else if (!isInfo) {
         UIImageView *ch = [[UIImageView alloc] initWithFrame:CGRectMake(f.size.width - 28, (f.size.height - 14) / 2, 10, 14)];
         ch.image = [UIImage systemImageNamed:@"chevron.right"];
         ch.tintColor = [UIColor tertiaryLabelColor];
@@ -947,8 +951,7 @@ static NSString *zvip_tab_title(int i) {
     }
     *p = sw.on;
     zvip_save_pref(r[@"k"], sw.on);
-    if (r[@"restart"]) ZVipToastIcon(@"重启最右后生效", @"arrow.clockwise.circle.fill");
-    if (tab || p == &gFloatTab || p == &gEnabled) zvip_tab_refresh();
+    if (tab || p == &gNativeBar || p == &gEnabled) zvip_tab_refresh();
 }
 
 - (void)onAction:(UIButton *)b {
@@ -1393,16 +1396,24 @@ static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (o) o(self, _cmd, event);
 }
 
-#pragma mark - 底栏：悬浮玻璃胶囊 + 五个 tab 各自隐藏
-// 真实结构（tieba 7.5.11 反汇编）：ZYTabBarController 的 _footerView(UIView) 加在 self.view 上，
-// 里面是 _homeButton/_discoveryButton/_publisherButton/_messageButton/_profileButton（宽 = 屏宽/5）、
-// 四个 *Label、四个 *LotAnimationView；selectedIndex：0 最右 / 1 右友 / 2 消息 / 3 我的（⊕ 不是页面）。
-// ZYTabBar（UITabBar 子类）只在 layoutSubviews 里摆 UITabBarButton，可见底栏是 _footerView。
+#pragma mark - 底栏（v25）：原生系统 UITabBar（iOS 26 自己画液态玻璃）+ 独立玻璃 ⊕
+// 真实结构（tieba 7.5.11 反汇编）：-[ZYTabBarController viewDidLoad] 建 ZYTabBar（UITabBar 子类，只重写 layoutSubviews）
+// 用 setValue:forKey:@"tabBar" 换进去，setViewControllers: 4 个（0 最右 ZYHomePageViewController / 1 右友 ZYSecondTabMomentController /
+// 2 消息 ZYNotificationCenterViewController / 3 我的 ZYTabMyProfileViewController），再 buildFooterView：可见底栏是
+// _footerView（+ _footerBgView），里面 _homeButton/_discoveryButton/_publisherButton/_messageButton/_profileButton。
+// 自绘按钮切页走 clickHomeButton: / clickDiscoveryButton: / clickMessageButton: / clickProfileButton:（内部调 delegate 的
+// shouldSelect/didSelect + __setSelectedIndexStyleWithIndex: → setSelectedIndex:，消息页还有登录拦截），⊕ 是 _publisherButton。
+//
+// 由 UITabBarController 管理的 tabBar 不能直接 setItems:（UIKit 抛 NSInternalInconsistencyException），而且没有公开的
+// 「隐藏某一项」—— 所以开关打开时：ZYTabBar 与 _footerView/_footerBgView 一起藏起来，在同一位置放一条系统 UITabBar
+// （公开 API，iOS 26 未开兼容模式时系统自己画液态玻璃），items 只放可见 tab（系统自动均分），点选时调宿主真实的 click*Button:，
+// 选中态跟随 selectedIndex 同步。开关关闭：什么都不碰（钩子只透传原实现）；从开切到关时，只恢复我们改过的东西。
 
 static __weak UIViewController *gTabCtrl = nil;
-static char kZVSlot, kZVOffX, kZVNatY, kZVSet, kZVHid, kZVNatFoot, kZVFootSet, kZVFootStyle;
-static const NSInteger kZVGlassTag = 0x5A6701, kZVBubbleTag = 0x5A6702;
+static char kZVHid;
+static const NSInteger kZVNativeBarTag = 0x5A6711, kZVPlusTag = 0x5A6712;
 static const char *kZVBtnIvars[5] = { "_homeButton", "_discoveryButton", "_publisherButton", "_messageButton", "_profileButton" };
+static const char *kZVClickSels[5] = { "clickHomeButton:", "clickDiscoveryButton:", NULL, "clickMessageButton:", "clickProfileButton:" };
 
 static id zvip_ivar(id obj, const char *name) {
     if (!obj) return nil;
@@ -1413,52 +1424,9 @@ static id zvip_ivar(id obj, const char *name) {
     return object_getIvar(obj, iv);
 }
 
-static BOOL zvip_tab_any_hidden(void) {
-    for (int i = 0; i < 5; i++) if (gTabHide[i]) return YES;
-    return NO;
-}
-
-static void zvip_tab_dump_once(UIViewController *ctrl, UIView *footer) {
-    static BOOL done = NO;
-    if (done || !footer) return;
-    done = YES;
-    NSMutableString *s = [NSMutableString string];
-    for (UIView *v in footer.subviews) {
-        CGRect f = v.frame;
-        [s appendFormat:@"<%@:%.0f,%.0f,%.0f,%.0f%@>", NSStringFromClass([v class]), f.origin.x, f.origin.y,
-            f.size.width, f.size.height, v.hidden ? @"(h)" : @""];
-    }
-    UITabBar *tb = [ctrl respondsToSelector:@selector(tabBar)] ? ((UITabBarController *)ctrl).tabBar : nil;
-    NSUInteger nvc = [ctrl respondsToSelector:@selector(viewControllers)] ? ((UITabBarController *)ctrl).viewControllers.count : 0;
-    NSInteger sel = [ctrl respondsToSelector:@selector(selectedIndex)] ? (NSInteger)((UITabBarController *)ctrl).selectedIndex : -1;
-    NSString *line = [NSString stringWithFormat:@"zy tabbar dump cls=%@ footer=%@ frame=%@ tabBar=%@ %@ hidden=%d vcs=%lu sel=%ld items=%@",
-        NSStringFromClass([ctrl class]), NSStringFromClass([footer class]), NSStringFromCGRect(footer.frame),
-        NSStringFromClass([tb class]), NSStringFromCGRect(tb.frame), tb.hidden, (unsigned long)nvc, (long)sel, s];
-    zvip_dlog(line);
-    ZLOG("%@", line);
-}
-
-// 记录 / 读取子视图的「原生」位置：只要当前 frame 不是我们上次设的，就视为 App 重新布局过，重新采样
-static void zvip_tab_sample(UIView *v, CGFloat natSlotW) {
-    NSValue *set = objc_getAssociatedObject(v, &kZVSet);
-    if (set && CGRectEqualToRect(set.CGRectValue, v.frame) && objc_getAssociatedObject(v, &kZVSlot)) return;
-    CGRect f = v.frame;
-    CGFloat cx = CGRectGetMidX(f);
-    NSInteger slot = (NSInteger)floor(cx / MAX(natSlotW, 1));
-    slot = MAX(0, MIN(4, slot));
-    CGFloat off = cx - (slot + 0.5) * natSlotW;
-    objc_setAssociatedObject(v, &kZVSlot, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(v, &kZVOffX, @(off), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(v, &kZVNatY, @(f.origin.y), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(v, &kZVSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-static void zvip_tab_set_frame(UIView *v, CGRect f) {
-    if (!CGRectEqualToRect(v.frame, f)) v.frame = f;
-    objc_setAssociatedObject(v, &kZVSet, [NSValue valueWithCGRect:f], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
+// 只记我们自己藏起来的视图，恢复时只放出这些
 static void zvip_tab_hide(UIView *v, BOOL hide) {
+    if (![v isKindOfClass:[UIView class]]) return;
     BOOL weHid = [objc_getAssociatedObject(v, &kZVHid) boolValue];
     if (hide) {
         if (!v.hidden) { v.hidden = YES; objc_setAssociatedObject(v, &kZVHid, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
@@ -1468,344 +1436,222 @@ static void zvip_tab_hide(UIView *v, BOOL hide) {
     }
 }
 
+static BOOL zvip_native_active(void) { return gEnabled && gNativeBar; }
+
+// selectedIndex 0 1 2 3 ↔ 槽位 0 1 3 4（槽位 2 = ⊕，不是页面）
 static NSInteger zvip_tab_selected_slot(UIViewController *ctrl) {
     if (![ctrl respondsToSelector:@selector(selectedIndex)]) return -1;
     NSInteger sel = (NSInteger)((UITabBarController *)ctrl).selectedIndex;
     if (sel < 0 || sel > 3) return -1;
-    return sel >= 2 ? sel + 1 : sel;     // 0 1 2 3 → 槽位 0 1 3 4
+    return sel >= 2 ? sel + 1 : sel;
+}
+
+static void zvip_tab_click_slot(UIViewController *ctrl, NSInteger slot) {
+    if (slot < 0 || slot > 4 || slot == 2 || !ctrl) return;
+    SEL s = sel_registerName(kZVClickSels[slot]);
+    if (![ctrl respondsToSelector:s]) { zvip_dlog([NSString stringWithFormat:@"zy nativebar miss %s", kZVClickSels[slot]]); return; }
+    id btn = zvip_ivar(ctrl, kZVBtnIvars[slot]);
+    @try { ((void (*)(id, SEL, id))objc_msgSend)(ctrl, s, btn); } @catch (id e) {}
 }
 
 static void zvip_tab_ensure_visible_selection(UIViewController *ctrl) {
     static BOOL switching = NO;
     NSInteger cur = zvip_tab_selected_slot(ctrl);
     if (cur < 0 || !gTabHide[cur] || switching) return;
-    const char *clicks[5] = { "clickHomeButton:", "clickDiscoveryButton:", NULL, "clickMessageButton:", "clickProfileButton:" };
     for (int i = 0; i < 5; i++) {
         if (i == 2 || gTabHide[i]) continue;
-        SEL s = sel_registerName(clicks[i]);
-        if (![ctrl respondsToSelector:s]) return;
-        id btn = zvip_ivar(ctrl, kZVBtnIvars[i]);
         switching = YES;
-        const char *cname = clicks[i];
         __weak UIViewController *wc = ctrl;
         dispatch_async(dispatch_get_main_queue(), ^{
-            @try {
-                UIViewController *c = wc;
-                if (c) ((void (*)(id, SEL, id))objc_msgSend)(c, s, btn);
-                zvip_dlog([NSString stringWithFormat:@"zy tabbar selected tab hidden → %s", cname]);
-            } @catch (id e) {}
+            zvip_tab_click_slot(wc, i);
+            zvip_dlog([NSString stringWithFormat:@"zy nativebar selected tab hidden → slot %d", i]);
             switching = NO;
         });
         return;
     }
 }
 
-// v24 悬浮底栏白条：可见底栏缩成胶囊后，下面露出的是 ① 系统 tabBar（ZYTabBar，-viewDidLoad 里 setValue:forKey:@"tabBar"，
-// 高 zy_tabBarFullHeight，普通主题下是不透明白底；VIP 主题才 setBackgroundImage:clear）② footer/_footerBgView 的白底/切图
-// ③ 子页面在不透明 tabBar 上方截断。悬浮时：tabBar 全透明 + translucent（UIKit 才把子页面铺到底，并用 tabBar 高度做底部安全区，
-// 列表最后一行不会被胶囊挡住），footer 背景与 layer.contents 清掉；子页面仍短于屏幕时直接拉到底。
-static char kZVBarStyle, kZVFootContents, kZVFillLogged;
+// 原生 UITabBar 的 delegate / ⊕ 的 target（独立 UITabBar，不归 UITabBarController 管）
+@interface ZVIPBarTarget : NSObject <UITabBarDelegate>
++ (instancetype)shared;
+@end
 
-static UIImage *zvip_clear_image(void) {
-    static UIImage *img;
-    if (!img) {
-        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(1, 1)];
-        img = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {}];
-    }
-    return img;
+static void zvip_native_sync_selection(UIViewController *ctrl);
+
+@implementation ZVIPBarTarget
++ (instancetype)shared { static ZVIPBarTarget *t; if (!t) t = [ZVIPBarTarget new]; return t; }
+- (void)tabBar:(UITabBar *)tabBar didSelectItem:(UITabBarItem *)item {
+    UIViewController *c = gTabCtrl;
+    NSInteger slot = item.tag;
+    zvip_tab_click_slot(c, slot);
+    // 宿主可能拦截（消息页未登录会弹登录、不切页）→ 下一轮按真实 selectedIndex 回正选中态
+    __weak UIViewController *wc = c;
+    dispatch_async(dispatch_get_main_queue(), ^{ zvip_native_sync_selection(wc); });
+}
+- (void)onPlus:(UIButton *)b {
+    UIViewController *c = gTabCtrl;
+    UIButton *pub = zvip_ivar(c, "_publisherButton");
+    @try {
+        if ([pub isKindOfClass:[UIControl class]] && pub.allTargets.count) {
+            [pub sendActionsForControlEvents:UIControlEventTouchUpInside];   // 原 ⊕ 的 target-action 原样触发
+        } else if ([c respondsToSelector:sel_registerName("clickPublisherButton:")]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(c, sel_registerName("clickPublisherButton:"), pub);
+        }
+    } @catch (id e) {}
+}
+@end
+
+static void zvip_native_sync_selection(UIViewController *ctrl) {
+    if (!ctrl) return;
+    UITabBar *bar = (UITabBar *)[ctrl.view viewWithTag:kZVNativeBarTag];
+    if (![bar isKindOfClass:[UITabBar class]]) return;
+    NSInteger ss = zvip_tab_selected_slot(ctrl);
+    UITabBarItem *want = nil;
+    for (UITabBarItem *it in bar.items) if (it.tag == ss) want = it;
+    if (bar.selectedItem != want) bar.selectedItem = want;
 }
 
-static void zvip_tabbar_clear(UIViewController *ctrl, BOOL on) {
-    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
-    UITabBar *tb = ((UITabBarController *)ctrl).tabBar;
-    if (!tb) return;
-    NSDictionary *st = objc_getAssociatedObject(tb, &kZVBarStyle);
-    if (on) {
-        if (!st) {
-            NSMutableDictionary *d = [NSMutableDictionary dictionary];
-            d[@"tr"] = @(tb.translucent);
-            d[@"bg"] = tb.backgroundImage ?: [NSNull null];
-            d[@"sh"] = tb.shadowImage ?: [NSNull null];
-            d[@"bc"] = tb.backgroundColor ?: [NSNull null];
-            d[@"bt"] = tb.barTintColor ?: [NSNull null];
-            d[@"sa"] = tb.standardAppearance ?: [NSNull null];
-            d[@"se"] = zvip_get(tb, "scrollEdgeAppearance") ?: [NSNull null];
-            objc_setAssociatedObject(tb, &kZVBarStyle, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        if (!tb.translucent) tb.translucent = YES;
-        static char kZVBarAp;
-        UITabBarAppearance *ap = objc_getAssociatedObject(tb, &kZVBarAp);
-        if (!ap) {
-            ap = [UITabBarAppearance new];
-            [ap configureWithTransparentBackground];
-            ap.backgroundColor = [UIColor clearColor];
-            ap.backgroundImage = nil;
-            ap.shadowColor = [UIColor clearColor];
-            ap.shadowImage = zvip_clear_image();
-            objc_setAssociatedObject(tb, &kZVBarAp, ap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        BOOL firstOn = !st;
-        if (firstOn) {   // standardAppearance 是 copy 属性，不能用指针比较；只在进入悬浮时设一次
-            tb.standardAppearance = ap;
-            if ([tb respondsToSelector:sel_registerName("setScrollEdgeAppearance:")])
-                ((void (*)(id, SEL, id))objc_msgSend)(tb, sel_registerName("setScrollEdgeAppearance:"), ap);
-        }
-        if (tb.backgroundImage != zvip_clear_image()) tb.backgroundImage = zvip_clear_image();
-        if (tb.shadowImage != zvip_clear_image()) tb.shadowImage = zvip_clear_image();
-        tb.backgroundColor = [UIColor clearColor];
-        tb.barTintColor = [UIColor clearColor];
-        for (UIView *sv in tb.subviews) {   // _UIBarBackground 等背景视图
-            NSString *cn = NSStringFromClass([sv class]);
-            if ([cn containsString:@"Background"] || [cn containsString:@"Shadow"]) zvip_tab_hide(sv, YES);
-        }
-    } else if (st) {
-        tb.translucent = [st[@"tr"] boolValue];
-        tb.backgroundImage = st[@"bg"] == [NSNull null] ? nil : st[@"bg"];
-        tb.shadowImage = st[@"sh"] == [NSNull null] ? nil : st[@"sh"];
-        tb.backgroundColor = st[@"bc"] == [NSNull null] ? nil : st[@"bc"];
-        tb.barTintColor = st[@"bt"] == [NSNull null] ? nil : st[@"bt"];
-        if (st[@"sa"] != [NSNull null]) tb.standardAppearance = st[@"sa"];
-        if ([tb respondsToSelector:sel_registerName("setScrollEdgeAppearance:")])
-            ((void (*)(id, SEL, id))objc_msgSend)(tb, sel_registerName("setScrollEdgeAppearance:"), st[@"se"] == [NSNull null] ? nil : st[@"se"]);
-        for (UIView *sv in tb.subviews) zvip_tab_hide(sv, NO);
-        objc_setAssociatedObject(tb, &kZVBarStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-
-static void zvip_footer_contents(UIView *footer, UIView *bgv, BOOL on) {
-    if (on) {
-        if (!objc_getAssociatedObject(footer, &kZVFootContents)) {
-            objc_setAssociatedObject(footer, &kZVFootContents, @{ @"f": footer.layer.contents ?: [NSNull null],
-                                                                  @"b": ([bgv isKindOfClass:[UIView class]] ? bgv.layer.contents : nil) ?: [NSNull null] },
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        footer.layer.contents = nil;
-        if ([bgv isKindOfClass:[UIView class]]) bgv.layer.contents = nil;
-    } else {
-        NSDictionary *st = objc_getAssociatedObject(footer, &kZVFootContents);
-        if (!st) return;
-        if (st[@"f"] != [NSNull null]) footer.layer.contents = st[@"f"];
-        if (st[@"b"] != [NSNull null] && [bgv isKindOfClass:[UIView class]]) bgv.layer.contents = st[@"b"];
-        objc_setAssociatedObject(footer, &kZVFootContents, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
-
-// 子页面铺到底（UIKit 一般在 tabBar translucent 后自己会做；这里只兜底拉长，不缩短）
-static void zvip_tab_fill_content(UIViewController *ctrl, UIView *footer) {
-    if (![ctrl isKindOfClass:[UITabBarController class]]) return;
-    UIViewController *sel = ((UITabBarController *)ctrl).selectedViewController;
-    UIView *cv = sel.isViewLoaded ? sel.view : nil;
-    UIView *root = ctrl.view;
-    if (!cv || !root) return;
-    CGFloat H = root.bounds.size.height;
-    NSString *before = NSStringFromCGRect([cv convertRect:cv.bounds toView:root]);
-    UIView *tv = cv.superview;   // UITransitionView
-    if (tv && tv != root && tv.superview == root) {
-        CGRect f = tv.frame;
-        if (CGRectGetMaxY(f) < H - 0.5) { f.size.height = H - f.origin.y; tv.frame = f; }
-    }
-    CGRect cf = [cv convertRect:cv.bounds toView:root];
-    if (CGRectGetMaxY(cf) < H - 0.5 && cv.superview) {
-        CGRect f = cv.frame;
-        f.size.height += H - CGRectGetMaxY(cf);
-        cv.frame = f;
-    }
-    if (![objc_getAssociatedObject(ctrl, &kZVFillLogged) boolValue]) {
-        objc_setAssociatedObject(ctrl, &kZVFillLogged, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        UITabBar *tb = ((UITabBarController *)ctrl).tabBar;
-        UIView *bgv = zvip_ivar(ctrl, "_footerBgView");
-        zvip_dlog([NSString stringWithFormat:@"zy floatbar fill tabBar=%@ f=%@ hidden=%d tr=%d child=%@ before=%@ after=%@ sa=%@ tv=%@ footerBg=%@ bgv=%@",
-                   NSStringFromClass([tb class]), NSStringFromCGRect(tb.frame), tb.hidden, tb.translucent,
-                   NSStringFromClass([sel class]), before, NSStringFromCGRect([cv convertRect:cv.bounds toView:root]),
-                   NSStringFromUIEdgeInsets(cv.safeAreaInsets), tv ? NSStringFromClass([tv class]) : @"nil",
-                   footer.backgroundColor ? @"set" : @"nil", bgv ? NSStringFromClass([bgv class]) : @"nil"]);
-    }
-}
-
-static void zvip_tab_restore(UIViewController *ctrl, UIView *footer) {
-    NSValue *nat = objc_getAssociatedObject(footer, &kZVNatFoot);
-    if (!nat) return;
-    for (UIView *v in footer.subviews) {
-        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag) continue;
-        zvip_tab_hide(v, NO);
-        NSValue *set = objc_getAssociatedObject(v, &kZVSet);
-        NSNumber *slot = objc_getAssociatedObject(v, &kZVSlot);
-        if (set && slot && CGRectEqualToRect(set.CGRectValue, v.frame)) {
-            CGFloat natW = nat.CGRectValue.size.width / 5.0;
-            CGRect f = v.frame;
-            f.origin.x = (slot.integerValue + 0.5) * natW + [objc_getAssociatedObject(v, &kZVOffX) doubleValue] - f.size.width / 2;
-            f.origin.y = [objc_getAssociatedObject(v, &kZVNatY) doubleValue];
-            v.frame = f;
-        }
-        objc_setAssociatedObject(v, &kZVSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(v, &kZVSlot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [[footer viewWithTag:kZVGlassTag] removeFromSuperview];
-    [[footer viewWithTag:kZVBubbleTag] removeFromSuperview];
-    NSDictionary *st = objc_getAssociatedObject(footer, &kZVFootStyle);
-    if (st) {
-        footer.backgroundColor = st[@"bg"] == [NSNull null] ? nil : st[@"bg"];
-        footer.layer.shadowOpacity = [st[@"so"] floatValue];
-        footer.autoresizesSubviews = [st[@"ar"] boolValue];
-        UIView *bgv = zvip_ivar(ctrl, "_footerBgView");
-        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, NO);
-    }
-    zvip_footer_contents(footer, zvip_ivar(ctrl, "_footerBgView"), NO);
-    zvip_tabbar_clear(ctrl, NO);
-    NSValue *fset = objc_getAssociatedObject(footer, &kZVFootSet);
-    if (fset && CGRectEqualToRect(fset.CGRectValue, footer.frame)) footer.frame = nat.CGRectValue;
-    objc_setAssociatedObject(footer, &kZVNatFoot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(footer, &kZVFootSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(footer, &kZVFootStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    zvip_dlog(@"zy tabbar restored native");
-}
-
-static void zvip_tab_apply(UIViewController *ctrl, BOOL animated) {
-    UIView *footer = zvip_ivar(ctrl, "_footerView");
-    if (![footer isKindOfClass:[UIView class]] || !footer.superview) return;
-    zvip_tab_dump_once(ctrl, footer);
-    BOOL active = gEnabled && (gFloatTab || zvip_tab_any_hidden());
-    if (!active) { zvip_tab_restore(ctrl, footer); return; }
-
-    // 原生 footer frame（App 重新设过就重新采样）
-    NSValue *fset = objc_getAssociatedObject(footer, &kZVFootSet);
-    NSValue *nat = objc_getAssociatedObject(footer, &kZVNatFoot);
-    if (!nat || !fset || !CGRectEqualToRect(fset.CGRectValue, footer.frame)) {
-        nat = [NSValue valueWithCGRect:footer.frame];
-        objc_setAssociatedObject(footer, &kZVNatFoot, nat, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    CGRect nf = nat.CGRectValue;
-    if (nf.size.width < 50) return;
-    CGFloat natSlotW = nf.size.width / 5.0;
-    UIView *bgv = zvip_ivar(ctrl, "_footerBgView");
-
-    // 可见槽位
-    int vis[5], nvis = 0;
-    for (int i = 0; i < 5; i++) if (!gTabHide[i]) vis[nvis++] = i;
-    if (nvis == 0) { vis[0] = 0; nvis = 1; }
-
-    // 采样所有子视图
-    CGFloat bandTop = CGFLOAT_MAX, bandBot = 0;
-    for (UIView *v in footer.subviews) {
-        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag || v == bgv) continue;
-        zvip_tab_sample(v, natSlotW);
-    }
+static NSArray<UITabBarItem *> *zvip_native_items(void) {
+    NSArray *syms = @[@"house", @"person.2", @"", @"bubble.left", @"person.crop.circle"];
+    NSMutableArray *items = [NSMutableArray array];
     for (int i = 0; i < 5; i++) {
-        if (i == 2) continue;
-        UIView *b = zvip_ivar(ctrl, kZVBtnIvars[i]);
-        if ([b isKindOfClass:[UIView class]] && b.superview == footer) {
-            CGFloat ny = [objc_getAssociatedObject(b, &kZVNatY) doubleValue];
-            bandTop = MIN(bandTop, ny);
-            bandBot = MAX(bandBot, ny + b.bounds.size.height);
+        if (i == 2 || gTabHide[i]) continue;
+        UITabBarItem *it = [[UITabBarItem alloc] initWithTitle:zvip_tab_title(i)
+                                                         image:[UIImage systemImageNamed:syms[i]]
+                                                 selectedImage:[UIImage systemImageNamed:[syms[i] stringByAppendingString:@".fill"]]];
+        it.tag = i;
+        [items addObject:it];
+    }
+    return items;
+}
+
+static NSString *zvip_items_sig(void) {
+    return [NSString stringWithFormat:@"%d%d%d%d", gTabHide[0], gTabHide[1], gTabHide[3], gTabHide[4]];
+}
+
+// ⊕：iOS 26 有 +[UIButtonConfiguration glassButtonConfiguration] 就用系统玻璃按钮，否则 UIButton + 玻璃视图背景
+static UIButton *zvip_make_plus(CGFloat size) {
+    UIButton *b = nil;
+    NSString *mode = @"effect";
+    UIImage *plus = [UIImage systemImageNamed:@"plus" withConfiguration:
+                     [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]];
+    // iOS 26 公开 API +[UIButtonConfiguration glassButtonConfiguration]；SDK 16.5 无声明、部署目标 14 → 全走运行时探测
+    Class cfgCls = NSClassFromString(@"UIButtonConfiguration");
+    SEL glassSel = sel_registerName("glassButtonConfiguration");
+    SEL mkSel = sel_registerName("buttonWithConfiguration:primaryAction:");
+    if (cfgCls && [cfgCls respondsToSelector:glassSel] && [UIButton respondsToSelector:mkSel]) {
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(cfgCls, glassSel);
+        if ([cfg isKindOfClass:cfgCls]) {
+            if ([cfg respondsToSelector:sel_registerName("setImage:")])
+                ((void (*)(id, SEL, id))objc_msgSend)(cfg, sel_registerName("setImage:"), plus);
+            if ([cfg respondsToSelector:sel_registerName("setCornerStyle:")])
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(cfg, sel_registerName("setCornerStyle:"), 4);   // UIButtonConfigurationCornerStyleCapsule
+            b = ((id (*)(id, SEL, id, id))objc_msgSend)([UIButton class], mkSel, cfg, nil);
+            if (b) mode = @"config";
         }
     }
-    if (bandTop == CGFLOAT_MAX) { bandTop = 0; bandBot = 49; }
+    if (!b) {
+        b = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIVisualEffectView *g = ZVipMakeGlass(-1, NO);
+        g.frame = CGRectMake(0, 0, size, size);
+        g.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        g.userInteractionEnabled = NO;
+        [b insertSubview:g atIndex:0];
+        [b setImage:plus forState:UIControlStateNormal];
+        b.tintColor = [UIColor labelColor];
+        if (b.imageView) [b bringSubviewToFront:b.imageView];
+    }
+    b.tag = kZVPlusTag;
+    b.frame = CGRectMake(0, 0, size, size);
+    [b addTarget:[ZVIPBarTarget shared] action:@selector(onPlus:) forControlEvents:UIControlEventTouchUpInside];
+    static BOOL logged = NO;
+    if (!logged) {
+        logged = YES;
+        zvip_dlog([NSString stringWithFormat:@"zy nativebar plus created mode=%@ UIGlassEffect=%@ size=%.0f",
+                   mode, NSClassFromString(@"UIGlassEffect") ? @"yes" : @"no", size]);
+    }
+    return b;
+}
 
-    CGRect target = nf;
-    CGFloat dy = 0, pad = 0;
-    if (gFloatTab) {
-        UIView *host = footer.superview;
-        CGFloat SW = host.bounds.size.width, SH = host.bounds.size.height;
-        CGFloat sb = ctrl.view.safeAreaInsets.bottom;
-        CGFloat H = 62, inset = 18;
-        CGFloat bottom = sb > 0 ? MAX(sb - 12, 8) : 10;
-        target = CGRectMake(inset, SH - bottom - H, SW - inset * 2, H);
-        dy = (H - (bandBot - bandTop)) / 2.0 - bandTop;
-        pad = 6;
-        if (!objc_getAssociatedObject(footer, &kZVFootStyle)) {
-            objc_setAssociatedObject(footer, &kZVFootStyle, @{ @"bg": footer.backgroundColor ?: [NSNull null],
-                                                               @"so": @(footer.layer.shadowOpacity),
-                                                               @"ar": @(footer.autoresizesSubviews) },
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        footer.autoresizesSubviews = NO;
-        footer.backgroundColor = [UIColor clearColor];
-        footer.layer.shadowColor = [UIColor blackColor].CGColor;
-        footer.layer.shadowOpacity = 0.16;
-        footer.layer.shadowRadius = 18;
-        footer.layer.shadowOffset = CGSizeMake(0, 6);
-        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, YES);
-        zvip_footer_contents(footer, bgv, YES);
-        zvip_tabbar_clear(ctrl, YES);
+static void zvip_native_restore(UIViewController *ctrl) {
+    UIView *root = ctrl.isViewLoaded ? ctrl.view : nil;
+    UIView *bar = [root viewWithTag:kZVNativeBarTag];
+    UIView *plus = [root viewWithTag:kZVPlusTag];
+    if (!bar && !plus) return;   // 从没装过 → 什么都不碰
+    [bar removeFromSuperview];
+    [plus removeFromSuperview];
+    zvip_tab_hide(zvip_ivar(ctrl, "_footerView"), NO);
+    zvip_tab_hide(zvip_ivar(ctrl, "_footerBgView"), NO);
+    if ([ctrl isKindOfClass:[UITabBarController class]]) zvip_tab_hide(((UITabBarController *)ctrl).tabBar, NO);
+    zvip_dlog(@"zy nativebar restored stock");
+}
+
+static void zvip_native_apply(UIViewController *ctrl) {
+    if (![ctrl isKindOfClass:[UITabBarController class]] || !ctrl.isViewLoaded) return;
+    if (!zvip_native_active()) { zvip_native_restore(ctrl); return; }
+    UIView *root = ctrl.view;
+    UIView *footer = zvip_ivar(ctrl, "_footerView");
+    if (![footer isKindOfClass:[UIView class]] || !footer.superview) return;   // buildFooterView 还没跑
+    UITabBar *zyBar = ((UITabBarController *)ctrl).tabBar;
+
+    zvip_tab_hide(footer, YES);
+    zvip_tab_hide(zvip_ivar(ctrl, "_footerBgView"), YES);
+    zvip_tab_hide(zyBar, YES);
+
+    UITabBar *bar = (UITabBar *)[root viewWithTag:kZVNativeBarTag];
+    BOOL fresh = NO;
+    if (![bar isKindOfClass:[UITabBar class]]) {
+        bar = [[UITabBar alloc] initWithFrame:CGRectZero];
+        bar.tag = kZVNativeBarTag;
+        bar.delegate = [ZVIPBarTarget shared];
+        [root addSubview:bar];
+        fresh = YES;
+    }
+    static char kZVSig;
+    NSString *sig = zvip_items_sig();
+    if (fresh || ![objc_getAssociatedObject(bar, &kZVSig) isEqualToString:sig]) {
+        [bar setItems:zvip_native_items() animated:!fresh];
+        objc_setAssociatedObject(bar, &kZVSig, sig, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+
+    BOOL showPlus = !gTabHide[2];
+    UIButton *plus = (UIButton *)[root viewWithTag:kZVPlusTag];
+    CGFloat W = root.bounds.size.width, H = root.bounds.size.height;
+    CGFloat sb = root.safeAreaInsets.bottom;
+    CGFloat plusSize = 56, gap = 12, side = 16;
+    CGFloat barW = showPlus ? W - (plusSize + gap + side) + gap : W;   // ⊕ 在右侧，栏让出它的位置
+    CGFloat barH = MAX([bar sizeThatFits:CGSizeMake(barW, CGFLOAT_MAX)].height, 49 + sb);
+    CGRect bf = CGRectMake(0, H - barH, barW, barH);
+    if (!CGRectEqualToRect(bar.frame, bf)) bar.frame = bf;
+
+    if (showPlus) {
+        if (![plus isKindOfClass:[UIButton class]]) { plus = zvip_make_plus(plusSize); [root addSubview:plus]; }
+        CGFloat contentH = barH - sb;            // 系统栏的可点区域高度（不含底部安全区）
+        CGRect pf = CGRectMake(W - side - plusSize, H - barH + (contentH - plusSize) / 2, plusSize, plusSize);
+        if (!CGRectEqualToRect(plus.frame, pf)) plus.frame = pf;
     } else {
-        NSDictionary *st = objc_getAssociatedObject(footer, &kZVFootStyle);
-        if (st) {
-            footer.backgroundColor = st[@"bg"] == [NSNull null] ? nil : st[@"bg"];
-            footer.layer.shadowOpacity = [st[@"so"] floatValue];
-            footer.autoresizesSubviews = [st[@"ar"] boolValue];
-            objc_setAssociatedObject(footer, &kZVFootStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, NO);
-        zvip_footer_contents(footer, bgv, NO);
-        zvip_tabbar_clear(ctrl, NO);
-        [[footer viewWithTag:kZVGlassTag] removeFromSuperview];
-        [[footer viewWithTag:kZVBubbleTag] removeFromSuperview];
+        [plus removeFromSuperview];
+        plus = nil;
     }
-    if (!CGRectEqualToRect(footer.frame, target)) footer.frame = target;
-    objc_setAssociatedObject(footer, &kZVFootSet, [NSValue valueWithCGRect:target], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    CGFloat W = target.size.width;
-    CGFloat newSlotW = (W - pad * 2) / nvis;
-    CGFloat newCenter[5] = { -1, -1, -1, -1, -1 };
-    for (int k = 0; k < nvis; k++) newCenter[vis[k]] = pad + (k + 0.5) * newSlotW;
-
-    for (UIView *v in footer.subviews) {
-        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag || v == bgv) continue;
-        NSInteger slot = [objc_getAssociatedObject(v, &kZVSlot) integerValue];
-        CGRect f = v.frame;
-        BOOL wide = f.size.width > nf.size.width * 0.6;
-        if (wide) {   // 背景类整宽视图：悬浮时藏起来
-            zvip_tab_hide(v, gFloatTab);
-            continue;
-        }
-        if (gTabHide[slot]) { zvip_tab_hide(v, YES); continue; }
-        zvip_tab_hide(v, NO);
-        CGFloat off = [objc_getAssociatedObject(v, &kZVOffX) doubleValue];
-        if (newSlotW < natSlotW) off *= newSlotW / natSlotW;
-        f.origin.x = newCenter[slot] + off - f.size.width / 2;
-        f.origin.y = [objc_getAssociatedObject(v, &kZVNatY) doubleValue] + dy;
-        zvip_tab_set_frame(v, f);
+    // 保持在最上层（只在顺序不对时调整，避免每次布局都动视图树）
+    NSArray *subs = root.subviews;
+    NSUInteger n = subs.count;
+    BOOL ordered = plus ? (n >= 2 && subs[n - 1] == plus && subs[n - 2] == bar) : (n >= 1 && subs[n - 1] == bar);
+    if (!ordered) {
+        [root bringSubviewToFront:bar];
+        if (plus) [root bringSubviewToFront:plus];
     }
+    zvip_native_sync_selection(ctrl);
 
-    if (gFloatTab) {
-        UIVisualEffectView *g = (UIVisualEffectView *)[footer viewWithTag:kZVGlassTag];
-        if (!g) {
-            g = ZVipMakeGlass(-1, NO);
-            g.tag = kZVGlassTag;
-            g.userInteractionEnabled = NO;
-            [footer insertSubview:g atIndex:0];
-        }
-        g.frame = footer.bounds;
-        UIView *bub = [footer viewWithTag:kZVBubbleTag];
-        if (!bub) {
-            bub = ZVipMakeGlass(-1, NO);
-            bub.tag = kZVBubbleTag;
-            bub.userInteractionEnabled = NO;
-            ((UIVisualEffectView *)bub).contentView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
-                return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14]
-                                                                          : [UIColor colorWithWhite:0 alpha:0.07];
-            }];
-            [footer insertSubview:bub aboveSubview:g];
-        }
-        NSInteger ss = zvip_tab_selected_slot(ctrl);
-        if (ss >= 0 && !gTabHide[ss] && newCenter[ss] >= 0) {
-            CGFloat bh = target.size.height - 10, bw = MIN(newSlotW - 4, 92);
-            CGRect bf = CGRectMake(newCenter[ss] - bw / 2, 5, bw, bh);
-            ((UIVisualEffectView *)bub).contentView.layer.cornerRadius = bh / 2;
-            BOOL wasHidden = bub.hidden || CGRectIsEmpty(bub.frame);
-            bub.hidden = NO;
-            if (animated && !wasHidden && !CGRectEqualToRect(bub.frame, bf)) {
-                [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.4
-                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                                 animations:^{ bub.frame = bf; } completion:nil];
-            } else {
-                bub.frame = bf;
-            }
-        } else {
-            bub.hidden = YES;
-        }
+    static BOOL logged = NO;
+    if (!logged) {
+        logged = YES;
+        zvip_dlog([NSString stringWithFormat:@"zy nativebar install items=%lu frame=%@ sb=%.0f plus=%d zyTabBar=%@ %@ vcs=%lu sel=%ld compat=%ld",
+                   (unsigned long)bar.items.count, NSStringFromCGRect(bf), sb, showPlus,
+                   NSStringFromClass([zyBar class]), NSStringFromCGRect(zyBar.frame),
+                   (unsigned long)((UITabBarController *)ctrl).viewControllers.count,
+                   (long)((UITabBarController *)ctrl).selectedIndex, (long)gCompatOrig]);
     }
-    if (gFloatTab) zvip_tab_fill_content(ctrl, footer);
     zvip_tab_ensure_visible_selection(ctrl);
 }
 
@@ -1813,7 +1659,7 @@ static void zvip_tab_refresh(void) {
     UIViewController *c = gTabCtrl;
     if (!c) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        @try { zvip_tab_apply(c, YES); } @catch (id e) {}
+        @try { zvip_native_apply(c); } @catch (id e) {}
         [c.view setNeedsLayout];
     });
 }
@@ -1823,18 +1669,7 @@ static void zvip_tabLayout(id self, SEL _cmd) {
     void (*o)(id, SEL) = (void *)gOrigTabLayout;
     if (o) o(self, _cmd);
     gTabCtrl = self;
-    @try { zvip_tab_apply(self, NO); } @catch (id e) {}
-}
-
-static IMP gOrigTabStyle = NULL;
-static void zvip_tabStyle(id self, SEL _cmd, long long idx) {
-    void (*o)(id, SEL, long long) = (void *)gOrigTabStyle;
-    if (o) o(self, _cmd, idx);
-    gTabCtrl = self;
-    if (gEnabled && (gFloatTab || zvip_tab_any_hidden())) {
-        __weak id ws = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ @try { if (ws) zvip_tab_apply(ws, YES); } @catch (id e) {} });
-    }
+    @try { zvip_native_apply(self); } @catch (id e) {}
 }
 
 static IMP gOrigTabSetSel = NULL;
@@ -1842,9 +1677,9 @@ static void zvip_tabSetSel(id self, SEL _cmd, unsigned long long idx) {
     void (*o)(id, SEL, unsigned long long) = (void *)gOrigTabSetSel;
     if (o) o(self, _cmd, idx);
     gTabCtrl = self;
-    if (gEnabled && (gFloatTab || zvip_tab_any_hidden())) {
+    if (zvip_native_active()) {
         __weak id ws = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ @try { if (ws) zvip_tab_apply(ws, YES); } @catch (id e) {} });
+        dispatch_async(dispatch_get_main_queue(), ^{ @try { zvip_native_sync_selection(ws); } @catch (id e) {} });
     }
 }
 
@@ -1894,8 +1729,8 @@ static void zvip_install_hooks(void) {
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
     gOrigSendEvent = zvip_hook("UIWindow", "sendEvent:", (IMP)zvip_sendEvent);
     // v23 底栏：真实选择器（tieba 7.5.11 classlist 已核对）
+    // v25 原生底栏：viewDidLayoutSubviews（装/拆）+ setSelectedIndex:（同步选中态）；开关关时只透传
     gOrigTabLayout = zvip_hook("ZYTabBarController", "viewDidLayoutSubviews", (IMP)zvip_tabLayout);
-    gOrigTabStyle  = zvip_hook("ZYTabBarController", "__setSelectedIndexStyleWithIndex:", (IMP)zvip_tabStyle);
     gOrigTabSetSel = zvip_hook("ZYTabBarController", "setSelectedIndex:", (IMP)zvip_tabSetSel);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
@@ -1912,32 +1747,20 @@ static void zvip_install_hooks(void) {
     gOrigWKLoad = zvip_hook("WKWebView", "loadRequest:", (IMP)zvip_wkLoadRequest);
 }
 
-// v24：宿主 Info.plist 带 UIDesignRequiresCompatibility=YES（7.5.11 实测，SDK 26.2 构建）→ 系统以旧设计运行，
-// UIGlassEffect 很可能只画成普通模糊。开关打开时在 UIApplicationMain 之前把主 bundle 信息字典里的值改成 NO（CFBundle 的
-// info 字典是可变字典；改不动就记日志，不崩）。影响整个 App 的系统控件外观，所以默认关。
-static void zvip_force_glass_if_needed(void) {
-    gCompatOrig = ZVipHostCompatFlag();
-    if (!gForceGlass || gCompatOrig != 1) { gCompatOverride = gForceGlass ? @"notneeded" : @"off"; return; }
-    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-    @try {
-        if ([info respondsToSelector:@selector(setObject:forKey:)]) {
-            [(NSMutableDictionary *)info setObject:@NO forKey:@"UIDesignRequiresCompatibility"];
-            gCompatOverride = ZVipHostCompatFlag() == 0 ? @"ok" : @"nochange";
-        } else gCompatOverride = @"immutable";
-    } @catch (id e) { gCompatOverride = @"immutable"; }
-}
-
 __attribute__((constructor))
 static void zvip_bootstrap(void) {
     @autoreleasepool {
         zvip_load_prefs();
-        zvip_force_glass_if_needed();
+        gCompatOrig = ZVipHostCompatFlag();
         gZVipDiagFn = zvip_diag_bridge;
         (void)zvip_glow_dir();
         zvip_install_hooks();
         ZLOG("%@ ready, hooks=%d", ZVIP_VERSION, gHookCount);
-        zvip_dlog([NSString stringWithFormat:@"zy %@ boot hooks=%d floatbar=%d tabhide=%d%d%d%d%d mediamenu=%d glass=%@ compat=%ld forceglass=%d override=%@",
-                   ZVIP_VERSION, gHookCount, gFloatTab, gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4],
-                   gMediaMenu, NSClassFromString(@"UIGlassEffect") ? @"native" : @"blur", (long)gCompatOrig, gForceGlass, gCompatOverride]);
+        zvip_dlog([NSString stringWithFormat:@"zy %@ boot hooks=%d nativebar=%d tabhide=%d%d%d%d%d mediamenu=%d glass=%@",
+                   ZVIP_VERSION, gHookCount, gNativeBar, gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4],
+                   gMediaMenu, NSClassFromString(@"UIGlassEffect") ? @"native" : @"blur"]);
+        // v25 一次性：兼容模式状态（1 = 系统按旧设计跑，UIGlassEffect/原生 tab 栏会退化成模糊）
+        zvip_dlog([NSString stringWithFormat:@"zy compat UIDesignRequiresCompatibility=%ld (-1 未设置) → %@",
+                   (long)gCompatOrig, gCompatOrig == 1 ? @"legacy design (glass→blur)" : @"new design"]);
     }
 }

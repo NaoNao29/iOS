@@ -1,4 +1,5 @@
-// ZVIPEdit.m — v24
+// ZVIPEdit.m — v25
+// · v25：涂鸦每笔一条 UIBezierPath（二次中点平滑、圆头圆角），合并触摸密集采样；预览与原图导出同一份路径代码
 // · 液态玻璃：UIGlassEffect 不再 clipsToBounds（裁剪会让玻璃退化成普通模糊），圆角走 iOS 26 cornerConfiguration（运行时探测），
 //   退回 layer.cornerRadius（不裁剪）；仅 UIBlurEffect 回退时才裁剪。一次性诊断 zy glass …
 // · 提示：玻璃胶囊 + SF 符号 + 主色文字（按窗口明暗配色，不再白字白底）
@@ -23,7 +24,11 @@ static void ZVDiag(NSString *s) {
 #pragma mark - 玻璃 / 工具
 
 NSInteger ZVipHostCompatFlag(void) {
-    id v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"];
+    // v25：直接读 .app 里的 Info.plist 文件（读不到再退回 infoDictionary）
+    NSURL *u = [[[NSBundle mainBundle] bundleURL] URLByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *plist = u ? [NSDictionary dictionaryWithContentsOfURL:u] : nil;
+    id v = plist ? plist[@"UIDesignRequiresCompatibility"]
+                 : [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"];
     if (!v) return -1;
     return [v respondsToSelector:@selector(boolValue)] && [v boolValue] ? 1 : 0;
 }
@@ -411,26 +416,27 @@ static BOOL ZVIsMask(ZVOpType t) { return t == ZVOpMosaic || t == ZVOpFrost || t
 }
 @end
 
-// Catmull-Rom（centripetal 近似：均匀参数 + 张力 1/6）→ 三次贝塞尔
-static CGPathRef ZVCreateSmoothPath(NSArray<NSValue *> *pts) CF_RETURNS_RETAINED;
-static CGPathRef ZVCreateSmoothPath(NSArray<NSValue *> *pts) {
-    CGMutablePathRef p = CGPathCreateMutable();
+// v25：每一笔 = 一条 UIBezierPath（二次贝塞尔中点平滑：控制点取采样点，终点取相邻两点中点），
+// 圆头圆角；实时预览与原图导出都走 ZVDrawOp → 这里，同一份路径代码，不再逐段绘制。
+static UIBezierPath *ZVPenPath(NSArray<NSValue *> *pts, CGFloat width) {
+    UIBezierPath *bp = [UIBezierPath bezierPath];
+    bp.lineWidth = width;
+    bp.lineCapStyle = kCGLineCapRound;
+    bp.lineJoinStyle = kCGLineJoinRound;
     NSUInteger n = pts.count;
-    if (!n) return p;
+    if (!n) return bp;
     CGPoint a = pts[0].CGPointValue;
-    CGPathMoveToPoint(p, NULL, a.x, a.y);
-    if (n == 1) { CGPathAddLineToPoint(p, NULL, a.x + 0.01, a.y + 0.01); return p; }
-    if (n == 2) { CGPoint b = pts[1].CGPointValue; CGPathAddLineToPoint(p, NULL, b.x, b.y); return p; }
-    for (NSUInteger i = 0; i + 1 < n; i++) {
-        CGPoint p0 = pts[i == 0 ? 0 : i - 1].CGPointValue;
-        CGPoint p1 = pts[i].CGPointValue;
-        CGPoint p2 = pts[i + 1].CGPointValue;
-        CGPoint p3 = pts[MIN(i + 2, n - 1)].CGPointValue;
-        CGPoint c1 = CGPointMake(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0);
-        CGPoint c2 = CGPointMake(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0);
-        CGPathAddCurveToPoint(p, NULL, c1.x, c1.y, c2.x, c2.y, p2.x, p2.y);
+    [bp moveToPoint:a];
+    if (n == 1) { [bp addLineToPoint:CGPointMake(a.x + 0.01, a.y + 0.01)]; return bp; }   // 单点 → 圆点
+    if (n == 2) { [bp addLineToPoint:pts[1].CGPointValue]; return bp; }
+    CGPoint b = pts[1].CGPointValue;
+    [bp addLineToPoint:CGPointMake((a.x + b.x) / 2, (a.y + b.y) / 2)];
+    for (NSUInteger i = 1; i + 1 < n; i++) {
+        CGPoint c = pts[i].CGPointValue, d = pts[i + 1].CGPointValue;
+        [bp addQuadCurveToPoint:CGPointMake((c.x + d.x) / 2, (c.y + d.y) / 2) controlPoint:c];
     }
-    return p;
+    [bp addLineToPoint:pts[n - 1].CGPointValue];
+    return bp;
 }
 
 static UIFont *ZVTextFont(CGFloat px) { return [UIFont systemFontOfSize:MAX(px, 4) weight:UIFontWeightBold]; }
@@ -455,9 +461,11 @@ static void ZVDrawOp(CGContextRef ctx, ZVOp *op, CGSize imgSize, UIImage *(^effe
     CGRect r = CGRectMake(MIN(op.p1.x, op.p2.x), MIN(op.p1.y, op.p2.y), fabs(op.p2.x - op.p1.x), fabs(op.p2.y - op.p1.y));
     switch (op.type) {
         case ZVOpPen: {
-            CGPathRef p = ZVCreateSmoothPath(op.pts);
-            CGContextAddPath(ctx, p); CGContextStrokePath(ctx);
-            CGPathRelease(p);
+            UIBezierPath *bp = ZVPenPath(op.pts, op.width);
+            UIGraphicsPushContext(ctx);
+            [(op.color ?: [UIColor redColor]) setStroke];
+            [bp stroke];
+            UIGraphicsPopContext();
             break;
         }
         case ZVOpRect: {
@@ -514,9 +522,7 @@ static void ZVDrawOp(CGContextRef ctx, ZVOp *op, CGSize imgSize, UIImage *(^effe
         case ZVOpBlur: {
             UIImage *eff = effectFor ? effectFor(op.type, op.strength) : nil;
             if (eff) {
-                CGPathRef p = ZVCreateSmoothPath(op.pts);
-                CGContextAddPath(ctx, p);
-                CGPathRelease(p);
+                CGContextAddPath(ctx, ZVPenPath(op.pts, op.width).CGPath);
                 CGContextReplacePathWithStrokedPath(ctx);
                 CGContextClip(ctx);
                 [eff drawInRect:CGRectMake(0, 0, imgSize.width, imgSize.height)];
@@ -1029,9 +1035,11 @@ typedef NS_ENUM(NSInteger, ZVCanvasMode) { ZVModeDraw = 0, ZVModeText, ZVModeCro
     ZVOp *op = self.active;
     if (!op) return;
     if (event.allTouches.count > 1) { self.active = nil; [self setNeedsDisplay]; return; }
-    NSArray *co = [event coalescedTouchesForTouch:t] ?: @[t];
-    // 抽稀阈值：约 2.5 屏幕点
-    CGFloat minD = MAX(1.0, self.viewToImage * 2.5);
+    // v25：密集采样 —— 取全部合并触摸（120Hz 下一帧多个点），只丢掉不足约 0.5 屏幕点的重复点
+    NSArray *co = nil;
+    if ([event respondsToSelector:@selector(coalescedTouchesForTouch:)]) co = [event coalescedTouchesForTouch:t];
+    if (!co.count) co = @[t];
+    CGFloat minD = MAX(0.25, self.viewToImage * 0.5);
     for (UITouch *ct in co) {
         CGPoint p = [self toImage:[ct locationInView:self]];
         op.p2 = p;

@@ -50,6 +50,12 @@ defaults write com.zuiyou.app zvip_verbose -bool YES
 
 ## 6. 更新记录
 
+### v25
+- **底栏改为系统原生 UITabBar**：v23/v24 的自绘悬浮玻璃胶囊全部删除。新开关「界面 → 原生玻璃底栏」（`zvip_nativebar`，默认关）：打开后藏起 `_footerView` / `_footerBgView` / `ZYTabBar`，在底部放一条系统 `UITabBar`（iOS 26 未开兼容模式时由系统画液态玻璃），只放可见 tab（系统均分），点选调宿主真实的 `clickHomeButton:` / `clickDiscoveryButton:` / `clickMessageButton:` / `clickProfileButton:`，选中态跟随 `selectedIndex`；⊕ 变成右侧独立圆形玻璃按钮（有 `+[UIButtonConfiguration glassButtonConfiguration]` 就用它，否则玻璃视图背景），点按触发原 `_publisherButton` 的 target-action。五个隐藏开关保留，仅在此模式生效。关闭时不碰任何东西（从开切到关只恢复我们改过的视图）。
+  - 由 UITabBarController 管理的 tabBar 不能直接改 items、也没有公开的单项隐藏，所以用的是独立 UITabBar 而不是给 ZYTabBar 填 items。
+- **面板**：删除「系统液态玻璃」（`zvip_forceglass`）及启动时改信息字典的代码；改为只读状态行「兼容模式：开/关」（读 .app 里的 Info.plist）。兼容模式开 = 玻璃会变成模糊，需在重签前删掉 Info.plist 的 `UIDesignRequiresCompatibility`。
+- **涂鸦**：每一笔一条 `UIBezierPath`（二次贝塞尔中点平滑，圆头圆角），合并触摸密集采样（≈0.5pt）；实时预览与原图导出共用同一份路径代码。
+
 ### v24
 - **真液态玻璃**：v23 给 `UIGlassEffect` 视图设了 `clipsToBounds=YES`，会让玻璃退化成普通模糊。现在玻璃视图不裁剪，圆角走 iOS 26 `setCornerConfiguration:`（运行时探测 `UICornerConfiguration` / `UICornerRadius` 的选择器及参数类型），探测不到退回 `_setContinuousCornerRadius:` / `layer.cornerRadius`（仍不裁剪）；只有 `UIBlurEffect` 回退时才裁剪。设置面板、双指菜单、编辑器工具条、悬浮底栏、提示统一走它；面板分组行改为半透明。
   - **注意**：最右 7.5.11 的 Info.plist 带 `UIDesignRequiresCompatibility = YES`（SDK 26.2 构建），系统会以旧设计运行整个 App，原生玻璃很可能只画成模糊。两种解法：① 重签前把 IPA 里 `Info.plist` 的这个键删掉或改成 NO（最稳）；② 面板「界面 → 系统液态玻璃（重启生效）」，启动时在 UIApplicationMain 前把信息字典里的值改成 NO（会改变全 App 系统控件外观，默认关）。
@@ -72,14 +78,14 @@ defaults write com.zuiyou.app zvip_verbose -bool YES
 - 玻璃效果：运行时有 `UIGlassEffect` 用原生液态玻璃，否则退回 `UIBlurEffect`。
 
 ### 偏好键（NSUserDefaults）
-`zvip_enabled` `zvip_hidepromo` `zvip_verbose` `zvip_diag` `zvip_mediamenu` `zvip_floatbar` `zvip_forceglass`（v24）`zvip_tabhide_0..4`（0 最右 / 1 右友 / 2 ⊕发布 / 3 消息 / 4 我的）
+`zvip_enabled` `zvip_hidepromo` `zvip_verbose` `zvip_diag` `zvip_mediamenu` `zvip_nativebar`（v25；`zvip_floatbar` / `zvip_forceglass` 已废弃不再读取）`zvip_tabhide_0..4`（0 最右 / 1 右友 / 2 ⊕发布 / 3 消息 / 4 我的，仅原生底栏下生效）
 
 ### 诊断行（诊断模式下写入 Documents/ZYGlow/ZVip_log.txt）
-- `zy v24 boot hooks=… floatbar=… tabhide=… mediamenu=… glass=native|blur compat=<1|0|-1> forceglass=… override=off|ok|nochange|immutable|notneeded`
+- `zy v25 boot hooks=… nativebar=… tabhide=… mediamenu=… glass=native|blur`
+- `zy compat UIDesignRequiresCompatibility=<1|0|-1> → legacy design (glass→blur)|new design`（启动一次）
+- `zy nativebar install items=N frame=… sb=… plus=0|1 zyTabBar=… vcs=… sel=… compat=…`（只记一次）/ `zy nativebar plus created mode=config|effect UIGlassEffect=… size=…`（只记一次）/ `zy nativebar restored stock` / `zy nativebar selected tab hidden → slot N` / `zy nativebar miss <sel>`
 - `zy glass cls=<effect> view=<cls> corner=<cfg.xxx|_setContinuousCornerRadius|layer.noclip|blur.clip> compat=YES|NO|unset ios=… tree=<子视图类> ccsel=<UICornerConfiguration 类方法>`（只记一次）
-- `zy floatbar fill tabBar=… f=… hidden=… tr=… child=… before=… after=… sa=… tv=…`（只记一次）
 - `zy 2f video url via=<路径> scheme=… ext=… host=…`（每条路径一次）/ `zy 2f video nourl cls=<父链>` / `zy video download notvideo mime=…`
 - `zy editor crop applied=0|1 rect=x,y,WxH`
-- `zy tabbar dump cls=ZYTabBarController footer=… frame=… tabBar=… vcs=… sel=… items=<cls:x,y,w,h>…`（只记一次）
 - `zy 2f hit=image|video|panel cls=…`
 - `zy editor copy result=ok|fail size=WxH ops=N` / `zy editor save result=ok|fail …` / `zy menu save result=…` / `zy video save result=…`
