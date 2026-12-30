@@ -1,24 +1,26 @@
-// ZuiyouVip.x v5 — 最右 7.5.11
-// 修复：悬浮窗全屏拦截点击 —— 用 ZVIPWindow 子类重写 hitTest:，只有按钮区域才吃触摸，其它点透传
-// 新增：诊断模式（gDiag）—— 记录页面跳转 / 网络请求与响应 / hook 明细，可一键导出 txt 并复制到剪贴板
-// 新增：设置面板加入「开启/关闭诊断」「导出诊断报告」「清空诊断日志」
+// ZuiyouVip.x v23 — 最右 7.5.11
+// v23：双指长按统一入口（图片/视频 → 液态玻璃菜单；其它位置 → 设置面板），移除三指；
+//      设置面板重做（分组 + 每项开关，启动时全部读取）；图片编辑器重写（见 ZVIPEdit.m）；
+//      悬浮底栏 / 隐藏发布 旧实现删除，重做为：悬浮玻璃胶囊底栏 + 五个 tab 各自可隐藏（基于 ZYTabBarController 真实 ivar）
+// 历史：v5 悬浮窗 hitTest 透传、诊断模式（页面 / 网络 / hook 明细，导出 txt）
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
+#import "ZVIPShared.h"
 
-extern void ZVipShowImageMenu(UIImage *img, UIViewController *presenter);
-
+#define ZVIP_VERSION @"v23"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
 static BOOL gHidePromo = YES;
 static BOOL gVerbose   = YES;
 static BOOL gDiag      = NO;
-static BOOL gFloatTab  = YES;
-static BOOL gHidePub   = NO;
+static BOOL gMediaMenu = YES;   // 双指长按图片/视频菜单（v22 已有功能，保持默认开）
+static BOOL gFloatTab  = NO;    // v23 新悬浮底栏，默认关
+static BOOL gTabHide[5] = { NO, NO, NO, NO, NO };   // 最右 / 右友 / ⊕发布 / 消息 / 我的，默认都不隐藏
 static int  gHookCount = 0;
 
 static NSMutableArray<NSString *> *gDiagLines = nil;
@@ -26,12 +28,21 @@ static NSMutableArray<NSString *> *gHookedList = nil;
 
 #pragma mark - 配置
 
+static NSString *zvip_tabhide_key(int i) { return [NSString stringWithFormat:@"zvip_tabhide_%d", i]; }
+
 static void zvip_load_prefs(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if ([d objectForKey:@"zvip_enabled"])   gEnabled   = [d boolForKey:@"zvip_enabled"];
     if ([d objectForKey:@"zvip_hidepromo"]) gHidePromo = [d boolForKey:@"zvip_hidepromo"];
     if ([d objectForKey:@"zvip_verbose"])   gVerbose   = [d boolForKey:@"zvip_verbose"];
     if ([d objectForKey:@"zvip_diag"])      gDiag      = [d boolForKey:@"zvip_diag"];
+    if ([d objectForKey:@"zvip_mediamenu"]) gMediaMenu = [d boolForKey:@"zvip_mediamenu"];
+    if ([d objectForKey:@"zvip_floatbar"])  gFloatTab  = [d boolForKey:@"zvip_floatbar"];
+    for (int i = 0; i < 5; i++) {
+        if ([d objectForKey:zvip_tabhide_key(i)]) gTabHide[i] = [d boolForKey:zvip_tabhide_key(i)];
+    }
+    // 至少保留一个可切换的 tab（⊕ 不是页面）
+    if (gTabHide[0] && gTabHide[1] && gTabHide[3] && gTabHide[4]) gTabHide[0] = NO;
 }
 
 static void zvip_save_pref(NSString *key, BOOL v) {
@@ -633,15 +644,16 @@ static void zvip_http_get(id s, SEL c, id a, id r)      { zvip_http_common(s, c,
 static void zvip_http_postPath(id s, SEL c, id a, id r) { zvip_http_common(s, c, a, r, gOrigHttpPostPath); }
 static void zvip_http_getPath(id s, SEL c, id a, id r)  { zvip_http_common(s, c, a, r, gOrigHttpGetPath); }
 
-#pragma mark - 设置面板（三指长按呼出）
+#pragma mark - 设置面板（双指长按空白处呼出）
 
 static UIWindow *gPanelWin = nil;
+static void zvip_tab_refresh(void);
 
 static void zvip_do_export(UIViewController *presenter) {
     NSMutableString *s = [NSMutableString string];
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     UIDevice *dev = [UIDevice currentDevice];
-    [s appendString:@"==== ZVIP 诊断报告 ====\n"];
+    [s appendFormat:@"==== ZVIP %@ 诊断报告 ====\n", ZVIP_VERSION];
     [s appendFormat:@"时间: %@\n", [NSDate date]];
     [s appendFormat:@"设备: %@ %@\n", dev.name, dev.model];
     [s appendFormat:@"系统: %@ %@\n", dev.systemName, dev.systemVersion];
@@ -649,8 +661,10 @@ static void zvip_do_export(UIViewController *presenter) {
         info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"],
         info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
     [s appendFormat:@"bundle: %@\n", [[NSBundle mainBundle] bundleIdentifier]];
-    [s appendFormat:@"开关: enabled=%d hidepromo=%d verbose=%d diag=%d\n",
-        gEnabled, gHidePromo, gVerbose, gDiag];
+    [s appendFormat:@"开关: enabled=%d hidepromo=%d verbose=%d diag=%d mediamenu=%d floatbar=%d tabhide=%d%d%d%d%d\n",
+        gEnabled, gHidePromo, gVerbose, gDiag, gMediaMenu, gFloatTab,
+        gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4]];
+    [s appendFormat:@"glass: UIGlassEffect=%@\n", NSClassFromString(@"UIGlassEffect") ? @"yes" : @"no(blur)"];
     [s appendFormat:@"\n---- Hooks (%lu) ----\n", (unsigned long)gHookedList.count];
     for (NSString *h in gHookedList) [s appendFormat:@"%@\n", h];
     [s appendFormat:@"\n---- 诊断日志 (%lu) ----\n", (unsigned long)gDiagLines.count];
@@ -671,147 +685,252 @@ static void zvip_do_export(UIViewController *presenter) {
     [presenter presentViewController:al animated:YES completion:nil];
 }
 
+static const char *kZVTabTitles[5] = { "最右", "右友", "⊕ 发布", "消息", "我的" };
+
+// 行：@{ t:标题, s:SF 符号, c:图标底色, k:偏好键, p:NSValue(BOOL*), a:动作块, d:说明 }
 @interface ZVIPPanelVC : UIViewController
+@property (nonatomic, strong) UIView *dim;
 @property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, strong) NSArray<NSDictionary *> *sections;
 @end
 
 @implementation ZVIPPanelVC
 
+- (NSArray *)makeSections {
+    __weak typeof(self) ws = self;
+    NSMutableArray *ui = [NSMutableArray array];
+    [ui addObject:@{ @"t": @"悬浮底栏", @"s": @"capsule.fill", @"c": [UIColor systemIndigoColor], @"k": @"zvip_floatbar",
+                     @"p": [NSValue valueWithPointer:&gFloatTab], @"d": @"底栏变为悬浮玻璃胶囊" }];
+    NSArray *tabSyms = @[@"house.fill", @"person.2.fill", @"plus.circle.fill", @"bubble.left.fill", @"person.crop.circle.fill"];
+    for (int i = 0; i < 5; i++) {
+        [ui addObject:@{ @"t": [NSString stringWithFormat:@"隐藏「%s」", kZVTabTitles[i]], @"s": tabSyms[i],
+                         @"c": [UIColor systemTealColor], @"k": zvip_tabhide_key(i),
+                         @"p": [NSValue valueWithPointer:&gTabHide[i]], @"tab": @(i) }];
+    }
+    return @[
+        @{ @"h": @"会员", @"rows": @[
+            @{ @"t": @"会员状态", @"s": @"crown.fill", @"c": [UIColor systemOrangeColor], @"k": @"zvip_enabled",
+               @"p": [NSValue valueWithPointer:&gEnabled] },
+            @{ @"t": @"隐藏开通横幅", @"s": @"eye.slash.fill", @"c": [UIColor systemPinkColor], @"k": @"zvip_hidepromo",
+               @"p": [NSValue valueWithPointer:&gHidePromo] },
+            @{ @"t": @"清除假头像（恢复原头像）", @"s": @"person.crop.circle.badge.xmark", @"c": [UIColor systemGrayColor],
+               @"a": ^{
+                   NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                   [ud removeObjectForKey:@"zvip_funny_eid"];
+                   [ud removeObjectForKey:@"zvip_funny_img"];
+                   [ud removeObjectForKey:@"zvip_funny_anim"];
+                   [ud synchronize];
+                   ZVipToast(@"已清除");
+               } } ] },
+        @{ @"h": @"界面", @"rows": ui },
+        @{ @"h": @"手势与编辑", @"rows": @[
+            @{ @"t": @"双指长按图片/视频菜单", @"s": @"hand.tap.fill", @"c": [UIColor systemBlueColor], @"k": @"zvip_mediamenu",
+               @"p": [NSValue valueWithPointer:&gMediaMenu], @"d": @"关闭后双指长按任何位置都打开本面板" } ] },
+        @{ @"h": @"诊断", @"rows": @[
+            @{ @"t": @"诊断模式", @"s": @"waveform.path.ecg", @"c": [UIColor systemGreenColor], @"k": @"zvip_diag",
+               @"p": [NSValue valueWithPointer:&gDiag] },
+            @{ @"t": @"NSLog 输出", @"s": @"terminal.fill", @"c": [UIColor darkGrayColor], @"k": @"zvip_verbose",
+               @"p": [NSValue valueWithPointer:&gVerbose] },
+            @{ @"t": @"导出诊断报告", @"s": @"doc.text.fill", @"c": [UIColor systemBlueColor],
+               @"a": ^{ zvip_do_export(ws); } },
+            @{ @"t": @"清空诊断日志", @"s": @"trash.fill", @"c": [UIColor systemRedColor],
+               @"a": ^{ zvip_glow_clear(); ZVipToast(@"已清空"); } } ] },
+    ];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
-    UITapGestureRecognizer *bg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(close)];
-    [self.view addGestureRecognizer:bg];
-    [self rebuild];
+    self.view.backgroundColor = [UIColor clearColor];
+    self.dim = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.32];
+    self.dim.alpha = 0;
+    [self.dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(close)]];
+    [self.view addSubview:self.dim];
+    self.sections = [self makeSections];
+    [self build];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.4 options:0 animations:^{
+        self.dim.alpha = 1;
+        self.card.alpha = 1;
+        self.card.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 
 - (void)close {
-    gPanelWin.hidden = YES;
-    gPanelWin = nil;
+    [UIView animateWithDuration:0.2 animations:^{
+        self.dim.alpha = 0;
+        self.card.alpha = 0;
+        self.card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL f) {
+        gPanelWin.hidden = YES;
+        gPanelWin = nil;
+    }];
 }
 
-- (void)rebuild {
-    [self.card removeFromSuperview];
-    CGFloat W = [UIScreen mainScreen].bounds.size.width;
-    CGFloat cw = W - 48;
-    NSArray *titles = @[
-        [NSString stringWithFormat:@"会员状态 · %@", gEnabled ? @"开" : @"关"],
-        [NSString stringWithFormat:@"隐藏开通横幅 · %@", gHidePromo ? @"开" : @"关"],
-        [NSString stringWithFormat:@"诊断模式 · %@", gDiag ? @"开" : @"关"],
-        @"导出诊断报告",
-        @"清空诊断日志（ZYGlow）",
-        @"清除假头像（恢复原头像）",
-        [NSString stringWithFormat:@"NSLog · %@", gVerbose ? @"开" : @"关"],
-        [NSString stringWithFormat:@"悬浮底栏 · %@", gFloatTab ? @"开" : @"关"],
-        [NSString stringWithFormat:@"隐藏＋按钮 · %@", gHidePub ? @"开" : @"关"]
-    ];
-    NSArray *symbols = @[@"crown.fill", @"eye.slash.fill", @"waveform.path.ecg", @"doc.text.fill",
-                         @"trash.fill", @"person.crop.circle.badge.xmark", @"terminal.fill",
-                         @"rectangle.bottomthird.inset.filled", @"plus.circle"];
-    CGFloat rowH = 52, gap = 8, top = 74, bottom = 18;
-    CGFloat ch = top + titles.count * (rowH + gap) - gap + bottom;
-    CGRect cf = CGRectMake((W - cw) / 2.0, ([UIScreen mainScreen].bounds.size.height - ch) / 2.0, cw, ch);
-    UIView *card = [[UIView alloc] initWithFrame:cf];
-    card.layer.cornerRadius = 32;
-    card.layer.cornerCurve = kCACornerCurveContinuous;
-    card.clipsToBounds = YES;
-    card.backgroundColor = [UIColor clearColor];
-    card.layer.borderWidth = 1.0;
-    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+- (void)build {
+    CGSize S = [UIScreen mainScreen].bounds.size;
+    CGFloat cw = MIN(S.width - 32, 420);
+    CGFloat rowH = 50;
+    CGFloat contentH = 0;
+    for (NSDictionary *sec in self.sections) contentH += 34 + [sec[@"rows"] count] * rowH + 6;
+    contentH += 12;
+    CGFloat headH = 76;
+    CGFloat ch = MIN(headH + contentH, S.height * 0.82);
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((S.width - cw) / 2, (S.height - ch) / 2, cw, ch)];
+    card.layer.shadowColor = [UIColor blackColor].CGColor;
+    card.layer.shadowOpacity = 0.25;
+    card.layer.shadowRadius = 30;
+    card.layer.shadowOffset = CGSizeMake(0, 12);
+    UIVisualEffectView *g = ZVipMakeGlass(34, NO);
+    g.frame = card.bounds;
+    [card addSubview:g];
+    UIView *cv = g.contentView;
 
-    UIVisualEffectView *glass = nil;
-    Class gcls = NSClassFromString(@"UIGlassEffect");
-    id eff = nil;
-    if (gcls) {
-        if ([(id)gcls respondsToSelector:sel_registerName("effectWithStyle:")]) {
-            eff = ((id (*)(id, SEL, long long))objc_msgSend)((id)gcls, sel_registerName("effectWithStyle:"), 0);
-        }
-        if (!eff) {
-            @try { eff = [[gcls alloc] init]; } @catch (id e) {}
-        }
-        if (eff && [(id)eff respondsToSelector:sel_registerName("setInteractive:")]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(eff, sel_registerName("setInteractive:"), YES);
-        }
-    }
-    if (eff) {
-        glass = [[UIVisualEffectView alloc] initWithEffect:eff];
-        glass.frame = card.bounds;
-        glass.layer.cornerRadius = 32;
-        glass.layer.cornerCurve = kCACornerCurveContinuous;
-        glass.clipsToBounds = YES;
-        [card addSubview:glass];
-    }
-    if (!glass) {
-        UIVisualEffectView *bl = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
-        bl.frame = card.bounds;
-        bl.layer.cornerRadius = 32;
-        bl.layer.cornerCurve = kCACornerCurveContinuous;
-        bl.clipsToBounds = YES;
-        [card addSubview:bl];
-    }
-
-    // header
     UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(24, 20, cw - 100, 28)];
     t.text = @"ZYGlow";
-    t.font = [UIFont systemFontOfSize:21 weight:UIFontWeightBold];
+    t.font = [UIFont systemFontOfSize:24 weight:UIFontWeightBold];
     t.textColor = [UIColor labelColor];
-    [card addSubview:t];
-    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(24, 47, 200, 16)];
-    st.text = @"最右会员 · 本地版";
-    st.font = [UIFont systemFontOfSize:12];
+    [cv addSubview:t];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(24, 48, cw - 100, 16)];
+    st.text = [NSString stringWithFormat:@"最右会员 · 本地版 · %@", ZVIP_VERSION];
+    st.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     st.textColor = [UIColor secondaryLabelColor];
-    [card addSubview:st];
-    UIButton *x = [UIButton buttonWithType:UIButtonTypeCustom];
-    x.frame = CGRectMake(cw - 52, 14, 38, 38);
-    x.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
-    x.layer.cornerRadius = 19;
-    [x setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    [cv addSubview:st];
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem];
+    x.frame = CGRectMake(cw - 54, 18, 36, 36);
+    x.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.18];
+    x.layer.cornerRadius = 18;
+    [x setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:
+                 [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightBold]]
+       forState:UIControlStateNormal];
     x.tintColor = [UIColor labelColor];
     [x addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:x];
+    [cv addSubview:x];
 
-    for (NSUInteger i = 0; i < titles.count; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(14, top + i * (rowH + gap), cw - 28, rowH);
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.45];
-        b.layer.cornerRadius = 18;
-        b.layer.cornerCurve = kCACornerCurveContinuous;
-        b.tag = i + 1;
-        [b addTarget:self action:@selector(onRow:) forControlEvents:UIControlEventTouchUpInside];
-        UIImage *img = [UIImage systemImageNamed:symbols[i]];
-        [b setImage:img forState:UIControlStateNormal];
-        b.tintColor = [UIColor colorWithRed:1 green:0.35 blue:0.2 alpha:1];
-        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        b.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 0);
-        b.titleEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
-        [b setTitle:titles[i] forState:UIControlStateNormal];
-        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
-        [card addSubview:b];
+    UIScrollView *sc = [[UIScrollView alloc] initWithFrame:CGRectMake(0, headH, cw, ch - headH)];
+    sc.showsVerticalScrollIndicator = NO;
+    sc.alwaysBounceVertical = YES;
+    [cv addSubview:sc];
+    self.scroll = sc;
+    CGFloat y = 0;
+    for (NSUInteger si = 0; si < self.sections.count; si++) {
+        NSDictionary *sec = self.sections[si];
+        UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(30, y + 10, cw - 60, 18)];
+        h.text = sec[@"h"];
+        h.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        h.textColor = [UIColor secondaryLabelColor];
+        [sc addSubview:h];
+        y += 34;
+        NSArray *rows = sec[@"rows"];
+        UIView *grp = [[UIView alloc] initWithFrame:CGRectMake(14, y, cw - 28, rows.count * rowH)];
+        grp.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.08]
+                                                                      : [UIColor colorWithWhite:1 alpha:0.55];
+        }];
+        grp.layer.cornerRadius = 20;
+        grp.layer.cornerCurve = kCACornerCurveContinuous;
+        grp.clipsToBounds = YES;
+        [sc addSubview:grp];
+        for (NSUInteger ri = 0; ri < rows.count; ri++) {
+            [grp addSubview:[self rowView:rows[ri] frame:CGRectMake(0, ri * rowH, grp.bounds.size.width, rowH)
+                                      tag:(NSInteger)(1000 + si * 100 + ri) last:ri + 1 == rows.count]];
+        }
+        y += rows.count * rowH + 6;
     }
+    sc.contentSize = CGSizeMake(cw, y + 12);
     [self.view addSubview:card];
     self.card = card;
+    card.alpha = 0;
+    card.transform = CGAffineTransformMakeScale(0.9, 0.9);
 }
 
-- (void)onRow:(UIButton *)b {
-    NSInteger i = b.tag;
-    if (i == 1) { gEnabled = !gEnabled; }
-    else if (i == 2) { gHidePromo = !gHidePromo; }
-    else if (i == 3) { gDiag = !gDiag; }
-    else if (i == 4) { zvip_do_export(self); return; }
-    else if (i == 5) { zvip_glow_clear(); }
-    else if (i == 6) {
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        [ud removeObjectForKey:@"zvip_funny_eid"];
-        [ud removeObjectForKey:@"zvip_funny_img"];
-        [ud removeObjectForKey:@"zvip_funny_anim"];
-        [ud synchronize];
+- (UIView *)rowView:(NSDictionary *)r frame:(CGRect)f tag:(NSInteger)tag last:(BOOL)last {
+    UIView *row = [[UIView alloc] initWithFrame:f];
+    row.tag = tag;
+    UIView *ic = [[UIView alloc] initWithFrame:CGRectMake(14, (f.size.height - 30) / 2, 30, 30)];
+    ic.backgroundColor = r[@"c"] ?: [UIColor systemGrayColor];
+    ic.layer.cornerRadius = 8; ic.layer.cornerCurve = kCACornerCurveContinuous;
+    UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(ic.bounds, 6, 6)];
+    iv.image = [UIImage systemImageNamed:r[@"s"]];
+    iv.tintColor = [UIColor whiteColor];
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    [ic addSubview:iv];
+    [row addSubview:ic];
+    BOOL isSwitch = r[@"p"] != nil;
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(56, 0, f.size.width - 56 - (isSwitch ? 72 : 36), f.size.height)];
+    l.text = r[@"t"];
+    l.font = [UIFont systemFontOfSize:16];
+    l.textColor = [UIColor labelColor];
+    l.adjustsFontSizeToFitWidth = YES;
+    l.minimumScaleFactor = 0.8;
+    [row addSubview:l];
+    if (isSwitch) {
+        UISwitch *sw = [UISwitch new];
+        BOOL *p = (BOOL *)[r[@"p"] pointerValue];
+        sw.on = *p;
+        sw.onTintColor = [UIColor systemGreenColor];
+        CGSize ss = sw.intrinsicContentSize;
+        sw.frame = CGRectMake(f.size.width - 14 - ss.width, (f.size.height - ss.height) / 2, ss.width, ss.height);
+        sw.tag = tag;
+        [sw addTarget:self action:@selector(onSwitch:) forControlEvents:UIControlEventValueChanged];
+        [row addSubview:sw];
+    } else {
+        UIImageView *ch = [[UIImageView alloc] initWithFrame:CGRectMake(f.size.width - 28, (f.size.height - 14) / 2, 10, 14)];
+        ch.image = [UIImage systemImageNamed:@"chevron.right"];
+        ch.tintColor = [UIColor tertiaryLabelColor];
+        ch.contentMode = UIViewContentModeScaleAspectFit;
+        [row addSubview:ch];
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = row.bounds;
+        b.tag = tag;
+        [b addTarget:self action:@selector(onAction:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:b];
     }
-    else if (i == 7) { gVerbose = !gVerbose; }
-    else if (i == 8) { gFloatTab = !gFloatTab; zvip_save_pref(@"zvip_floattab", gFloatTab); }
-    else if (i == 9) { gHidePub = !gHidePub; zvip_save_pref(@"zvip_hidepub", gHidePub); }
-    [self rebuild];
+    if (!last) {
+        UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(56, f.size.height - 0.5, f.size.width - 56, 0.5)];
+        sep.backgroundColor = [UIColor separatorColor];
+        [row addSubview:sep];
+    }
+    return row;
+}
+
+- (NSDictionary *)rowForTag:(NSInteger)tag {
+    NSInteger si = (tag - 1000) / 100, ri = (tag - 1000) % 100;
+    if (si < 0 || si >= (NSInteger)self.sections.count) return nil;
+    NSArray *rows = self.sections[si][@"rows"];
+    if (ri < 0 || ri >= (NSInteger)rows.count) return nil;
+    return rows[ri];
+}
+
+- (void)onSwitch:(UISwitch *)sw {
+    NSDictionary *r = [self rowForTag:sw.tag];
+    if (!r) return;
+    BOOL *p = (BOOL *)[r[@"p"] pointerValue];
+    NSNumber *tab = r[@"tab"];
+    if (tab && sw.on) {
+        int ti = tab.intValue;
+        int navLeft = 0;
+        for (int i = 0; i < 5; i++) if (i != 2 && i != ti && !gTabHide[i]) navLeft++;
+        if (ti != 2 && navLeft == 0) {
+            [sw setOn:NO animated:YES];
+            ZVipToast(@"至少保留一个页面 tab");
+            return;
+        }
+    }
+    *p = sw.on;
+    zvip_save_pref(r[@"k"], sw.on);
+    if (tab || p == &gFloatTab || p == &gEnabled) zvip_tab_refresh();
+}
+
+- (void)onAction:(UIButton *)b {
+    NSDictionary *r = [self rowForTag:b.tag];
+    void (^a)(void) = r[@"a"];
+    if (a) a();
 }
 @end
 
@@ -832,69 +951,234 @@ static void zvip_show_panel(void) {
     gPanelWin = win;
 }
 
+#pragma mark - 双指长按：命中图片/视频 → 玻璃菜单；否则 → 设置面板
+
+static BOOL zvip_is(id obj, const char *cls) {
+    Class c = objc_getClass(cls);
+    return c && [obj isKindOfClass:c];
+}
+
+static id zvip_get(id obj, const char *sel) {
+    if (!obj) return nil;
+    SEL s = sel_registerName(sel);
+    if (![obj respondsToSelector:s]) return nil;
+    @try { return ((id (*)(id, SEL))objc_msgSend)(obj, s); } @catch (id e) { return nil; }
+}
+
+static NSURL *zvip_as_url(id v) {
+    if ([v isKindOfClass:[NSURL class]]) return v;
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return [NSURL URLWithString:v];
+    return nil;
+}
+
+static BOOL zvip_url_ok(NSURL *u) {
+    if (!u) return NO;
+    NSString *s = u.scheme.lowercaseString;
+    return u.isFileURL || [s isEqualToString:@"http"] || [s isEqualToString:@"https"];
+}
+
+// AVPlayerLayer → player.currentItem.asset.URL（全部 KVC / respondsToSelector，未链接 AVFoundation）
+static NSURL *zvip_url_from_player_layer(CALayer *pl) {
+    id player = zvip_get(pl, "player");
+    id item = zvip_get(player, "currentItem");
+    id asset = zvip_get(item, "asset");
+    return zvip_as_url(zvip_get(asset, "URL"));
+}
+
+static CALayer *zvip_find_player_layer(CALayer *root, CGPoint pWin, CALayer *winLayer, int depth) {
+    if (!root || depth > 10 || root.hidden || root.opacity < 0.05) return nil;
+    Class plc = NSClassFromString(@"AVPlayerLayer");
+    if (plc && [root isKindOfClass:plc]) {
+        CGRect r = [root convertRect:root.bounds toLayer:winLayer];
+        if (CGRectContainsPoint(r, pWin) && zvip_get(root, "player")) return root;
+    }
+    for (CALayer *s in [root.sublayers reverseObjectEnumerator]) {
+        CALayer *f = zvip_find_player_layer(s, pWin, winLayer, depth + 1);
+        if (f) return f;
+    }
+    return nil;
+}
+
+static NSURL *zvip_url_from_gallery_item(id item) {
+    NSURL *u = zvip_as_url(zvip_get(item, "videoURL"));
+    if (zvip_url_ok(u)) return u;
+    id media = zvip_get(item, "media");
+    const char *sels[] = { "videoDownloadUrl", "mp4DownloadUrl", "defaultDownloadUrl", "urlsrc" };
+    for (int i = 0; i < 4; i++) {
+        NSURL *m = zvip_as_url(zvip_get(media, sels[i]));
+        if (zvip_url_ok(m)) return m;
+    }
+    return u;
+}
+
+static BOOL zvip_view_visible_at(UIView *v, CGPoint pWin) {
+    if (!v || v.hidden || v.alpha < 0.05 || !v.window) return NO;
+    CGRect r = [v convertRect:v.bounds toView:nil];
+    return CGRectContainsPoint(r, pWin);
+}
+
+static BOOL zvip_image_ok(UIImageView *iv, CGPoint pWin) {
+    if (![iv isKindOfClass:[UIImageView class]]) return NO;
+    UIImage *img = iv.image;
+    if (!img || !zvip_view_visible_at(iv, pWin)) return NO;
+    CGSize px = CGSizeMake(img.size.width * img.scale, img.size.height * img.scale);
+    CGRect r = [iv convertRect:iv.bounds toView:nil];
+    return MIN(px.width, px.height) >= 120 && r.size.width >= 90 && r.size.height >= 90;
+}
+
+static UIImageView *zvip_find_image_view(UIView *root, CGPoint pWin, int depth) {
+    if (!root || depth > 9 || root.hidden || root.alpha < 0.05) return nil;
+    for (UIView *s in [root.subviews reverseObjectEnumerator]) {
+        UIImageView *f = zvip_find_image_view(s, pWin, depth + 1);
+        if (f) return f;
+    }
+    if (zvip_image_ok((UIImageView *)root, pWin)) return (UIImageView *)root;
+    return nil;
+}
+
+// 返回 0 未命中 / 1 图片 / 2 视频
+static int zvip_media_hit(UIWindow *w, CGPoint p, UIImage **outImg, NSURL **outURL, NSString **outCls) {
+    UIView *hit = [w hitTest:p withEvent:nil];
+    if (!hit) return 0;
+    *outCls = NSStringFromClass([hit class]);
+    // 1) 已知类：沿父链
+    UIView *v = hit;
+    for (int d = 0; v && d < 16; d++, v = v.superview) {
+        if (zvip_is(v, "ZYVideoPlayerView")) {
+            NSURL *u = zvip_as_url(zvip_get(zvip_get(v, "asset"), "URL"));
+            if (!zvip_url_ok(u)) u = zvip_as_url(zvip_get(zvip_get(zvip_get(v, "playerItem"), "asset"), "URL"));
+            if (u) { *outURL = u; *outCls = @"ZYVideoPlayerView"; return 2; }
+        }
+        if (zvip_is(v, "ZYMediaGalleryContentView")) {
+            UIView *vv = zvip_get(v, "videoView");
+            if ([vv isKindOfClass:[UIView class]] && zvip_view_visible_at(vv, p)) {
+                NSURL *u = zvip_url_from_gallery_item(zvip_get(vv, "mediaGalleryItem") ?: zvip_get(v, "mediaGalleryItem"));
+                if (u) { *outURL = u; *outCls = @"ZYMediaGalleryContentVideoView"; return 2; }
+            }
+        }
+        if (zvip_is(v, "ZYMediaGalleryContentVideoView")) {
+            NSURL *u = zvip_url_from_gallery_item(zvip_get(v, "mediaGalleryItem"));
+            if (u) { *outURL = u; *outCls = @"ZYMediaGalleryContentVideoView"; return 2; }
+        }
+        if (zvip_is(v, "ZYMediaGalleryContentImageView") || zvip_is(v, "ZYMediaGalleryImageView")) {
+            id img = zvip_get(v, "image");
+            if (![img isKindOfClass:[UIImage class]]) img = [(UIImageView *)zvip_get(v, "imageView") image];
+            if ([img isKindOfClass:[UIImage class]]) { *outImg = img; *outCls = NSStringFromClass([v class]); return 1; }
+        }
+    }
+    // 2) 任意 AVPlayerLayer（帖子流里自动播放的视频）
+    v = hit;
+    for (int d = 0; v && d < 6; d++, v = v.superview) {
+        CALayer *pl = zvip_find_player_layer(v.layer, p, w.layer, 0);
+        if (pl) {
+            NSURL *u = zvip_url_from_player_layer(pl);
+            if (u) { *outURL = u; *outCls = [NSString stringWithFormat:@"AVPlayerLayer@%@", NSStringFromClass([v class])]; return 2; }
+        }
+    }
+    // 3) 大图 UIImageView（含 ZYLongPressImageView / SDAnimatedImageView 等子类）
+    v = hit;
+    for (int d = 0; v && d < 5; d++, v = v.superview) {
+        UIImageView *iv = zvip_find_image_view(v, p, 0);
+        if (iv) { *outImg = iv.image; *outCls = NSStringFromClass([iv class]); return 1; }
+    }
+    return 0;
+}
+
+static BOOL g2fFired = NO;
+static NSTimer *g2fTimer = nil;
+static __weak UIWindow *g2fWin = nil;
+static NSMutableDictionary<NSValue *, NSValue *> *g2fStart = nil;   // touch 指针 → 起点
+static NSArray<UITouch *> *g2fTouches = nil;
+
 @interface ZVIPHost : NSObject
 @end
-static void zvip_tri_fire(NSTimer *tm);
-static void zvip_img_fire(NSTimer *tm);
-
+static void zvip_2f_fire(void);
 @implementation ZVIPHost
-- (void)onTimer:(NSTimer *)t { zvip_tri_fire(t); }
-- (void)onImgTimer:(NSTimer *)t { zvip_img_fire(t); }
 + (instancetype)shared {
     static ZVIPHost *h; static dispatch_once_t once;
     dispatch_once(&once, ^{ h = [ZVIPHost new]; });
     return h;
 }
-- (void)onTriple:(UILongPressGestureRecognizer *)g {
-    if (g.state == UIGestureRecognizerStateBegan) zvip_show_panel();
-}
+- (void)on2f:(NSTimer *)t { g2fTimer = nil; zvip_2f_fire(); }
 @end
 
-static NSTimer *gImgTimer = nil;
-static CGPoint gImgPoint;
-static NSTimer *gTriTimer = nil;
+static void zvip_2f_cancel(void) {
+    [g2fTimer invalidate];
+    g2fTimer = nil;
+    g2fTouches = nil;
+    [g2fStart removeAllObjects];
+}
 
-static void zvip_tri_fire(NSTimer *tm) {
-    gTriTimer = nil;
+static void zvip_2f_fire(void) {
+    g2fFired = YES;
+    UIWindow *w = g2fWin;
+    NSArray *ts = g2fTouches;
+    zvip_2f_cancel();
+    if (!w || ts.count != 2) return;
+    CGPoint a = [ts[0] locationInView:w], b = [ts[1] locationInView:w];
+    CGPoint mid = CGPointMake((a.x + b.x) / 2, (a.y + b.y) / 2);
+    if (gMediaMenu && !gZVipOverlayActive) {
+        CGPoint pts[3] = { a, b, mid };
+        for (int i = 0; i < 3; i++) {
+            UIImage *img = nil; NSURL *url = nil; NSString *cls = nil;
+            int k = 0;
+            @try { k = zvip_media_hit(w, pts[i], &img, &url, &cls); } @catch (id e) { k = 0; }
+            if (k == 2) {
+                zvip_dlog([NSString stringWithFormat:@"zy 2f hit=video cls=%@ url=%@", cls, url.absoluteString]);
+                ZVipShowMediaMenu(nil, url, mid);
+                return;
+            }
+            if (k == 1) {
+                zvip_dlog([NSString stringWithFormat:@"zy 2f hit=image cls=%@ size=%.0fx%.0f", cls,
+                           img.size.width * img.scale, img.size.height * img.scale]);
+                ZVipShowMediaMenu(img, nil, mid);
+                return;
+            }
+            if (i == 0) zvip_dlog([NSString stringWithFormat:@"zy 2f probe miss cls=%@", cls ?: @"nil"]);
+        }
+    }
+    zvip_dlog([NSString stringWithFormat:@"zy 2f hit=panel cls=%@", NSStringFromClass([[w hitTest:mid withEvent:nil] class])]);
     zvip_show_panel();
 }
 
 static IMP gOrigSendEvent = NULL;
 static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
     @try {
-        if (gEnabled && [event isKindOfClass:[UIEvent class]]) {
-            NSUInteger n = 0;
+        UIWindow *win = (UIWindow *)self;
+        if ([event isKindOfClass:[UIEvent class]] && event.type == UIEventTypeTouches &&
+            win.windowLevel == UIWindowLevelNormal && win != gPanelWin) {
+            NSMutableArray<UITouch *> *act = [NSMutableArray array];
             for (UITouch *t in [event allTouches]) {
+                if (t.window != win) continue;
                 UITouchPhase p = t.phase;
-                if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) n++;
+                if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) [act addObject:t];
             }
-            NSUInteger n2 = 0;
-            CGPoint pt = CGPointZero;
-            for (UITouch *t in [event allTouches]) {
-                UITouchPhase p = t.phase;
-                if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) {
-                    n2++;
-                    if (n2 == 1) pt = [t locationInView:nil];
+            if (act.count == 0) {
+                zvip_2f_cancel();
+                g2fFired = NO;
+            } else if (act.count == 2 && !g2fFired && !gZVipOverlayActive && !gPanelWin) {
+                if (!g2fStart) g2fStart = [NSMutableDictionary dictionary];
+                if (!g2fTimer) {
+                    [g2fStart removeAllObjects];
+                    for (UITouch *t in act)
+                        g2fStart[[NSValue valueWithNonretainedObject:t]] = [NSValue valueWithCGPoint:[t locationInView:win]];
+                    g2fTouches = [act copy];
+                    g2fWin = win;
+                    // CommonModes：双指按在滚动视图（看图缩放）上时 runloop 处于 tracking 模式，默认模式的定时器不会触发
+                    g2fTimer = [NSTimer timerWithTimeInterval:0.55 target:[ZVIPHost shared]
+                                                     selector:@selector(on2f:) userInfo:nil repeats:NO];
+                    [[NSRunLoop mainRunLoop] addTimer:g2fTimer forMode:NSRunLoopCommonModes];
+                } else {
+                    for (UITouch *t in act) {
+                        NSValue *sv = g2fStart[[NSValue valueWithNonretainedObject:t]];
+                        if (!sv) { zvip_2f_cancel(); g2fFired = YES; break; }   // 换了手指
+                        CGPoint s0 = sv.CGPointValue, c = [t locationInView:win];
+                        if (hypot(c.x - s0.x, c.y - s0.y) > 12) { zvip_2f_cancel(); g2fFired = YES; break; }  // 捏合/滑动
+                    }
                 }
-            }
-            if (n2 >= 2 && n2 < 3) {
-                gImgPoint = pt;
-                if (!gImgTimer) {
-                    gImgTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:[ZVIPHost shared]
-                                                              selector:@selector(onImgTimer:) userInfo:nil repeats:NO];
-                }
-            } else if (gImgTimer) {
-                [gImgTimer invalidate];
-                gImgTimer = nil;
-            }
-            if (n >= 3) {
-                if (!gTriTimer) {
-                    gTriTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:[ZVIPHost shared]
-                                                              selector:@selector(onTimer:) userInfo:nil repeats:NO];
-                }
-            } else if (gTriTimer) {
-                [gTriTimer invalidate];
-                gTriTimer = nil;
+            } else if (g2fTimer) {
+                zvip_2f_cancel();
+                if (act.count > 2) g2fFired = YES;
             }
         }
     } @catch (id e) {}
@@ -902,87 +1186,336 @@ static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (o) o(self, _cmd, event);
 }
 
-#pragma mark - 双指长按图片 / 悬浮底栏
+#pragma mark - 底栏：悬浮玻璃胶囊 + 五个 tab 各自隐藏
+// 真实结构（tieba 7.5.11 反汇编）：ZYTabBarController 的 _footerView(UIView) 加在 self.view 上，
+// 里面是 _homeButton/_discoveryButton/_publisherButton/_messageButton/_profileButton（宽 = 屏宽/5）、
+// 四个 *Label、四个 *LotAnimationView；selectedIndex：0 最右 / 1 右友 / 2 消息 / 3 我的（⊕ 不是页面）。
+// ZYTabBar（UITabBar 子类）只在 layoutSubviews 里摆 UITabBarButton，可见底栏是 _footerView。
 
-static UIImage *zvip_image_in_view(UIView *v) {
-    UIView *cur = v;
-    for (int i = 0; i < 8 && cur; i++) {
-        if ([cur isKindOfClass:[UIImageView class]]) {
-            UIImage *img = ((UIImageView *)cur).image;
-            if (img) return img;
-        }
-        if ([cur respondsToSelector:sel_registerName("image")]) {
-            @try {
-                id img = [cur valueForKey:@"image"];
-                if ([img isKindOfClass:[UIImage class]]) return img;
-            } @catch (id e) {}
-        }
-        if ([cur respondsToSelector:sel_registerName("currentImage")]) {
-            @try {
-                id img = [cur valueForKey:@"currentImage"];
-                if ([img isKindOfClass:[UIImage class]]) return img;
-            } @catch (id e) {}
-        }
-        cur = cur.superview;
-    }
-    return nil;
+static __weak UIViewController *gTabCtrl = nil;
+static char kZVSlot, kZVOffX, kZVNatY, kZVSet, kZVHid, kZVNatFoot, kZVFootSet, kZVFootStyle;
+static const NSInteger kZVGlassTag = 0x5A6701, kZVBubbleTag = 0x5A6702;
+static const char *kZVBtnIvars[5] = { "_homeButton", "_discoveryButton", "_publisherButton", "_messageButton", "_profileButton" };
+
+static id zvip_ivar(id obj, const char *name) {
+    if (!obj) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || enc[0] != '@') return nil;
+    return object_getIvar(obj, iv);
 }
 
-static void zvip_img_fire(NSTimer *tm) {
-    gImgTimer = nil;
-    @try {
-        UIWindow *w = nil;
-        for (UIWindow *win in [UIApplication sharedApplication].windows) {
-            if (win.windowLevel == UIWindowLevelNormal && win.rootViewController) { w = win; break; }
+static BOOL zvip_tab_any_hidden(void) {
+    for (int i = 0; i < 5; i++) if (gTabHide[i]) return YES;
+    return NO;
+}
+
+static void zvip_tab_dump_once(UIViewController *ctrl, UIView *footer) {
+    static BOOL done = NO;
+    if (done || !footer) return;
+    done = YES;
+    NSMutableString *s = [NSMutableString string];
+    for (UIView *v in footer.subviews) {
+        CGRect f = v.frame;
+        [s appendFormat:@"<%@:%.0f,%.0f,%.0f,%.0f%@>", NSStringFromClass([v class]), f.origin.x, f.origin.y,
+            f.size.width, f.size.height, v.hidden ? @"(h)" : @""];
+    }
+    UITabBar *tb = [ctrl respondsToSelector:@selector(tabBar)] ? ((UITabBarController *)ctrl).tabBar : nil;
+    NSUInteger nvc = [ctrl respondsToSelector:@selector(viewControllers)] ? ((UITabBarController *)ctrl).viewControllers.count : 0;
+    NSInteger sel = [ctrl respondsToSelector:@selector(selectedIndex)] ? (NSInteger)((UITabBarController *)ctrl).selectedIndex : -1;
+    NSString *line = [NSString stringWithFormat:@"zy tabbar dump cls=%@ footer=%@ frame=%@ tabBar=%@ %@ hidden=%d vcs=%lu sel=%ld items=%@",
+        NSStringFromClass([ctrl class]), NSStringFromClass([footer class]), NSStringFromCGRect(footer.frame),
+        NSStringFromClass([tb class]), NSStringFromCGRect(tb.frame), tb.hidden, (unsigned long)nvc, (long)sel, s];
+    zvip_dlog(line);
+    ZLOG("%@", line);
+}
+
+// 记录 / 读取子视图的「原生」位置：只要当前 frame 不是我们上次设的，就视为 App 重新布局过，重新采样
+static void zvip_tab_sample(UIView *v, CGFloat natSlotW) {
+    NSValue *set = objc_getAssociatedObject(v, &kZVSet);
+    if (set && CGRectEqualToRect(set.CGRectValue, v.frame) && objc_getAssociatedObject(v, &kZVSlot)) return;
+    CGRect f = v.frame;
+    CGFloat cx = CGRectGetMidX(f);
+    NSInteger slot = (NSInteger)floor(cx / MAX(natSlotW, 1));
+    slot = MAX(0, MIN(4, slot));
+    CGFloat off = cx - (slot + 0.5) * natSlotW;
+    objc_setAssociatedObject(v, &kZVSlot, @(slot), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(v, &kZVOffX, @(off), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(v, &kZVNatY, @(f.origin.y), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(v, &kZVSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void zvip_tab_set_frame(UIView *v, CGRect f) {
+    if (!CGRectEqualToRect(v.frame, f)) v.frame = f;
+    objc_setAssociatedObject(v, &kZVSet, [NSValue valueWithCGRect:f], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void zvip_tab_hide(UIView *v, BOOL hide) {
+    BOOL weHid = [objc_getAssociatedObject(v, &kZVHid) boolValue];
+    if (hide) {
+        if (!v.hidden) { v.hidden = YES; objc_setAssociatedObject(v, &kZVHid, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    } else if (weHid) {
+        v.hidden = NO;
+        objc_setAssociatedObject(v, &kZVHid, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static NSInteger zvip_tab_selected_slot(UIViewController *ctrl) {
+    if (![ctrl respondsToSelector:@selector(selectedIndex)]) return -1;
+    NSInteger sel = (NSInteger)((UITabBarController *)ctrl).selectedIndex;
+    if (sel < 0 || sel > 3) return -1;
+    return sel >= 2 ? sel + 1 : sel;     // 0 1 2 3 → 槽位 0 1 3 4
+}
+
+static void zvip_tab_ensure_visible_selection(UIViewController *ctrl) {
+    static BOOL switching = NO;
+    NSInteger cur = zvip_tab_selected_slot(ctrl);
+    if (cur < 0 || !gTabHide[cur] || switching) return;
+    const char *clicks[5] = { "clickHomeButton:", "clickDiscoveryButton:", NULL, "clickMessageButton:", "clickProfileButton:" };
+    for (int i = 0; i < 5; i++) {
+        if (i == 2 || gTabHide[i]) continue;
+        SEL s = sel_registerName(clicks[i]);
+        if (![ctrl respondsToSelector:s]) return;
+        id btn = zvip_ivar(ctrl, kZVBtnIvars[i]);
+        switching = YES;
+        const char *cname = clicks[i];
+        __weak UIViewController *wc = ctrl;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                UIViewController *c = wc;
+                if (c) ((void (*)(id, SEL, id))objc_msgSend)(c, s, btn);
+                zvip_dlog([NSString stringWithFormat:@"zy tabbar selected tab hidden → %s", cname]);
+            } @catch (id e) {}
+            switching = NO;
+        });
+        return;
+    }
+}
+
+static void zvip_tab_restore(UIViewController *ctrl, UIView *footer) {
+    NSValue *nat = objc_getAssociatedObject(footer, &kZVNatFoot);
+    if (!nat) return;
+    for (UIView *v in footer.subviews) {
+        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag) continue;
+        zvip_tab_hide(v, NO);
+        NSValue *set = objc_getAssociatedObject(v, &kZVSet);
+        NSNumber *slot = objc_getAssociatedObject(v, &kZVSlot);
+        if (set && slot && CGRectEqualToRect(set.CGRectValue, v.frame)) {
+            CGFloat natW = nat.CGRectValue.size.width / 5.0;
+            CGRect f = v.frame;
+            f.origin.x = (slot.integerValue + 0.5) * natW + [objc_getAssociatedObject(v, &kZVOffX) doubleValue] - f.size.width / 2;
+            f.origin.y = [objc_getAssociatedObject(v, &kZVNatY) doubleValue];
+            v.frame = f;
         }
-        if (!w) return;
-        UIView *hit = [w hitTest:gImgPoint withEvent:nil];
-        UIImage *img = zvip_image_in_view(hit);
-        if (img) ZVipShowImageMenu(img, nil);
-    } @catch (id e) {}
+        objc_setAssociatedObject(v, &kZVSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kZVSlot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [[footer viewWithTag:kZVGlassTag] removeFromSuperview];
+    [[footer viewWithTag:kZVBubbleTag] removeFromSuperview];
+    NSDictionary *st = objc_getAssociatedObject(footer, &kZVFootStyle);
+    if (st) {
+        footer.backgroundColor = st[@"bg"] == [NSNull null] ? nil : st[@"bg"];
+        footer.layer.shadowOpacity = [st[@"so"] floatValue];
+        footer.autoresizesSubviews = [st[@"ar"] boolValue];
+        UIView *bgv = zvip_ivar(ctrl, "_footerBgView");
+        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, NO);
+    }
+    NSValue *fset = objc_getAssociatedObject(footer, &kZVFootSet);
+    if (fset && CGRectEqualToRect(fset.CGRectValue, footer.frame)) footer.frame = nat.CGRectValue;
+    objc_setAssociatedObject(footer, &kZVNatFoot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(footer, &kZVFootSet, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(footer, &kZVFootStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    zvip_dlog(@"zy tabbar restored native");
+}
+
+static void zvip_tab_apply(UIViewController *ctrl, BOOL animated) {
+    UIView *footer = zvip_ivar(ctrl, "_footerView");
+    if (![footer isKindOfClass:[UIView class]] || !footer.superview) return;
+    zvip_tab_dump_once(ctrl, footer);
+    BOOL active = gEnabled && (gFloatTab || zvip_tab_any_hidden());
+    if (!active) { zvip_tab_restore(ctrl, footer); return; }
+
+    // 原生 footer frame（App 重新设过就重新采样）
+    NSValue *fset = objc_getAssociatedObject(footer, &kZVFootSet);
+    NSValue *nat = objc_getAssociatedObject(footer, &kZVNatFoot);
+    if (!nat || !fset || !CGRectEqualToRect(fset.CGRectValue, footer.frame)) {
+        nat = [NSValue valueWithCGRect:footer.frame];
+        objc_setAssociatedObject(footer, &kZVNatFoot, nat, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGRect nf = nat.CGRectValue;
+    if (nf.size.width < 50) return;
+    CGFloat natSlotW = nf.size.width / 5.0;
+    UIView *bgv = zvip_ivar(ctrl, "_footerBgView");
+
+    // 可见槽位
+    int vis[5], nvis = 0;
+    for (int i = 0; i < 5; i++) if (!gTabHide[i]) vis[nvis++] = i;
+    if (nvis == 0) { vis[0] = 0; nvis = 1; }
+
+    // 采样所有子视图
+    CGFloat bandTop = CGFLOAT_MAX, bandBot = 0;
+    for (UIView *v in footer.subviews) {
+        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag || v == bgv) continue;
+        zvip_tab_sample(v, natSlotW);
+    }
+    for (int i = 0; i < 5; i++) {
+        if (i == 2) continue;
+        UIView *b = zvip_ivar(ctrl, kZVBtnIvars[i]);
+        if ([b isKindOfClass:[UIView class]] && b.superview == footer) {
+            CGFloat ny = [objc_getAssociatedObject(b, &kZVNatY) doubleValue];
+            bandTop = MIN(bandTop, ny);
+            bandBot = MAX(bandBot, ny + b.bounds.size.height);
+        }
+    }
+    if (bandTop == CGFLOAT_MAX) { bandTop = 0; bandBot = 49; }
+
+    CGRect target = nf;
+    CGFloat dy = 0, pad = 0;
+    if (gFloatTab) {
+        UIView *host = footer.superview;
+        CGFloat SW = host.bounds.size.width, SH = host.bounds.size.height;
+        CGFloat sb = ctrl.view.safeAreaInsets.bottom;
+        CGFloat H = 62, inset = 18;
+        CGFloat bottom = sb > 0 ? MAX(sb - 12, 8) : 10;
+        target = CGRectMake(inset, SH - bottom - H, SW - inset * 2, H);
+        dy = (H - (bandBot - bandTop)) / 2.0 - bandTop;
+        pad = 6;
+        if (!objc_getAssociatedObject(footer, &kZVFootStyle)) {
+            objc_setAssociatedObject(footer, &kZVFootStyle, @{ @"bg": footer.backgroundColor ?: [NSNull null],
+                                                               @"so": @(footer.layer.shadowOpacity),
+                                                               @"ar": @(footer.autoresizesSubviews) },
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        footer.autoresizesSubviews = NO;
+        footer.backgroundColor = [UIColor clearColor];
+        footer.layer.shadowColor = [UIColor blackColor].CGColor;
+        footer.layer.shadowOpacity = 0.16;
+        footer.layer.shadowRadius = 18;
+        footer.layer.shadowOffset = CGSizeMake(0, 6);
+        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, YES);
+    } else {
+        NSDictionary *st = objc_getAssociatedObject(footer, &kZVFootStyle);
+        if (st) {
+            footer.backgroundColor = st[@"bg"] == [NSNull null] ? nil : st[@"bg"];
+            footer.layer.shadowOpacity = [st[@"so"] floatValue];
+            footer.autoresizesSubviews = [st[@"ar"] boolValue];
+            objc_setAssociatedObject(footer, &kZVFootStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if ([bgv isKindOfClass:[UIView class]]) zvip_tab_hide(bgv, NO);
+        [[footer viewWithTag:kZVGlassTag] removeFromSuperview];
+        [[footer viewWithTag:kZVBubbleTag] removeFromSuperview];
+    }
+    if (!CGRectEqualToRect(footer.frame, target)) footer.frame = target;
+    objc_setAssociatedObject(footer, &kZVFootSet, [NSValue valueWithCGRect:target], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    CGFloat W = target.size.width;
+    CGFloat newSlotW = (W - pad * 2) / nvis;
+    CGFloat newCenter[5] = { -1, -1, -1, -1, -1 };
+    for (int k = 0; k < nvis; k++) newCenter[vis[k]] = pad + (k + 0.5) * newSlotW;
+
+    for (UIView *v in footer.subviews) {
+        if (v.tag == kZVGlassTag || v.tag == kZVBubbleTag || v == bgv) continue;
+        NSInteger slot = [objc_getAssociatedObject(v, &kZVSlot) integerValue];
+        CGRect f = v.frame;
+        BOOL wide = f.size.width > nf.size.width * 0.6;
+        if (wide) {   // 背景类整宽视图：悬浮时藏起来
+            zvip_tab_hide(v, gFloatTab);
+            continue;
+        }
+        if (gTabHide[slot]) { zvip_tab_hide(v, YES); continue; }
+        zvip_tab_hide(v, NO);
+        CGFloat off = [objc_getAssociatedObject(v, &kZVOffX) doubleValue];
+        if (newSlotW < natSlotW) off *= newSlotW / natSlotW;
+        f.origin.x = newCenter[slot] + off - f.size.width / 2;
+        f.origin.y = [objc_getAssociatedObject(v, &kZVNatY) doubleValue] + dy;
+        zvip_tab_set_frame(v, f);
+    }
+
+    if (gFloatTab) {
+        UIVisualEffectView *g = (UIVisualEffectView *)[footer viewWithTag:kZVGlassTag];
+        if (!g) {
+            g = ZVipMakeGlass(target.size.height / 2, NO);
+            g.tag = kZVGlassTag;
+            g.userInteractionEnabled = NO;
+            [footer insertSubview:g atIndex:0];
+        }
+        g.frame = footer.bounds;
+        g.layer.cornerRadius = target.size.height / 2;
+        UIView *bub = [footer viewWithTag:kZVBubbleTag];
+        if (!bub) {
+            bub = ZVipMakeGlass(10, NO);
+            bub.tag = kZVBubbleTag;
+            bub.userInteractionEnabled = NO;
+            ((UIVisualEffectView *)bub).contentView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+                return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.14]
+                                                                          : [UIColor colorWithWhite:0 alpha:0.07];
+            }];
+            [footer insertSubview:bub aboveSubview:g];
+        }
+        NSInteger ss = zvip_tab_selected_slot(ctrl);
+        if (ss >= 0 && !gTabHide[ss] && newCenter[ss] >= 0) {
+            CGFloat bh = target.size.height - 10, bw = MIN(newSlotW - 4, 92);
+            CGRect bf = CGRectMake(newCenter[ss] - bw / 2, 5, bw, bh);
+            bub.layer.cornerRadius = bh / 2;
+            BOOL wasHidden = bub.hidden || CGRectIsEmpty(bub.frame);
+            bub.hidden = NO;
+            if (animated && !wasHidden && !CGRectEqualToRect(bub.frame, bf)) {
+                [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.4
+                                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{ bub.frame = bf; } completion:nil];
+            } else {
+                bub.frame = bf;
+            }
+        } else {
+            bub.hidden = YES;
+        }
+    }
+    zvip_tab_ensure_visible_selection(ctrl);
+}
+
+static void zvip_tab_refresh(void) {
+    UIViewController *c = gTabCtrl;
+    if (!c) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { zvip_tab_apply(c, YES); } @catch (id e) {}
+        [c.view setNeedsLayout];
+    });
 }
 
 static IMP gOrigTabLayout = NULL;
 static void zvip_tabLayout(id self, SEL _cmd) {
     void (*o)(id, SEL) = (void *)gOrigTabLayout;
     if (o) o(self, _cmd);
-    if (!gEnabled) return;
-    @try {
-        if (gHidePub) {
-            id pb = [self valueForKey:@"publisherButton"];
-            if ([pb isKindOfClass:[UIView class]]) ((UIView *)pb).hidden = YES;
-        }
-    } @catch (id e) {}
-    if (!gFloatTab) return;
-    @try {
-        UITabBar *tb = nil;
-        for (UIView *v in [self view].subviews) {
-            if ([v isKindOfClass:[UITabBar class]]) { tb = (UITabBar *)v; break; }
-        }
-        if (!tb) {
-            for (UIView *v in [self view].subviews) {
-                for (UIView *s2 in v.subviews) {
-                    if ([s2 isKindOfClass:[UITabBar class]]) { tb = (UITabBar *)s2; break; }
-                }
-                if (tb) break;
-            }
-        }
-        if (!tb) return;
-        CGRect sb = [UIScreen mainScreen].bounds;
-        CGFloat h = 58, inset = 14, bottom = 22;
-        tb.frame = CGRectMake(inset, sb.size.height - h - bottom, sb.size.width - inset * 2, h);
-        tb.layer.cornerRadius = h / 2.0;
-        tb.layer.cornerCurve = kCACornerCurveContinuous;
-        tb.clipsToBounds = YES;
-        UITabBarAppearance *ap = [[UITabBarAppearance alloc] init];
-        [ap configureWithDefaultBackground];
-        ap.backgroundEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
-        ap.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
-        ap.shadowColor = [UIColor clearColor];
-        tb.standardAppearance = ap;
-        if ([tb respondsToSelector:sel_registerName("setScrollEdgeAppearance:")])
-            ((void (*)(id, SEL, id))objc_msgSend)(tb, sel_registerName("setScrollEdgeAppearance:"), ap);
-    } @catch (id e) {}
+    gTabCtrl = self;
+    @try { zvip_tab_apply(self, NO); } @catch (id e) {}
+}
+
+static IMP gOrigTabStyle = NULL;
+static void zvip_tabStyle(id self, SEL _cmd, long long idx) {
+    void (*o)(id, SEL, long long) = (void *)gOrigTabStyle;
+    if (o) o(self, _cmd, idx);
+    gTabCtrl = self;
+    if (gEnabled && (gFloatTab || zvip_tab_any_hidden())) {
+        __weak id ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ @try { if (ws) zvip_tab_apply(ws, YES); } @catch (id e) {} });
+    }
+}
+
+static IMP gOrigTabSetSel = NULL;
+static void zvip_tabSetSel(id self, SEL _cmd, unsigned long long idx) {
+    void (*o)(id, SEL, unsigned long long) = (void *)gOrigTabSetSel;
+    if (o) o(self, _cmd, idx);
+    gTabCtrl = self;
+    if (gEnabled && (gFloatTab || zvip_tab_any_hidden())) {
+        __weak id ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ @try { if (ws) zvip_tab_apply(ws, YES); } @catch (id e) {} });
+    }
+}
+
+static void zvip_diag_bridge(NSString *s) {
+    if (gDiag) zvip_dlog(s);
+    else ZLOG("%@", s);
 }
 
 #pragma mark - 安装
@@ -1025,7 +1558,10 @@ static void zvip_install_hooks(void) {
     gOrigTranslateToVip = zvip_hook("ZYVIPManager", "translateToVip", (IMP)zvip_translateToVip);
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
     gOrigSendEvent = zvip_hook("UIWindow", "sendEvent:", (IMP)zvip_sendEvent);
+    // v23 底栏：真实选择器（tieba 7.5.11 classlist 已核对）
     gOrigTabLayout = zvip_hook("ZYTabBarController", "viewDidLayoutSubviews", (IMP)zvip_tabLayout);
+    gOrigTabStyle  = zvip_hook("ZYTabBarController", "__setSelectedIndexStyleWithIndex:", (IMP)zvip_tabStyle);
+    gOrigTabSetSel = zvip_hook("ZYTabBarController", "setSelectedIndex:", (IMP)zvip_tabSetSel);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
@@ -1045,8 +1581,12 @@ __attribute__((constructor))
 static void zvip_bootstrap(void) {
     @autoreleasepool {
         zvip_load_prefs();
+        gZVipDiagFn = zvip_diag_bridge;
         (void)zvip_glow_dir();
         zvip_install_hooks();
-            ZLOG("v5 ready, hooks=%d", gHookCount);
+        ZLOG("%@ ready, hooks=%d", ZVIP_VERSION, gHookCount);
+        zvip_dlog([NSString stringWithFormat:@"zy %@ boot hooks=%d floatbar=%d tabhide=%d%d%d%d%d mediamenu=%d glass=%@",
+                   ZVIP_VERSION, gHookCount, gFloatTab, gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4],
+                   gMediaMenu, NSClassFromString(@"UIGlassEffect") ? @"native" : @"blur"]);
     }
 }

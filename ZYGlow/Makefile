@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = ZuiyouVip
 ZuiyouVip_FILES = Tweak.x ZVIPEdit.m
 ZuiyouVip_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
-ZuiyouVip_FRAMEWORKS = Foundation UIKit CoreFoundation
+ZuiyouVip_FRAMEWORKS = Foundation UIKit CoreFoundation CoreGraphics CoreImage QuartzCore
 ZuiyouVip_PRIVATE_FRAMEWORKS =
 
 include $(THEOS_MAKE_PATH)/tweak.mk
