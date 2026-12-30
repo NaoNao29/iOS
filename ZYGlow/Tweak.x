@@ -35,6 +35,31 @@ static void zvip_save_pref(NSString *key, BOOL v) {
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+#pragma mark - 昵称本地修改 / 去广告
+
+static void zvip_updateNickName(id self, SEL _cmd, NSString *name, id success, id failure) {
+    @try {
+        Class mgrCls = objc_getClass("XCAccountManager");
+        id mgr = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, sel_registerName("sharedManager"));
+        id acc = [mgr valueForKey:@"account"];
+        if (acc && [name isKindOfClass:[NSString class]] && name.length) {
+            @try { [acc setValue:name forKey:@"nickName"]; } @catch (id e1) {}
+            if ([mgr respondsToSelector:sel_registerName("syncAccountToPreferences")]) {
+                ((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("syncAccountToPreferences"));
+            }
+            ZLOG("nickname -> %@", name);
+        }
+    } @catch (id e) {}
+    if (success) ((void (^)(void))success)();
+}
+
+static IMP gOrigAdEnable = NULL;
+static BOOL zvip_adEnable(id self, SEL _cmd, unsigned long long adType) {
+    if (gEnabled) return NO;
+    BOOL (*o)(id, SEL, unsigned long long) = (void *)gOrigAdEnable;
+    return o ? o(self, _cmd, adType) : YES;
+}
+
 #pragma mark - ZYGlow 目录（日志 / 缓存）
 
 static NSString *zvip_glow_dir(void) {
@@ -672,6 +697,15 @@ static ZVIPOverlay *gOverlay = nil;
                                            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self exportReport];
     }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"清除假头像（恢复原头像）"
+                                           style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud removeObjectForKey:@"zvip_funny_eid"];
+        [ud removeObjectForKey:@"zvip_funny_img"];
+        [ud removeObjectForKey:@"zvip_funny_anim"];
+        [ud synchronize];
+        zvip_dlog(@"funny avatar cleared");
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"清空诊断日志"
                                            style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         zvip_glow_clear();
@@ -770,6 +804,8 @@ static void zvip_install_hooks(void) {
     zvip_hook("ZYSubReview", "hasVipEmoji", (IMP)zvip_B_yes);
 
     gOrigVipPrompt = zvip_hook("XCAccountManager", "vip_prompt", (IMP)zvip_vip_prompt);
+    zvip_hook("XCAccountManager", "updateNickName:success:failure:", (IMP)zvip_updateNickName);
+    gOrigAdEnable = zvip_hook("XCAdContext", "isEnableWithADType:", (IMP)zvip_adEnable);
     zvip_hook("XCAccountManager", "checkCanUpdateNickNameWithSuccess:failure:",
               (IMP)zvip_checkCanUpdateNickName);
 
