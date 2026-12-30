@@ -94,6 +94,56 @@ static void zvip_checkCanUpdateNickName(id self, SEL _cmd, id success, id failur
     if (success) ((void (^)(BOOL))success)(YES);
 }
 
+
+#pragma mark - 假装趣味头像（服务端不落库，本地硬顶）
+
+static NSString *zvip_p(NSString *k) {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:k];
+}
+
+static IMP gOrigFunnyStatic = NULL;
+static IMP gOrigFunnyAnim   = NULL;
+static IMP gOrigFunnyEid    = NULL;
+static IMP gOrigAvatarImageUrl = NULL;
+static IMP gOrigAvatarImageModel = NULL;
+
+static id zvip_funny_static(id self, SEL _cmd) {
+    NSString *v = zvip_p(@"zvip_funny_img");
+    if (gEnabled && v.length) return v;
+    id (*o)(id, SEL) = (void *)gOrigFunnyStatic;
+    return o ? o(self, _cmd) : nil;
+}
+static id zvip_funny_anim(id self, SEL _cmd) {
+    NSString *v = zvip_p(@"zvip_funny_anim");
+    if (gEnabled && v.length) return v;
+    id (*o)(id, SEL) = (void *)gOrigFunnyAnim;
+    return o ? o(self, _cmd) : nil;
+}
+static id zvip_funny_eid(id self, SEL _cmd) {
+    NSString *v = zvip_p(@"zvip_funny_eid");
+    if (gEnabled && v.length) return v;
+    id (*o)(id, SEL) = (void *)gOrigFunnyEid;
+    return o ? o(self, _cmd) : nil;
+}
+static id zvip_avatarImageUrl(id self, SEL _cmd) {
+    NSString *img = zvip_p(@"zvip_funny_img");
+    if (gEnabled && img.length) {
+        Class c = objc_getClass("ZYImageUrlModel");
+        if (c) {
+            static id cached = nil;
+            static NSString *cachedUrl = nil;
+            if (!cached || ![cachedUrl isEqualToString:img]) {
+                id m = [[c alloc] init];
+                ((void (*)(id, SEL, id))objc_msgSend)(m, sel_registerName("setImageUrls:"), @[img]);
+                cached = m; cachedUrl = img;
+            }
+            return cached;
+        }
+    }
+    id (*o)(id, SEL) = (void *)gOrigAvatarImageUrl;
+    return o ? o(self, _cmd) : nil;
+}
+
 #pragma mark - 假 ZYVipModel
 
 static id zvip_fake_vip_model(void) {
@@ -217,6 +267,26 @@ static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
                                 void (*ev)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
                                 ev(wk, sel_registerName("evaluateJavaScript:completionHandler:"), zvip_weblog_js(), ^(id r, NSError *e) {
                                     if (gDiag) zvip_dlog([NSString stringWithFormat:@"WEBLOG %@ | %@", r, e ? e.localizedDescription : @"ok"]);
+                                    if ([r isKindOfClass:[NSString class]]) {
+                                        NSData *rd = [(NSString *)r dataUsingEncoding:NSUTF8StringEncoding];
+                                        id obj = rd ? [NSJSONSerialization JSONObjectWithData:rd options:0 error:NULL] : nil;
+                                        if ([obj isKindOfClass:[NSDictionary class]]) {
+                                            id dyn = ((NSDictionary *)obj)[@"dyn"];
+                                            if ([dyn isKindOfClass:[NSDictionary class]] && [dyn[@"img"] length]) {
+                                                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                                                NSString *eid = [NSString stringWithFormat:@"%@", dyn[@"eid"] ?: @""];
+                                                NSString *img = [NSString stringWithFormat:@"%@", dyn[@"img"] ?: @""];
+                                                NSString *anim = [NSString stringWithFormat:@"%@", dyn[@"anim"] ?: @""];
+                                                if (![ud stringForKey:@"zvip_funny_eid"] || ![[ud stringForKey:@"zvip_funny_eid"] isEqualToString:eid]) {
+                                                    [ud setObject:eid forKey:@"zvip_funny_eid"];
+                                                    [ud setObject:img forKey:@"zvip_funny_img"];
+                                                    [ud setObject:anim forKey:@"zvip_funny_anim"];
+                                                    [ud synchronize];
+                                                    zvip_dlog([NSString stringWithFormat:@"DYN saved eid=%@ img=%@", eid, img]);
+                                                }
+                                            }
+                                        }
+                                    }
                                 });
                             } @catch (id e2) {}
                         });
@@ -323,6 +393,8 @@ static NSString *zvip_web_js(void) {
            @"  var _d = Object.getOwnPropertyDescriptor(window, 'APP_INITIAL_STATE');\n"
            @"  if (!_d || _d.configurable) Object.defineProperty(window, 'APP_INITIAL_STATE', { configurable: true, get: function(){ return _v; }, set: function(v){ _v = fix(v, 0); } });\n"
            @"} catch(e){}\n"
+           @"function pickDyn(){ try { var st = window.store; if (!st || !st.getState) return; var s = st.getState(); var l = s && s.funnyAvatars && s.funnyAvatars.list; if (!l || !window.__zvipDynEid) return; for (var i=0;i<l.length;i++){ var it=l[i]; if (it && it.eid === window.__zvipDynEid) { window.__zvipDynInfo = { eid: String(it.eid), img: (it.preview && it.preview[0]) || it.cover || it.url || '', anim: it.resourceUrl || it.url || '' }; zlog('DYNINFO ' + JSON.stringify(window.__zvipDynInfo)); return; } } } catch(e){} }\n"
+           @"var pickIv = setInterval(function(){ try { if (window.__zvipDynEid && !window.__zvipDynInfo) pickDyn(); else if (window.__zvipDynInfo) clearInterval(pickIv); } catch(e){} }, 400);\n"
            @"var tries = 0;\n"
            @"var iv = setInterval(function(){\n"
            @"  tries++;\n"
@@ -345,7 +417,7 @@ static NSString *zvip_web_js(void) {
            @"      };\n"
            @"      zlog('STORE hooked');\n"
            @"      setTimeout(function(){ try { st.dispatch({ type: '@@ZVIP_SYNC' }); zlog('STORE dispatched'); } catch(e){} }, 300);\n"
-           @"      setInterval(function(){ try { st.dispatch({ type: '@@ZVIP_SYNC' }); } catch(e){} }, 1500);\n"
+           @"      setInterval(function(){ try { if (window.__zvipDynEid && !window.__zvipDynInfo) pickDyn(); st.dispatch({ type: '@@ZVIP_SYNC' }); } catch(e){} }, 1500);\n"
            @"    }\n"
            @"    if (tries > 100) clearInterval(iv);\n"
            @"  } catch(e){}\n"
@@ -356,7 +428,7 @@ static NSString *zvip_web_js(void) {
 
 
 static NSString *zvip_weblog_js(void) {
-    return @"JSON.stringify({log:(window.__zvipLog||null),hooked:(window.store&&window.store.__zvipHooked)||0,prof:(function(){try{return window.store.getState().vip.profile}catch(e){return null}})()})";
+    return @"JSON.stringify({hooked:(window.store&&window.store.__zvipHooked)||0,dyn:(window.__zvipDynInfo||null),log:(window.__zvipLog||null)})";
 }
 
 static IMP gOrigAddUserScript = NULL;
@@ -628,6 +700,10 @@ static void zvip_install_hooks(void) {
     zvip_hook("ZYVipModel", "status", (IMP)zvip_ll_1);
     zvip_hook("ZYVipModel", "due", (IMP)zvip_far_date);
     zvip_hook("ZYVipModel", "expire_str", (IMP)zvip_str_expire);
+    gOrigFunnyStatic = zvip_hook("ZYVipModel", "funny_avatar_static", (IMP)zvip_funny_static);
+    gOrigFunnyAnim   = zvip_hook("ZYVipModel", "funny_avatar_animation", (IMP)zvip_funny_anim);
+    gOrigFunnyEid    = zvip_hook("ZYVipModel", "funny_avatar_eid", (IMP)zvip_funny_eid);
+    gOrigAvatarImageUrl = zvip_hook("XCAccount", "avatarImageUrl", (IMP)zvip_avatarImageUrl);
     zvip_hook("ZYVIPJurisdictionModel", "package", (IMP)zvip_ll_max);
 
     zvip_hook("ZYVIPManager", "canPerformVipTheme", (IMP)zvip_B_no);
