@@ -192,6 +192,8 @@ static BOOL zvip_name_is_interesting(NSString *nm) {
            [nm containsString:@"Member"] || [nm containsString:@"VipCenter"] || [nm containsString:@"Privilege"];
 }
 
+static NSString *zvip_weblog_js(void);
+
 static IMP gOrigViewDidAppear = NULL;
 static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (gDiag) {
@@ -202,6 +204,23 @@ static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
             @try {
                 id u = [self valueForKey:@"url"];
                 if (u) zvip_dlog([NSString stringWithFormat:@"WEBVIEW URL %@", u]);
+            } @catch (id e) {}
+        }
+        if ([nm isEqualToString:@"ZYWebViewController"]) {
+            @try {
+                id bv = [self valueForKey:@"bridgeWebView"];
+                id wk = [bv valueForKey:@"wkWebView"];
+                if (wk) {
+                    for (int i = 0; i < 3; i++) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 4 + 3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            @try {
+                                [wk evaluateJavaScript:zvip_weblog_js() completionHandler:^(id r, NSError *e) {
+                                    if (gDiag) zvip_dlog([NSString stringWithFormat:@"WEBLOG %@ | %@", r, e ? e.localizedDescription : @"ok"]);
+                                }];
+                            } @catch (id e2) {}
+                        });
+                    }
+                }
             } @catch (id e) {}
         }
     }
@@ -247,10 +266,12 @@ static NSString *zvip_web_js(void) {
            @"(function(){\n"
            @"if (window.__zvipPatched) return; window.__zvipPatched = 1;\n"
            @"var TS = 4102444800;\n"
+           @"var LG = []; window.__zvipLog = LG;\n"
+           @"function zlog(x){ try { if (LG.length < 400) { LG.push(String(x).slice(0, 400)); } } catch(e){} }\n"
            @"var pk = ['package','avatar_deco','review_bubble_eid','dynamic_avatar','skin','background','danmaku','floating_deco'];\n"
            @"var pk2 = ['avatarDeco','reviewBubbleEid','dynamicAvatar','floatingDeco'];\n"
            @"var vk = ['is_vip','isVip','is_member','isMember','has_membership','hasMembership','vip_status','member_status'];\n"
-           @"function pp(p){ for (var i=0;i<pk.length;i++){ try{ p[pk[i]] = TS; }catch(e){} } for (var j=0;j<pk2.length;j++){ try{ if (typeof p[pk2[j]] !== 'undefined') p[pk2[j]] = TS; }catch(e){} } }\n"
+           @"function pp(p){ if (!p || typeof p !== 'object') return; for (var i=0;i<pk.length;i++){ try{ p[pk[i]] = TS; }catch(e){} } for (var j=0;j<pk2.length;j++){ try{ if (typeof p[pk2[j]] !== 'undefined') p[pk2[j]] = TS; }catch(e){} } }\n"
            @"function fix(o, d){\n"
            @"  if (!o || typeof o !== 'object' || d > 6) return o;\n"
            @"  try {\n"
@@ -258,6 +279,7 @@ static NSString *zvip_web_js(void) {
            @"    if (o.privInfo && typeof o.privInfo === 'object') pp(o.privInfo);\n"
            @"    if (o.memberinfo && o.memberinfo.privInfo) pp(o.memberinfo.privInfo);\n"
            @"    if (o.memberinfo && o.memberinfo.priv_info) pp(o.memberinfo.priv_info);\n"
+           @"    if (o.roles && typeof o.roles === 'object') { try { o.roles.diyAvatar = 1; o.roles.diy_avatar = 1; } catch(e){} }\n"
            @"    for (var i=0;i<vk.length;i++){ var k=vk[i]; if (o[k]===0||o[k]===false||o[k]==='0'||o[k]==='false'){ o[k] = (typeof o[k]==='number')?1:((typeof o[k]==='boolean')?true:'1'); } }\n"
            @"    for (var x in o){ if (Object.prototype.hasOwnProperty.call(o,x)) fix(o[x], d+1); }\n"
            @"  } catch(e){}\n"
@@ -266,17 +288,19 @@ static NSString *zvip_web_js(void) {
            @"var jp = JSON.parse;\n"
            @"JSON.parse = function(){ var o = jp.apply(JSON, arguments); return fix(o, 0); };\n"
            @"var X = XMLHttpRequest.prototype;\n"
+           @"var oo = X.open; X.open = function(m, u){ try{ zlog('XHR ' + m + ' ' + u); }catch(e){} return oo.apply(this, arguments); };\n"
            @"var dt = Object.getOwnPropertyDescriptor(X, 'responseText');\n"
            @"if (dt && dt.get) Object.defineProperty(X, 'responseText', { get: function(){\n"
            @"  var t = dt.get.call(this);\n"
            @"  if (typeof t === 'string' && t.length > 2 && (t.charAt(0) === '{' || t.charAt(0) === '[')) {\n"
-           @"    try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){}\n"
+           @"    try { var o2 = fix(jp.call(JSON, t), 0); zlog('XR RSP ' + String(t).slice(0, 260)); return JSON.stringify(o2); } catch(e){}\n"
            @"  }\n"
            @"  return t;\n"
            @"}});\n"
            @"var dr = Object.getOwnPropertyDescriptor(X, 'response');\n"
            @"if (dr && dr.get) Object.defineProperty(X, 'response', { get: function(){ var r = dr.get.call(this); if (r && typeof r === 'object') { try { fix(r, 0); } catch(e){} } return r; }});\n"
-           @"if (window.fetch) { var of = window.fetch; window.fetch = function(){\n"
+           @"if (window.fetch) { var of = window.fetch; window.fetch = function(u){\n"
+           @"  try{ zlog('FETCH ' + (typeof u === 'string' ? u : (u && u.url) || '')); }catch(e){}\n"
            @"  return of.apply(window, arguments).then(function(res){\n"
            @"    try { var oj = res.json; if (oj) res.json = function(){ return oj.call(res).then(function(j){ return fix(j, 0); }); }; var otx = res.text; if (otx) res.text = function(){ return otx.call(res).then(function(t){ try { return JSON.stringify(fix(jp.call(JSON, t), 0)); } catch(e){ return t; } }); }; } catch(e){}\n"
            @"    return res; });\n"
@@ -287,8 +311,38 @@ static NSString *zvip_web_js(void) {
            @"  var _d = Object.getOwnPropertyDescriptor(window, 'APP_INITIAL_STATE');\n"
            @"  if (!_d || _d.configurable) Object.defineProperty(window, 'APP_INITIAL_STATE', { configurable: true, get: function(){ return _v; }, set: function(v){ _v = fix(v, 0); } });\n"
            @"} catch(e){}\n"
+           @"var tries = 0;\n"
+           @"var iv = setInterval(function(){\n"
+           @"  tries++;\n"
+           @"  try {\n"
+           @"    var st = window.store;\n"
+           @"    if (st && st.getState && !st.__zvipHooked) {\n"
+           @"      st.__zvipHooked = 1;\n"
+           @"      var gs = st.getState;\n"
+           @"      try { var s0 = gs.call(st); zlog('STORE init ' + JSON.stringify(s0 && s0.vip ? s0.vip.profile : null).slice(0,300)); } catch(e){}\n"
+           @"      st.getState = function(){\n"
+           @"        var s = gs.apply(st, arguments);\n"
+           @"        try {\n"
+           @"          fix(s, 0);\n"
+           @"          var vip = (s && s.vip) || {}; var prof = vip.profile || {};\n"
+           @"          var np = Object.assign({}, prof, { privInfo: Object.assign({}, prof.privInfo || {}) });\n"
+           @"          return Object.assign({}, s, { vip: Object.assign({}, vip, { profile: np }) });\n"
+           @"        } catch(e){}\n"
+           @"        return s;\n"
+           @"      };\n"
+           @"      zlog('STORE hooked');\n"
+           @"      setTimeout(function(){ try { st.dispatch({ type: '@@ZVIP_SYNC' }); zlog('STORE dispatched'); } catch(e){} }, 300);\n"
+           @"    }\n"
+           @"    if (tries > 100) clearInterval(iv);\n"
+           @"  } catch(e){}\n"
+           @"}, 300);\n"
            @"})();\n"
     ;
+}
+
+
+static NSString *zvip_weblog_js(void) {
+    return @"JSON.stringify({log:(window.__zvipLog||null),hooked:(window.store&&window.store.__zvipHooked)||0,prof:(function(){try{return window.store.getState().vip.profile}catch(e){return null}})()})";
 }
 
 static IMP gOrigAddUserScript = NULL;
