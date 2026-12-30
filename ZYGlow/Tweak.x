@@ -214,9 +214,10 @@ static void zvip_viewDidAppear(id self, SEL _cmd, BOOL animated) {
                     for (int i = 0; i < 3; i++) {
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 4 + 3) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             @try {
-                                [wk evaluateJavaScript:zvip_weblog_js() completionHandler:^(id r, NSError *e) {
+                                void (*ev)(id, SEL, NSString *, void (^)(id, NSError *)) = (void *)objc_msgSend;
+                                ev(wk, sel_registerName("evaluateJavaScript:completionHandler:"), zvip_weblog_js(), ^(id r, NSError *e) {
                                     if (gDiag) zvip_dlog([NSString stringWithFormat:@"WEBLOG %@ | %@", r, e ? e.localizedDescription : @"ok"]);
-                                }];
+                                });
                             } @catch (id e2) {}
                         });
                     }
