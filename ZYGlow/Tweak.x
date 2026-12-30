@@ -175,27 +175,49 @@ static IMP gOrigFunnyAnim   = NULL;
 static IMP gOrigFunnyEid    = NULL;
 static IMP gOrigAvatarImageUrl = NULL;
 
+static BOOL zvip_is_self_vipmodel(id m) {
+    if (!m) return NO;
+    @try {
+        Class mgrCls = objc_getClass("XCAccountManager");
+        if (!mgrCls) return NO;
+        id mgr = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, sel_registerName("sharedManager"));
+        id acc = [mgr valueForKey:@"account"];
+        id vm = [acc valueForKey:@"vipModel"];
+        return vm == m;
+    } @catch (id e) { return NO; }
+}
+
+static BOOL zvip_is_self_account(id a) {
+    if (!a) return NO;
+    @try {
+        Class mgrCls = objc_getClass("XCAccountManager");
+        if (!mgrCls) return NO;
+        id mgr = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, sel_registerName("sharedManager"));
+        return [mgr valueForKey:@"account"] == a;
+    } @catch (id e) { return NO; }
+}
+
 static id zvip_funny_static(id self, SEL _cmd) {
     NSString *v = zvip_p(@"zvip_funny_img");
-    if (gEnabled && v.length) return v;
+    if (gEnabled && v.length && zvip_is_self_vipmodel(self)) return v;
     id (*o)(id, SEL) = (void *)gOrigFunnyStatic;
     return o ? o(self, _cmd) : nil;
 }
 static id zvip_funny_anim(id self, SEL _cmd) {
     NSString *v = zvip_p(@"zvip_funny_anim");
-    if (gEnabled && v.length) return v;
+    if (gEnabled && v.length && zvip_is_self_vipmodel(self)) return v;
     id (*o)(id, SEL) = (void *)gOrigFunnyAnim;
     return o ? o(self, _cmd) : nil;
 }
 static id zvip_funny_eid(id self, SEL _cmd) {
     NSString *v = zvip_p(@"zvip_funny_eid");
-    if (gEnabled && v.length) return v;
+    if (gEnabled && v.length && zvip_is_self_vipmodel(self)) return v;
     id (*o)(id, SEL) = (void *)gOrigFunnyEid;
     return o ? o(self, _cmd) : nil;
 }
 static id zvip_avatarImageUrl(id self, SEL _cmd) {
     NSString *img = zvip_p(@"zvip_funny_img");
-    if (gEnabled && img.length) {
+    if (gEnabled && img.length && zvip_is_self_account(self)) {
         Class c = objc_getClass("ZYImageUrlModel");
         if (c) {
             static id cached = nil;
@@ -607,37 +629,11 @@ static void zvip_http_get(id s, SEL c, id a, id r)      { zvip_http_common(s, c,
 static void zvip_http_postPath(id s, SEL c, id a, id r) { zvip_http_common(s, c, a, r, gOrigHttpPostPath); }
 static void zvip_http_getPath(id s, SEL c, id a, id r)  { zvip_http_common(s, c, a, r, gOrigHttpGetPath); }
 
-#pragma mark - 悬浮窗（点击透传）
+#pragma mark - 设置面板（三指长按呼出）
 
-@interface ZVIPWindow : UIWindow
-@property (nonatomic, weak) UIView *zvip_targetView;
-@end
+static UIWindow *gPanelWin = nil;
 
-@implementation ZVIPWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // 面板/警告弹出时（rootViewController.presentedViewController 非空）把交互放回本窗，
-    // 否则 ActionSheet 里的按钮也会被下面的 return nil 吃掉 → “点了没反应”
-    if (self.rootViewController.presentedViewController) {
-        return [super hitTest:point withEvent:event];
-    }
-    UIView *t = self.zvip_targetView;
-    if (!t || t.hidden) return nil;                     // 不是按钮区域 -> 该点不拦
-    CGPoint p = [self convertPoint:point toView:t.superview];
-    if (CGRectContainsPoint(t.frame, p)) return t;       // 只有按钮吃触摸
-    return nil;                                          // 其它地方透传到底下的 App 窗口
-}
-@end
-
-@interface ZVIPOverlay : NSObject
-@property (nonatomic, strong) ZVIPWindow *win;
-@property (nonatomic, strong) UIButton *btn;
-@end
-
-static ZVIPOverlay *gOverlay = nil;
-
-@implementation ZVIPOverlay
-
-- (void)exportReport {
+static void zvip_do_export(UIViewController *presenter) {
     NSMutableString *s = [NSMutableString string];
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     UIDevice *dev = [UIDevice currentDevice];
@@ -653,7 +649,6 @@ static ZVIPOverlay *gOverlay = nil;
         gEnabled, gHidePromo, gVerbose, gDiag];
     [s appendFormat:@"\n---- Hooks (%lu) ----\n", (unsigned long)gHookedList.count];
     for (NSString *h in gHookedList) [s appendFormat:@"%@\n", h];
-
     [s appendFormat:@"\n---- 诊断日志 (%lu) ----\n", (unsigned long)gDiagLines.count];
     for (NSString *l in gDiagLines) [s appendFormat:@"%@\n", l];
     [s appendString:@"==== END ====\n"];
@@ -662,117 +657,199 @@ static ZVIPOverlay *gOverlay = nil;
     f.dateFormat = @"yyyyMMdd_HHmmss";
     NSString *name = [NSString stringWithFormat:@"ZVIP_diag_%@.txt", [f stringFromDate:[NSDate date]]];
     NSURL *dir = [[NSURL fileURLWithPath:zvip_glow_dir()] URLByAppendingPathComponent:name];
-    NSError *err = nil;
-    [s writeToURL:dir atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    [s writeToURL:dir atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     [UIPasteboard generalPasteboard].string = s;
 
     UIAlertController *al = [UIAlertController alertControllerWithTitle:@"诊断报告已导出"
-        message:[NSString stringWithFormat:@"已复制到剪贴板，可直接粘贴发送。\n文件：%@\n长度：%lu 字符",
-                 dir.path, (unsigned long)s.length]
+        message:[NSString stringWithFormat:@"已复制到剪贴板。\n%@\n%lu 字符", dir.path, (unsigned long)s.length]
         preferredStyle:UIAlertControllerStyleAlert];
     [al addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self.win.rootViewController presentViewController:al animated:YES completion:nil];
-    NSLog(@"[ZVIP] report %@ -> %@", dir.path, err ? err.localizedDescription : @"ok");
+    [presenter presentViewController:al animated:YES completion:nil];
 }
 
-- (void)showSettings {
-    UIViewController *vc = self.win.rootViewController;
-    if (!vc) return;
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ZVIP 设置"
-                                                               message:@"最右会员解锁"
-                                                        preferredStyle:UIAlertControllerStyleActionSheet];
-    [ac addAction:[UIAlertAction actionWithTitle:(gEnabled ? @"关闭会员状态" : @"开启会员状态")
-                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gEnabled = !gEnabled; zvip_save_pref(@"zvip_enabled", gEnabled);
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:(gHidePromo ? @"显示「开通会员」横幅" : @"隐藏「开通会员」横幅")
-                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gHidePromo = !gHidePromo; zvip_save_pref(@"zvip_hidepromo", gHidePromo);
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:(gDiag ? @"关闭诊断模式" : @"开启诊断模式")
-                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gDiag = !gDiag; zvip_save_pref(@"zvip_diag", gDiag);
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"导出诊断报告 (txt)"
-                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self exportReport];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"清除假头像（恢复原头像）"
-                                           style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+@interface ZVIPPanelVC : UIViewController
+@property (nonatomic, strong) UIView *card;
+@end
+
+@implementation ZVIPPanelVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
+    UITapGestureRecognizer *bg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(close)];
+    [self.view addGestureRecognizer:bg];
+    [self rebuild];
+}
+
+- (void)close {
+    gPanelWin.hidden = YES;
+    gPanelWin = nil;
+}
+
+- (void)rebuild {
+    [self.card removeFromSuperview];
+    CGFloat W = [UIScreen mainScreen].bounds.size.width;
+    CGFloat cw = W - 48;
+    NSArray *titles = @[
+        [NSString stringWithFormat:@"会员状态 · %@", gEnabled ? @"开" : @"关"],
+        [NSString stringWithFormat:@"隐藏开通横幅 · %@", gHidePromo ? @"开" : @"关"],
+        [NSString stringWithFormat:@"诊断模式 · %@", gDiag ? @"开" : @"关"],
+        @"导出诊断报告",
+        @"清空诊断日志（ZYGlow）",
+        @"清除假头像（恢复原头像）",
+        [NSString stringWithFormat:@"NSLog · %@", gVerbose ? @"开" : @"关"]
+    ];
+    NSArray *symbols = @[@"crown.fill", @"eye.slash.fill", @"waveform.path.ecg", @"doc.text.fill",
+                         @"trash.fill", @"person.crop.circle.badge.xmark", @"terminal.fill"];
+    CGFloat rowH = 52, gap = 8, top = 74, bottom = 18;
+    CGFloat ch = top + titles.count * (rowH + gap) - gap + bottom;
+    CGRect cf = CGRectMake((W - cw) / 2.0, ([UIScreen mainScreen].bounds.size.height - ch) / 2.0, cw, ch);
+    UIView *card = [[UIView alloc] initWithFrame:cf];
+    card.layer.cornerRadius = 32;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+    card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+
+    UIVisualEffectView *glass = nil;
+    Class gcls = NSClassFromString(@"UIGlassEffect");
+    if (gcls && [(id)gcls respondsToSelector:sel_registerName("effectWithStyle:")]) {
+        id eff = ((id (*)(id, SEL, long long))objc_msgSend)((id)gcls, sel_registerName("effectWithStyle:"), 0);
+        if (eff) {
+            glass = [[UIVisualEffectView alloc] initWithEffect:eff];
+            glass.frame = card.bounds;
+            glass.layer.cornerRadius = 32;
+            glass.layer.cornerCurve = kCACornerCurveContinuous;
+            glass.clipsToBounds = YES;
+            [card addSubview:glass];
+        }
+    }
+    if (!glass) {
+        UIVisualEffectView *bl = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+        bl.frame = card.bounds;
+        bl.layer.cornerRadius = 32;
+        bl.layer.cornerCurve = kCACornerCurveContinuous;
+        bl.clipsToBounds = YES;
+        [card addSubview:bl];
+    }
+
+    // header
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(24, 20, cw - 100, 28)];
+    t.text = @"ZYGlow";
+    t.font = [UIFont systemFontOfSize:21 weight:UIFontWeightBold];
+    t.textColor = [UIColor labelColor];
+    [card addSubview:t];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(24, 47, 200, 16)];
+    st.text = @"最右会员 · 本地版";
+    st.font = [UIFont systemFontOfSize:12];
+    st.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:st];
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeCustom];
+    x.frame = CGRectMake(cw - 52, 14, 38, 38);
+    x.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+    x.layer.cornerRadius = 19;
+    [x setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    x.tintColor = [UIColor labelColor];
+    [x addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:x];
+
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(14, top + i * (rowH + gap), cw - 28, rowH);
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.6];
+        b.layer.cornerRadius = 18;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.tag = i + 1;
+        [b addTarget:self action:@selector(onRow:) forControlEvents:UIControlEventTouchUpInside];
+        UIImage *img = [UIImage systemImageNamed:symbols[i]];
+        [b setImage:img forState:UIControlStateNormal];
+        b.tintColor = [UIColor colorWithRed:1 green:0.35 blue:0.2 alpha:1];
+        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        b.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 0);
+        b.titleEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
+        [b setTitle:titles[i] forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        [card addSubview:b];
+    }
+    [self.view addSubview:card];
+    self.card = card;
+}
+
+- (void)onRow:(UIButton *)b {
+    NSInteger i = b.tag;
+    if (i == 1) { gEnabled = !gEnabled; }
+    else if (i == 2) { gHidePromo = !gHidePromo; }
+    else if (i == 3) { gDiag = !gDiag; }
+    else if (i == 4) { zvip_do_export(self); return; }
+    else if (i == 5) { zvip_glow_clear(); }
+    else if (i == 6) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         [ud removeObjectForKey:@"zvip_funny_eid"];
         [ud removeObjectForKey:@"zvip_funny_img"];
         [ud removeObjectForKey:@"zvip_funny_anim"];
         [ud synchronize];
-        zvip_dlog(@"funny avatar cleared");
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"清空诊断日志"
-                                           style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        zvip_glow_clear();
-        UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"已清空"
-            message:[NSString stringWithFormat:@"内存日志 + ZYGlow 文件夹内所有历史文件已删除\n路径：%@", zvip_glow_dir()]
-            preferredStyle:UIAlertControllerStyleAlert];
-        [ok addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [self.win.rootViewController presentViewController:ok animated:YES completion:nil];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:(gVerbose ? @"关闭 NSLog" : @"开启 NSLog")
-                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        gVerbose = !gVerbose; zvip_save_pref(@"zvip_verbose", gVerbose);
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [vc presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)onPan:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self.btn.superview];
-    CGPoint c = self.btn.center;
-    c.x += t.x; c.y += t.y;
-    self.btn.center = c;
-    [g setTranslation:CGPointZero inView:self.btn.superview];
-}
-
-- (void)build {
-    UIApplication *app = [UIApplication sharedApplication];
-    UIWindowScene *scene = nil;
-    for (id s in app.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]]) { scene = s; break; }
     }
-    ZVIPWindow *win = nil;
-    if (scene) win = [[ZVIPWindow alloc] initWithWindowScene:scene];
-    else       win = [[ZVIPWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    else if (i == 7) { gVerbose = !gVerbose; }
+    [self rebuild];
+}
+@end
+
+static void zvip_show_panel(void) {
+    if (gPanelWin) return;
+    UIWindowScene *scene = nil;
+    for (id sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]]) { scene = sc; break; }
+    }
+    UIWindow *win = nil;
+    if (scene) win = [[UIWindow alloc] initWithWindowScene:scene];
+    else win = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     win.frame = [UIScreen mainScreen].bounds;
     win.windowLevel = UIWindowLevelAlert + 1000;
     win.backgroundColor = [UIColor clearColor];
-    UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = [UIColor clearColor];
-    win.rootViewController = root;
-
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.frame = CGRectMake(16, 160, 44, 44);
-    btn.backgroundColor = [UIColor colorWithRed:1.0 green:0.35 blue:0.2 alpha:0.9];
-    btn.layer.cornerRadius = 22;
-    [btn setTitle:@"VIP" forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [btn addTarget:self action:@selector(showSettings) forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    [btn addGestureRecognizer:pan];
-    [root.view addSubview:btn];
-
-    win.zvip_targetView = btn;
-    self.win = win;
-    self.btn = btn;
+    win.rootViewController = [ZVIPPanelVC new];
     win.hidden = NO;
+    gPanelWin = win;
 }
 
+@interface ZVIPHost : NSObject
+@end
+@implementation ZVIPHost
++ (instancetype)shared {
+    static ZVIPHost *h; static dispatch_once_t once;
+    dispatch_once(&once, ^{ h = [ZVIPHost new]; });
+    return h;
+}
+- (void)onTriple:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) zvip_show_panel();
+}
 @end
 
-static void zvip_install_overlay(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gOverlay) return;
-        gOverlay = [ZVIPOverlay new];
-        [gOverlay build];
-        ZLOG("overlay installed (pass-through window)");
+static void zvip_attach_gesture(UIWindow *win) {
+    if (!win) return;
+    for (UIGestureRecognizer *g in win.gestureRecognizers) {
+        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
+            ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 3) return;
+    }
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:[ZVIPHost shared] action:@selector(onTriple:)];
+    lp.numberOfTouchesRequired = 3;
+    lp.minimumPressDuration = 0.5;
+    [win addGestureRecognizer:lp];
+}
+
+static IMP gOrigMakeKey = NULL;
+static void zvip_makeKeyAndVisible(id self, SEL _cmd) {
+    void (*o)(id, SEL) = (void *)gOrigMakeKey;
+    if (o) o(self, _cmd);
+    if (gEnabled) zvip_attach_gesture(self);
+}
+
+static void zvip_install_gesture(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (w.windowLevel == UIWindowLevelNormal) zvip_attach_gesture(w);
+        }
     });
 }
 
@@ -815,6 +892,7 @@ static void zvip_install_hooks(void) {
     gOrigPush = zvip_hook("UINavigationController", "pushViewController:animated:", (IMP)zvip_pushVC);
     gOrigTranslateToVip = zvip_hook("ZYVIPManager", "translateToVip", (IMP)zvip_translateToVip);
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
+    gOrigMakeKey = zvip_hook("UIWindow", "makeKeyAndVisible", (IMP)zvip_makeKeyAndVisible);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
@@ -836,7 +914,7 @@ static void zvip_bootstrap(void) {
         zvip_load_prefs();
         (void)zvip_glow_dir();
         zvip_install_hooks();
-        zvip_install_overlay();
+        zvip_install_gesture();
         ZLOG("v5 ready, hooks=%d", gHookCount);
     }
 }
