@@ -35,6 +35,49 @@ static void zvip_save_pref(NSString *key, BOOL v) {
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+#pragma mark - ZYGlow 目录（日志 / 缓存）
+
+static NSString *zvip_glow_dir(void) {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    if (!docs) return nil;
+    NSString *dir = [docs stringByAppendingPathComponent:@"ZYGlow"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
+    return dir;
+}
+
+static void zvip_glow_append(NSString *line) {
+    @try {
+        NSString *dir = zvip_glow_dir();
+        if (!dir) return;
+        NSString *path = [dir stringByAppendingPathComponent:@"ZVip_log.txt"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) return;
+        [fh seekToEndOfFile];
+        NSData *d = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) [fh writeData:d];
+        [fh closeFile];
+    } @catch (id e) {}
+}
+
+static void zvip_glow_clear(void) {
+    [gDiagLines removeAllObjects];
+    @try {
+        NSString *dir = zvip_glow_dir();
+        if (!dir) return;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *files = [fm contentsOfDirectoryAtPath:dir error:NULL];
+        for (NSString *f in files) {
+            [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:NULL];
+        }
+    } @catch (id e) {}
+}
+
 #pragma mark - 诊断日志
 
 static void zvip_dlog(NSString *s) {
@@ -43,6 +86,7 @@ static void zvip_dlog(NSString *s) {
     NSString *line = [NSString stringWithFormat:@"%.3f %@", [[NSDate date] timeIntervalSince1970], s];
     [gDiagLines addObject:line];
     if (gDiagLines.count > 500) [gDiagLines removeObjectAtIndex:0];
+    zvip_glow_append(line);
     NSLog(@"[ZVIP][D] %@", s);
 }
 
@@ -589,8 +633,7 @@ static ZVIPOverlay *gOverlay = nil;
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.dateFormat = @"yyyyMMdd_HHmmss";
     NSString *name = [NSString stringWithFormat:@"ZVIP_diag_%@.txt", [f stringFromDate:[NSDate date]]];
-    NSURL *dir = [[[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
-                                                          inDomains:NSUserDomainMask] firstObject] URLByAppendingPathComponent:name];
+    NSURL *dir = [[NSURL fileURLWithPath:zvip_glow_dir()] URLByAppendingPathComponent:name];
     NSError *err = nil;
     [s writeToURL:dir atomically:YES encoding:NSUTF8StringEncoding error:&err];
     [UIPasteboard generalPasteboard].string = s;
@@ -628,7 +671,12 @@ static ZVIPOverlay *gOverlay = nil;
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"清空诊断日志"
                                            style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [gDiagLines removeAllObjects];
+        zvip_glow_clear();
+        UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"已清空"
+            message:[NSString stringWithFormat:@"内存日志 + ZYGlow 文件夹内所有历史文件已删除\n路径：%@", zvip_glow_dir()]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ok addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self.win.rootViewController presentViewController:ok animated:YES completion:nil];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:(gVerbose ? @"关闭 NSLog" : @"开启 NSLog")
                                            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -747,6 +795,7 @@ __attribute__((constructor))
 static void zvip_bootstrap(void) {
     @autoreleasepool {
         zvip_load_prefs();
+        (void)zvip_glow_dir();
         zvip_install_hooks();
         zvip_install_overlay();
         ZLOG("v5 ready, hooks=%d", gHookCount);
