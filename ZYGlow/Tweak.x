@@ -708,20 +708,31 @@ static void zvip_do_export(UIViewController *presenter) {
     card.layer.cornerRadius = 32;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.clipsToBounds = YES;
-    card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
 
     UIVisualEffectView *glass = nil;
     Class gcls = NSClassFromString(@"UIGlassEffect");
-    if (gcls && [(id)gcls respondsToSelector:sel_registerName("effectWithStyle:")]) {
-        id eff = ((id (*)(id, SEL, long long))objc_msgSend)((id)gcls, sel_registerName("effectWithStyle:"), 0);
-        if (eff) {
-            glass = [[UIVisualEffectView alloc] initWithEffect:eff];
-            glass.frame = card.bounds;
-            glass.layer.cornerRadius = 32;
-            glass.layer.cornerCurve = kCACornerCurveContinuous;
-            glass.clipsToBounds = YES;
-            [card addSubview:glass];
+    id eff = nil;
+    if (gcls) {
+        if ([(id)gcls respondsToSelector:sel_registerName("effectWithStyle:")]) {
+            eff = ((id (*)(id, SEL, long long))objc_msgSend)((id)gcls, sel_registerName("effectWithStyle:"), 0);
         }
+        if (!eff) {
+            @try { eff = [[gcls alloc] init]; } @catch (id e) {}
+        }
+        if (eff && [(id)eff respondsToSelector:sel_registerName("setInteractive:")]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(eff, sel_registerName("setInteractive:"), YES);
+        }
+    }
+    if (eff) {
+        glass = [[UIVisualEffectView alloc] initWithEffect:eff];
+        glass.frame = card.bounds;
+        glass.layer.cornerRadius = 32;
+        glass.layer.cornerCurve = kCACornerCurveContinuous;
+        glass.clipsToBounds = YES;
+        [card addSubview:glass];
     }
     if (!glass) {
         UIVisualEffectView *bl = [[UIVisualEffectView alloc] initWithEffect:
@@ -756,7 +767,7 @@ static void zvip_do_export(UIViewController *presenter) {
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.frame = CGRectMake(14, top + i * (rowH + gap), cw - 28, rowH);
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.6];
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.45];
         b.layer.cornerRadius = 18;
         b.layer.cornerCurve = kCACornerCurveContinuous;
         b.tag = i + 1;
@@ -823,34 +834,38 @@ static void zvip_show_panel(void) {
 - (void)onTriple:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) zvip_show_panel();
 }
+- (void)onTimer:(NSTimer *)t { zvip_tri_fire(t); }
 @end
 
-static void zvip_attach_gesture(UIWindow *win) {
-    if (!win) return;
-    for (UIGestureRecognizer *g in win.gestureRecognizers) {
-        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
-            ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 3) return;
-    }
-    UILongPressGestureRecognizer *lp =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:[ZVIPHost shared] action:@selector(onTriple:)];
-    lp.numberOfTouchesRequired = 3;
-    lp.minimumPressDuration = 0.5;
-    [win addGestureRecognizer:lp];
+static NSTimer *gTriTimer = nil;
+
+static void zvip_tri_fire(NSTimer *tm) {
+    gTriTimer = nil;
+    zvip_show_panel();
 }
 
-static IMP gOrigMakeKey = NULL;
-static void zvip_makeKeyAndVisible(id self, SEL _cmd) {
-    void (*o)(id, SEL) = (void *)gOrigMakeKey;
-    if (o) o(self, _cmd);
-    if (gEnabled) zvip_attach_gesture(self);
-}
-
-static void zvip_install_gesture(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (w.windowLevel == UIWindowLevelNormal) zvip_attach_gesture(w);
+static IMP gOrigSendEvent = NULL;
+static void zvip_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    @try {
+        if (gEnabled && [event isKindOfClass:[UIEvent class]]) {
+            NSUInteger n = 0;
+            for (UITouch *t in [event allTouches]) {
+                UITouchPhase p = t.phase;
+                if (p == UITouchPhaseBegan || p == UITouchPhaseMoved || p == UITouchPhaseStationary) n++;
+            }
+            if (n >= 3) {
+                if (!gTriTimer) {
+                    gTriTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:[ZVIPHost shared]
+                                                              selector:@selector(onTimer:) userInfo:nil repeats:NO];
+                }
+            } else if (gTriTimer) {
+                [gTriTimer invalidate];
+                gTriTimer = nil;
+            }
         }
-    });
+    } @catch (id e) {}
+    void (*o)(id, SEL, id) = (void *)gOrigSendEvent;
+    if (o) o(self, _cmd, event);
 }
 
 #pragma mark - 安装
@@ -892,7 +907,7 @@ static void zvip_install_hooks(void) {
     gOrigPush = zvip_hook("UINavigationController", "pushViewController:animated:", (IMP)zvip_pushVC);
     gOrigTranslateToVip = zvip_hook("ZYVIPManager", "translateToVip", (IMP)zvip_translateToVip);
     gOrigViewDidAppear = zvip_hook("UIViewController", "viewDidAppear:", (IMP)zvip_viewDidAppear);
-    gOrigMakeKey = zvip_hook("UIWindow", "makeKeyAndVisible", (IMP)zvip_makeKeyAndVisible);
+    gOrigSendEvent = zvip_hook("UIWindow", "sendEvent:", (IMP)zvip_sendEvent);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
@@ -914,7 +929,6 @@ static void zvip_bootstrap(void) {
         zvip_load_prefs();
         (void)zvip_glow_dir();
         zvip_install_hooks();
-        zvip_install_gesture();
-        ZLOG("v5 ready, hooks=%d", gHookCount);
+            ZLOG("v5 ready, hooks=%d", gHookCount);
     }
 }
