@@ -25,7 +25,7 @@
 #import <dispatch/dispatch.h>
 #import "ZVIPShared.h"
 
-#define ZVIP_VERSION @"v29"
+#define ZVIP_VERSION @"v30"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
@@ -1734,6 +1734,12 @@ static void zvip_fill_walk(UIView *v, UIView *root, CGFloat target, CGFloat H, C
             if (log.count < 12) [log addObject:[NSString stringWithFormat:@"clearbg %@ %@", NSStringFromClass([sv class]),
                                                 NSStringFromCGRect(r)]];
         }
+        else if (objc_getAssociatedObject(sv, &kZVFillBg) && zvip_color_opaque(sv.backgroundColor)) {
+            // v30：之前清过的纯色占位条被宿主（换肤 / 回前台 / 重新布局）设回不透明 → 再清一次（原色记账不变）
+            sv.backgroundColor = [UIColor clearColor];
+            if (log.count < 12) [log addObject:[NSString stringWithFormat:@"reclear %@ %@", NSStringFromClass([sv class]),
+                                                NSStringFromCGRect(r)]];
+        }
         BOOL sub = under || grew || objc_getAssociatedObject(sv, &kZVFillDH) != nil;
         if ([sv isKindOfClass:[UIScrollView class]]) {
             UIScrollView *sc = (UIScrollView *)sv;
@@ -1773,11 +1779,13 @@ static void zvip_fill_restore(void) {
     [gFillViews removeAllObjects];
 }
 
-static void zvip_fill_apply(UIViewController *ctrl, CGFloat barH) {
-    if (!zvip_fill_active()) { if (gFillViews.count) zvip_fill_restore(); return; }
-    if (gFillBusy || ![ctrl isKindOfClass:[UITabBarController class]]) return;
+// 返回本轮改动的视图数（-1 = 没跑：开关关 / 正在跑 / 选中页还没上窗口）
+static NSInteger zvip_fill_apply(UIViewController *ctrl, CGFloat barH) {
+    if (!zvip_fill_active()) { if (gFillViews.count) zvip_fill_restore(); return -1; }
+    if (gFillBusy || ![ctrl isKindOfClass:[UITabBarController class]]) return -1;
     UIViewController *sel = ((UITabBarController *)ctrl).selectedViewController;
-    if (!sel.isViewLoaded || !sel.view.window) return;
+    if (!sel.isViewLoaded || !sel.view.window) return -1;
+    NSInteger changed = 0;
     gFillBusy = YES;
     @try {
         UIView *root = ctrl.view;
@@ -1807,11 +1815,14 @@ static void zvip_fill_apply(UIViewController *ctrl, CGFloat barH) {
                         full, barH, H, [log componentsJoinedByString:@"; "]]);
         if (log.count && gDiag) zvip_dlog([NSString stringWithFormat:@"zy fill pass %@ [%@]", NSStringFromClass([sel class]),
                                            [log componentsJoinedByString:@"; "]]);
+        changed = (NSInteger)log.count;
     } @catch (id e) {}
     gFillBusy = NO;
+    return changed;
 }
 
 // 页面出现 / 切 tab 后补一轮（宿主懒加载的子页、分段页）
+static void zvip_fill_kick(NSString *trigger);
 static void zvip_fill_schedule(void) {
     static BOOL pending = NO;
     if (pending || !zvip_fill_active()) return;
@@ -1819,11 +1830,58 @@ static void zvip_fill_schedule(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         pending = NO;
         UIViewController *c = gTabCtrl;
-        if (!c || !zvip_fill_active()) return;
+        if (!zvip_fill_active()) return;
+        if (!c) { zvip_fill_kick(@"pageAppearNoTabCtrl"); return; }
         UIView *bar = [c.view viewWithTag:kZVNativeBarTag];
-        if (!bar) return;
+        if (!bar) { zvip_fill_kick(@"pageAppearNoBar"); return; }   // v30：栏还没装 → 走独立重试而不是静默丢掉
         @try { zvip_fill_apply(c, bar.frame.size.height); } @catch (id e) {}
     });
+}
+
+// v30：独立重试（不受上面 pending 合并影响）—— 启动 / 回前台 / 原生栏刚装好或换了帧 / ZYTabBarController viewDidAppear
+// 各排 0.1s、0.5s、1.2s 三次；栏还没装时先试着装（zvip_native_apply 自己判断 footer 是否已建好），再铺。
+// 每个触发名一次性日志 + 诊断模式下每次都记：触发名、栏在不在、改动视图数。
+static void zvip_native_apply(UIViewController *ctrl);
+static UIViewController *zvip_find_tabctrl(void) {
+    UIViewController *c = gTabCtrl;
+    if (c) return c;
+    Class tc = objc_getClass("ZYTabBarController");
+    if (!tc) return nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        UIViewController *r = w.rootViewController;
+        for (int i = 0; r && i < 4; i++) {
+            if ([r isKindOfClass:tc]) { gTabCtrl = r; return r; }
+            if ([r isKindOfClass:[UINavigationController class]]) r = ((UINavigationController *)r).viewControllers.firstObject;
+            else break;
+        }
+    }
+    return nil;
+}
+
+static void zvip_fill_kick(NSString *trigger) {
+    if (!zvip_fill_active()) return;
+    const double delays[3] = { 0.1, 0.5, 1.2 };
+    for (int k = 0; k < 3; k++) {
+        NSString *trig = [trigger copy];
+        int attempt = k;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[k] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!zvip_fill_active()) return;
+            UIViewController *c = zvip_find_tabctrl();
+            UIView *bar = c.isViewLoaded ? [c.view viewWithTag:kZVNativeBarTag] : nil;
+            BOOL had = bar != nil;
+            if (c && !bar) {
+                @try { zvip_native_apply(c); } @catch (id e) {}   // 内部已对 fill 跑过一轮
+                bar = c.isViewLoaded ? [c.view viewWithTag:kZVNativeBarTag] : nil;
+            }
+            NSInteger n = -1;
+            if (c && bar) { @try { n = zvip_fill_apply(c, bar.frame.size.height); } @catch (id e) {} }
+            NSString *line = [NSString stringWithFormat:@"zy fill trigger=%@ try=%d tabCtrl=%d bar=%d%@ changed=%ld sel=%@",
+                              trig, attempt, c != nil, bar != nil, (had || !bar) ? @"" : @"(installed now)", (long)n,
+                              [c isKindOfClass:[UITabBarController class]] ? NSStringFromClass([((UITabBarController *)c).selectedViewController class]) : @"-"];
+            if (gDiag) zvip_dlog(line);
+            if (attempt == 0 || n > 0) zvip_once([NSString stringWithFormat:@"filltrig:%@:%d", trig, n > 0], line);
+        });
+    }
 }
 
 static void zvip_native_restore(UIViewController *ctrl) {
@@ -1876,7 +1934,8 @@ static void zvip_native_apply(UIViewController *ctrl) {
     CGFloat barW = showPlus ? W - (plusSize + gap + side) + gap : W;   // ⊕ 在右侧，栏让出它的位置
     CGFloat barH = MAX([bar sizeThatFits:CGSizeMake(barW, CGFLOAT_MAX)].height, 49 + sb);
     CGRect bf = CGRectMake(0, H - barH, barW, barH);
-    if (!CGRectEqualToRect(bar.frame, bf)) bar.frame = bf;
+    BOOL relaid = !CGRectEqualToRect(bar.frame, bf);
+    if (relaid) bar.frame = bf;
 
     if (showPlus) {
         if (![plus isKindOfClass:[UIButton class]]) { plus = zvip_make_plus(plusSize); [root addSubview:plus]; }
@@ -1905,6 +1964,8 @@ static void zvip_native_apply(UIViewController *ctrl) {
                    (long)((UITabBarController *)ctrl).selectedIndex, (long)gCompatOrig]);
     }
     zvip_fill_apply(ctrl, barH);
+    if (fresh) zvip_fill_kick(@"barInstall");
+    else if (relaid) zvip_fill_kick(@"barRelayout");
     zvip_tab_ensure_visible_selection(ctrl);
 }
 
@@ -2031,6 +2092,8 @@ static NSInteger zvip_hg_host_index(UIViewController *vc) {
     return (NSInteger)i;
 }
 
+static void zvip_hg_ind_to(UISegmentedControl *sc, NSInteger pos, BOOL animated);
+
 static void zvip_hg_sync(UIViewController *vc, NSInteger idx) {
     SEL ns = sel_registerName("navigationBar");
     if (![vc respondsToSelector:ns]) return;
@@ -2044,6 +2107,7 @@ static void zvip_hg_sync(UIViewController *vc, NSInteger idx) {
     NSUInteger pos = map ? [map indexOfObject:@(idx)] : (NSUInteger)idx;
     NSInteger want = (pos == NSNotFound || pos >= (NSUInteger)sc.numberOfSegments) ? UISegmentedControlNoSegment : (NSInteger)pos;
     if (sc.selectedSegmentIndex != want) sc.selectedSegmentIndex = want;
+    zvip_hg_ind_to(sc, want, YES);   // v30：自绘指示器跟到选中位置（拖动中不动）
 }
 
 // 宿主下标 → 选中（与真点击同一路径）
@@ -2074,6 +2138,7 @@ static NSString *zvip_hg_select_host(UIViewController *vc, NSInteger hi, BOOL an
     if (!vc || pos < 0) return;
     NSArray<NSNumber *> *map = objc_getAssociatedObject(sc, &kZVHGMap);
     NSInteger i = (map && pos < (NSInteger)map.count) ? map[pos].integerValue : pos;
+    zvip_hg_ind_to(sc, pos, YES);
     NSString *how = zvip_hg_select_host(vc, i, YES);
     zvip_once(@"homeglass-select", [NSString stringWithFormat:@"zy homeglass select pos=%ld → hostIdx=%ld via %@ tab=%@ nowHost=%ld",
                                     (long)pos, (long)i, how, NSStringFromClass([zvip_hg_tab(vc) class]), (long)zvip_hg_host_index(vc)]);
@@ -2103,6 +2168,182 @@ static NSString *zvip_hg_select_host(UIViewController *vc, NSInteger hi, BOOL an
 // v28 的「类名探测 + ZVipMakeGlass 回退胶囊」已删（探测漏掉系统底板 → 双层胶囊）。
 // 布局校正：装好后只读量一遍 toolbar 视图树里两个底板的真实 frame（几何法：包住该项中心、不包住另一项、尺寸贴近该项的最大视图），
 // 再改 toolbar 的 x/宽（抵掉系统内容边距 → 两侧到屏幕边 16）、分段宽（两底板间距 8）、分段高（底板高 = 搜索圆高），最多校正 3 轮。
+
+#pragma mark v30 自绘选中指示器（可拖动 + 跟随翻页）
+// v29 的选中态背景图被 UISegmentedControl 拉伸成白色方块（圆角丢了）→ v30：分段所有状态的背景图都清空，
+// 由 ZVIPSegBox（toolbar 项的 customView）装 [指示器胶囊 (index 0)] + [分段控件]，层级可控：指示器在文字下面。
+// 位置以「可见分段坐标」pos（浮点）表示：pos = k → 第 k 段（等宽）。点选 / 宿主同步 → 弹簧动画；
+// 拖动 → 跟手（夹在 0..n-1），松手吸附最近段 + 轻震动 + 走宿主真实选中路径；首页横向翻页 → 按 contentOffset 比例跟随。
+static const NSInteger kZVHomeBoxTag = 0x5A6717, kZVHomeIndTag = 0x5A6718;
+static const CGFloat kZVIndInset = 3;
+
+@interface ZVIPSegBox : UIView <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UIView *ind;
+@property (nonatomic, weak) UISegmentedControl *seg;
+@property (nonatomic) CGFloat pos;
+@property (nonatomic) BOOL dragging;
+@property (nonatomic) CGFloat dragStart;
+@property (nonatomic) CFTimeInterval snapUntil;
+@property (nonatomic) BOOL hasPos;
+@end
+
+@implementation ZVIPSegBox
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.tag = kZVHomeBoxTag;
+        self.backgroundColor = [UIColor clearColor];
+        _ind = [[UIView alloc] initWithFrame:CGRectZero];
+        _ind.tag = kZVHomeIndTag;
+        _ind.userInteractionEnabled = NO;
+        _ind.layer.cornerCurve = kCACornerCurveContinuous;
+        _ind.hidden = YES;
+        [self insertSubview:_ind atIndex:0];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+        pan.delegate = self;
+        pan.maximumNumberOfTouches = 1;
+        [self addGestureRecognizer:pan];
+        [self restyle];
+    }
+    return self;
+}
+- (NSInteger)count { return self.seg ? (NSInteger)self.seg.numberOfSegments : 0; }
+- (CGRect)frameForPos:(CGFloat)p {
+    NSInteger n = [self count];
+    CGSize B = self.bounds.size;
+    if (n <= 0 || B.width < 1 || B.height < 1) return CGRectZero;
+    CGFloat w = B.width / n;
+    return CGRectInset(CGRectMake(w * p, 0, w, B.height), kZVIndInset, kZVIndInset);
+}
+- (void)placeInd {
+    CGRect f = [self frameForPos:self.pos];
+    BOOL show = self.hasPos && !CGRectIsEmpty(f);
+    self.ind.hidden = !show;
+    if (!show) return;
+    if (!CGRectEqualToRect(self.ind.frame, f)) self.ind.frame = f;
+    CGFloat r = f.size.height / 2;
+    if (self.ind.layer.cornerRadius != r) self.ind.layer.cornerRadius = r;
+    self.ind.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:(CGRect){ CGPointZero, f.size } cornerRadius:r].CGPath;
+}
+- (void)restyle {
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    self.ind.backgroundColor = [UIColor colorWithWhite:1 alpha:dark ? 0.2 : 0.9];
+    self.ind.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.ind.layer.shadowOpacity = dark ? 0 : 0.14;
+    self.ind.layer.shadowRadius = 3;
+    self.ind.layer.shadowOffset = CGSizeMake(0, 1);
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)prev {
+    [super traitCollectionDidChange:prev];
+    [self restyle];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.seg && !CGRectEqualToRect(self.seg.frame, self.bounds)) self.seg.frame = self.bounds;
+    if (self.ind != self.subviews.firstObject) [self sendSubviewToBack:self.ind];
+    [self placeInd];
+}
+- (void)moveTo:(CGFloat)p animated:(BOOL)animated {
+    if (self.dragging) return;
+    NSInteger n = [self count];
+    if (n <= 0) return;
+    p = MAX(0, MIN(n - 1, p));
+    BOOL wasHidden = !self.hasPos;
+    if (self.hasPos && fabs(self.pos - p) < 0.001 && !self.ind.hidden) return;
+    self.pos = p;
+    self.hasPos = YES;
+    if (!animated || wasHidden || !self.window) { [self.ind.layer removeAllAnimations]; [self placeInd]; return; }
+    self.snapUntil = CACurrentMediaTime() + 0.45;
+    [UIView animateWithDuration:0.42 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{ [self placeInd]; } completion:nil];
+}
+- (void)follow:(CGFloat)p {
+    if (self.dragging || !self.hasPos) return;
+    NSInteger n = [self count];
+    if (n <= 0) return;
+    p = MAX(0, MIN(n - 1, p));
+    if (fabs(self.pos - p) < 0.002) return;
+    [self.ind.layer removeAllAnimations];
+    self.pos = p;
+    [self placeInd];
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (![g isKindOfClass:[UIPanGestureRecognizer class]] || [self count] < 2) return NO;
+    CGPoint v = [(UIPanGestureRecognizer *)g velocityInView:self];
+    return fabs(v.x) > fabs(v.y);   // 只接横向拖；轻点仍交给分段控件
+}
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    NSInteger n = [self count];
+    CGFloat w = n > 0 ? self.bounds.size.width / n : 0;
+    if (n < 2 || w < 1) return;
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan: {
+            [self.ind.layer removeAllAnimations];
+            NSInteger cur = self.seg.selectedSegmentIndex;
+            if (!self.hasPos) { self.pos = cur >= 0 ? cur : 0; self.hasPos = YES; }
+            // 从指示器上开始 → 从当前位置拖；从别处开始 → 先跳到手指下那段再跟手
+            CGFloat touch = [g locationInView:self].x / w - 0.5;
+            if (fabs(touch - self.pos) > 0.6) self.pos = MAX(0, MIN(n - 1, round(touch)));
+            self.dragStart = self.pos;
+            self.dragging = YES;
+            [self placeInd];
+            zvip_once(@"homeglass-pan", [NSString stringWithFormat:@"zy homeglass indicator pan used n=%ld start=%.2f sel=%ld",
+                                         (long)n, self.dragStart, (long)cur]);
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            self.pos = MAX(0, MIN(n - 1, self.dragStart + [g translationInView:self].x / w));
+            [self placeInd];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            CGFloat proj = self.pos + (g.state == UIGestureRecognizerStateEnded ? [g velocityInView:self].x / w * 0.12 : 0);
+            NSInteger target = (NSInteger)MAX(0, MIN(n - 1, round(proj)));
+            if (g.state != UIGestureRecognizerStateEnded) target = self.seg.selectedSegmentIndex >= 0 ? self.seg.selectedSegmentIndex : target;
+            self.dragging = NO;
+            UISegmentedControl *sc = self.seg;
+            BOOL change = sc && target != sc.selectedSegmentIndex;
+            [self moveTo:target animated:YES];
+            if (change) {
+                UIImpactFeedbackGenerator *fb = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+                [fb impactOccurred];
+                sc.selectedSegmentIndex = target;
+                [[ZVIPHomeTarget shared] onSeg:sc];   // 与点选同一路径：map → 宿主 setSelectedIndex:animate:
+            }
+            break;
+        }
+        default: break;
+    }
+}
+@end
+
+static ZVIPSegBox *zvip_hg_box(UIView *sc) {
+    UIView *b = sc.superview;
+    return [b isKindOfClass:[ZVIPSegBox class]] ? (ZVIPSegBox *)b : nil;
+}
+
+static void zvip_hg_ind_to(UISegmentedControl *sc, NSInteger pos, BOOL animated) {
+    ZVIPSegBox *b = zvip_hg_box(sc);
+    if (!b) return;
+    if (pos < 0) { b.hasPos = NO; [b placeInd]; return; }
+    [b moveTo:pos animated:animated];
+}
+
+// 宿主页浮点下标 → 可见分段浮点位置（map 升序：宿主下标列表；隐藏页落在相邻可见段之间插值 / 两端夹住）
+static CGFloat zvip_hg_host_to_pos(NSArray<NSNumber *> *map, CGFloat hf) {
+    NSUInteger n = map.count;
+    if (!n) return hf;
+    if (hf <= map[0].doubleValue) return 0;
+    if (hf >= map[n - 1].doubleValue) return n - 1;
+    for (NSUInteger j = 0; j + 1 < n; j++) {
+        CGFloat a = map[j].doubleValue, b = map[j + 1].doubleValue;
+        if (hf >= a && hf <= b) return j + (b > a ? (hf - a) / (b - a) : 0);
+    }
+    return n - 1;
+}
+
 static const CGFloat kZVHGMargin = 16, kZVHGGap = 8;
 
 static UIImage *zvip_hg_capimg(CGFloat h, UIColor *fill, UIColor *stroke, CGFloat inset, BOOL shadow) {
@@ -2137,15 +2378,12 @@ static void zvip_hg_style_seg(UISegmentedControl *sc) {
     if ([objc_getAssociatedObject(sc, &kZVHGStyle) isEqualToString:key]) return;
     objc_setAssociatedObject(sc, &kZVHGStyle, key, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     BOOL dark = st == UIUserInterfaceStyleDark;
-    UIColor *bg = [[UIColor systemBackgroundColor] resolvedColorWithTraitCollection:sc.traitCollection];
+    (void)dark;
+    // v30：所有状态背景图都透明（选中胶囊改由 ZVIPSegBox 的指示器视图画，不再被拉伸成方块）
     UIImage *clear = zvip_hg_capimg(h, nil, nil, 0, NO);
-    UIImage *pill = dark ? zvip_hg_capimg(h, [UIColor colorWithWhite:1 alpha:0.22], [UIColor colorWithWhite:1 alpha:0.14], 3, NO)
-                         : zvip_hg_capimg(h, [bg colorWithAlphaComponent:0.9], [UIColor colorWithWhite:0 alpha:0.10], 3, YES);
-    UIImage *press = zvip_hg_capimg(h, dark ? [UIColor colorWithWhite:1 alpha:0.10] : [UIColor colorWithWhite:0 alpha:0.06], nil, 3, NO);
-    [sc setBackgroundImage:clear forState:UIControlStateNormal barMetrics:UIBarMetricsDefault];
-    [sc setBackgroundImage:press forState:UIControlStateHighlighted barMetrics:UIBarMetricsDefault];
-    [sc setBackgroundImage:pill forState:UIControlStateSelected barMetrics:UIBarMetricsDefault];
-    [sc setBackgroundImage:pill forState:(UIControlStateSelected | UIControlStateHighlighted) barMetrics:UIBarMetricsDefault];
+    UIControlState bgs[4] = { UIControlStateNormal, UIControlStateHighlighted, UIControlStateSelected,
+                              UIControlStateSelected | UIControlStateHighlighted };
+    for (int k = 0; k < 4; k++) [sc setBackgroundImage:clear forState:bgs[k] barMetrics:UIBarMetricsDefault];
     UIImage *div = zvip_hg_capimg(1, nil, nil, 0, NO);
     UIControlState sts[3] = { UIControlStateNormal, UIControlStateSelected, UIControlStateHighlighted };
     for (int a = 0; a < 3; a++)
@@ -2199,7 +2437,14 @@ static NSString *zvip_bbi_desc(UIBarButtonItem *it) {
 }
 
 // 分段尺寸：customView 的宽高用约束定死（toolbar 按约束量 customView），frame / item.width 同步
+// v30：约束加在容器 ZVIPSegBox（toolbar 项的 customView）上，分段铺满容器
 static void zvip_hg_seg_size(UISegmentedControl *sc, CGFloat w, CGFloat h) {
+    UIView *box = zvip_hg_box(sc);
+    if (box) {
+        CGRect sf = CGRectMake(0, 0, w, h);
+        if (!CGRectEqualToRect(sc.frame, sf)) sc.frame = sf;
+        sc = (UISegmentedControl *)box;   // 下面的约束 / frame 作用在容器上
+    }
     NSLayoutConstraint *wc = objc_getAssociatedObject(sc, &kZVHGWC), *hc = objc_getAssociatedObject(sc, &kZVHGHC);
     if (!wc) {
         wc = [sc.widthAnchor constraintEqualToConstant:w];
@@ -2219,9 +2464,21 @@ static void zvip_hg_seg_size(UISegmentedControl *sc, CGFloat w, CGFloat h) {
 
 // 装 toolbar 的项：[分段 customView][flexible][搜索]；两组各自 sharesBackground=NO → 两块系统玻璃底板
 static void zvip_hg_items(UIToolbar *tb, UISegmentedControl *sc, CGFloat segW, CGFloat segH, BOOL search) {
-    [sc removeFromSuperview];
+    ZVIPSegBox *box = zvip_hg_box(sc);
+    if (!box) {
+        [sc removeFromSuperview];
+        box = [[ZVIPSegBox alloc] initWithFrame:CGRectMake(0, 0, segW, segH)];
+        box.seg = sc;
+        sc.autoresizingMask = UIViewAutoresizingNone;
+        [box addSubview:sc];   // 指示器已在 index 0 → 分段在其上
+        zvip_once(@"homeglass-indicator", [NSString stringWithFormat:@"zy homeglass indicator installed box=%@ segs=%ld segW=%.0f segH=%.0f",
+                                           NSStringFromClass([box class]), (long)sc.numberOfSegments, segW, segH]);
+    } else {
+        [box removeFromSuperview];
+    }
+    box.hasPos = NO;
     zvip_hg_seg_size(sc, segW, segH);
-    UIBarButtonItem *segItem = [[UIBarButtonItem alloc] initWithCustomView:sc];
+    UIBarButtonItem *segItem = [[UIBarButtonItem alloc] initWithCustomView:box];
     segItem.width = segW;
     zvip_bbi_setbool(segItem, "setSharesBackground:", NO);
     NSMutableArray *items = [NSMutableArray arrayWithObject:segItem];
@@ -2307,11 +2564,12 @@ static void zvip_hg_measure(UIToolbar *tb, int pass) {
     for (UIBarButtonItem *it in tb.items) if (it.tag == kZVHomeSearchTag) si = it;
     UIView *sv = si ? zvip_hg_item_view(tb, si, sc) : nil;
     CGFloat W = nav.bounds.size.width;
-    CGRect segF = [sc convertRect:sc.bounds toView:nav];
+    UIView *segItemV = zvip_hg_box(sc) ?: sc;   // v30：toolbar 项的 customView 是容器
+    CGRect segF = [segItemV convertRect:segItemV.bounds toView:nav];
     CGRect srchF = sv ? [sv convertRect:sv.bounds toView:nav] : CGRectNull;
     NSMutableArray *pl = [NSMutableArray array], *ql = [NSMutableArray array];
-    CGRect P = zvip_hg_platter(tb, nav, sc, sv, CGPointMake(CGRectGetMidX(srchF), CGRectGetMidY(srchF)), sv != nil, pl);
-    CGRect S = sv ? zvip_hg_platter(tb, nav, sv, sc, CGPointMake(CGRectGetMidX(segF), CGRectGetMidY(segF)), YES, ql) : CGRectNull;
+    CGRect P = zvip_hg_platter(tb, nav, segItemV, sv, CGPointMake(CGRectGetMidX(srchF), CGRectGetMidY(srchF)), sv != nil, pl);
+    CGRect S = sv ? zvip_hg_platter(tb, nav, sv, segItemV, CGPointMake(CGRectGetMidX(segF), CGRectGetMidY(segF)), YES, ql) : CGRectNull;
     CGFloat tbX = [fix[0] doubleValue], tbXW = [fix[1] doubleValue], segW = [fix[2] doubleValue], segH = [fix[3] doubleValue];
     CGFloat errL = CGRectGetMinX(P) - kZVHGMargin;
     CGFloat errR = sv ? (W - kZVHGMargin) - CGRectGetMaxX(S) : 0;
@@ -2337,7 +2595,7 @@ static void zvip_hg_measure(UIToolbar *tb, int pass) {
     segH = MIN(60, MAX(24, round(segH + dSegH)));
     objc_setAssociatedObject(tb, &kZVHGFix, @[ @(tbX), @(tbXW), @(segW), @(segH), @NO ], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     zvip_hg_seg_size(sc, segW, segH);
-    for (UIBarButtonItem *it in tb.items) if (it.customView == sc) it.width = segW;
+    for (UIBarButtonItem *it in tb.items) if (it.customView == segItemV) it.width = segW;
     [nav setNeedsLayout];
     [tb setNeedsLayout];
     zvip_hg_measure_later(tb, pass + 1, 0.25);
@@ -2719,6 +2977,35 @@ static void zvip_homeChangeTop(id self, SEL _cmd, long long idx) {
     });
 }
 
+// v30：首页横向翻页（-[ZYHomePageViewController mainScrollView] = ZYHomePageScrollView，pagingEnabled，delegate = 首页 VC，
+// 子页帧 (W*i,0,W,h)；VC 自己实现 scrollViewDidScroll:）→ 只在用户拖 / 减速时按 offset.x/W 比例移动指示器；
+// 程序滚动（点选后宿主 setContentOffset）不跟，避免和吸附动画打架；自己的拖动进行中也不跟。
+static IMP gOrigHomeDidScroll = NULL;
+static void zvip_homeDidScroll(id self, SEL _cmd, UIScrollView *sv) {
+    void (*o)(id, SEL, id) = (void *)gOrigHomeDidScroll;
+    if (o) o(self, _cmd, sv);
+    if (!gHGActive || ![sv isKindOfClass:[UIScrollView class]]) return;
+    @try {
+        if (sv != zvip_ivar(self, "_mainScrollView")) return;
+        CGFloat W = sv.bounds.size.width;
+        if (W < 1) return;
+        SEL ns = sel_registerName("navigationBar");
+        UIView *nav = [self respondsToSelector:ns] ? ((id (*)(id, SEL))objc_msgSend)(self, ns) : nil;
+        UISegmentedControl *sc = [nav isKindOfClass:[UIView class]] ? (UISegmentedControl *)[nav viewWithTag:kZVHomeSegTag] : nil;
+        ZVIPSegBox *box = [sc isKindOfClass:[UISegmentedControl class]] ? zvip_hg_box(sc) : nil;
+        if (!box) return;
+        NSArray<NSNumber *> *map = objc_getAssociatedObject(sc, &kZVHGMap);
+        zvip_once(@"homeglass-paging", [NSString stringWithFormat:@"zy homeglass paging sv=%@ pages=%.1f paging=%d visibleSegs=%lu map=[%@]",
+                                        NSStringFromClass([sv class]), sv.contentSize.width / W, sv.pagingEnabled,
+                                        (unsigned long)sc.numberOfSegments, [map componentsJoinedByString:@","]]);
+        BOOL user = sv.isTracking || sv.isDragging || sv.isDecelerating;
+        if (!user || box.dragging) return;
+        if (!sv.isTracking && CACurrentMediaTime() < box.snapUntil) return;
+        CGFloat hf = sv.contentOffset.x / W;
+        [box follow:map ? zvip_hg_host_to_pos(map, hf) : hf];
+    } @catch (id e) {}
+}
+
 static void zvip_hg_refresh(void) {
     UITabBarController *c = (UITabBarController *)gTabCtrl;
     if (![c isKindOfClass:[UITabBarController class]]) return;
@@ -2763,6 +3050,15 @@ static void zvip_tabSetSel(id self, SEL _cmd, unsigned long long idx) {
         dispatch_async(dispatch_get_main_queue(), ^{ @try { zvip_native_sync_selection(ws); } @catch (id e) {} });
         zvip_fill_schedule();
     }
+}
+
+// v30：ZYTabBarController 自己实现了 viewDidAppear:（7.5.11 classlist 已核对）→ 出现后排重试铺满
+static IMP gOrigTabDidAppear = NULL;
+static void zvip_tabDidAppear(id self, SEL _cmd, BOOL animated) {
+    void (*o)(id, SEL, BOOL) = (void *)gOrigTabDidAppear;
+    if (o) o(self, _cmd, animated);
+    gTabCtrl = self;
+    if (zvip_fill_active()) zvip_fill_kick(@"tabDidAppear");
 }
 
 static void zvip_diag_bridge(NSString *s) {
@@ -2814,10 +3110,13 @@ static void zvip_install_hooks(void) {
     // v25 原生底栏：viewDidLayoutSubviews（装/拆）+ setSelectedIndex:（同步选中态）；开关关时只透传
     gOrigTabLayout = zvip_hook("ZYTabBarController", "viewDidLayoutSubviews", (IMP)zvip_tabLayout);
     gOrigTabSetSel = zvip_hook("ZYTabBarController", "setSelectedIndex:", (IMP)zvip_tabSetSel);
+    gOrigTabDidAppear = zvip_hook("ZYTabBarController", "viewDidAppear:", (IMP)zvip_tabDidAppear);
     // v26 首页顶栏玻璃：XCNavigationBar 自己实现了 layoutSubviews（7.5.11 classlist 已核对），开关关时只透传
     gOrigNavLayout = zvip_hook("XCNavigationBar", "layoutSubviews", (IMP)zvip_navLayout);
     // v27：宿主切页收尾（selectedSegmentTableViewIndex: 末尾调用，宿主里是空实现）→ 同步原生分段选中态 + 新挂子页铺到顶
     gOrigHomeChangeTop = zvip_hook("ZYHomePageViewController", "changeTopSelectedIndex:", (IMP)zvip_homeChangeTop);
+    // v30：首页翻页时指示器跟随（ZYHomePageViewController 自己实现 scrollViewDidScroll:，7.5.11 classlist 已核对）
+    gOrigHomeDidScroll = zvip_hook("ZYHomePageViewController", "scrollViewDidScroll:", (IMP)zvip_homeDidScroll);
     gOrigPresent = zvip_hook("UIViewController", "presentViewController:animated:completion:",
                              (IMP)zvip_presentVC);
 
@@ -2841,6 +3140,12 @@ static void zvip_bootstrap(void) {
         gZVipDiagFn = zvip_diag_bridge;
         (void)zvip_glow_dir();
         zvip_install_hooks();
+        // v30：启动 / 回前台 → 底栏下铺满重试（以前只在页面出现 / 切 tab 时铺，启动和回前台后白底一直在，直到开设置面板）
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) { zvip_fill_kick(@"didBecomeActive"); }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) { zvip_fill_kick(@"willEnterForeground"); }];
         ZLOG("%@ ready, hooks=%d", ZVIP_VERSION, gHookCount);
         zvip_once(@"boot", [NSString stringWithFormat:@"zy %@ boot hooks=%d nativebar=%d tabhide=%d%d%d%d%d mediamenu=%d fill=%d homeglass=%d zoom=%d haptics=%d glass=%@",
                    ZVIP_VERSION, gHookCount, gNativeBar, gTabHide[0], gTabHide[1], gTabHide[2], gTabHide[3], gTabHide[4],
