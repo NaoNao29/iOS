@@ -25,7 +25,7 @@
 #import <dispatch/dispatch.h>
 #import "ZVIPShared.h"
 
-#define ZVIP_VERSION @"v30"
+#define ZVIP_VERSION @"v31"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
@@ -2177,6 +2177,37 @@ static NSString *zvip_hg_select_host(UIViewController *vc, NSInteger hi, BOOL an
 static const NSInteger kZVHomeBoxTag = 0x5A6717, kZVHomeIndTag = 0x5A6718;
 static const CGFloat kZVIndInset = 3;
 
+// v31：指示器 = 与底部原生 UITabBar 选中项一致的半透明灰玻璃（UIGlassEffect 运行时类，非交互）；
+// 没有玻璃类 → 纯色回退（浅色 white 0.5 α0.18 / 深色 white 1 α0.18）。无阴影、无白底、无描边。
+static BOOL gZVIndGlass = NO;
+static UIView *zvip_hg_make_ind(void) {
+    Class gcls = NSClassFromString(@"UIGlassEffect");
+    UIVisualEffect *eff = nil;
+    if (gcls) {
+        @try {
+            if ([(id)gcls respondsToSelector:sel_registerName("effectWithStyle:")])
+                eff = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)gcls, sel_registerName("effectWithStyle:"), 0);
+            if (!eff) eff = [[gcls alloc] init];
+            if (eff && [eff respondsToSelector:sel_registerName("setInteractive:")])
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(eff, sel_registerName("setInteractive:"), NO);
+        } @catch (id e) { eff = nil; }
+        if (eff && ![eff isKindOfClass:[UIVisualEffect class]]) eff = nil;
+    }
+    if (eff) {
+        gZVIndGlass = YES;
+        UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:eff];
+        v.backgroundColor = [UIColor clearColor];
+        return v;
+    }
+    gZVIndGlass = NO;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectZero];
+    v.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark ? [UIColor colorWithWhite:1 alpha:0.18]
+                                                                 : [UIColor colorWithWhite:0.5 alpha:0.18];
+    }];
+    return v;
+}
+
 @interface ZVIPSegBox : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIView *ind;
 @property (nonatomic, weak) UISegmentedControl *seg;
@@ -2185,6 +2216,7 @@ static const CGFloat kZVIndInset = 3;
 @property (nonatomic) CGFloat dragStart;
 @property (nonatomic) CFTimeInterval snapUntil;
 @property (nonatomic) BOOL hasPos;
+@property (nonatomic) BOOL indLogged;
 @end
 
 @implementation ZVIPSegBox
@@ -2192,10 +2224,11 @@ static const CGFloat kZVIndInset = 3;
     if ((self = [super initWithFrame:f])) {
         self.tag = kZVHomeBoxTag;
         self.backgroundColor = [UIColor clearColor];
-        _ind = [[UIView alloc] initWithFrame:CGRectZero];
+        _ind = zvip_hg_make_ind();
         _ind.tag = kZVHomeIndTag;
         _ind.userInteractionEnabled = NO;
         _ind.layer.cornerCurve = kCACornerCurveContinuous;
+        _ind.clipsToBounds = YES;
         _ind.hidden = YES;
         [self insertSubview:_ind atIndex:0];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
@@ -2207,12 +2240,25 @@ static const CGFloat kZVIndInset = 3;
     return self;
 }
 - (NSInteger)count { return self.seg ? (NSInteger)self.seg.numberOfSegments : 0; }
+// v31：按分段控件布局后的真实 frame（box 坐标）算：segW = 分段宽 / 可见段数，x = 分段 x + p*segW
+- (CGRect)segRect {
+    UISegmentedControl *sc = self.seg;
+    if (!sc || sc.superview != self) return CGRectZero;
+    return sc.frame;
+}
+- (CGFloat)segW {
+    NSInteger n = [self count];
+    CGRect r = [self segRect];
+    return (n > 0 && r.size.width >= 1) ? r.size.width / n : 0;
+}
 - (CGRect)frameForPos:(CGFloat)p {
     NSInteger n = [self count];
-    CGSize B = self.bounds.size;
-    if (n <= 0 || B.width < 1 || B.height < 1) return CGRectZero;
-    CGFloat w = B.width / n;
-    return CGRectInset(CGRectMake(w * p, 0, w, B.height), kZVIndInset, kZVIndInset);
+    CGRect r = [self segRect];
+    if (n <= 0 || r.size.width < 1 || r.size.height < 1) return CGRectZero;
+    CGFloat w = r.size.width / n;
+    CGRect f = CGRectMake(r.origin.x + w * p + kZVIndInset, r.origin.y + kZVIndInset,
+                          w - 2 * kZVIndInset, r.size.height - 2 * kZVIndInset);
+    return (f.size.width < 1 || f.size.height < 1) ? CGRectZero : f;
 }
 - (void)placeInd {
     CGRect f = [self frameForPos:self.pos];
@@ -2222,15 +2268,14 @@ static const CGFloat kZVIndInset = 3;
     if (!CGRectEqualToRect(self.ind.frame, f)) self.ind.frame = f;
     CGFloat r = f.size.height / 2;
     if (self.ind.layer.cornerRadius != r) self.ind.layer.cornerRadius = r;
-    self.ind.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:(CGRect){ CGPointZero, f.size } cornerRadius:r].CGPath;
 }
 - (void)restyle {
-    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    self.ind.backgroundColor = [UIColor colorWithWhite:1 alpha:dark ? 0.2 : 0.9];
-    self.ind.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.ind.layer.shadowOpacity = dark ? 0 : 0.14;
-    self.ind.layer.shadowRadius = 3;
-    self.ind.layer.shadowOffset = CGSizeMake(0, 1);
+    // v31：无阴影 / 无描边；颜色由玻璃或动态色自己跟随深浅色
+    self.ind.layer.shadowOpacity = 0;
+    self.ind.layer.shadowPath = nil;
+    self.ind.layer.borderWidth = 0;
+    self.ind.layer.cornerCurve = kCACornerCurveContinuous;
+    self.ind.clipsToBounds = YES;
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)prev {
     [super traitCollectionDidChange:prev];
@@ -2238,9 +2283,34 @@ static const CGFloat kZVIndInset = 3;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    if (self.seg && !CGRectEqualToRect(self.seg.frame, self.bounds)) self.seg.frame = self.bounds;
+    UISegmentedControl *sc = self.seg;
+    if (sc && sc.superview == self && !CGRectEqualToRect(sc.frame, self.bounds)) sc.frame = self.bounds;
+    // v31 层级：容器子视图 = [指示器, 分段]；指示器绝不进分段自己的子视图
+    if (self.ind.superview != self) { [self.ind removeFromSuperview]; [self insertSubview:self.ind atIndex:0]; }
     if (self.ind != self.subviews.firstObject) [self sendSubviewToBack:self.ind];
+    if (sc && sc.superview == self) {
+        [self bringSubviewToFront:sc];
+        if (sc.backgroundColor != [UIColor clearColor]) sc.backgroundColor = [UIColor clearColor];
+        [sc layoutIfNeeded];   // 让分段先按当前 bounds 排好，再按其真实 bounds 算指示器
+    }
+    self.ind.userInteractionEnabled = NO;
     [self placeInd];
+    NSInteger n = [self count];
+    CGRect sr = [self segRect];
+    if (!self.indLogged && n > 0 && self.bounds.size.width >= 1 && sr.size.width >= 1 && self.hasPos && !self.ind.hidden) {
+        self.indLogged = YES;
+        NSMutableString *tree = [NSMutableString string];
+        for (UIView *v in sc.subviews)
+            [tree appendFormat:@"%@%@(%.0f,%.0f %.0fx%.0f a=%.2f h=%d bg=%@)", tree.length ? @"," : @"", NSStringFromClass([v class]),
+                               v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, v.alpha, v.hidden,
+                               v.backgroundColor ? @"y" : @"n"];
+        NSUInteger ii = [self.subviews indexOfObject:self.ind], si = sc ? [self.subviews indexOfObject:sc] : NSNotFound;
+        zvip_once(@"homeglass-ind-frame", [NSString stringWithFormat:
+            @"zy homeglass ind box=%@ seg=%@ segFrame=%@ count=%ld segW=%.1f ind=%@ pos=%.2f glass=%d order=ind@%ld seg@%ld inSeg=%d segSubs=[%@]",
+            NSStringFromCGRect(self.bounds), NSStringFromCGRect(sc.bounds), NSStringFromCGRect(sr), (long)n, [self segW],
+            NSStringFromCGRect(self.ind.frame), self.pos, gZVIndGlass, (long)(ii == NSNotFound ? -1 : (NSInteger)ii),
+            (long)(si == NSNotFound ? -1 : (NSInteger)si), sc && [self.ind isDescendantOfView:sc], tree]);
+    }
 }
 - (void)moveTo:(CGFloat)p animated:(BOOL)animated {
     if (self.dragging) return;
@@ -2274,7 +2344,8 @@ static const CGFloat kZVIndInset = 3;
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
     NSInteger n = [self count];
-    CGFloat w = n > 0 ? self.bounds.size.width / n : 0;
+    CGFloat w = [self segW];
+    CGFloat x0 = [self segRect].origin.x;
     if (n < 2 || w < 1) return;
     switch (g.state) {
         case UIGestureRecognizerStateBegan: {
@@ -2282,7 +2353,7 @@ static const CGFloat kZVIndInset = 3;
             NSInteger cur = self.seg.selectedSegmentIndex;
             if (!self.hasPos) { self.pos = cur >= 0 ? cur : 0; self.hasPos = YES; }
             // 从指示器上开始 → 从当前位置拖；从别处开始 → 先跳到手指下那段再跟手
-            CGFloat touch = [g locationInView:self].x / w - 0.5;
+            CGFloat touch = ([g locationInView:self].x - x0) / w - 0.5;
             if (fabs(touch - self.pos) > 0.6) self.pos = MAX(0, MIN(n - 1, round(touch)));
             self.dragStart = self.pos;
             self.dragging = YES;
@@ -2390,6 +2461,8 @@ static void zvip_hg_style_seg(UISegmentedControl *sc) {
         for (int b = 0; b < 3; b++)
             [sc setDividerImage:div forLeftSegmentState:sts[a] rightSegmentState:sts[b] barMetrics:UIBarMetricsDefault];
     sc.backgroundColor = [UIColor clearColor];
+    // v31：系统自带选中块（selectedSegmentTintColor，浅色默认白色不透明）也清掉 —— 只留 ZVIPSegBox 的指示器
+    sc.selectedSegmentTintColor = [UIColor clearColor];
 }
 
 static UISegmentedControl *zvip_hg_make_seg(NSArray<NSString *> *titles) {

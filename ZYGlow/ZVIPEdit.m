@@ -1486,9 +1486,9 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
 @property (nonatomic, strong) UIColor *color;
 @property (nonatomic) CGFloat penW, shapeW, maskW, strength, textSize;   // 屏幕 pt
 @property (nonatomic) NSInteger ratioSel;
-@property (nonatomic, strong) UIView *topBar, *stage;
+@property (nonatomic, strong) UIView *stage;
 @property (nonatomic, strong) UIVisualEffectView *card, *bar, *actBar;
-@property (nonatomic, strong) UIButton *undoBtn, *redoBtn, *cpButton, *saveBtn;
+@property (nonatomic, strong) UIButton *cancelBtn, *undoBtn, *redoBtn, *cpButton, *saveBtn;
 @property (nonatomic, strong) NSArray<UIButton *> *catBtns;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *swatches;
 @property (nonatomic, strong) UIView *ring;
@@ -1537,12 +1537,7 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     [self.stage addSubview:self.canvas];
     if (gZVipEditZoom) [self.canvas installZoomGestures];
 
-    // 顶栏：只有取消
-    self.topBar = [UIView new];
-    [self.view addSubview:self.topBar];
-    UIButton *cancel = [self glassButton:@"取消" symbol:@"xmark" accent:NO action:@selector(onCancel)];
-    cancel.tag = 901;
-    [self.topBar addSubview:cancel];
+    // v31：左上角「✕ 取消」玻璃按钮已删，取消改到底部动作条最左（✕ 图标，点了直接关，无确认）
 
     self.card = ZVipMakeGlass(26, YES);
     [self.view addSubview:self.card];
@@ -1573,14 +1568,16 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     }
     self.catBtns = cb;
 
-    // 动作条：撤销 重做 | 复制 保存
+    // 动作条：✕ 撤销 重做 | 复制 保存
     self.actBar = ZVipMakeGlass(-1, YES);
     [self.view addSubview:self.actBar];
+    self.cancelBtn = [self iconButton:@"xmark" action:@selector(onCancel)];
+    self.cancelBtn.accessibilityLabel = @"取消";
     self.undoBtn = [self iconButton:@"arrow.uturn.backward" action:@selector(onUndo)];
     self.redoBtn = [self iconButton:@"arrow.uturn.forward" action:@selector(onRedo)];
     self.cpButton = [self pillButton:@"复制" symbol:@"doc.on.doc" accent:NO action:@selector(onCopy)];
     self.saveBtn = [self pillButton:@"保存" symbol:@"square.and.arrow.down" accent:YES action:@selector(onSave)];
-    for (UIView *v in @[self.undoBtn, self.redoBtn, self.cpButton, self.saveBtn]) [self.actBar.contentView addSubview:v];
+    for (UIView *v in @[self.cancelBtn, self.undoBtn, self.redoBtn, self.cpButton, self.saveBtn]) [self.actBar.contentView addSubview:v];
 
     [self selectCat:ZVCatDoodle];
     [self refreshUndo];
@@ -1642,17 +1639,14 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     UIEdgeInsets sa = self.view.safeAreaInsets;
     CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
     CGFloat top = MAX(sa.top, 20);
-    self.topBar.frame = CGRectMake(0, top + 4, W, 40);
-    UIView *cancel = [self.topBar viewWithTag:901];
-    cancel.frame = CGRectMake(14, 2, 82, 38);
-    for (UIView *s in cancel.subviews) if (s.tag == 1) { s.frame = cancel.bounds; [cancel sendSubviewToBack:s]; }
 
     CGFloat bottom = MAX(sa.bottom, 12);
     CGFloat actH = 50, barH = 60;
     self.actBar.frame = CGRectMake(14, H - bottom - actH, W - 28, actH);
     CGFloat aw = self.actBar.bounds.size.width;
-    self.undoBtn.frame = CGRectMake(6, 3, 44, 44);
-    self.redoBtn.frame = CGRectMake(52, 3, 44, 44);
+    self.cancelBtn.frame = CGRectMake(6, 3, 44, 44);
+    self.undoBtn.frame = CGRectMake(52, 3, 44, 44);
+    self.redoBtn.frame = CGRectMake(98, 3, 44, 44);
     self.saveBtn.frame = CGRectMake(aw - 7 - 88, 7, 88, 36);
     self.cpButton.frame = CGRectMake(CGRectGetMinX(self.saveBtn.frame) - 8 - 84, 7, 84, 36);
     self.saveBtn.layer.cornerRadius = 18; self.cpButton.layer.cornerRadius = 18;
@@ -1668,7 +1662,7 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
     CGFloat ch = [self cardHeight];
     self.card.frame = CGRectMake(14, CGRectGetMinY(self.bar.frame) - 8 - ch, W - 28, ch);
     [self layoutCard];
-    CGFloat cTop = CGRectGetMaxY(self.topBar.frame) + 8;
+    CGFloat cTop = top + 8;
     self.stage.frame = CGRectMake(0, cTop, W, CGRectGetMinY(self.card.frame) - 8 - cTop);
     if (CGAffineTransformIsIdentity(self.canvas.transform)) self.canvas.frame = self.stage.bounds;
 }
@@ -2049,14 +2043,8 @@ static const NSInteger kZVTagSlider1 = 960, kZVTagSlider2 = 961;
 - (void)onRedo { [self.canvas redoOne]; }
 
 - (void)onCancel {
-    if (!self.canvas.hasEdits) { [self dismissViewControllerAnimated:YES completion:nil]; return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"放弃编辑？" message:@"未保存的修改将丢失"
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"继续编辑" style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"放弃" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [self dismissViewControllerAnimated:YES completion:nil];
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
+    // v31：直接关闭，不再弹确认
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)exportThen:(void (^)(UIImage *img))done {
