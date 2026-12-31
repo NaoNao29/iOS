@@ -1,6 +1,6 @@
 Package: com.dshapi.zuiyouvip
 Name: ZuiyouVip
-Version: 1.0.4
+Version: 1.0.5
 Architecture: iphoneos-arm64
 Description: 最右 App 会员特权解锁（模糊 Hook + 网络字段改写）
 Maintainer: dshapi

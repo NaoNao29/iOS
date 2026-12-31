@@ -25,7 +25,7 @@
 #import <dispatch/dispatch.h>
 #import "ZVIPShared.h"
 
-#define ZVIP_VERSION @"v28"
+#define ZVIP_VERSION @"v29"
 #define ZLOG(fmt, ...) do { if (gVerbose) NSLog(@"[ZVIP] " fmt, ##__VA_ARGS__); } while (0)
 
 static BOOL gEnabled   = YES;
@@ -1931,11 +1931,11 @@ static void zvip_native_apply(UIViewController *ctrl) {
 //   胶囊下方），并开 automaticallyChangeAlpha（静止时 alpha=0，不会在透明顶栏里露出来）。关掉开关：全部按记账恢复。
 
 // v28：分段 + 搜索改放进系统 UIToolbar（透明外观）：[分段 customView 项] [flexibleSpace] [搜索图片项]；iOS 26 系统按组画液态玻璃。
-//   分段轨道清空只留选中胶囊；toolbar 里探测不到玻璃 → 回退为 ZVipMakeGlass 胶囊包分段。顶栏隐藏项（关注/发现/推荐/视频/图文/搜索）
+//   分段轨道清空只留选中胶囊；v29 去掉回退胶囊，只用系统玻璃，并按实测底板校正边距/间距/高度。顶栏隐藏项（关注/发现/推荐/视频/图文/搜索）
 //   按标题匹配宿主下标，分段位置 ↔ 宿主下标存在 kZVHGMap。频道浮层 ZYPostFeedChannelHeadCell（「⌄」）alpha=0 藏起。
 static const NSInteger kZVHomeCapTag = 0x5A6713, kZVHomeSegTag = 0x5A6714, kZVHomeSearchTag = 0x5A6715, kZVHomeBarTag = 0x5A6716;
 static char kZVHGLayerBg, kZVHGContents, kZVHGBg, kZVHGSig, kZVHGMove, kZVHGInset, kZVHGAdj, kZVHGHdrAlpha;
-static char kZVHGMap, kZVHGStyle, kZVHGFallback, kZVHGProbed, kZVHGTried, kZVHGFloatAlpha;
+static char kZVHGMap, kZVHGStyle, kZVHGFix, kZVHGWC, kZVHGHC, kZVHGTried, kZVHGFloatAlpha;
 static NSHashTable *gHGViews = nil, *gHGMoved = nil, *gHGHidden = nil, *gHGFloat = nil;
 static __weak UIViewController *gHGHome = nil;
 static BOOL gHGActive = NO;
@@ -2098,41 +2098,55 @@ static NSString *zvip_hg_select_host(UIViewController *vc, NSInteger hi, BOOL an
 }
 @end
 
-// v28：分段 + 搜索放进系统 UIToolbar（透明底）。iOS 26 系统给 bar item 画液态玻璃分组：
-// 分段 = customView 项（一组），flexibleSpace 分隔，搜索 = 系统图片项（另一组、圆形）。
-// 分段自己的灰色轨道清掉（normal 背景/分隔线 = 透明图），只留选中胶囊。
-// 运行时 0.6s 后只读扫描 toolbar 视图树的类名：分段后面没有玻璃视图（含 "Glass" 的类 / UIVisualEffectView）→ 回退：
-// 分段包进 ZVipMakeGlass 胶囊（该项 hidesSharedBackground=YES，避免双层）。一个 toolbar 只探测一次，回退后不来回切。
+// v29：分段 + 搜索放进系统 UIToolbar（透明底），只靠系统给 bar item 画的液态玻璃底板（v28 设备图证实会画）：
+// 分段 = customView 项（一组，宽高用约束定死），flexibleSpace 分隔，搜索 = 系统图片项（另一组、圆形）。
+// v28 的「类名探测 + ZVipMakeGlass 回退胶囊」已删（探测漏掉系统底板 → 双层胶囊）。
+// 布局校正：装好后只读量一遍 toolbar 视图树里两个底板的真实 frame（几何法：包住该项中心、不包住另一项、尺寸贴近该项的最大视图），
+// 再改 toolbar 的 x/宽（抵掉系统内容边距 → 两侧到屏幕边 16）、分段宽（两底板间距 8）、分段高（底板高 = 搜索圆高），最多校正 3 轮。
+static const CGFloat kZVHGMargin = 16, kZVHGGap = 8;
 
-static UIImage *zvip_hg_capimg(CGFloat h, UIColor *fill, CGFloat inset) {
+static UIImage *zvip_hg_capimg(CGFloat h, UIColor *fill, UIColor *stroke, CGFloat inset, BOOL shadow) {
     CGFloat w = h + 2;
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
     fmt.opaque = NO;
     UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:fmt] imageWithActions:^(UIGraphicsImageRendererContext *c) {
         if (!fill) return;
-        [fill setFill];
         CGRect r = CGRectInset(CGRectMake(0, 0, w, h), inset, inset);
-        [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:r.size.height / 2] fill];
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:r.size.height / 2];
+        CGContextRef cg = c.CGContext;
+        CGContextSaveGState(cg);
+        if (shadow) CGContextSetShadowWithColor(cg, CGSizeMake(0, 1), 3, [UIColor colorWithWhite:0 alpha:0.14].CGColor);
+        [fill setFill];
+        [p fill];
+        CGContextRestoreGState(cg);
+        if (stroke) {
+            UIBezierPath *sp = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(r, 0.25, 0.25) cornerRadius:r.size.height / 2 - 0.25];
+            sp.lineWidth = 0.5;
+            [stroke setStroke];
+            [sp stroke];
+        }
     }];
     return [img resizableImageWithCapInsets:UIEdgeInsetsMake(h / 2, h / 2, h / 2, h / 2) resizingMode:UIImageResizingModeStretch];
 }
 
-// 深浅色变化时重做图片（图片里的颜色不会自己跟随外观）
+// 深浅色 / 高度变化时重做图片（图片里的颜色不会自己跟随外观）。正常态 = 透明（无灰轨道），选中 = 实心胶囊（内缩 3，圆角 = 高/2）
 static void zvip_hg_style_seg(UISegmentedControl *sc) {
     NSInteger st = sc.traitCollection.userInterfaceStyle;
-    NSNumber *old = objc_getAssociatedObject(sc, &kZVHGStyle);
-    if (old && old.integerValue == st) return;
-    objc_setAssociatedObject(sc, &kZVHGStyle, @(st), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat h = sc.bounds.size.height > 10 ? round(sc.bounds.size.height) : 36;
+    NSString *key = [NSString stringWithFormat:@"%ld#%.0f", (long)st, h];
+    if ([objc_getAssociatedObject(sc, &kZVHGStyle) isEqualToString:key]) return;
+    objc_setAssociatedObject(sc, &kZVHGStyle, key, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     BOOL dark = st == UIUserInterfaceStyleDark;
-    CGFloat h = sc.bounds.size.height > 10 ? sc.bounds.size.height : 34;
-    UIImage *clear = zvip_hg_capimg(h, nil, 0);
-    UIImage *pill = zvip_hg_capimg(h, dark ? [UIColor colorWithWhite:1 alpha:0.24] : [UIColor colorWithWhite:1 alpha:0.92], 3);
-    UIImage *press = zvip_hg_capimg(h, dark ? [UIColor colorWithWhite:1 alpha:0.10] : [UIColor colorWithWhite:0 alpha:0.06], 3);
+    UIColor *bg = [[UIColor systemBackgroundColor] resolvedColorWithTraitCollection:sc.traitCollection];
+    UIImage *clear = zvip_hg_capimg(h, nil, nil, 0, NO);
+    UIImage *pill = dark ? zvip_hg_capimg(h, [UIColor colorWithWhite:1 alpha:0.22], [UIColor colorWithWhite:1 alpha:0.14], 3, NO)
+                         : zvip_hg_capimg(h, [bg colorWithAlphaComponent:0.9], [UIColor colorWithWhite:0 alpha:0.10], 3, YES);
+    UIImage *press = zvip_hg_capimg(h, dark ? [UIColor colorWithWhite:1 alpha:0.10] : [UIColor colorWithWhite:0 alpha:0.06], nil, 3, NO);
     [sc setBackgroundImage:clear forState:UIControlStateNormal barMetrics:UIBarMetricsDefault];
     [sc setBackgroundImage:press forState:UIControlStateHighlighted barMetrics:UIBarMetricsDefault];
     [sc setBackgroundImage:pill forState:UIControlStateSelected barMetrics:UIBarMetricsDefault];
     [sc setBackgroundImage:pill forState:(UIControlStateSelected | UIControlStateHighlighted) barMetrics:UIBarMetricsDefault];
-    UIImage *div = zvip_hg_capimg(1, nil, 0);
+    UIImage *div = zvip_hg_capimg(1, nil, nil, 0, NO);
     UIControlState sts[3] = { UIControlStateNormal, UIControlStateSelected, UIControlStateHighlighted };
     for (int a = 0; a < 3; a++)
         for (int b = 0; b < 3; b++)
@@ -2143,9 +2157,9 @@ static void zvip_hg_style_seg(UISegmentedControl *sc) {
 static UISegmentedControl *zvip_hg_make_seg(NSArray<NSString *> *titles) {
     UISegmentedControl *sc = [[UISegmentedControl alloc] initWithItems:titles];
     sc.tag = kZVHomeSegTag;
-    sc.frame = CGRectMake(0, 0, 240, 34);
+    sc.frame = CGRectMake(0, 0, 240, 36);
     [sc setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium],
-                                  NSForegroundColorAttributeName: [[UIColor labelColor] colorWithAlphaComponent:0.72] } forState:UIControlStateNormal];
+                                  NSForegroundColorAttributeName: [UIColor secondaryLabelColor] } forState:UIControlStateNormal];
     [sc setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold],
                                   NSForegroundColorAttributeName: [UIColor labelColor] } forState:UIControlStateSelected];
     [sc addTarget:[ZVIPHomeTarget shared] action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
@@ -2177,38 +2191,39 @@ static void zvip_bbi_setbool(UIBarButtonItem *it, const char *sel, BOOL v) {
 }
 
 static NSString *zvip_bbi_desc(UIBarButtonItem *it) {
-    SEL sb = sel_registerName("sharesBackground"), hb = sel_registerName("hidesSharedBackground");
+    SEL sb = sel_registerName("sharesBackground");
     NSString *kind = it.customView ? [NSString stringWithFormat:@"custom:%@", NSStringFromClass([it.customView class])]
                                    : (it.image ? @"image" : (it.title ? @"title" : @"space"));
     NSString *shares = [it respondsToSelector:sb] ? [NSString stringWithFormat:@"%d", ((BOOL (*)(id, SEL))objc_msgSend)(it, sb)] : @"n/a";
-    NSString *hides = [it respondsToSelector:hb] ? [NSString stringWithFormat:@"%d", ((BOOL (*)(id, SEL))objc_msgSend)(it, hb)] : @"n/a";
-    return [NSString stringWithFormat:@"{%@ w=%.0f shares=%@ hidesBg=%@}", kind, it.width, shares, hides];
+    return [NSString stringWithFormat:@"{%@ w=%.0f shares=%@}", kind, it.width, shares];
 }
 
-// 装 toolbar 的项：分段宽 segW；fallback = 分段包进玻璃胶囊
-static void zvip_hg_items(UIToolbar *tb, UISegmentedControl *sc, CGFloat segW, BOOL search) {
-    BOOL fallback = [objc_getAssociatedObject(tb, &kZVHGFallback) boolValue];
-    CGRect sf = CGRectMake(0, 0, segW, 34);
-    UIView *custom = sc;
-    if (fallback) {
-        UIView *box = sc.superview.superview;   // 已包过：sc 在 UIVisualEffectView.contentView 里
-        if (![box isKindOfClass:[UIVisualEffectView class]] || sc.superview != ((UIVisualEffectView *)box).contentView) {
-            UIVisualEffectView *g = ZVipMakeGlass(-1, NO);
-            [sc removeFromSuperview];
-            [g.contentView addSubview:sc];
-            box = g;
-        }
-        box.frame = sf;
-        sc.frame = ((UIVisualEffectView *)box).contentView.bounds;
-        sc.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        custom = box;
-    } else {
-        sc.frame = sf;
+// 分段尺寸：customView 的宽高用约束定死（toolbar 按约束量 customView），frame / item.width 同步
+static void zvip_hg_seg_size(UISegmentedControl *sc, CGFloat w, CGFloat h) {
+    NSLayoutConstraint *wc = objc_getAssociatedObject(sc, &kZVHGWC), *hc = objc_getAssociatedObject(sc, &kZVHGHC);
+    if (!wc) {
+        wc = [sc.widthAnchor constraintEqualToConstant:w];
+        hc = [sc.heightAnchor constraintEqualToConstant:h];
+        wc.priority = UILayoutPriorityRequired - 1;
+        hc.priority = UILayoutPriorityRequired - 1;
+        wc.active = YES;
+        hc.active = YES;
+        objc_setAssociatedObject(sc, &kZVHGWC, wc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(sc, &kZVHGHC, hc, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    UIBarButtonItem *segItem = [[UIBarButtonItem alloc] initWithCustomView:custom];
+    if (wc.constant != w) wc.constant = w;
+    if (hc.constant != h) hc.constant = h;
+    CGRect f = sc.frame;
+    if (f.size.width != w || f.size.height != h) { f.size = CGSizeMake(w, h); sc.frame = f; }
+}
+
+// 装 toolbar 的项：[分段 customView][flexible][搜索]；两组各自 sharesBackground=NO → 两块系统玻璃底板
+static void zvip_hg_items(UIToolbar *tb, UISegmentedControl *sc, CGFloat segW, CGFloat segH, BOOL search) {
+    [sc removeFromSuperview];
+    zvip_hg_seg_size(sc, segW, segH);
+    UIBarButtonItem *segItem = [[UIBarButtonItem alloc] initWithCustomView:sc];
     segItem.width = segW;
     zvip_bbi_setbool(segItem, "setSharesBackground:", NO);
-    zvip_bbi_setbool(segItem, "setHidesSharedBackground:", fallback);
     NSMutableArray *items = [NSMutableArray arrayWithObject:segItem];
     if (search) {
         UIImage *img = [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:
@@ -2223,60 +2238,109 @@ static void zvip_hg_items(UIToolbar *tb, UISegmentedControl *sc, CGFloat segW, B
     [tb setItems:items animated:NO];
 }
 
-static BOOL zvip_hg_is_glass(UIView *v) {
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn rangeOfString:@"Glass"].location != NSNotFound) return YES;
-    if ([v isKindOfClass:[UIVisualEffectView class]]) {
-        UIVisualEffect *e = ((UIVisualEffectView *)v).effect;
-        if (e && [NSStringFromClass([e class]) rangeOfString:@"Glass"].location != NSNotFound) return YES;
+#pragma mark 布局测量 / 校正（只读扫视图树）
+
+// 搜索项的视图：先 KVC 取 item.view（只读，取不到就算），否则取分段右侧最靠右的小控件
+static UIView *zvip_hg_item_view(UIToolbar *tb, UIBarButtonItem *it, UIView *sc) {
+    UIView *v = nil;
+    @try { id x = [it valueForKey:@"view"]; if ([x isKindOfClass:[UIView class]] && [x isDescendantOfView:tb]) v = x; } @catch (id e) {}
+    if (v) return v;
+    UIView *best = nil;
+    CGFloat bx = -1;
+    NSMutableArray *q = [NSMutableArray arrayWithObject:tb];
+    for (int n = 0; q.count && n < 600; n++) {
+        UIView *c = q[0]; [q removeObjectAtIndex:0];
+        if (c == sc) continue;
+        if (c != tb && [c isKindOfClass:[UIControl class]] && !c.hidden && c.bounds.size.width < 90 && ![sc isDescendantOfView:c]) {
+            CGFloat mx = CGRectGetMaxX([c convertRect:c.bounds toView:tb]);
+            if (mx > bx) { bx = mx; best = c; }
+        }
+        [q addObjectsFromArray:c.subviews];
     }
-    return NO;
+    return best;
 }
 
-// 只读：扫 toolbar 视图树（公开 subviews / class 名），判断分段背后有没有系统玻璃
-static void zvip_hg_probe(UIToolbar *tb, NSString *sig) {
-    if (!tb.window || [objc_getAssociatedObject(tb, &kZVHGProbed) boolValue]) return;
-    UIView *seg = [tb viewWithTag:kZVHomeSegTag];
-    if (!seg) return;
-    objc_setAssociatedObject(tb, &kZVHGProbed, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    CGPoint c = [seg.superview convertPoint:seg.center toView:tb];
-    UIView *srchView = nil;
-    NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
-    NSMutableArray *glass = [NSMutableArray array];
-    BOOL segGlass = NO, ancestorGlass = NO;
-    for (UIView *a = seg.superview; a && a != tb; a = a.superview) if (zvip_hg_is_glass(a)) ancestorGlass = YES;
-    NSMutableArray *q = [NSMutableArray arrayWithObject:tb];
-    int n = 0;
-    while (q.count && n < 400) {
-        UIView *v = q[0]; [q removeObjectAtIndex:0]; n++;
-        [names addObject:NSStringFromClass([v class])];
-        if (v != tb && zvip_hg_is_glass(v)) {
-            CGRect r = [v.superview convertRect:v.frame toView:tb];
-            [glass addObject:[NSString stringWithFormat:@"%@%@", NSStringFromClass([v class]), NSStringFromCGRect(r)]];
-            if (CGRectContainsPoint(r, c) && ![v isDescendantOfView:seg]) segGlass = YES;
+// 该项的玻璃底板 frame（nav 坐标）：包住 item 中心、不包住 avoid 点、尺寸贴近 item（宽 ≤ +40、高 ≤ +30）的最大视图；找不到 = item 自己
+static CGRect zvip_hg_platter(UIToolbar *tb, UIView *nav, UIView *item, UIView *other, CGPoint avoid, BOOL hasAvoid, NSMutableArray *log) {
+    CGRect R = [item convertRect:item.bounds toView:nav];
+    CGPoint c = CGPointMake(CGRectGetMidX(R), CGRectGetMidY(R));
+    CGRect best = R;
+    CGFloat ba = R.size.width * R.size.height;
+    NSMutableArray *q = [NSMutableArray arrayWithArray:tb.subviews];
+    for (int n = 0; q.count && n < 600; n++) {
+        UIView *v = q[0]; [q removeObjectAtIndex:0];
+        if (v.hidden || v.alpha < 0.01) continue;
+        if (other && (v == other || [v isDescendantOfView:other])) continue;
+        CGRect r = [v convertRect:v.bounds toView:nav];
+        if (v != item && CGRectContainsPoint(r, c) && !(hasAvoid && CGRectContainsPoint(r, avoid))
+            && r.size.width <= R.size.width + 40 && r.size.height <= R.size.height + 30
+            && r.size.width >= R.size.width - 1 && r.size.height >= R.size.height - 1) {
+            CGFloat a = r.size.width * r.size.height;
+            if (log && log.count < 8) [log addObject:[NSString stringWithFormat:@"%@%@", NSStringFromClass([v class]), NSStringFromCGRect(r)]];
+            if (a > ba + 0.5) { ba = a; best = r; }
         }
-        if (v == seg) continue;
-        if (!srchView && [v isKindOfClass:[UIControl class]] && v != seg && ![v isDescendantOfView:seg]) {
-            CGRect r = [v.superview convertRect:v.frame toView:tb];
-            if (CGRectGetMinX(r) > c.x) srchView = v;
-        }
+        if (v == item) continue;   // 不往项内部钻
         [q addObjectsFromArray:v.subviews];
     }
-    BOOL ok = segGlass || ancestorGlass;
-    NSMutableArray *items = [NSMutableArray array];
-    for (UIBarButtonItem *it in tb.items) [items addObject:zvip_bbi_desc(it)];
-    NSArray *nm = names.array;
-    if (nm.count > 30) nm = [nm subarrayWithRange:NSMakeRange(0, 30)];
-    zvip_once(@"homeglass-toolbar", [NSString stringWithFormat:@"zy homeglass toolbar mode=%@ segGlass=%d ancestorGlass=%d glassViews=[%@] items=[%@] seg=%@ search=%@%@ classes=[%@] tb=%@",
-                                     ok ? @"glass" : @"fallback", segGlass, ancestorGlass, [glass componentsJoinedByString:@" "],
-                                     [items componentsJoinedByString:@" "], NSStringFromCGRect([seg.superview convertRect:seg.frame toView:tb]),
-                                     NSStringFromClass([srchView class]), srchView ? NSStringFromCGRect([srchView.superview convertRect:srchView.frame toView:tb]) : @"",
-                                     [nm componentsJoinedByString:@","], NSStringFromCGRect(tb.frame)]);
-    if (!ok) {
-        objc_setAssociatedObject(tb, &kZVHGFallback, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tb, &kZVHGSig, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);   // 下次布局按回退模式重装项
-        [tb.superview setNeedsLayout];
+    return best;
+}
+
+static void zvip_hg_measure(UIToolbar *tb, int pass);
+
+static void zvip_hg_measure_later(UIToolbar *tb, int pass, double delay) {
+    __weak UIToolbar *wtb = tb;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIToolbar *t = wtb;
+        if (t && gHGActive) @try { zvip_hg_measure(t, pass); } @catch (id e) {}
+    });
+}
+
+// 量底板 → 校正 kZVHGFix = @[tbX, tbExtraW, segW, segH, done]（toolbar 下次布局按它摆），最多 3 轮校正；最后一轮写一次性日志
+static void zvip_hg_measure(UIToolbar *tb, int pass) {
+    UIView *nav = tb.superview;
+    UISegmentedControl *sc = (UISegmentedControl *)[tb viewWithTag:kZVHomeSegTag];
+    if (!nav || !tb.window || ![sc isKindOfClass:[UISegmentedControl class]]) return;
+    NSArray *fix = objc_getAssociatedObject(tb, &kZVHGFix);
+    if (fix.count != 5 || [fix[4] boolValue]) return;
+    [tb layoutIfNeeded];
+    UIBarButtonItem *si = nil;
+    for (UIBarButtonItem *it in tb.items) if (it.tag == kZVHomeSearchTag) si = it;
+    UIView *sv = si ? zvip_hg_item_view(tb, si, sc) : nil;
+    CGFloat W = nav.bounds.size.width;
+    CGRect segF = [sc convertRect:sc.bounds toView:nav];
+    CGRect srchF = sv ? [sv convertRect:sv.bounds toView:nav] : CGRectNull;
+    NSMutableArray *pl = [NSMutableArray array], *ql = [NSMutableArray array];
+    CGRect P = zvip_hg_platter(tb, nav, sc, sv, CGPointMake(CGRectGetMidX(srchF), CGRectGetMidY(srchF)), sv != nil, pl);
+    CGRect S = sv ? zvip_hg_platter(tb, nav, sv, sc, CGPointMake(CGRectGetMidX(segF), CGRectGetMidY(segF)), YES, ql) : CGRectNull;
+    CGFloat tbX = [fix[0] doubleValue], tbXW = [fix[1] doubleValue], segW = [fix[2] doubleValue], segH = [fix[3] doubleValue];
+    CGFloat errL = CGRectGetMinX(P) - kZVHGMargin;
+    CGFloat errR = sv ? (W - kZVHGMargin) - CGRectGetMaxX(S) : 0;
+    CGFloat dSegW = sv ? (W - 2 * kZVHGMargin - S.size.width - kZVHGGap) - P.size.width : (W - 2 * kZVHGMargin) - P.size.width;
+    CGFloat dSegH = sv ? S.size.height - P.size.height : 0;
+    CGFloat gap = sv ? CGRectGetMinX(S) - CGRectGetMaxX(P) : -1;
+    CGFloat dy = sv ? CGRectGetMidY(P) - CGRectGetMidY(S) : 0;
+    BOOL ok = fabs(errL) < 0.75 && fabs(errR) < 0.75 && fabs(dSegW) < 0.75 && fabs(dSegH) < 0.75;
+    NSString *line = [NSString stringWithFormat:@"zy homeglass layout pass=%d ok=%d tbW=%.1f tb=%@ navW=%.1f segPlatter=%@ searchPlatter=%@ seg=%@ search=%@(%@) gap=%.1f dy=%.1f errL=%.1f errR=%.1f dSegW=%.1f dSegH=%.1f fix=[x%.1f +w%.1f segW%.1f segH%.1f] segCands=[%@] searchCands=[%@]",
+                      pass, ok, tb.bounds.size.width, NSStringFromCGRect(tb.frame), W, NSStringFromCGRect(P), sv ? NSStringFromCGRect(S) : @"-",
+                      NSStringFromCGRect(segF), sv ? NSStringFromCGRect(srchF) : @"-", NSStringFromClass([sv class]), gap, dy,
+                      errL, errR, dSegW, dSegH, tbX, tbXW, segW, segH, [pl componentsJoinedByString:@" "], [ql componentsJoinedByString:@" "]];
+    zvip_dlog(line);
+    if (ok || pass >= 3) {
+        objc_setAssociatedObject(tb, &kZVHGFix, @[ fix[0], fix[1], fix[2], fix[3], @YES ], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        zvip_once(@"homeglass-layout", line);
+        return;
     }
+    // 左移抵掉左边距误差；右边沿随 x 平移，再加宽补右误差。无搜索时右侧按左侧对称加宽
+    tbX -= errL;
+    tbXW += sv ? (errR + errL) : 2 * errL;
+    segW = MAX(80, round(segW + dSegW));
+    segH = MIN(60, MAX(24, round(segH + dSegH)));
+    objc_setAssociatedObject(tb, &kZVHGFix, @[ @(tbX), @(tbXW), @(segW), @(segH), @NO ], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    zvip_hg_seg_size(sc, segW, segH);
+    for (UIBarButtonItem *it in tb.items) if (it.customView == sc) it.width = segW;
+    [nav setNeedsLayout];
+    [tb setNeedsLayout];
+    zvip_hg_measure_later(tb, pass + 1, 0.25);
 }
 
 // 可见分段：宿主下标 → 是否被隐藏（按标题匹配 关注/发现/推荐/视频/图文）
@@ -2568,18 +2632,24 @@ static void zvip_hg_apply(UIView *nav, NSString *caller) {
         [nav addSubview:tb];
         fresh = YES;
     }
-    // 布局：分段栏那一行（seg.frame，已在状态栏/安全区下方），toolbar 高 44 垂直居中、全宽
+    // v29 布局：分段栏那一行（seg.frame，已在状态栏/安全区下方）垂直居中；高 = max(44, toolbar 自己要的高)。
+    // 水平：kZVHGFix = @[tbX, tbExtraW, segW, segH, done]，初值按「无系统边距、搜索圆 44」估，装好后实测底板再校正
     CGRect row = seg.frame;
-    CGFloat bh = 44;
-    CGRect tf = CGRectMake(0, round(CGRectGetMidY(row) - bh / 2), W, bh);
-    if (!CGRectEqualToRect(tb.frame, tf)) tb.frame = tf;
-    // 分段宽：去掉两侧边距 16 与搜索圆 44 + 间距 12
-    CGFloat segW = floor(MAX(120, W - 32 - (search ? 56 : 0)));
-    BOOL fallback = [objc_getAssociatedObject(tb, &kZVHGFallback) boolValue];
-    NSString *sig = [NSString stringWithFormat:@"%@#%@#%d#%.0f#%d", [vis componentsJoinedByString:@"|"],
-                     [map componentsJoinedByString:@","], search, segW, fallback];
+    CGFloat bh = MIN(60, MAX(44, ceil([tb sizeThatFits:CGSizeMake(W, 44)].height)));
+    NSString *sig = [NSString stringWithFormat:@"%@#%@#%d#%.0f", [vis componentsJoinedByString:@"|"],
+                     [map componentsJoinedByString:@","], search, W];
     UISegmentedControl *sc = (UISegmentedControl *)[tb viewWithTag:kZVHomeSegTag];
-    if (![objc_getAssociatedObject(tb, &kZVHGSig) isEqualToString:sig] || ![sc isKindOfClass:[UISegmentedControl class]]) {
+    BOOL reinstall = ![objc_getAssociatedObject(tb, &kZVHGSig) isEqualToString:sig] || ![sc isKindOfClass:[UISegmentedControl class]];
+    NSArray *fix = objc_getAssociatedObject(tb, &kZVHGFix);
+    if (reinstall || fix.count != 5) {
+        CGFloat w0 = floor(MAX(120, W - 2 * kZVHGMargin - (search ? 44 + kZVHGGap : 0)));
+        fix = @[ @0, @0, @(w0), @36, @NO ];
+        objc_setAssociatedObject(tb, &kZVHGFix, fix, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGFloat segW = [fix[2] doubleValue], segH = [fix[3] doubleValue];
+    CGRect tf = CGRectMake(round([fix[0] doubleValue]), round(CGRectGetMidY(row) - bh / 2), round(W + [fix[1] doubleValue]), bh);
+    if (!CGRectEqualToRect(tb.frame, tf)) tb.frame = tf;
+    if (reinstall) {
         if (![sc isKindOfClass:[UISegmentedControl class]]) sc = zvip_hg_make_seg(vis);
         else {
             [sc removeAllSegments];
@@ -2587,19 +2657,20 @@ static void zvip_hg_apply(UIView *nav, NSString *caller) {
         }
         objc_setAssociatedObject(sc, &kZVHGMap, map, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(sc, &kZVHGStyle, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        zvip_hg_items(tb, sc, segW, search);
+        zvip_hg_items(tb, sc, segW, segH, search);
         objc_setAssociatedObject(tb, &kZVHGSig, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(vc, &kZVHGTried, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSMutableArray *mp = [NSMutableArray array];
         for (NSUInteger j = 0; j < map.count; j++) [mp addObject:[NSString stringWithFormat:@"%lu→%@(%@)", (unsigned long)j, map[j], vis[j]]];
         NSMutableArray *itd = [NSMutableArray array];
         for (UIBarButtonItem *it in tb.items) [itd addObject:zvip_bbi_desc(it)];
-        zvip_dlog([NSString stringWithFormat:@"zy homeglass segment map [%@] hostTitles=[%@] src=%@ allHiddenFallback=%d search=%d mode=%@ items=[%@]",
+        zvip_dlog([NSString stringWithFormat:@"zy homeglass segment map [%@] hostTitles=[%@] src=%@ allHiddenFallback=%d search=%d items=[%@]",
                    [mp componentsJoinedByString:@" "], [titles componentsJoinedByString:@"|"], tsrc, allHidden, search,
-                   fallback ? @"fallback" : @"toolbar", [itd componentsJoinedByString:@" "]]);
+                   [itd componentsJoinedByString:@" "]]);
         zvip_once(@"homeglass-map", [NSString stringWithFormat:@"zy homeglass segment map [%@] hostTitles=[%@] src=%@ tophide=%d%d%d%d%d search=%d",
                                      [mp componentsJoinedByString:@" "], [titles componentsJoinedByString:@"|"], tsrc,
                                      gTopHide[0], gTopHide[1], gTopHide[2], gTopHide[3], gTopHide[4], search]);
+        zvip_hg_measure_later(tb, 0, 0.35);
     }
     zvip_hg_style_seg(sc);
     if (nav.subviews.lastObject != tb) [nav bringSubviewToFront:tb];
@@ -2610,13 +2681,6 @@ static void zvip_hg_apply(UIView *nav, NSString *caller) {
                                      [vis componentsJoinedByString:@"|"], tsrc, NSStringFromCGRect(tf), segW, (long)sc.selectedSegmentIndex,
                                      NSStringFromClass([nav class]), NSStringFromCGRect(nav.frame), NSStringFromCGRect(row),
                                      NSStringFromClass([tab class]), NSStringFromClass([zvip_ivar(seg, "_rightView") class]), zvip_subs_desc(nav)]);
-    }
-    if (![objc_getAssociatedObject(tb, &kZVHGProbed) boolValue]) {
-        __weak UIToolbar *wtb = tb;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIToolbar *t = wtb;
-            if (t && gHGActive) @try { zvip_hg_probe(t, nil); } @catch (id e) {}
-        });
     }
     if (first) zvip_dlog([NSString stringWithFormat:@"zy homeglass applied caller=%@", caller]);
     zvip_hg_content(vc, nav);
