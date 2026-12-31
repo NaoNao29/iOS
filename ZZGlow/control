@@ -1,0 +1,9 @@
+Package: com.naonao.zzglow
+Name: ZZGlow
+Version: 0.0-9
+Architecture: iphoneos-arm64
+Description: 转转 搜索结果抓取 + 筛选面板（液态玻璃）
+Maintainer: NaoNao29
+Author: NaoNao29
+Section: Tweaks
+Depends: mobilesubstrate
